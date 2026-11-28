@@ -360,7 +360,7 @@ fn selectable_text_context_menu_offers_only_copy_and_select_all() {
         Rc::clone(&selection),
     );
     let collapsed_nodes =
-        SemanticCore::build_text_context_menu_nodes(&target, &env, true, &clipboard);
+        SemanticCore::build_selectable_text_context_menu_nodes(&target, &env, &clipboard);
     let collapsed_labels: Vec<&str> = collapsed_nodes
         .iter()
         .filter_map(|node| match node {
@@ -373,7 +373,7 @@ fn selectable_text_context_menu_offers_only_copy_and_select_all() {
     // Non-empty selection: Copy and Select All only (no Cut, no Paste).
     selection.borrow_mut().focus = 3;
     let selected_nodes =
-        SemanticCore::build_text_context_menu_nodes(&target, &env, true, &clipboard);
+        SemanticCore::build_selectable_text_context_menu_nodes(&target, &env, &clipboard);
     let selected_labels: Vec<&str> = selected_nodes
         .iter()
         .filter_map(|node| match node {

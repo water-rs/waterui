@@ -362,7 +362,8 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                                 selection: Rc::clone(&text.selection_slot),
                                 env: env.clone(),
                                 #[cfg(feature = "menu")]
-                                show_context_menu: HydrolysisRenderer::<E>::show_text_context_menu,
+                                show_context_menu:
+                                    HydrolysisRenderer::<E>::show_selectable_text_context_menu,
                             },
                         );
                     }

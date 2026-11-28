@@ -1665,7 +1665,10 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// [`popup_menu_window`] path a `.context_menu` submenu takes. The window
     /// joins the overlay's menu group at depth 1: the overlay's dismiss
     /// sentinel holds depth 0, standing in for the root window.
-    #[cfg(feature = "menu")]
+    #[cfg(all(
+        feature = "menu",
+        any(feature = "text-field", feature = "secure-field")
+    ))]
     fn open_text_context_menu_submenu(
         &mut self,
         overlay: &TextContextMenuOverlay<E>,
@@ -2198,7 +2201,43 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// structure and opens as a submenu rather than flattening or panicking.
     /// `owner_closable` is the owning window's `closable`, the enabled state
     /// a Close Window row carries.
+    /// Builds the flat read-only context menu for selectable static text (`Copy`
+    /// when a selection is non-empty, `Select All` when text is non-empty)
+    /// without pulling in custom `selection_menu` / popup-window machinery.
     #[cfg(feature = "menu")]
+    pub(crate) fn build_selectable_text_context_menu_nodes(
+        target: &TextInputTarget<E>,
+        env: &Environment,
+        clipboard_write: &ClipboardWrite,
+    ) -> Vec<PopupMenuNode> {
+        let has_selection = {
+            let slot = target.selection.borrow();
+            selected_text_for_model(&target.model, &slot).is_some()
+        };
+        let has_text = !target.model.plain_text().is_empty();
+        let mut nodes = Vec::new();
+        let builtin = |key: &str, action| {
+            text_context_menu_builtin_node(
+                crate::localization::text(env, key),
+                action,
+                &target.model,
+                &target.selection,
+                clipboard_write,
+            )
+        };
+        if has_selection {
+            nodes.push(builtin("copy", TextContextMenuAction::Copy));
+        }
+        if has_text {
+            nodes.push(builtin("select_all", TextContextMenuAction::SelectAll));
+        }
+        nodes
+    }
+
+    #[cfg(all(
+        feature = "menu",
+        any(feature = "text-field", feature = "secure-field")
+    ))]
     pub(crate) fn build_text_context_menu_nodes(
         target: &TextInputTarget<E>,
         env: &Environment,
@@ -2321,6 +2360,81 @@ fn text_selection_for_env<E: crate::text::TextEngine>(
 
 #[cfg(feature = "menu")]
 impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
+    fn install_text_context_menu_overlay(
+        &mut self,
+        target_key: InteractionKey,
+        point: kurbo::Point,
+        nodes: Vec<PopupMenuNode>,
+        menu_env: Environment,
+        open_submenu: TextContextMenuSubmenuOpener<E>,
+    ) {
+        let metrics = menu_look(&self.theme(), &menu_env).layout();
+        let bounds = text_context_menu_overlay_bounds(point, &nodes, self.window_bounds, metrics);
+        let mut rows = Vec::with_capacity(nodes.len());
+        let row_height = f64::from(metrics.row_height);
+        for (index, node) in nodes.into_iter().enumerate() {
+            let y0 = row_height.mul_add(crate::num_cast::usize_as_f64(index), bounds.y0);
+            let row_bounds = kurbo::Rect::new(bounds.x0, y0, bounds.x1, y0 + row_height);
+            rows.push(TextContextMenuOverlayRow {
+                bounds: row_bounds,
+                node,
+            });
+        }
+        let menu_group = PopupMenuStateGroup::new();
+        let dismiss_state = nami::Binding::new(WindowState::Normal);
+        menu_group.push(dismiss_state.clone());
+        self.text_editing.active_text_context_menu = Some(ActiveTextContextMenu::Overlay {
+            target: target_key,
+            overlay: TextContextMenuOverlay {
+                bounds,
+                rows,
+                menu_group,
+                dismiss_state,
+                theme: self.theme(),
+                env: menu_env,
+                open_submenu,
+            },
+        });
+        self.context_mark_layout();
+    }
+
+    /// Context menu for read-only selectable static text (`Copy` / `Select All`).
+    ///
+    /// Presents through the drawn overlay directly with a no-op submenu opener
+    /// so `Text` leaves never make `popup_menu_window` / `popup_menu_surface`
+    /// reachable in applications that do not use menus or text fields.
+    pub(crate) fn show_selectable_text_context_menu(
+        &mut self,
+        index: usize,
+        point: kurbo::Point,
+        env: &Environment,
+    ) -> bool {
+        let Some(target) = self
+            .text_editing
+            .text_input_targets
+            .as_slice()
+            .get(index)
+            .cloned()
+        else {
+            return false;
+        };
+        let target_key = target.interaction_key.clone();
+        let menu_env = target.env.layered_on(env).extending(State(self.window_id));
+        let nodes = SemanticCore::build_selectable_text_context_menu_nodes(
+            &target,
+            &menu_env,
+            &self.text_editing.clipboard_write,
+        );
+        if nodes.is_empty() {
+            self.dismiss_active_text_context_menu();
+            return false;
+        }
+        self.dismiss_active_text_context_menu();
+        self.install_text_context_menu_overlay(target_key, point, nodes, menu_env, |_, _, _, _| {});
+        true
+    }
+
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn show_text_context_menu(
         &mut self,
         index: usize,
@@ -2370,35 +2484,13 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             .unwrap_or(HydrolysisTextContextMenuMode::NativeWindow);
 
         if mode == HydrolysisTextContextMenuMode::Overlay {
-            let metrics = menu_look(&self.theme(), &menu_env).layout();
-            let bounds =
-                text_context_menu_overlay_bounds(point, &nodes, self.window_bounds, metrics);
-            let mut rows = Vec::with_capacity(nodes.len());
-            let row_height = f64::from(metrics.row_height);
-            for (index, node) in nodes.into_iter().enumerate() {
-                let y0 = row_height.mul_add(crate::num_cast::usize_as_f64(index), bounds.y0);
-                let row_bounds = kurbo::Rect::new(bounds.x0, y0, bounds.x1, y0 + row_height);
-                rows.push(TextContextMenuOverlayRow {
-                    bounds: row_bounds,
-                    node,
-                });
-            }
-            let menu_group = PopupMenuStateGroup::new();
-            let dismiss_state = nami::Binding::new(WindowState::Normal);
-            menu_group.push(dismiss_state.clone());
-            self.text_editing.active_text_context_menu = Some(ActiveTextContextMenu::Overlay {
-                target: target_key,
-                overlay: TextContextMenuOverlay {
-                    bounds,
-                    rows,
-                    menu_group,
-                    dismiss_state,
-                    theme: self.theme(),
-                    env: menu_env,
-                    open_submenu: SemanticCore::<E>::open_text_context_menu_submenu,
-                },
-            });
-            self.context_mark_layout();
+            self.install_text_context_menu_overlay(
+                target_key,
+                point,
+                nodes,
+                menu_env,
+                SemanticCore::<E>::open_text_context_menu_submenu,
+            );
             return true;
         }
 
