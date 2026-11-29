@@ -69,4 +69,5 @@ deny = [
     { crate = "arone", reason = "malware: dropper from the same incident" },
     { crate = "aronenao", reason = "malware: dropper from the same incident" },
     { crate = "tinymember", reason = "malware: dropper from the same incident" },
+    { crate = "block", reason = "unmaintained legacy Objective-C blocks crate with ABI soundness issues (uninhabited extern static) and compiler compatibility breakage; use block2 instead" },
 ]
