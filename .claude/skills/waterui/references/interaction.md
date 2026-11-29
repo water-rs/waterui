@@ -171,7 +171,7 @@ view.cursor(
 
 Variants: `Arrow` (default), `PointingHand`, `IBeam`, `Crosshair`, `OpenHand`,
 `ClosedHand`, `NotAllowed`, `ResizeLeft`/`Right`/`Up`/`Down`, `ResizeLeftRight`,
-`ResizeUpDown`, `Move`, `Wait`, `Copy`. Buttons styled `ButtonStyle::Link` show the
+`ResizeUpDown`, `Move`, `Wait`, `Copy`, `Hidden`. Buttons styled `ButtonStyle::Link` show the
 pointing hand by default. Like hover, cursors exist only on pointer platforms.
 
 ## Drag and drop

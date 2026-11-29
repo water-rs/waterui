@@ -17,9 +17,7 @@ use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, StretchAxis, SubView,
     ViewDimensions,
 };
-use waterui_interaction::cursor::Cursor;
-#[cfg(target_os = "macos")]
-use waterui_interaction::cursor::CursorStyle;
+use waterui_interaction::cursor::{Cursor, CursorStyle};
 
 use crate::contract::{Held, Mounted, NativeLeaf};
 use crate::proposal;
@@ -102,6 +100,7 @@ const fn kit_style(style: CursorStyle) -> appkit::Cursor {
         CursorStyle::Move => appkit::Cursor::Move,
         CursorStyle::Wait => appkit::Cursor::Wait,
         CursorStyle::Copy => appkit::Cursor::Copy,
+        CursorStyle::Hidden => appkit::Cursor::Hidden,
         _ => appkit::Cursor::Arrow,
     }
 }
@@ -184,11 +183,19 @@ pub fn realize_cursor_metadata(
 
     #[cfg(target_os = "ios")]
     {
-        // `UIPointerInteraction` gives the lifted region a
-        // rounded-rect pointer shape; the style signal does not
-        // change it — `UIKit` has no cursor vocabulary.
-        leaf.keep(uikit::PointerInteraction::rounded_rect(&host));
-        let _ = metadata.value.style();
+        let interaction = Rc::new(uikit::CursorInteraction::install(&host));
+        leaf.bind(metadata.value.style(), {
+            let interaction = Rc::clone(&interaction);
+            move |style| {
+                let cursor = match style {
+                    CursorStyle::IBeam => uikit::PointerCursor::Beam,
+                    CursorStyle::Hidden => uikit::PointerCursor::Hidden,
+                    _ => uikit::PointerCursor::Arrow,
+                };
+                interaction.set(cursor);
+            }
+        });
+        leaf.keep(interaction);
     }
 
     leaf.keep(state);

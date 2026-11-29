@@ -587,6 +587,7 @@ fn size_restrictions(min: Option<Size>, max: Option<Size>) -> (cocoa_ui::Size, c
 const fn pointer_cursor(style: CursorStyle) -> PointerCursor {
     match style {
         CursorStyle::IBeam => PointerCursor::Beam,
+        CursorStyle::Hidden => PointerCursor::Hidden,
         _ => PointerCursor::Arrow,
     }
 }

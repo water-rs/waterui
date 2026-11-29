@@ -1788,6 +1788,7 @@ fn map_cursor_style(style: CursorStyle) -> &'static str {
         CursorStyle::Move => "move",
         CursorStyle::Wait => "wait",
         CursorStyle::Copy => "copy",
+        CursorStyle::Hidden => "none",
         other => {
             contract_violation!(
                 "CursorStyle {other:?} has no CSS cursor in the hydrolysis web backend; the default cursor shows"
