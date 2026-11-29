@@ -134,6 +134,7 @@
               pkgs.spirv-tools
             ];
             buildInputs = desktopLibs;
+            LIBCLANG_PATH = "${pkgs.llvmPackages.libclang.lib}/lib";
             WATERUI_NIX_RPATH_LDFLAGS = rpathFlags desktopRpathLibs;
           };
 
