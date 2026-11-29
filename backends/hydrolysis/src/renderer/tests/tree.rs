@@ -1702,6 +1702,107 @@ fn wheel_picker_renders_and_handles_scroll_and_click() {
     assert_eq!(selection.snapshot(), 1);
 }
 
+#[cfg(feature = "accessibility")]
+#[test]
+fn wheel_picker_records_drum_and_selection_band_chromes() {
+    use core::cell::RefCell;
+    use core::time::Duration;
+    use std::rc::Rc;
+    use std::time::Instant;
+    use waterui::reactive::binding;
+    use waterui_core::animation::Animation;
+    use waterui_core::handler::AnyViewBuilder;
+    use waterui_form::picker::picker;
+    use waterui_graphics::color::Color;
+    use waterui_layout::stack::vstack;
+    use waterui_text::text;
+
+    use crate::theme::{
+        Chrome, CornerShape, Custom, FocusIndicator, Motion, PressFeedback, StateLayer, Surface,
+        WheelPickerLayout, WheelPickerLook,
+    };
+
+    let drum_frames: Rc<RefCell<Vec<kurbo::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+    let band_frames: Rc<RefCell<Vec<kurbo::Rect>>> = Rc::new(RefCell::new(Vec::new()));
+    let drum_frames_hook = Rc::clone(&drum_frames);
+    let band_frames_hook = Rc::clone(&band_frames);
+
+    let motion = Motion::uniform(Animation::linear(Duration::ZERO));
+    let drum_chrome = Chrome::new(
+        Surface::clear(CornerShape::radius(12.0).continuous()),
+        StateLayer::new(Color::transparent()),
+        PressFeedback::new(),
+        FocusIndicator::Tint,
+        motion.clone(),
+    )
+    .custom(Custom::new((), move |_recorder, frame, ()| {
+        drum_frames_hook.borrow_mut().push(frame);
+    }));
+    let band_chrome = Chrome::new(
+        Surface::clear(CornerShape::radius(8.0).continuous()),
+        StateLayer::new(Color::transparent()),
+        PressFeedback::new(),
+        FocusIndicator::Tint,
+        motion,
+    )
+    .pointer_only()
+    .custom(Custom::new((), move |_recorder, frame, ()| {
+        band_frames_hook.borrow_mut().push(frame);
+    }));
+    let look = WheelPickerLook::new(
+        drum_chrome,
+        band_chrome,
+        WheelPickerLayout {
+            min_width: 160.0,
+            row_height: 32.0,
+            visible_rows: 5,
+            horizontal_inset: 16.0,
+            label_spacing: 6.0,
+            highlight_inset: 8.0,
+        },
+    );
+
+    let selection = binding(0i32);
+    let builder = AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(vstack((picker(
+            "Theme",
+            vec![text("One").tag(0i32), text("Two").tag(1i32)],
+            &selection,
+        )
+        .wheel(),)))
+    });
+    let mut runtime = crate::HeadlessRuntime::new_for_tests(
+        test_environment(),
+        builder,
+        320,
+        240,
+        MinimalTestTheme::default().with_wheel_picker_look(look),
+    );
+    let _ = runtime.pump_at(true, Instant::now());
+
+    let recorded_drums = drum_frames.borrow();
+    let recorded_bands = band_frames.borrow();
+    assert!(
+        !recorded_drums.is_empty(),
+        "wheel picker drum Chrome custom part must be recorded"
+    );
+    assert!(
+        !recorded_bands.is_empty(),
+        "wheel picker selection_band Chrome custom part must be recorded"
+    );
+    let drum_rect = recorded_drums[0];
+    let band_rect = recorded_bands[0];
+    assert!(
+        (band_rect.x0 - (drum_rect.x0 + 8.0)).abs() < 1e-3
+            && (drum_rect.x1 - band_rect.x1 - 8.0).abs() < 1e-3,
+        "selection band must be inset by highlight_inset ({band_rect:?} inside {drum_rect:?})"
+    );
+    assert!(
+        (band_rect.height() - 32.0).abs() < 1e-3,
+        "selection band height must equal row_height ({band_rect:?})"
+    );
+}
+
 /// The segmented picker's group label is drawn: its ink band sits above the
 /// segment row inside the group's bounds. A hidden label draws nothing and
 /// takes no space — the segment-label band alone remains — while the group

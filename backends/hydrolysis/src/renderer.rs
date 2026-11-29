@@ -287,6 +287,20 @@ pub use accessibility::{
 /// that already emits its own accessibility node, stripping control-scoped
 /// accessibility metadata (role, label, state, etc.) so it never duplicates on
 /// the sub-view.
+#[cfg(any(
+    feature = "slider",
+    feature = "text-field",
+    feature = "secure-field",
+    feature = "date-picker",
+    feature = "color-picker"
+))]
+#[cfg_attr(
+    not(feature = "accessibility"),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "accessibility builds strip metadata via a non-const helper"
+    )
+)]
 #[must_use]
 pub fn control_label_env(env: &Environment) -> std::borrow::Cow<'_, Environment> {
     #[cfg(feature = "accessibility")]

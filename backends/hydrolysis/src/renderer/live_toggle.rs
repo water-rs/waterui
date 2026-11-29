@@ -20,11 +20,13 @@ use std::rc::{Rc, Weak};
 
 use cherenkov_record::{MaterialEffect, Recorder, ShapeData};
 use kurbo::{Point, Rect, Vec2};
+#[cfg(feature = "toggle")]
 use nami::Binding;
 use nami::Signal;
 use waterui_core::animation::{Animation, ChangeAnimation};
 use waterui_interaction::interaction::InteractionState;
 
+#[cfg(feature = "toggle")]
 use crate::renderer::chrome::varies_live;
 use crate::renderer::chrome::{DragVelocity, LiveSource, opacity_runs};
 use crate::renderer::recording::{LoweredResources, SceneResources};
@@ -34,6 +36,7 @@ use crate::theme::{
     Backdrop, Change, Inputs, InteractionMotion, LiveDriven, RealizedCustom, Retarget,
     ToggleControl,
 };
+#[cfg(feature = "toggle")]
 use crate::time::Instant;
 
 /// A backdrop shape, which clips a backdrop member (so it accepts a single
@@ -240,7 +243,6 @@ impl LiveToggle {
     }
 
     /// The area the control's parts draw in: its frame and its reach.
-    #[cfg(feature = "toggle")]
     pub(crate) fn visual_bounds(&self) -> Rect {
         let reach = f64::from(self.control.get_reach());
         self.frame.inflate(reach, reach)

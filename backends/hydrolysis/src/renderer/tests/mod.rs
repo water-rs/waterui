@@ -3295,6 +3295,8 @@ pub struct MinimalTestTheme {
     /// The segmented look the theme hands out for a spec and environment;
     /// `None` answers [`crate::testing::plain_segmented_look`].
     segmented_look: Option<SegmentedLookFor>,
+    /// Optional explicit [`crate::theme::WheelPickerLook`] override for tests.
+    wheel_picker_look: Option<crate::theme::WheelPickerLook>,
     /// The glass look the theme hands out for a glass background; `None`
     /// answers the trait's default, no glass.
     glass_look: Option<GlassLookFor>,
@@ -3520,6 +3522,14 @@ impl MinimalTestTheme {
     #[must_use]
     pub fn with_list_look(mut self, look: ListLook) -> Self {
         self.list_look = Some(look);
+        self
+    }
+
+    /// Hands out `look` for every wheel picker.
+    #[cfg(feature = "picker")]
+    #[must_use]
+    pub fn with_wheel_picker_look(mut self, look: crate::theme::WheelPickerLook) -> Self {
+        self.wheel_picker_look = Some(look);
         self
     }
 }
@@ -3810,6 +3820,14 @@ impl WidgetTheme for MinimalTestTheme {
             )),
             plain.layout(),
         )
+    }
+
+    #[cfg(feature = "picker")]
+    fn wheel_picker(&self, spec: &PickerSpec, env: &Environment) -> crate::theme::WheelPickerLook {
+        self.picker_specs.borrow_mut().push(spec.clone());
+        self.wheel_picker_look
+            .clone()
+            .unwrap_or_else(|| crate::theme::default_wheel_picker_look(spec, env))
     }
 
     #[cfg(feature = "slider")]

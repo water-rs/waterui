@@ -33,7 +33,6 @@ use cherenkov_record::{
     GlyphStyle, Group, ImageId, ImagePattern, Interpolation, LinearGradient, Paint, Picture,
     RadialGradient, Recorder, Sampling, Shadow, ShapeData, SweepGradient, WorkingColor,
 };
-#[cfg(any(feature = "menu", test))]
 use cherenkov_record::{Content, LayoutSize};
 use waterui_core::contract_violation;
 use waterui_graphics::backend::{
@@ -2233,7 +2232,6 @@ impl Recording {
     /// `body` runs there and the finished content freezes into the picture.
     /// Chrome does not bind to a layer's layout size, so the recording reads
     /// a fresh [`LayoutSize`].
-    #[cfg(any(feature = "menu", test))]
     pub(crate) fn record_picture(&mut self, transform: Affine, body: impl FnOnce(&mut Recorder)) {
         let picture = Content::record(&LayoutSize::new(), body).into_picture();
         if !picture.display_list().is_empty() {
