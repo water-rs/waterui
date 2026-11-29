@@ -83,7 +83,7 @@ jobs:
       - uses: ./.github/actions/setup-linux-deps
         with:
           gpu: ${{ matrix.leg == 'gpu' }}
-          extra-packages: valgrind
+          extra: valgrind
       # Every measurement script's unit suite: the gate's cover both legs,
       # and the layer's test needs the Vulkan headers only the GPU leg
       # installs.
@@ -171,7 +171,7 @@ jobs:
       - uses: ./.github/actions/cargo-sources
       - uses: ./.github/actions/setup-linux-deps
         with:
-          extra-packages: valgrind
+          extra: valgrind
       - uses: ./.github/actions/generate-scene-assets
         with:
           mode: full

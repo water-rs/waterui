@@ -62,7 +62,7 @@ jobs:
       - uses: ./.github/actions/setup-linux-deps
         with:
           gpu: "true"
-          extra-packages: valgrind
+          extra: valgrind
       # gungraun-runner must match the gungraun library exactly; the
       # lockfile records it.
       - name: The lockfile's gungraun version

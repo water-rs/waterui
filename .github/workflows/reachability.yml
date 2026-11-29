@@ -32,6 +32,8 @@ on:
       - "tests/reachability/**"
       - ".cargo/**"
       - rust-toolchain.toml
+      - flake.nix
+      - flake.lock
       - ".github/tools/reachability/**"
       - .github/workflows/reachability.yml
       - ".github/actions/**"
@@ -54,6 +56,8 @@ on:
       - "tests/reachability/**"
       - ".cargo/**"
       - rust-toolchain.toml
+      - flake.nix
+      - flake.lock
       - ".github/tools/reachability/**"
       - .github/workflows/reachability.yml
       - ".github/actions/**"
@@ -87,7 +91,7 @@ jobs:
       - uses: ./.github/actions/setup-linux-deps
         with:
           runtime-fonts: "false"
-          extra-packages: libclang-dev
+          extra: libclang
       - uses: actions/cache@v4
         id: reachability-tool
         with:

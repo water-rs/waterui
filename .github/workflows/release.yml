@@ -248,11 +248,9 @@ jobs:
 
       - uses: ./.github/actions/setup-linux-deps
         if: runner.os == 'Linux' && !matrix.container
-
-      - name: Install the musl toolchain
-        if: contains(matrix.target, 'musl')
-        shell: bash
-        run: sudo apt-get install -y -qq musl-tools
+        with:
+          profile: ${{ contains(matrix.target, 'musl') && 'musl' || 'desktop' }}
+          runtime-fonts: "false"
 
       - uses: ./.github/actions/install-dxc
         if: runner.os == 'Windows'

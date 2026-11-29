@@ -120,7 +120,7 @@ env:
   CARGO_INCREMENTAL: 0
   # e2e lanes build fully cold: some of what they measure is cold compile
   # time, so no job in this suite restores or saves any Actions cache (no
-  # rust-cache, `cargo-sources`, install-tool or apt archive) and none runs
+  # rust-cache, `cargo-sources`, or install-tool archive) and none runs
   # a compile wrapper (sccache, stow). Caching is for the everyday gates.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"

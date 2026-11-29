@@ -391,8 +391,8 @@ jobs:
       # the length of the upload.
       #
       # One live entry per cache purpose on this ref — the shared sweep
-      # covers families no single job owns (install-tool pins, apt
-      # packages, in-tree tool builds) (#1441). This job's own superseded
+      # covers families no single job owns (install-tool pins, in-tree
+      # tool builds) (#1441). This job's own superseded
       # generation is still the newest of its purpose here, so it stays.
       # Published before the target archive is saved, so the reports stay
       # out of it.
@@ -1321,7 +1321,7 @@ jobs:
         uses: ./.github/actions/setup-linux-deps
         with:
           gpu: "true"
-          extra-packages: libfreetype-dev
+          extra: freetype
       - uses: ./.github/actions/install-tool
         with:
           tool: cargo-nextest@0.9.145

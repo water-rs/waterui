@@ -106,6 +106,15 @@ class Host(unittest.TestCase):
                 ir_gate.lavapipe_icd(directories=[directory])
             self.assertEqual(ir_gate.lavapipe_icd(chosen, [directory]), chosen.resolve())
 
+    def test_selects_driver_from_vk_driver_files_env(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = pathlib.Path(root)
+            chosen = self.write_icd(directory, 'lvp_icd.x86_64.json')
+            self.assertEqual(
+                ir_gate.lavapipe_icd(environ={'VK_DRIVER_FILES': str(chosen)}),
+                chosen.resolve(),
+            )
+
     def test_driver_search_follows_the_loader(self):
         self.assertEqual(ir_gate.icd_directories({'HOME': '/home/u'}),
                          [pathlib.Path(p) / 'vulkan' / 'icd.d' for p in

@@ -8,7 +8,7 @@ description: >-
   generation of EVERY cache purpose on the current ref — grouped by
   stripping a trailing `-<8+ hex>` content fingerprint from the key —
   which covers the rotating families no single job owns: install-tool
-  version pins, SwiftPM archives, the apt package cache, in-tree tool
+  version pins, SwiftPM archives, in-tree tool
   builds. The replacement of the calling job's own families is not saved
   yet at that point, so the generation it supersedes is still the newest
   of its purpose and is kept: pull requests keep restoring it.

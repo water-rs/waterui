@@ -26,7 +26,7 @@
 # The toolchain and cargo-level configuration can change every build the
 # gate might run.
 [[path-rule]]
-globs = ["rust-toolchain.toml", ".cargo/**"]
+globs = ["rust-toolchain.toml", ".cargo/**", "flake.nix", "flake.lock"]
 mark-changed = "all"
 
 # Lint, format and test-runner configuration that applies to every crate's

@@ -534,14 +534,21 @@ jobs:
           sudo -u "$E2E_USER" -H bash -lc 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path'
           sudo install -o "$E2E_USER" -g admin -m 0755 "$RUNNER_TEMP/water-cli/water" "/Users/$E2E_USER/.cargo/bin/water"
 
+      - name: Provision Linux native dependencies via Nix
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/setup-linux-deps
+        with:
+          gpu: "true"
+          extra: "libclang xvfb"
+
       - name: Provision fresh user + rustup bootstrap (Ubuntu)
         if: runner.os == 'Linux'
         shell: bash
         run: |
           set -euo pipefail
           sudo useradd --create-home --shell /bin/bash "$E2E_USER"
-          # doctor's apt fixes invoke `sudo`; the disposable test user gets
-          # passwordless sudo for them.
+          # Give the disposable test user passwordless sudo for any system
+          # fixes doctor needs.
           echo "$E2E_USER ALL=(ALL) NOPASSWD:ALL" | sudo tee "/etc/sudoers.d/$E2E_USER" >/dev/null
           # The fresh user path-depends on the checkout under test: it needs
           # read on the tree and traverse (+x) on every ancestor directory.
@@ -549,9 +556,6 @@ jobs:
           p="$GITHUB_WORKSPACE"; while [ "$p" != "/" ]; do sudo chmod o+x "$p"; p="$(dirname "$p")"; done
           sudo -u "$E2E_USER" -H bash -lc 'curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none --no-modify-path'
           sudo install -o "$E2E_USER" -m 0755 "$RUNNER_TEMP/water-cli/water" "/home/$E2E_USER/.cargo/bin/water"
-          # xvfb is the run harness only — not a doctor-managed dependency.
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq xvfb
 
       - name: Provision fresh user + rustup bootstrap (Windows)
         if: runner.os == 'Windows'
@@ -630,14 +634,34 @@ jobs:
           # /etc/environment, which sudo applies to the fresh user too
           # (actions/runner-images#13049); AGP would then put the debug
           # keystore under /home/runner. A new account has none.
+          nix_env=()
+          for var in \
+            WATERUI_NIX_PATH \
+            PKG_CONFIG_PATH \
+            NIX_CFLAGS_COMPILE \
+            NIX_LDFLAGS \
+            LIBCLANG_PATH \
+            VK_DRIVER_FILES \
+            VK_ICD_FILENAMES \
+            WGPU_BACKEND \
+            GALLIUM_OVERRIDE_CPU_CAPS \
+            FONTCONFIG_FILE; do
+            if [ -n "${!var:-}" ]; then
+              nix_env+=("${var}=${!var}")
+            fi
+          done
+          while IFS= read -r var; do
+            nix_env+=("${var}=${!var}")
+          done < <(compgen -e | grep -E '^NIX_(CC|BINTOOLS|PKG_CONFIG)_WRAPPER_TARGET_HOST_' || true)
           sudo -u "$E2E_USER" -H env -u XDG_CONFIG_HOME E2E_PLATFORM="$E2E_PLATFORM" E2E_BACKEND="$E2E_BACKEND" \
             WATERUI_SRC="$GITHUB_WORKSPACE" \
             ANDROID_HOME="${ANDROID_HOME:-}" ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-}" \
             ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-}" ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-}" \
             JAVA_HOME="${JAVA_HOME:-}" \
+            ${nix_env[@]+"${nix_env[@]}"} \
             bash -s <<'SCRIPT'
           set -uo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="$HOME/.cargo/bin${WATERUI_NIX_PATH:+:$WATERUI_NIX_PATH}:$PATH"
           mkdir -p "$HOME/e2e-logs"
           cd "$HOME"
           fail() { echo "::error::$*"; exit 1; }
@@ -1481,7 +1505,7 @@ jobs:
       - name: Install native dependencies
         uses: ./.github/actions/setup-linux-deps
         with:
-          extra-packages: libfreetype-dev
+          extra: freetype
       - name: Generate Cherenkov scene assets
         uses: ./.github/actions/generate-scene-assets
         with:

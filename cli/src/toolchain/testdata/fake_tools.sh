@@ -956,6 +956,16 @@ pkg-config)
             ;;
     esac
     ;;
+llvm-config)
+    case "$1" in
+        --libdir)
+            respond LLVM_CONFIG_LIBDIR
+            ;;
+        *)
+            exit 0
+            ;;
+    esac
+    ;;
 *-clang | *-clang++* | clang | clang++ | ld | ld64)
     exit 0
     ;;
