@@ -253,15 +253,6 @@ impl<'a, E: crate::text::TextEngine> WidgetRenderContext<'a, E> {
 
     /// Opens the named scope `key` clipped to `clip` at `alpha`, through
     /// this context's transform.
-    #[cfg(any(
-        feature = "text-field",
-        feature = "secure-field",
-        feature = "navigation",
-        feature = "picker",
-        feature = "slider",
-        feature = "stepper",
-        feature = "toggle"
-    ))]
     pub(crate) fn open_scope(
         &mut self,
         key: crate::renderer::mount::ScopeKey,
@@ -365,7 +356,6 @@ impl<'a, E: crate::text::TextEngine> WidgetRenderContext<'a, E> {
 
     /// [`Self::with_scope`] when the scope only exists conditionally (a
     /// disabled-control alpha group): pairing stays lexical either way.
-    #[cfg(any(feature = "slider", feature = "stepper", feature = "toggle"))]
     pub(crate) fn with_scope_if(
         &mut self,
         enabled: bool,

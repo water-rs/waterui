@@ -22,7 +22,6 @@ use accesskit::{
     Action as AccessibilityAction, Node as AccessibilityNode, Role as AccessibilityNodeRole,
     Toggled as AccessibilityToggled,
 };
-use cherenkov_record::Draw as _;
 use kurbo::{Point, Rect, Vec2};
 use nami::{Binding, Computed, Signal, SignalExt as _};
 use std::any::Any;
@@ -68,11 +67,16 @@ pub struct PickerRenderState<E: crate::text::TextEngine> {
     wheel: WheelState,
 }
 
-/// A wheel picker's retained state: the cached theme look, live vertical drag
-/// offset (reset to 0 on release/snap), accumulated scroll wheel delta, and a
-/// lightweight scroll handle used to register the drum's scroll target.
+/// A wheel picker's retained state: the cached theme look, live drum and
+/// selection-band chromes, reported interaction state bindings, live vertical
+/// drag offset (reset to 0 on release/snap), accumulated scroll wheel delta,
+/// and a lightweight scroll handle used to register the drum's scroll target.
 struct WheelState {
     look: Option<(PickerSpec, WheelPickerLook)>,
+    drum_parts: Option<LiveChromeParts>,
+    band_parts: Option<LiveChromeParts>,
+    drum_report: Binding<InteractionState>,
+    band_report: Binding<InteractionState>,
     drag_offset_px: Binding<f64>,
     scroll_accum_px: Rc<Cell<f64>>,
     scroll_handle: crate::scroll::ScrollHandle,
@@ -82,6 +86,10 @@ impl Default for WheelState {
     fn default() -> Self {
         Self {
             look: None,
+            drum_parts: None,
+            band_parts: None,
+            drum_report: Binding::new(InteractionState::empty()),
+            band_report: Binding::new(InteractionState::empty()),
             drag_offset_px: Binding::new(0.0),
             scroll_accum_px: Rc::new(Cell::new(0.0)),
             scroll_handle: crate::scroll::ScrollHandle::new(
@@ -206,7 +214,8 @@ impl<E: crate::text::TextEngine> PickerRenderState<E> {
     }
 
     /// The wheel picker's look for its spec in `env`: the one already held
-    /// when the spec is unchanged, otherwise requested again.
+    /// when the spec is unchanged, otherwise requested again, which drops the
+    /// live chrome parts built from the previous one.
     fn wheel_picker_look(
         &mut self,
         theme: &Rc<dyn WidgetTheme>,
@@ -221,6 +230,8 @@ impl<E: crate::text::TextEngine> PickerRenderState<E> {
         {
             let look = theme.wheel_picker(&spec, env);
             self.wheel.look = Some((spec, look));
+            self.wheel.drum_parts = None;
+            self.wheel.band_parts = None;
         }
         let (_, look) = self.wheel.look.as_ref().expect("the look was just ensured");
         look.clone()
@@ -2212,14 +2223,6 @@ pub fn render_wheel_picker<E: crate::text::TextEngine>(
     }
 
     let row_height = f64::from(layout.row_height).max(1.0);
-    let surface = ctx.renderer_mut().read_signal(&look.surface().resolve(env));
-    let border = ctx.renderer_mut().read_signal(&look.border().resolve(env));
-    let highlight = ctx
-        .renderer_mut()
-        .read_signal(&look.highlight().resolve(env));
-    let focus_ring = ctx
-        .renderer_mut()
-        .read_signal(&look.focus_ring().resolve(env));
     let drum_center_y = drum.center().y;
     let highlight_inset = f64::from(layout.highlight_inset);
     let band_rect = Rect::new(
@@ -2229,30 +2232,60 @@ pub fn render_wheel_picker<E: crate::text::TextEngine>(
         row_height.mul_add(0.5, drum_center_y),
     );
 
-    let press_slot = if disabled {
-        None
-    } else {
-        let (_, slot, _) =
-            ctx.renderer_mut()
-                .bind_interaction_target(interaction_key.clone(), drum, env);
-        Some(slot)
-    };
-    let focused = ctx
-        .renderer_mut()
-        .reported_interaction_state(&interaction_key)
-        .contains(InteractionState::FOCUSED);
-
-    ctx.draw_context(|draw| {
-        let drum_shape = kurbo::RoundedRect::from_rect(drum, f64::from(layout.corner_radius));
-        draw.fill(drum_shape, surface);
-        let band_shape =
-            kurbo::RoundedRect::from_rect(band_rect, f64::from(layout.highlight_corner_radius));
-        draw.fill(band_shape, highlight);
-        draw.stroke(drum_shape, kurbo::Stroke::new(1.0), border);
-        if focused {
-            draw.stroke(drum_shape, kurbo::Stroke::new(2.0), focus_ring);
+    let drum_chrome = look.drum().clone();
+    let band_chrome = look.selection_band().clone();
+    let hit_bounds = drum_chrome.target(drum);
+    let (drum_parts, band_parts, press_slot) = {
+        let (_, press_slot, handles) = ctx.renderer_mut().bind_live_chrome_target(
+            interaction_key.clone(),
+            hit_bounds,
+            env,
+            disabled,
+            &drum_chrome,
+        );
+        let mut flags = ctx
+            .renderer_mut()
+            .reported_interaction_state(&interaction_key);
+        if disabled {
+            flags.insert(InteractionState::DISABLED);
         }
-    });
+        let mut state = owner.borrow_mut();
+        if state.wheel.drum_report.snapshot() != flags {
+            state.wheel.drum_report.set(flags);
+        }
+        if state.wheel.band_report.snapshot() != flags {
+            state.wheel.band_report.set(flags);
+        }
+        let drum_report = state.wheel.drum_report.clone();
+        let band_report = state.wheel.band_report.clone();
+        let drum_parts = LiveChromeParts::ensure(
+            &mut state.wheel.drum_parts,
+            &drum_chrome,
+            &ChromeContent::default(),
+            drum,
+            flags,
+            env,
+            &drum_report,
+        )
+        .clone();
+        let band_parts = LiveChromeParts::ensure(
+            &mut state.wheel.band_parts,
+            &band_chrome,
+            &ChromeContent::default(),
+            band_rect,
+            flags,
+            env,
+            &band_report,
+        )
+        .clone();
+        handles.attach_live(Rc::clone(drum_parts.chrome()));
+        (drum_parts, band_parts, press_slot)
+    };
+
+    let render_ctx = ctx.render_context();
+    drum_parts.push_below(ctx.renderer_mut(), render_ctx);
+    band_parts.push_below(ctx.renderer_mut(), render_ctx);
+    let content_scoped = drum_parts.open_content_effect(ctx.renderer_mut(), render_ctx);
 
     let count = items.len();
     let max_center = crate::num_cast::usize_as_f64(count.saturating_sub(1));
@@ -2318,40 +2351,43 @@ pub fn render_wheel_picker<E: crate::text::TextEngine>(
         }
     });
 
+    drum_parts.close_content_effect(ctx.renderer_mut(), content_scoped);
+    let render_ctx = ctx.render_context();
+    band_parts.push_above(ctx.renderer_mut(), render_ctx);
+    drum_parts.push_above(ctx.renderer_mut(), render_ctx);
+
     if disabled {
         return;
     }
 
     let tags: Vec<Id> = items.iter().map(|item| item.tag).collect();
-    if let Some(press_slot) = press_slot {
-        let track = wheel_track(
-            tags.clone(),
-            selected_index,
-            drum_center_y,
-            row_height,
-            press_slot.slop,
-            drag_offset_binding,
-            selection.clone(),
-        );
-        let keyboard_tags = tags.clone();
-        let keyboard_selection = selection.clone();
-        ctx.renderer_mut().register_tracked_pointer_target(
-            drum,
-            press_slot,
-            track,
-            move |_renderer, _point, _env| {
-                let current = keyboard_tags
-                    .iter()
-                    .position(|tag| *tag == keyboard_selection.snapshot())
-                    .unwrap_or(0);
-                let next = (current + 1) % keyboard_tags.len();
-                select(&keyboard_selection, keyboard_tags[next])
-            },
-        );
-    }
+    let track = wheel_track(
+        tags.clone(),
+        selected_index,
+        drum_center_y,
+        row_height,
+        press_slot.slop,
+        drag_offset_binding,
+        selection.clone(),
+    );
+    let keyboard_tags = tags.clone();
+    let keyboard_selection = selection.clone();
+    ctx.renderer_mut().register_tracked_pointer_target(
+        hit_bounds,
+        press_slot,
+        track,
+        move |_renderer, _point, _env| {
+            let current = keyboard_tags
+                .iter()
+                .position(|tag| *tag == keyboard_selection.snapshot())
+                .unwrap_or(0);
+            let next = (current + 1) % keyboard_tags.len();
+            select(&keyboard_selection, keyboard_tags[next])
+        },
+    );
 
     ctx.renderer_mut().register_scroll_target(
-        drum,
+        hit_bounds,
         scroll_handle,
         move |_dx, dy, is_line_delta| {
             let step_px = if is_line_delta {

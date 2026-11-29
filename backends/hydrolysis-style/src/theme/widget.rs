@@ -603,8 +603,9 @@ pub trait WidgetTheme {
         env: &Environment,
     ) -> super::SegmentedLook;
 
-    /// The look of a wheel picker drum: its row height, visible row count,
-    /// surface/border/selection-band colours, and row label styles.
+    /// The look of a wheel picker drum: its drum container [`Chrome`](super::Chrome),
+    /// centered selection band [`Chrome`](super::Chrome), layout measures, and
+    /// row label styles.
     #[cfg(waterui_feature = "picker")]
     fn wheel_picker(&self, spec: &super::PickerSpec, env: &Environment) -> super::WheelPickerLook {
         super::picker::default_wheel_picker_look(spec, env)

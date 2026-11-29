@@ -298,11 +298,15 @@ pub const fn i64_as_u64(v: i64) -> u64 {
     v as u64
 }
 
-/// Widens an `i64` stepper value to `f64` for accessibility numeric reporting.
-#[cfg(all(feature = "accessibility", feature = "stepper"))]
+/// Widens an `i64` value to `f64` for accessibility numeric reporting and
+/// wheel-picker scroll step accounting.
+#[cfg(any(
+    all(feature = "accessibility", feature = "stepper"),
+    feature = "picker"
+))]
 #[expect(
     clippy::cast_precision_loss,
-    reason = "accessibility numeric properties speak f64"
+    reason = "accessibility numeric properties and wheel scroll step accounting speak f64"
 )]
 pub const fn i64_as_f64(v: i64) -> f64 {
     v as f64

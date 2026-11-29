@@ -350,7 +350,7 @@ impl PopupMenuStateGroup {
             || inner.anchored.iter().any(Signal::snapshot)
     }
 
-    #[cfg(feature = "menu")]
+    #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }

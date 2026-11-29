@@ -1,7 +1,7 @@
 //! The picker looks of the theme contract (water-rs/waterui#1434): what a
-//! theme returns for a menu picker ([`MenuPickerLook`]) and a radio group
-//! ([`RadioGroupLook`]). A segmented picker's look is
-//! [`SegmentedLook`](super::SegmentedLook).
+//! theme returns for a menu picker ([`MenuPickerLook`]), a radio group
+//! ([`RadioGroupLook`]) and a wheel picker ([`WheelPickerLook`]). A segmented
+//! picker's look is [`SegmentedLook`](super::SegmentedLook).
 //!
 //! A menu picker is a field whose [`Chrome`] draws its container, the
 //! dropdown indicator and its interaction feedback; the popup it opens is
@@ -9,21 +9,30 @@
 //! [`ToggleControl`] indicator per item, keyed by the item: each item keeps
 //! its own live indicator over whether it is the selected one, so a
 //! selection change retargets the operands of the two rows it touches and
-//! records nothing.
+//! records nothing. A wheel picker draws a drum [`Chrome`] behind its
+//! scrolling rows, a selection-band [`Chrome`] behind the centered selected
+//! row, and styled selected/unselected row labels.
 //!
 //! Every look draws left to right; Hydrolysis mirrors it in a right-to-left
 //! layout.
 
+use core::time::Duration;
+
+use cherenkov_record::{Paint, WorkingColor};
 use waterui_controls::ControlSize;
 use waterui_core::Environment;
+use waterui_core::animation::Animation;
 use waterui_core::layout::LayoutDirection;
 use waterui_graphics::color::Color;
 use waterui_graphics::color::token::{
-    Border, Foreground, MutedForeground, SelectionContainer, Surface,
+    Border as BorderToken, Foreground, MutedForeground, SelectionContainer, Surface as SurfaceToken,
 };
 
 use super::look::{Label, SpecTint};
-use super::{Chrome, ToggleControl};
+use super::{
+    Border, Chrome, CornerShape, Driven, FocusIndicator, HitRegion, Motion, PressFeedback,
+    StateLayer, Surface, ToggleControl,
+};
 
 /// What Hydrolysis asks a theme's [`menu_picker`](super::WidgetTheme::menu_picker)
 /// or [`radio_group`](super::WidgetTheme::radio_group) look for: everything
@@ -219,43 +228,38 @@ pub struct WheelPickerLayout {
     pub horizontal_inset: f32,
     /// Vertical gap between a visible heading label and the wheel drum.
     pub label_spacing: f32,
-    /// Corner radius of the wheel drum container.
-    pub corner_radius: f32,
-    /// Corner radius of the centered selection band.
-    pub highlight_corner_radius: f32,
     /// Horizontal inset of the centered selection band inside the drum.
     pub highlight_inset: f32,
 }
 
-/// How a wheel picker looks: its layout metrics, container/highlight colours,
-/// focus ring colour, and text styles for selected and off-center rows.
+/// How a wheel picker looks: the [`Chrome`] of its drum container, the
+/// [`Chrome`] of its centered selection band, the measures it is laid out by,
+/// and the text styles for selected and off-center rows.
+///
+/// The drum chrome draws the container's surface (fill or backdrop material),
+/// border, elevation, custom parts and interaction feedback (state layer,
+/// press feedback and focus indicator). The selection band chrome draws the
+/// centered highlight surface behind the selected row's label on the band rect
+/// inset horizontally by [`WheelPickerLayout::highlight_inset`].
 #[derive(Debug, Clone)]
 pub struct WheelPickerLook {
+    drum: Chrome,
+    selection_band: Chrome,
     layout: WheelPickerLayout,
-    surface: Color,
-    border: Color,
-    highlight: Color,
-    focus_ring: Color,
     selected_label: Label,
     unselected_label: Label,
 }
 
 impl WheelPickerLook {
-    /// A wheel picker laid out by `layout` with semantic theme colours.
+    /// A wheel picker whose drum container is drawn as `drum` and whose
+    /// centered selection band is drawn as `selection_band`, laid out by
+    /// `layout`.
     #[must_use]
-    pub fn new(
-        layout: WheelPickerLayout,
-        surface: Color,
-        border: Color,
-        highlight: Color,
-        focus_ring: Color,
-    ) -> Self {
+    pub fn new(drum: Chrome, selection_band: Chrome, layout: WheelPickerLayout) -> Self {
         Self {
+            drum,
+            selection_band,
             layout,
-            surface,
-            border,
-            highlight,
-            focus_ring,
             selected_label: Label::new().color(Color::new(Foreground)),
             unselected_label: Label::new().color(Color::new(MutedForeground)),
         }
@@ -275,34 +279,22 @@ impl WheelPickerLook {
         self
     }
 
+    /// The wheel drum container's chrome.
+    #[must_use]
+    pub const fn drum(&self) -> &Chrome {
+        &self.drum
+    }
+
+    /// The centered selection band's chrome.
+    #[must_use]
+    pub const fn selection_band(&self) -> &Chrome {
+        &self.selection_band
+    }
+
     /// The wheel drum's layout measures.
     #[must_use]
     pub const fn layout(&self) -> WheelPickerLayout {
         self.layout
-    }
-
-    /// The drum container fill colour.
-    #[must_use]
-    pub const fn surface(&self) -> &Color {
-        &self.surface
-    }
-
-    /// The drum container border colour.
-    #[must_use]
-    pub const fn border(&self) -> &Color {
-        &self.border
-    }
-
-    /// The centered selection highlight band fill colour.
-    #[must_use]
-    pub const fn highlight(&self) -> &Color {
-        &self.highlight
-    }
-
-    /// The keyboard focus ring colour.
-    #[must_use]
-    pub const fn focus_ring(&self) -> &Color {
-        &self.focus_ring
     }
 
     /// The styling of the centered selected row's label.
@@ -319,9 +311,10 @@ impl WheelPickerLook {
 }
 
 /// Default wheel picker look derived purely from the theme's colour tokens and
-/// the picker's [`ControlSize`].
+/// the picker's [`ControlSize`], used until a style package overrides
+/// [`WidgetTheme::wheel_picker`](super::WidgetTheme::wheel_picker).
 #[must_use]
-pub fn default_wheel_picker_look(spec: &PickerSpec, _env: &Environment) -> WheelPickerLook {
+pub fn default_wheel_picker_look(spec: &PickerSpec, env: &Environment) -> WheelPickerLook {
     let (row_height, min_width) = match spec.size() {
         ControlSize::ExtraSmall => (24.0, 120.0),
         ControlSize::Small => (28.0, 144.0),
@@ -330,20 +323,49 @@ pub fn default_wheel_picker_look(spec: &PickerSpec, _env: &Environment) -> Wheel
         // `ControlSize::Medium` and any future size variants use the medium drum metrics.
         _ => (32.0, 168.0),
     };
+    let motion = Motion::uniform(Animation::linear(Duration::from_millis(120)));
+    let surface_fill = Driven::follow(
+        Color::new(SurfaceToken).resolve(env),
+        |resolved: &WorkingColor, _| Paint::from(*resolved),
+    );
+    let border = Driven::follow(
+        Color::new(BorderToken).resolve(env),
+        |resolved: &WorkingColor, _| Border::new(1.0, Paint::from(*resolved)),
+    );
+    let drum = Chrome::new(
+        Surface::new(CornerShape::radius(10.0), surface_fill).border(border),
+        StateLayer::new(Color::new(Foreground)),
+        PressFeedback::new(),
+        FocusIndicator::Ring {
+            width: 2.0,
+            offset: 0.0,
+            color: spec.tint(),
+        },
+        motion.clone(),
+    )
+    .hit(HitRegion::NONE.slop(4.0));
+    let band_fill = Driven::follow(
+        Color::new(SelectionContainer).resolve(env),
+        |resolved: &WorkingColor, _| Paint::from(*resolved),
+    );
+    let selection_band = Chrome::new(
+        Surface::new(CornerShape::radius(6.0), band_fill),
+        StateLayer::new(Color::transparent()),
+        PressFeedback::new(),
+        FocusIndicator::Tint,
+        motion,
+    )
+    .pointer_only();
     WheelPickerLook::new(
+        drum,
+        selection_band,
         WheelPickerLayout {
             min_width,
             row_height,
             visible_rows: 5,
             horizontal_inset: 16.0,
             label_spacing: 6.0,
-            corner_radius: 10.0,
-            highlight_corner_radius: 6.0,
             highlight_inset: 6.0,
         },
-        Color::new(Surface),
-        Color::new(Border),
-        Color::new(SelectionContainer),
-        spec.tint(),
     )
 }
