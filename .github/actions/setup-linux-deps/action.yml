@@ -336,6 +336,16 @@ runs:
         if [ "${INPUT_GPU}" = "true" ]; then
           test -f "${VK_DRIVER_FILES}"
           test "${VK_ICD_FILENAMES}" = "${VK_DRIVER_FILES}"
+          # Expose the Lavapipe ICD through Vulkan-Loader's FALLBACK_CONFIG_DIRS
+          # (/etc/xdg/vulkan/icd.d) so child processes launched with a cleared
+          # environment (such as gungraun's callgrind runner) still discover it.
+          # Nixpkgs compiles vulkan-loader with -DSYSCONFDIR=/run/opengl-driver/share,
+          # which disables /etc/vulkan/icd.d, whereas /etc/xdg/vulkan/icd.d is
+          # searched by both Nix's and Ubuntu's vulkan-loader under env -i.
+          if sudo -n true >/dev/null 2>&1; then
+            sudo mkdir -p /etc/xdg/vulkan/icd.d
+            sudo ln -sfn "${VK_DRIVER_FILES}" "/etc/xdg/vulkan/icd.d/$(basename "${VK_DRIVER_FILES}")"
+          fi
         fi
         if [ "${INPUT_RUNTIME_FONTS}" = "true" ] && [ "${INPUT_PROFILE}" != "nasm" ] && [ "${INPUT_PROFILE}" != "musl" ]; then
           test -f "${FONTCONFIG_FILE}"
