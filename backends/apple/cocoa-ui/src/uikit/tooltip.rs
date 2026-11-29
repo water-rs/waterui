@@ -4,7 +4,7 @@ use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
-use objc2_ui_kit::{UIInteraction, UIToolTipInteraction, UIView};
+use objc2_ui_kit::{UIToolTipInteraction, UIView};
 
 /// A [`UIToolTipInteraction`] installed on a `UIView`, kept alive for the
 /// lifetime of its leaf.
@@ -28,16 +28,13 @@ impl ToolTipInteraction {
     /// Updates the tooltip text, disabling the interaction when `tooltip` is
     /// `None` or empty.
     pub fn set(&self, tooltip: Option<&str>) {
-        match tooltip.filter(|s| !s.is_empty()) {
-            Some(text) => {
-                let ns = NSString::from_str(text);
-                self.interaction.setDefaultToolTip(Some(&ns));
-                self.interaction.setEnabled(true);
-            }
-            None => {
-                self.interaction.setDefaultToolTip(None);
-                self.interaction.setEnabled(false);
-            }
+        if let Some(text) = tooltip.filter(|s| !s.is_empty()) {
+            let ns = NSString::from_str(text);
+            self.interaction.setDefaultToolTip(Some(&ns));
+            self.interaction.setEnabled(true);
+        } else {
+            self.interaction.setDefaultToolTip(None);
+            self.interaction.setEnabled(false);
         }
     }
 }

@@ -87,12 +87,10 @@ pub struct TooltipEffect<E: TextEngine> {
     presentations: Rc<RefCell<AnchoredPresentations<E>>>,
     marker: Rc<()>,
     _focus_guard: BoxWatcherGuard,
-    #[cfg(hydrolysis_cherenkov)]
     flush_fn: fn(&mut HydrolysisRenderer<E>, RenderContext, &Environment, &Self),
 }
 
 impl<E: TextEngine> TooltipEffect<E> {
-    #[cfg(hydrolysis_cherenkov)]
     pub fn flush(
         &self,
         renderer: &mut HydrolysisRenderer<E>,
@@ -141,14 +139,12 @@ pub fn build_tooltip_node<E: TextEngine>(
         presentations: Rc::default(),
         marker: Rc::new(()),
         _focus_guard: focus_guard,
-        #[cfg(hydrolysis_cherenkov)]
         flush_fn: flush_tooltip,
     };
 
     RenderNode::build_tooltip_wrapper(effect, interactive_target, env, renderer)
 }
 
-#[cfg(hydrolysis_cherenkov)]
 fn flush_tooltip<E: TextEngine>(
     renderer: &mut HydrolysisRenderer<E>,
     ctx: RenderContext,
@@ -214,7 +210,6 @@ fn flush_tooltip<E: TextEngine>(
     });
 }
 
-#[cfg(hydrolysis_cherenkov)]
 fn build_tooltip_bubble<E: TextEngine>(
     text: Text,
     accessibility_label: Str,
@@ -255,7 +250,6 @@ fn build_tooltip_bubble<E: TextEngine>(
     HeldChild::from_view(view)
 }
 
-#[cfg(hydrolysis_cherenkov)]
 const fn tooltip_scale_origin(placed: AnchorEdge) -> Anchor {
     let x = match placed {
         AnchorEdge::Leading => 1.0,
