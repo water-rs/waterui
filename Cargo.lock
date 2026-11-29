@@ -4205,7 +4205,7 @@ dependencies = [
 [[package]]
 name = "glifo"
 version = "0.4.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#dfe3cfbee79e5ab2d48bb70d91edf33814cbb882"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
 dependencies = [
  "bytemuck",
  "foldhash 0.2.0",
@@ -12051,7 +12051,7 @@ checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 [[package]]
 name = "vello"
 version = "0.11.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#dfe3cfbee79e5ab2d48bb70d91edf33814cbb882"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
 dependencies = [
  "bytemuck",
  "futures-intrusive",
@@ -12070,7 +12070,7 @@ dependencies = [
 [[package]]
 name = "vello_common"
 version = "0.3.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#dfe3cfbee79e5ab2d48bb70d91edf33814cbb882"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
 dependencies = [
  "bytemuck",
  "fearless_simd 0.7.0",
@@ -12102,7 +12102,7 @@ dependencies = [
 [[package]]
 name = "vello_encoding"
 version = "0.11.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#dfe3cfbee79e5ab2d48bb70d91edf33814cbb882"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
 dependencies = [
  "bytemuck",
  "guillotiere",
@@ -12114,7 +12114,7 @@ dependencies = [
 [[package]]
 name = "vello_gpu"
 version = "0.3.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#dfe3cfbee79e5ab2d48bb70d91edf33814cbb882"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
 dependencies = [
  "bytemuck",
  "glifo",
@@ -12129,7 +12129,7 @@ dependencies = [
 [[package]]
 name = "vello_gpu_shaders"
 version = "0.3.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#dfe3cfbee79e5ab2d48bb70d91edf33814cbb882"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
 dependencies = [
  "naga",
  "wesl",
@@ -12141,7 +12141,7 @@ dependencies = [
 [[package]]
 name = "vello_shaders"
 version = "0.11.0"
-source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#dfe3cfbee79e5ab2d48bb70d91edf33814cbb882"
+source = "git+https://github.com/lexoliu/vello?branch=waterui%2Fv0.11#4b9cb3e7fb730984f0dbb3e8e785a29602cb0337"
 dependencies = [
  "bytemuck",
  "log",
