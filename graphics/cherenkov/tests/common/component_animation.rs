@@ -128,6 +128,83 @@ pub fn component_animation<B: Backend>(config: B::Config) {
 }
 
 split_fn! {
+/// Nested animating rotation layers compose their exact transforms before
+/// quarter-pixel snapping, matching a single layer turning by their summed angle.
+pub fn nested_rotation_composes_without_intermediate_snapping<B: Backend>(config: B::Config) {
+    let engine = wait!(Engine::<B>::new(config)).expect("backend required");
+    let single = wait!(engine
+        .surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))
+        .expect("single surface");
+    let nested = wait!(engine
+        .surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))
+        .expect("nested surface");
+    let tick = Picture::record(|r| {
+        r.fill(
+            Rect::new(14.0, 0.0, 18.0, 10.0),
+            WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
+        );
+    });
+    let full = nami::binding(0.0_f64);
+    let half_outer = nami::binding(0.0_f64);
+    let half_inner = nami::binding(0.0_f64);
+    let base = Affine::translate((16.0, 16.37));
+    let pivot = Vec2::new(16.0, 16.0);
+    let linear = || Animation::from(Curve::linear(Duration::from_secs(1)));
+
+    let single_layer = single.layer();
+    single.update(|tx| {
+        tx[single.root()].push(&single_layer);
+        tx[&single_layer]
+            .content(tick.clone())
+            .transform(base)
+            .pivot(pivot)
+            .rotation(full.clone().with(linear()));
+    });
+
+    let outer = nested.layer();
+    let inner = nested.layer();
+    nested.update(|tx| {
+        tx[nested.root()].push(&outer);
+        tx[&outer]
+            .push(&inner)
+            .transform(base)
+            .pivot(pivot)
+            .rotation(half_outer.clone().with(linear()));
+        tx[&inner]
+            .content(tick.clone())
+            .pivot(pivot)
+            .rotation(half_inner.clone().with(linear()));
+    });
+
+    full.set(std::f64::consts::TAU);
+    half_outer.set(std::f64::consts::PI);
+    half_inner.set(std::f64::consts::PI);
+
+    let start = Instant::now();
+    for step in 0..=16_u32 {
+        let _ = wait!(engine.render(FrameTime::unpresented_at(
+            start + Duration::from_millis(u64::from(step) * 34),
+        )))
+        .expect("frame");
+        let a = wait!(single.readback()).expect("single");
+        let b = wait!(nested.readback()).expect("nested");
+        assert_images_match(
+            &F32Image {
+                width: a.width,
+                height: a.height,
+                pixels: a.pixels,
+            },
+            &F32Image {
+                width: b.width,
+                height: b.height,
+                pixels: b.pixels,
+            },
+        );
+    }
+}
+}
+
+split_fn! {
 /// After a bound layer drops, its signal no longer wakes the engine.
 fn signal_drops_with_the_layer<B: Backend>(
     engine: &Engine<B>,

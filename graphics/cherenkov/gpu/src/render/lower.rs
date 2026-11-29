@@ -2124,6 +2124,9 @@ pub struct Lowering<'a> {
     width: f32,
     height: f32,
     transform: Affine,
+    /// Unsnapped world-to-content transform propagated to child layers so
+    /// nested animating transforms compose exactly before snapping at draw/clip.
+    exact_transform: Affine,
     /// Whether an enclosing layer's transform or scroll track is running;
     /// content then snaps its translation to the ¼-pixel grid.
     animating: bool,
@@ -2270,6 +2273,7 @@ impl<'a> Lowering<'a> {
             width: size.0 as f32,
             height: size.1 as f32,
             transform: Affine::IDENTITY,
+            exact_transform: Affine::IDENTITY,
             animating: false,
             margin: None,
             clip: None,
@@ -2911,6 +2915,7 @@ impl<'a> Lowering<'a> {
         self.opens = plan.opens_part().collect();
         self.part = 0;
         self.transform = Affine::IDENTITY;
+        self.exact_transform = Affine::IDENTITY;
         self.animating = false;
         self.set_clip(None);
         self.backdrops.clear();
@@ -4499,16 +4504,22 @@ impl<'a> Lowering<'a> {
         };
         let backdrop = &node.backdrop;
         let saved = self.transform;
+        let saved_exact = self.exact_transform;
         let saved_animating = self.animating;
         if !local_root {
             self.animating |= node.animating();
         }
-        let (transform, mut content_space) = self.placement(id, node, saved);
+        let (exact_transform, exact_content_space) = self.placement(id, node, saved_exact);
+        self.exact_transform = exact_content_space;
+        let (transform, content_space) = if self.animating {
+            (
+                cherenkov::snap_animating(exact_transform),
+                cherenkov::snap_animating(exact_content_space),
+            )
+        } else {
+            (exact_transform, exact_content_space)
+        };
         self.transform = transform;
-        if self.animating {
-            self.transform = cherenkov::snap_animating(self.transform);
-            content_space = cherenkov::snap_animating(content_space);
-        }
         let isolates = node.filter.is_some()
             // A promoted layer draws nothing: its opacity lives on its
             // system plane (`Placement::opacity`), never in an isolation.
@@ -4560,6 +4571,7 @@ impl<'a> Lowering<'a> {
         };
         self.member_outer_clip = member_outer;
         self.transform = saved;
+        self.exact_transform = saved_exact;
         self.animating = saved_animating;
         result
     }

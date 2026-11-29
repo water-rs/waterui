@@ -832,6 +832,9 @@ pub struct Lowering<'a, 'b> {
     width: usize,
     height: usize,
     transform: Affine,
+    /// Unsnapped world-to-content transform propagated to child layers so
+    /// nested animating transforms compose exactly before snapping at draw/clip.
+    exact_transform: Affine,
     /// Whether an enclosing layer's transform or scroll track is running;
     /// content then snaps its translation to the ¼-pixel grid.
     animating: bool,
@@ -1517,6 +1520,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             width: size.0 as usize,
             height: size.1 as usize,
             transform: Affine::IDENTITY,
+            exact_transform: Affine::IDENTITY,
             animating: false,
             clip: None,
             iso_kinds: Vec::new(),
@@ -2588,16 +2592,22 @@ impl<'a, 'b> Lowering<'a, 'b> {
         };
         let backdrop = node.backdrop.as_ref().map(|sample| sample.group().raw());
         let saved = self.transform;
+        let saved_exact = self.exact_transform;
         let saved_animating = self.animating;
         if !local_root {
             self.animating |= node.animating();
         }
-        let (transform, mut content_space) = self.placement(id, node, saved);
+        let (exact_transform, exact_content_space) = self.placement(id, node, saved_exact);
+        self.exact_transform = exact_content_space;
+        let (transform, content_space) = if self.animating {
+            (
+                cherenkov::snap_animating(exact_transform),
+                cherenkov::snap_animating(exact_content_space),
+            )
+        } else {
+            (exact_transform, exact_content_space)
+        };
         self.transform = transform;
-        if self.animating {
-            self.transform = cherenkov::snap_animating(self.transform);
-            content_space = cherenkov::snap_animating(content_space);
-        }
         // An anchor's groups capture beneath it, before its own content
         // and children.
         self.emit_anchor_captures(id);
@@ -2626,6 +2636,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 Err(RenderError::Unsupported(names::CONTENT_SHADER))
             };
             self.transform = saved;
+            self.exact_transform = saved_exact;
             self.animating = saved_animating;
             return result;
         }
@@ -2710,6 +2721,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             }
         });
         self.transform = saved;
+        self.exact_transform = saved_exact;
         self.animating = saved_animating;
         result
     }
