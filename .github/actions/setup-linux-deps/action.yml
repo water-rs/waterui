@@ -314,6 +314,8 @@ runs:
             command -v nasm
             command -v spirv-opt
             pkg-config --exists alsa libva fontconfig gbm egl xcb glib-2.0 pango gdk-pixbuf-2.0 gtk4 libpipewire-0.3 libudev wayland-client wayland-protocols xkbcommon
+            test -n "${LIBCLANG_PATH:-}"
+            ls "${LIBCLANG_PATH}"/libclang.so* >/dev/null
             ;;
           doctor)
             command -v cc
