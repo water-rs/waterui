@@ -15,15 +15,14 @@ use crate::renderer::{
     accessibility_container_child_environment,
 };
 use crate::renderer::{
-    HydroState, HydrolysisRenderer, ListSeparatorMode, ListStyleGeometry, ListSurfaceKind,
-    RenderContext, ScopeOperands, VisibleSubviewCache, WidgetRenderContext,
-    list_intrinsic_for_first_row, list_row_height_for_content, list_row_horizontal_insets,
-    list_spec, list_style_geometry, materialize_list_item,
+    HydroState, HydrolysisRenderer, RenderContext, ScopeOperands, VisibleSubviewCache,
+    WidgetRenderContext, list_intrinsic_for_first_row, list_row_height_for_content,
+    list_row_horizontal_insets, list_spec, materialize_list_item, resolved_list_style_metrics,
 };
 use crate::scroll::{ScrollHandle, ScrollRun, ScrollRunOutcome};
 use crate::theme::{
-    Chrome, DisclosureLook, DisclosureSpec, ListGestures, ListLook, ListMetrics, ListSpec,
-    SpecTint, WidgetTheme,
+    Chrome, DisclosureLook, DisclosureSpec, ListGestures, ListLook, ListMetrics, ListSeparatorMode,
+    ListSpec, ListStyleMetrics, SpecTint, WidgetTheme,
 };
 #[cfg(feature = "accessibility")]
 use accesskit::{
@@ -35,7 +34,7 @@ use waterui_accessibility::{AccessibilityHidden, AccessibilityStateSignal};
 use waterui_backend_core::scroll::{ScrollPositionReport, animated_row_scroll_approach};
 use waterui_controls::list::{
     ListConfig, ListRowDeletable, ListRowInsets, ListRowTags, ListScrollController, ListSection,
-    ListSectionSpan, ListSelection, ListTagId,
+    ListSectionSpan, ListSelection, ListStyle, ListTagId,
 };
 use waterui_core::Environment;
 use waterui_core::animation::Animation;
@@ -624,6 +623,7 @@ fn row_interaction_base(row_id: ListItemId) -> usize {
 /// title change repaint without the list being rebuilt.
 #[derive(Clone, Default)]
 struct RowSectionChrome {
+    section_index: Option<usize>,
     header: Option<Text>,
     footer: Option<Text>,
     header_expanded: Option<Binding<bool>>,
@@ -633,9 +633,9 @@ struct RowSectionChrome {
 }
 
 impl RowSectionChrome {
-    const fn top_gap(&self, style_geom: ListStyleGeometry) -> f64 {
+    const fn top_gap(&self, style_geom: ListStyleMetrics) -> f64 {
         if self.starts_later_section {
-            style_geom.inter_section_gap
+            style_geom.inter_section_gap as f64
         } else {
             0.0
         }
@@ -660,7 +660,7 @@ impl RowSectionChrome {
     fn total_height(
         &self,
         metrics: &crate::theme::ListMetrics,
-        style_geom: ListStyleGeometry,
+        style_geom: ListStyleMetrics,
     ) -> f64 {
         self.top_gap(style_geom) + self.header_height(metrics) + self.footer_height(metrics)
     }
@@ -859,17 +859,18 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
         }
     }
 
-    /// The resolved style geometry for this list.
-    const fn style_geometry(&self) -> ListStyleGeometry {
-        list_style_geometry(self.config.style())
+    /// The resolved style metrics for this list from `look` (falling back to
+    /// [`ListStyleMetrics::default_for`] only for unmigrated themes).
+    fn style_metrics(&self, look: &ListLook) -> ListStyleMetrics {
+        resolved_list_style_metrics(look, self.config.style())
     }
 
     /// Effective minimum row height combining explicit `ListMinRowHeight` with
-    /// the list style's default floor.
-    fn effective_min_row_height(&self) -> Option<f32> {
+    /// the list look's style floor.
+    fn effective_min_row_height(&self, style_geom: ListStyleMetrics) -> Option<f32> {
         self.config
             .min_row_height()
-            .or_else(|| self.style_geometry().default_min_row_height)
+            .or(style_geom.default_min_row_height)
     }
 
     /// How a row's drags are recognized and settle, as the held look says.
@@ -1060,6 +1061,7 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
             },
         );
         RowSectionChrome {
+            section_index: Some(position),
             header,
             footer,
             header_expanded,
@@ -1185,12 +1187,12 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
         row_width: Option<f64>,
         insets: Option<&EdgeInsets>,
         metrics: ListMetrics,
-        style_geom: ListStyleGeometry,
+        style_geom: ListStyleMetrics,
         row_env: &Environment,
     ) -> ProposalSize {
         row_width.map_or(ProposalSize::UNSPECIFIED, |row_width| {
             let (left, right) = list_row_horizontal_insets(insets, metrics, row_env);
-            let outer = style_geom.outer_horizontal_inset * 2.0;
+            let outer = f64::from(style_geom.outer_horizontal_inset) * 2.0;
             ProposalSize::new(
                 Some(f64_as_f32((row_width - outer - left - right).max(0.0))),
                 None,
@@ -1199,7 +1201,7 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
     }
 
     /// Measures realized row `row_id`'s content at the width the row lays it
-    /// out at: `row_width` less the list style's outer inset and the row's
+    /// out at: `row_width` less the list look's outer inset and the row's
     /// horizontal insets, the height open. A row's height comes from this
     /// answer, so content that wraps is held at the lines it wraps to there.
     fn measure_row_content(
@@ -1209,6 +1211,7 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
         state: &mut HydroState<E>,
         theme: &Rc<dyn WidgetTheme>,
         metrics: ListMetrics,
+        style_geom: ListStyleMetrics,
     ) -> LayoutSize {
         let rows = self.realized_rows.borrow();
         let cache = self.item_cache.borrow();
@@ -1222,7 +1225,7 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
             row_width,
             row.insets.as_ref(),
             metrics,
-            self.style_geometry(),
+            style_geom,
             &row.env,
         );
         subview.measure_built_with_proposal(state, &row.subtree_env, theme, proposal)
@@ -1238,8 +1241,8 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
         row_width: Option<f64>,
         renderer: &mut HydrolysisRenderer<E>,
         metrics: ListMetrics,
+        style_geom: ListStyleMetrics,
     ) -> LayoutSize {
-        let style_geom = self.style_geometry();
         let (proposal, subtree_env) = {
             let rows = self.realized_rows.borrow();
             let Some(row) = rows.get(&row_id) else {
@@ -1905,14 +1908,18 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
     // the membership the last applied event delivered, not a live re-read.
     let rows_snapshot = state.rows_snapshot.borrow().clone();
     let row_count = rows_snapshot.len();
-    let list_metrics = theme.map(|theme| state.look(theme, env).metrics());
-    let style_geom = state.style_geometry();
-    let effective_min_height = state.effective_min_row_height();
+    let look = theme.map(|theme| state.look(theme, env));
+    let list_metrics = look.as_ref().map(ListLook::metrics);
+    let style_geom = look.as_ref().map_or_else(
+        || ListStyleMetrics::default_for(state.config.style()),
+        |look| state.style_metrics(look),
+    );
+    let effective_min_height = state.effective_min_row_height(style_geom);
     if let Some(list_metrics) = list_metrics {
         // `min_row_height` is the floor every row is estimated and measured
         // against; unset, the style's or theme's one-line height applies.
         let row_floor = f64::from(effective_min_height.unwrap_or(list_metrics.one_line_row_height))
-            + style_geom.row_gap;
+            + f64::from(style_geom.row_gap);
         // A 0 floor still needs a positive seed estimate — measured extents
         // replace it row by row anyway.
         let row_estimate = row_floor.max(1.0);
@@ -2040,7 +2047,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                         continue;
                     };
                     let top_gap = if starts_later {
-                        style_geom.inter_section_gap
+                        f64::from(style_geom.inter_section_gap)
                     } else {
                         0.0
                     };
@@ -2069,7 +2076,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                     {
                         continue;
                     }
-                    let outer_inset = style_geom.outer_horizontal_inset;
+                    let outer_inset = f64::from(style_geom.outer_horizontal_inset);
                     let header_rect = kurbo::Rect::new(
                         slot_rect.x0 + outer_inset,
                         slot_rect.y0 + top_gap,
@@ -2134,13 +2141,14 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                         renderer.state_mut(),
                         theme,
                         list_metrics,
+                        style_geom,
                     );
                     let extent = list_row_height_for_content(
                         f64::from(content_size.height),
                         row_insets.as_ref(),
                         effective_min_height,
                         list_metrics,
-                    ) + style_geom.row_gap
+                    ) + f64::from(style_geom.row_gap)
                         + chrome.total_height(&list_metrics, style_geom);
                     state
                         .extent_index
@@ -2169,12 +2177,12 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
             // The chrome a row owns is not part of the row: a section title is
             // its own node, and the row's bounds are the band left between the
             // header and the footer — the same split the draw pass makes.
-            let outer_inset = style_geom.outer_horizontal_inset;
+            let outer_inset = f64::from(style_geom.outer_horizontal_inset);
             let row_rect = kurbo::Rect::new(
                 slot_rect.x0 + outer_inset,
                 slot_rect.y0 + top_gap + header_height,
                 (slot_rect.x1 - outer_inset).max(slot_rect.x0 + outer_inset),
-                (slot_rect.y1 - footer_height - style_geom.row_gap)
+                (slot_rect.y1 - footer_height - f64::from(style_geom.row_gap))
                     .max(slot_rect.y0 + top_gap + header_height),
             );
             let key_base = row_a11y_key_base(row_id);
@@ -2582,9 +2590,17 @@ pub fn measure_list_node<E: crate::text::TextEngine>(
             proposal.height.unwrap_or(0.0),
         ));
     };
-    let metrics = list.look(theme, env).metrics();
-    let content_size =
-        list.measure_row_content(first, proposal.width.map(f64::from), state, theme, metrics);
+    let look = list.look(theme, env);
+    let metrics = look.metrics();
+    let style_geom = list.style_metrics(&look);
+    let content_size = list.measure_row_content(
+        first,
+        proposal.width.map(f64::from),
+        state,
+        theme,
+        metrics,
+        style_geom,
+    );
     let insets = list
         .realized_rows
         .borrow()
@@ -2657,12 +2673,12 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
     let row_count = contents.len();
     let look = state.borrow().look(&ctx.theme(), env);
     let list_metrics = look.metrics();
-    let style_geom = state.borrow().style_geometry();
-    let min_row_height = state.borrow().effective_min_row_height();
+    let style_geom = state.borrow().style_metrics(&look);
+    let min_row_height = state.borrow().effective_min_row_height(style_geom);
     // `min_row_height` is the floor every row is estimated and measured
     // against; unset, the style's or theme's one-line height applies.
-    let row_floor =
-        f64::from(min_row_height.unwrap_or(list_metrics.one_line_row_height)) + style_geom.row_gap;
+    let row_floor = f64::from(min_row_height.unwrap_or(list_metrics.one_line_row_height))
+        + f64::from(style_geom.row_gap);
     // A 0 floor still needs a positive seed estimate — measured extents
     // replace it row by row anyway.
     let row_estimate = row_floor.max(1.0);
@@ -2841,7 +2857,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                     };
                     let starts_later = section_index > 0;
                     let slot_height = if starts_later {
-                        style_geom.inter_section_gap
+                        f64::from(style_geom.inter_section_gap)
                     } else {
                         0.0
                     } + f64::from(list_metrics.section_header_height);
@@ -2877,6 +2893,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 Some(viewport.width()),
                 ctx.renderer_mut(),
                 list_metrics,
+                style_geom,
             );
             let row_insets = state.borrow().realized_rows.borrow()[&row_id]
                 .insets
@@ -2886,7 +2903,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 row_insets.as_ref(),
                 min_row_height,
                 list_metrics,
-            ) + style_geom.row_gap
+            ) + f64::from(style_geom.row_gap)
                 + chrome.total_height(&list_metrics, style_geom);
             {
                 let state_ref = state.borrow();
@@ -2927,6 +2944,20 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         // refresh happens to arrive.
         ctx.renderer_mut().context_mark_layout();
     }
+    // Compute contiguous visible section-card rects before moving a lifted
+    // drag row to the back of `rows` for paint order.
+    let section_cards = if look.has_section_card() {
+        visible_section_cards(
+            &state.borrow(),
+            &rows,
+            viewport,
+            (span.start + viewport.y0, span.end + viewport.y0),
+            list_metrics,
+            style_geom,
+        )
+    } else {
+        Vec::new()
+    };
     // The lifted row paints last, over the rows it travels past.
     let lifted_id = {
         let state_ref = state.borrow();
@@ -2951,10 +2982,15 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         .borrow_mut()
         .retain(|id, _| visible_ids.contains(id));
 
-    if matches!(
-        style_geom.surface,
-        ListSurfaceKind::Grouped | ListSurfaceKind::InsetGrouped
-    ) {
+    let list_style = state.borrow().config.style();
+    let legacy_unmigrated = look.get_style_metrics().is_none();
+    if look.has_backdrop() {
+        ctx.draw_context(|draw| {
+            look.record_backdrop(&mut *draw, surface_viewport);
+        });
+    } else if legacy_unmigrated
+        && matches!(list_style, ListStyle::Grouped | ListStyle::InsetGrouped)
+    {
         let backdrop = ctx
             .renderer_mut()
             .read_signal(&color::Background.resolve(env).computed());
@@ -2963,13 +2999,21 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         });
     }
 
-    // Ghosts paint first, beneath the live rows.
+    // Ghosts paint first, beneath the live rows and section cards.
     for (ghost, resting_y) in ghosts {
         draw_list_ghost(ctx, state, env, ghost, resting_y);
     }
 
+    if !section_cards.is_empty() {
+        ctx.draw_context(|draw| {
+            for card_rect in &section_cards {
+                look.record_section_card(&mut *draw, *card_rect);
+            }
+        });
+    }
+
     let mut visible_header_ids: Vec<ListItemId> = Vec::new();
-    let outer_inset = style_geom.outer_horizontal_inset;
+    let outer_inset = f64::from(style_geom.outer_horizontal_inset);
     let header_horizontal_inset = f64::from(list_metrics.horizontal_inset) + outer_inset;
     for (section_index, first_row_id, resting_y, slot_height) in collapsed_headers {
         let slot_rect =
@@ -2983,7 +3027,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
             continue;
         };
         let top_gap = if starts_later {
-            style_geom.inter_section_gap
+            f64::from(style_geom.inter_section_gap)
         } else {
             0.0
         };
@@ -3065,12 +3109,12 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
             slot_rect.x1,
             slot_rect.y1 - footer_height,
         );
-        let outer_inset = style_geom.outer_horizontal_inset;
+        let outer_inset = f64::from(style_geom.outer_horizontal_inset);
         let row_rect = kurbo::Rect::new(
             row_slot.x0 + outer_inset,
             row_slot.y0,
             (row_slot.x1 - outer_inset).max(row_slot.x0 + outer_inset),
-            (row_slot.y1 - style_geom.row_gap).max(row_slot.y0),
+            (row_slot.y1 - f64::from(style_geom.row_gap)).max(row_slot.y0),
         );
         let (row_can_delete, row_movable_span) = {
             let state_ref = state.borrow();
@@ -3172,12 +3216,13 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 ctx.renderer_mut()
                     .read_signal(&selection.is_selected(row_id))
             });
-        // Selection fill: sidebar lists paint `UnemphasizedSelection` so row
-        // text keeps its own foreground colours (`water-rs/waterui#1495`);
+        // Default selection fill when the theme supplies no custom
+        // `selected_row` part: sidebar lists paint `UnemphasizedSelection` so
+        // row text keeps its own foreground colours (`water-rs/waterui#1495`);
         // other styles paint `SelectionContainer` paired with
         // `SelectionForeground` from `selection_themed`.
-        let selection_fill = selected.then(|| {
-            if style_geom.surface == ListSurfaceKind::Sidebar {
+        let selection_fill = (selected && !look.has_selected_row()).then(|| {
+            if list_style == ListStyle::Sidebar {
                 ctx.renderer_mut()
                     .read_signal(&color::UnemphasizedSelection.resolve(&row_env).computed())
             } else {
@@ -3185,69 +3230,68 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                     .read_signal(&color::SelectionContainer.resolve(&row_env).computed())
             }
         });
-        let card_surface = (style_geom.surface == ListSurfaceKind::InsetGrouped).then(|| {
-            ctx.renderer_mut()
-                .read_signal(&color::Surface.resolve(&row_env).computed())
-        });
-        let grouped_border = (style_geom.surface == ListSurfaceKind::Grouped).then(|| {
-            ctx.renderer_mut()
-                .read_signal(&color::Border.resolve(&row_env).computed())
-        });
+        let legacy_card_surface = (legacy_unmigrated && list_style == ListStyle::InsetGrouped)
+            .then(|| {
+                ctx.renderer_mut()
+                    .read_signal(&color::Surface.resolve(&row_env).computed())
+            });
+        let legacy_grouped_border =
+            (legacy_unmigrated && list_style == ListStyle::Grouped).then(|| {
+                ctx.renderer_mut()
+                    .read_signal(&color::Border.resolve(&row_env).computed())
+            });
         ctx.draw_context(|draw| {
-            match style_geom.surface {
-                ListSurfaceKind::InsetGrouped => {
-                    let radii = chrome.card_radii(style_geom.corner_radius);
-                    let shape = kurbo::RoundedRect::from_rect(row_rect, radii);
-                    if let Some(surface) = card_surface {
-                        draw.fill(shape, surface);
-                    }
-                    if let Some(fill) = selection_fill {
-                        draw.fill(shape, fill);
-                    }
+            let corner_radius = f64::from(style_geom.corner_radius);
+            if let Some(surface) = legacy_card_surface {
+                let radii = chrome.card_radii(corner_radius);
+                let shape = kurbo::RoundedRect::from_rect(row_rect, radii);
+                draw.fill(shape, surface);
+                if let Some(fill) = selection_fill {
+                    draw.fill(shape, fill);
                 }
-                ListSurfaceKind::Sidebar => {
-                    if let Some(fill) = selection_fill {
-                        let pill =
-                            kurbo::RoundedRect::from_rect(row_rect, style_geom.corner_radius);
-                        draw.fill(pill, fill);
-                    }
+            } else if legacy_unmigrated && list_style == ListStyle::Sidebar {
+                if let Some(fill) = selection_fill {
+                    let pill = kurbo::RoundedRect::from_rect(row_rect, corner_radius);
+                    draw.fill(pill, fill);
                 }
-                ListSurfaceKind::Plain | ListSurfaceKind::Grouped => {
-                    look.record_row(&mut *draw, row_rect, index);
-                    if let Some(fill) = selection_fill {
-                        if style_geom.corner_radius > 0.0 {
-                            let rounded =
-                                kurbo::RoundedRect::from_rect(row_rect, style_geom.corner_radius);
-                            draw.fill(rounded, fill);
+            } else {
+                look.record_row(&mut *draw, row_rect, index);
+                if selected && look.has_selected_row() {
+                    look.record_selected_row(&mut *draw, row_rect);
+                } else if let Some(fill) = selection_fill {
+                    if corner_radius > 0.0 {
+                        if look.has_section_card() {
+                            let radii = chrome.card_radii(corner_radius);
+                            draw.fill(kurbo::RoundedRect::from_rect(row_rect, radii), fill);
                         } else {
-                            draw.fill(row_rect, fill);
+                            draw.fill(kurbo::RoundedRect::from_rect(row_rect, corner_radius), fill);
                         }
+                    } else {
+                        draw.fill(row_rect, fill);
                     }
-                    if style_geom.surface == ListSurfaceKind::Grouped
-                        && let Some(border) = grouped_border
-                    {
-                        if chrome.is_section_first {
-                            draw.fill(
-                                kurbo::Rect::new(
-                                    row_rect.x0,
-                                    row_rect.y0,
-                                    row_rect.x1,
-                                    row_rect.y0 + 1.0,
-                                ),
-                                border,
-                            );
-                        }
-                        if chrome.is_section_last {
-                            draw.fill(
-                                kurbo::Rect::new(
-                                    row_rect.x0,
-                                    row_rect.y1 - 1.0,
-                                    row_rect.x1,
-                                    row_rect.y1,
-                                ),
-                                border,
-                            );
-                        }
+                }
+                if let Some(border) = legacy_grouped_border {
+                    if chrome.is_section_first {
+                        draw.fill(
+                            kurbo::Rect::new(
+                                row_rect.x0,
+                                row_rect.y0,
+                                row_rect.x1,
+                                row_rect.y0 + 1.0,
+                            ),
+                            border,
+                        );
+                    }
+                    if chrome.is_section_last {
+                        draw.fill(
+                            kurbo::Rect::new(
+                                row_rect.x0,
+                                row_rect.y1 - 1.0,
+                                row_rect.x1,
+                                row_rect.y1,
+                            ),
+                            border,
+                        );
                     }
                 }
             }
@@ -3568,9 +3612,9 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         }
 
         let draw_separator = match style_geom.separators {
-            ListSeparatorMode::All => true,
             ListSeparatorMode::WithinSection => !chrome.is_section_last,
             ListSeparatorMode::None => false,
+            _ => true,
         };
         if draw_separator {
             let separator = kurbo::Rect::new(
@@ -3668,6 +3712,73 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         &handle,
         state.borrow().surface.extension(),
     );
+}
+
+/// Groups contiguous visible rows belonging to the same section into one
+/// bounding card rect per visible section run, extending past the viewport edge
+/// by `corner_radius` whenever a section continues beyond the visible window so
+/// rounded corners only appear at true section boundaries.
+fn visible_section_cards<E: crate::text::TextEngine>(
+    state: &ListRenderState<E>,
+    rows: &[(usize, ListItemId, f64, f64, LayoutSize)],
+    viewport: kurbo::Rect,
+    visible_y: (f64, f64),
+    list_metrics: ListMetrics,
+    style_geom: ListStyleMetrics,
+) -> Vec<kurbo::Rect> {
+    let mut cards = Vec::new();
+    let mut active: Option<(Option<usize>, f64, f64, bool)> = None;
+    let outer_inset = f64::from(style_geom.outer_horizontal_inset);
+    let corner_radius = f64::from(style_geom.corner_radius);
+    let row_gap = f64::from(style_geom.row_gap);
+    let card_x0 = viewport.x0 + outer_inset;
+    let card_x1 = (viewport.x1 - outer_inset).max(card_x0);
+    for &(index, _, resting_y, row_height, _) in rows {
+        if resting_y + row_height <= visible_y.0 || resting_y >= visible_y.1 {
+            continue;
+        }
+        let chrome = state.section_chrome(index);
+        let top_gap = chrome.top_gap(style_geom);
+        let header_h = chrome.header_height(&list_metrics);
+        let footer_h = chrome.footer_height(&list_metrics);
+        let row_y0 = resting_y + top_gap + header_h;
+        let row_y1 = (resting_y + row_height - footer_h - row_gap).max(row_y0);
+        match active {
+            Some((sec, y0, _, _)) if sec == chrome.section_index => {
+                active = Some((sec, y0, row_y1, chrome.is_section_last));
+            }
+            other => {
+                if let Some((_, y0, y1, closed_bottom)) = other {
+                    let final_y1 = if closed_bottom {
+                        y1
+                    } else {
+                        y1 + corner_radius
+                    };
+                    cards.push(kurbo::Rect::new(card_x0, y0, card_x1, final_y1));
+                }
+                let start_y0 = if chrome.is_section_first {
+                    row_y0
+                } else {
+                    row_y0 - corner_radius
+                };
+                active = Some((
+                    chrome.section_index,
+                    start_y0,
+                    row_y1,
+                    chrome.is_section_last,
+                ));
+            }
+        }
+    }
+    if let Some((_, y0, y1, closed_bottom)) = active {
+        let final_y1 = if closed_bottom {
+            y1
+        } else {
+            y1 + corner_radius
+        };
+        cards.push(kurbo::Rect::new(card_x0, y0, card_x1, final_y1));
+    }
+    cards
 }
 
 /// Ensures row `row_id` has a retained gesture binding and refreshes it with

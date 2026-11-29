@@ -107,23 +107,127 @@ struct DismissBackground {
     part: Rc<dyn CustomPart<f64>>,
 }
 
+/// Which rows in a list draw a bottom separator hairline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum ListSeparatorMode {
+    /// Draw separators under every row.
+    #[default]
+    All,
+    /// Draw separators between rows of the same section, omitting each section's final row.
+    WithinSection,
+    /// Draw no row separators.
+    None,
+}
+
+/// Layout and chrome geometry for one list presentation style.
+///
+/// Supplied by [`WidgetTheme::list`](super::WidgetTheme::list) on [`ListLook`]
+/// via [`ListLook::style_metrics`] so each style package owns its own insets,
+/// radii, section spacing, row-height floor, and separator policy for every
+/// [`ListStyle`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ListStyleMetrics {
+    /// Horizontal outer inset applied to each row's visual rect and section card.
+    pub outer_horizontal_inset: f32,
+    /// Corner radius of a row, section card, or selection pill.
+    pub corner_radius: f32,
+    /// Vertical gap inserted above non-first sections.
+    pub inter_section_gap: f32,
+    /// Vertical gap left below each row (for example, compact sidebar pills).
+    pub row_gap: f32,
+    /// Default minimum row height when `ListMinRowHeight` is unset; `None` uses
+    /// [`ListMetrics::one_line_row_height`].
+    pub default_min_row_height: Option<f32>,
+    /// Which rows draw a bottom separator hairline.
+    pub separators: ListSeparatorMode,
+}
+
+impl Default for ListStyleMetrics {
+    fn default() -> Self {
+        Self::plain()
+    }
+}
+
+impl ListStyleMetrics {
+    /// Edge-to-edge plain list geometry with separators under every row.
+    #[must_use]
+    pub const fn plain() -> Self {
+        Self {
+            outer_horizontal_inset: 0.0,
+            corner_radius: 0.0,
+            inter_section_gap: 0.0,
+            row_gap: 0.0,
+            default_min_row_height: None,
+            separators: ListSeparatorMode::All,
+        }
+    }
+
+    /// Baseline style metrics for `style`, used as the fallback when a theme
+    /// has not supplied explicit [`ListLook::style_metrics`] yet.
+    #[must_use]
+    pub const fn default_for(style: ListStyle) -> Self {
+        match style {
+            ListStyle::Inset => Self {
+                outer_horizontal_inset: 16.0,
+                corner_radius: 6.0,
+                inter_section_gap: 0.0,
+                row_gap: 0.0,
+                default_min_row_height: None,
+                separators: ListSeparatorMode::WithinSection,
+            },
+            ListStyle::Grouped => Self {
+                outer_horizontal_inset: 0.0,
+                corner_radius: 0.0,
+                inter_section_gap: 12.0,
+                row_gap: 0.0,
+                default_min_row_height: None,
+                separators: ListSeparatorMode::WithinSection,
+            },
+            ListStyle::InsetGrouped => Self {
+                outer_horizontal_inset: 16.0,
+                corner_radius: 12.0,
+                inter_section_gap: 12.0,
+                row_gap: 0.0,
+                default_min_row_height: None,
+                separators: ListSeparatorMode::WithinSection,
+            },
+            ListStyle::Sidebar => Self {
+                outer_horizontal_inset: 8.0,
+                corner_radius: 8.0,
+                inter_section_gap: 8.0,
+                row_gap: 2.0,
+                default_min_row_height: Some(36.0),
+                separators: ListSeparatorMode::None,
+            },
+            // `ListStyle::Automatic`, `ListStyle::Plain`, and future variants default to plain chrome.
+            _ => Self::plain(),
+        }
+    }
+}
+
 /// How a list looks and how its rows move.
 ///
-/// The look holds the list's [`ListMetrics`], the parts that draw its rows,
-/// its separators and the row a reorder drag lifts, the [`Chrome`] of each
+/// The look holds the list's [`ListMetrics`], optional [`ListStyleMetrics`],
+/// the parts that draw its backdrop, section cards, rows, selected rows,
+/// separators and the row a reorder drag lifts, the [`Chrome`] of each
 /// control a row shows while the list is edited, and the [`ListGestures`]
 /// of a row.
 ///
-/// The row, separator and lifted-row parts draw in the widget's own space
-/// and record once per frame they are listed in, at rest: they hold no live
-/// state of their own, and a swipe or a reorder moves the whole row layer
-/// they are part of. The dismiss background is the one live part: its
-/// value is the swipe's progress.
+/// The backdrop, section-card, row, selected-row, separator and lifted-row
+/// parts draw in the widget's own space and record once per frame they are
+/// listed in, at rest: they hold no live state of their own, and a swipe or a
+/// reorder moves the whole row layer they are part of. The dismiss background
+/// is the one live part: its value is the swipe's progress.
 #[derive(Clone)]
 pub struct ListLook {
     metrics: ListMetrics,
+    style_metrics: Option<ListStyleMetrics>,
     gestures: ListGestures,
+    backdrop: Option<Rc<dyn CustomPart<()>>>,
+    section_card: Option<Rc<dyn CustomPart<()>>>,
     row: Rc<dyn CustomPart<()>>,
+    selected_row: Option<Rc<dyn CustomPart<()>>>,
     separator: Rc<dyn CustomPart<()>>,
     alternate_row: Option<Rc<dyn CustomPart<()>>>,
     lifted_row: Option<Rc<dyn CustomPart<()>>>,
@@ -137,7 +241,11 @@ impl core::fmt::Debug for ListLook {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("ListLook")
             .field("metrics", &self.metrics)
+            .field("style_metrics", &self.style_metrics)
             .field("gestures", &self.gestures)
+            .field("backdrop", &self.backdrop.is_some())
+            .field("section_card", &self.section_card.is_some())
+            .field("selected_row", &self.selected_row.is_some())
             .field("alternate_row", &self.alternate_row.is_some())
             .field("lifted_row", &self.lifted_row.is_some())
             .field("dismiss", &self.dismiss.is_some())
@@ -171,8 +279,12 @@ impl ListLook {
         } = controls;
         Self {
             metrics,
+            style_metrics: None,
             gestures,
+            backdrop: None,
+            section_card: None,
             row: Rc::new(row),
+            selected_row: None,
             separator: Rc::new(separator),
             alternate_row: None,
             lifted_row: None,
@@ -181,6 +293,51 @@ impl ListLook {
             move_down,
             delete,
         }
+    }
+
+    /// Sets the style-specific layout geometry and separator policy for this list.
+    #[must_use]
+    pub const fn style_metrics(mut self, metrics: ListStyleMetrics) -> Self {
+        self.style_metrics = Some(metrics);
+        self
+    }
+
+    /// Draws the list viewport's backdrop surface behind all sections and rows.
+    #[must_use]
+    pub fn backdrop<D>(mut self, part: Custom<(), D>) -> Self
+    where
+        D: DrivenSet<()> + 'static,
+        D::Live: 'static,
+    {
+        self.backdrop = Some(Rc::new(part));
+        self
+    }
+
+    /// Draws one container surface behind each visible section's contiguous rows
+    /// (for example, a rounded inset-grouped card or bordered grouped band).
+    #[must_use]
+    pub fn section_card<D>(mut self, part: Custom<(), D>) -> Self
+    where
+        D: DrivenSet<()> + 'static,
+        D::Live: 'static,
+    {
+        self.section_card = Some(Rc::new(part));
+        self
+    }
+
+    /// Draws the selection highlight for a selected row over its frame.
+    ///
+    /// When unset, Hydrolysis fills the row with `SelectionContainer` (or
+    /// `UnemphasizedSelection` for [`ListStyle::Sidebar`]), rounded by
+    /// [`ListStyleMetrics::corner_radius`].
+    #[must_use]
+    pub fn selected_row<D>(mut self, part: Custom<(), D>) -> Self
+    where
+        D: DrivenSet<()> + 'static,
+        D::Live: 'static,
+    {
+        self.selected_row = Some(Rc::new(part));
+        self
     }
 
     /// Draws every second row with `part` in place of the plain row part:
@@ -233,6 +390,30 @@ impl ListLook {
         self.metrics
     }
 
+    /// Style-specific layout geometry and separator policy supplied by the theme.
+    #[must_use]
+    pub const fn get_style_metrics(&self) -> Option<ListStyleMetrics> {
+        self.style_metrics
+    }
+
+    /// Whether the look draws a list viewport backdrop.
+    #[must_use]
+    pub const fn has_backdrop(&self) -> bool {
+        self.backdrop.is_some()
+    }
+
+    /// Whether the look draws a container surface behind each section's rows.
+    #[must_use]
+    pub const fn has_section_card(&self) -> bool {
+        self.section_card.is_some()
+    }
+
+    /// Whether the look draws a custom highlight for selected rows.
+    #[must_use]
+    pub const fn has_selected_row(&self) -> bool {
+        self.selected_row.is_some()
+    }
+
     /// How a row's swipe and reorder drag are recognized and settle.
     #[must_use]
     pub const fn gestures(&self) -> &ListGestures {
@@ -263,6 +444,22 @@ impl ListLook {
         self.dismiss.is_some()
     }
 
+    /// Records the list backdrop over `frame`, when the look has one.
+    #[doc(hidden)]
+    pub fn record_backdrop(&self, recorder: &mut Recorder, frame: Rect) {
+        if let Some(part) = &self.backdrop {
+            record_at_rest(&**part, recorder, frame);
+        }
+    }
+
+    /// Records a section container surface over `frame`, when the look has one.
+    #[doc(hidden)]
+    pub fn record_section_card(&self, recorder: &mut Recorder, frame: Rect) {
+        if let Some(part) = &self.section_card {
+            record_at_rest(&**part, recorder, frame);
+        }
+    }
+
     /// Records the row at `index` over `frame`: the alternate part on every
     /// second row when the look has one.
     #[doc(hidden)]
@@ -272,6 +469,14 @@ impl ListLook {
             _ => &self.row,
         };
         record_at_rest(&**part, recorder, frame);
+    }
+
+    /// Records a selected row's highlight over `frame`, when the look has one.
+    #[doc(hidden)]
+    pub fn record_selected_row(&self, recorder: &mut Recorder, frame: Rect) {
+        if let Some(part) = &self.selected_row {
+            record_at_rest(&**part, recorder, frame);
+        }
     }
 
     /// Records the lifted treatment over `frame`, when the look has one.

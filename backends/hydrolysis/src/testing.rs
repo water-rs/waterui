@@ -472,6 +472,9 @@ mod test_style {
     use waterui_graphics::color::Color;
 
     type TokenInstaller = std::sync::Arc<dyn Fn(&mut Environment) + Send + Sync>;
+    #[cfg(waterui_feature = "list")]
+    type ListLookOverride =
+        std::sync::Arc<dyn Fn(&ListSpec, &Environment) -> ListLook + Send + Sync>;
 
     /// The smallest [`crate::Style`] a rendered mount can run under.
     ///
@@ -488,6 +491,8 @@ mod test_style {
     #[derive(Clone)]
     pub struct TestStyle {
         token_installer: Option<TokenInstaller>,
+        #[cfg(waterui_feature = "list")]
+        list_look: Option<ListLookOverride>,
     }
 
     impl TestStyle {
@@ -496,6 +501,8 @@ mod test_style {
         pub fn new() -> Self {
             Self {
                 token_installer: None,
+                #[cfg(waterui_feature = "list")]
+                list_look: None,
             }
         }
 
@@ -507,7 +514,20 @@ mod test_style {
         ) -> Self {
             Self {
                 token_installer: Some(std::sync::Arc::new(install)),
+                #[cfg(waterui_feature = "list")]
+                list_look: None,
             }
+        }
+
+        /// Override the [`ListLook`] returned by [`WidgetTheme::list`].
+        #[cfg(waterui_feature = "list")]
+        #[must_use]
+        pub fn with_list_look(
+            mut self,
+            list: impl Fn(&ListSpec, &Environment) -> ListLook + Send + Sync + 'static,
+        ) -> Self {
+            self.list_look = Some(std::sync::Arc::new(list));
+            self
         }
     }
 
@@ -672,8 +692,12 @@ mod test_style {
         }
 
         #[cfg(waterui_feature = "list")]
-        fn list(&self, _spec: &ListSpec, _env: &Environment) -> ListLook {
+        fn list(&self, spec: &ListSpec, env: &Environment) -> ListLook {
+            if let Some(override_fn) = &self.list_look {
+                return override_fn(spec, env);
+            }
             super::plain_list_look()
+                .style_metrics(crate::theme::ListStyleMetrics::default_for(spec.style()))
         }
 
         #[cfg(waterui_feature = "table")]

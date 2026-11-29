@@ -24,8 +24,8 @@ use nami::Signal as _;
 use nami::collection::StateList;
 use std::time::Duration;
 use support::{
-    count_role_label, mount_rendered, mount_semantic, node_bounds_with_role, node_exists,
-    node_id_contains, node_label_exists, nodes,
+    count_role_label, mount_rendered, mount_rendered_with, mount_semantic, node_bounds_with_role,
+    node_exists, node_id_contains, node_label_exists, nodes,
 };
 use waterui::animation::Animation;
 use waterui::component::list::{
@@ -1748,4 +1748,156 @@ fn collapsible_section_semantic_runtime_hides_collapsed_rows() {
     sem.settle();
     assert!(sem_open.snapshot());
     assert!(node_label_exists(sem.tree(), "Hidden Row"));
+}
+
+#[derive(Default)]
+struct RecordedListParts {
+    seen_styles: Vec<ListStyle>,
+    backdrops: Vec<kurbo::Rect>,
+    section_cards: Vec<kurbo::Rect>,
+    selected_rows: Vec<kurbo::Rect>,
+    separators: Vec<kurbo::Rect>,
+}
+
+fn recording_list_style(
+    separators_mode: hydrolysis::theme::ListSeparatorMode,
+    recorded: &std::sync::Arc<std::sync::Mutex<RecordedListParts>>,
+) -> hydrolysis::testing::TestStyle {
+    use std::sync::Arc;
+
+    use hydrolysis::testing::{TestStyle, plain_chrome, plain_list_look};
+    use hydrolysis::theme::{Custom, ListControls, ListLook, ListStyleMetrics};
+
+    let recorded = Arc::clone(recorded);
+    TestStyle::new().with_list_look(move |spec, _env| {
+        let base = plain_list_look();
+        recorded.lock().unwrap().seen_styles.push(spec.style());
+        let rec_backdrop = Arc::clone(&recorded);
+        let rec_card = Arc::clone(&recorded);
+        let rec_selected = Arc::clone(&recorded);
+        let rec_separator = Arc::clone(&recorded);
+        ListLook::new(
+            base.metrics(),
+            base.gestures().clone(),
+            Custom::new((), |_recorder, _frame, ()| {}),
+            Custom::new((), move |_recorder, frame, ()| {
+                rec_separator.lock().unwrap().separators.push(frame);
+            }),
+            ListControls {
+                move_up: plain_chrome(),
+                move_down: plain_chrome(),
+                delete: plain_chrome(),
+            },
+        )
+        .style_metrics(ListStyleMetrics {
+            outer_horizontal_inset: 24.0,
+            corner_radius: 16.0,
+            inter_section_gap: 20.0,
+            row_gap: 6.0,
+            default_min_row_height: Some(44.0),
+            separators: separators_mode,
+        })
+        .backdrop(Custom::new((), move |_recorder, frame, ()| {
+            rec_backdrop.lock().unwrap().backdrops.push(frame);
+        }))
+        .section_card(Custom::new((), move |_recorder, frame, ()| {
+            rec_card.lock().unwrap().section_cards.push(frame);
+        }))
+        .selected_row(Custom::new((), move |_recorder, frame, ()| {
+            rec_selected.lock().unwrap().selected_rows.push(frame);
+        }))
+    })
+}
+
+#[test]
+fn list_look_owns_style_metrics_and_container_parts() {
+    use std::sync::{Arc, Mutex};
+
+    use hydrolysis::testing::plain_list_look;
+    use hydrolysis::theme::ListSeparatorMode;
+
+    let recorded = Arc::new(Mutex::new(RecordedListParts::default()));
+    let selected = Binding::new(Some(1_i32));
+    let mut app = mount_rendered_with(
+        Environment::new(),
+        {
+            let selected = selected.clone();
+            move || {
+                List::content((
+                    Section::new("First")
+                        .content(((|| text("Row A")).tag(1_i32), (|| text("Row B")).tag(2_i32))),
+                    Section::new("Second").content(((|| text("Row C")).tag(3_i32),)),
+                ))
+                .style(ListStyle::InsetGrouped)
+                .selection(&selected)
+            }
+        },
+        400,
+        600,
+        recording_list_style(ListSeparatorMode::WithinSection, &recorded),
+    );
+    app.settle();
+
+    {
+        let mut guard = recorded.lock().unwrap();
+        guard.backdrops.clear();
+        guard.section_cards.clear();
+        guard.selected_rows.clear();
+        guard.separators.clear();
+    }
+    selected.set(Some(2_i32));
+    app.settle();
+
+    let row_a = node_bounds_with_role(app.tree(), Role::ListItem, "Row A");
+    let row_b = node_bounds_with_role(app.tree(), Role::ListItem, "Row B");
+    let row_c = node_bounds_with_role(app.tree(), Role::ListItem, "Row C");
+
+    assert!((row_a.x0 - 24.0).abs() < 1.0 && (row_a.x1 - 376.0).abs() < 1.0);
+    assert!(((row_a.y1 - row_a.y0) - 44.0).abs() < 1.0);
+    assert!(((row_b.y0 - row_a.y1) - 6.0).abs() < 1.0);
+    let expected_section_gap =
+        6.0 + 20.0 + f64::from(plain_list_look().metrics().section_header_height);
+    assert!(((row_c.y0 - row_b.y1) - expected_section_gap).abs() < 1.0);
+
+    let guard = recorded.lock().unwrap();
+    assert!(guard.seen_styles.contains(&ListStyle::InsetGrouped));
+    assert_ne!(guard.backdrops, Vec::new());
+    assert!(guard.section_cards.len() >= 2 && guard.section_cards.len().is_multiple_of(2));
+    let last_two = &guard.section_cards[guard.section_cards.len() - 2..];
+    assert!((last_two[0].x0 - 24.0).abs() < 1.0 && (last_two[0].x1 - 376.0).abs() < 1.0);
+    assert!((last_two[0].y0 - row_a.y0).abs() < 1.0 && (last_two[0].y1 - row_b.y1).abs() < 1.0);
+    assert!((last_two[1].y0 - row_c.y0).abs() < 1.0 && (last_two[1].y1 - row_c.y1).abs() < 1.0);
+    let last_selected = guard
+        .selected_rows
+        .last()
+        .expect("selected_row part must be recorded");
+    assert!((last_selected.y0 - row_b.y0).abs() < 1.0 && (last_selected.y1 - row_b.y1).abs() < 1.0);
+    assert_ne!(guard.separators, Vec::new());
+    for sep in &guard.separators {
+        assert!((sep.y1 - row_a.y1).abs() < 1.0);
+    }
+}
+
+#[test]
+fn list_look_separator_mode_none_suppresses_separators() {
+    use std::sync::{Arc, Mutex};
+
+    use hydrolysis::theme::ListSeparatorMode;
+
+    let recorded = Arc::new(Mutex::new(RecordedListParts::default()));
+    let mut app = mount_rendered_with(
+        Environment::new(),
+        || {
+            List::content((
+                Section::new("First").content((|| text("Row A"), || text("Row B"))),
+                Section::new("Second").content((|| text("Row C"),)),
+            ))
+            .style(ListStyle::Sidebar)
+        },
+        400,
+        600,
+        recording_list_style(ListSeparatorMode::None, &recorded),
+    );
+    app.settle();
+    assert_eq!(recorded.lock().unwrap().separators, Vec::new());
 }
