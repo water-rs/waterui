@@ -118,9 +118,9 @@ runs:
       run: |
         read -ra packages <<< "$PACKAGES"
         sudo DEBIAN_FRONTEND=noninteractive apt-get --yes \
-          -o Acquire::Retries=10 \
-          -o Acquire::http::Timeout=30 \
-          -o Acquire::https::Timeout=30 \
+          -o Acquire::Retries=1 \
+          -o Acquire::http::Timeout=15 \
+          -o Acquire::https::Timeout=15 \
           -o Dir::Cache::Archives="$ARCHIVES" \
           -o APT::Keep-Downloaded-Packages=true \
           install "${packages[@]}"

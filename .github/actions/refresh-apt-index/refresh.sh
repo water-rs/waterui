@@ -11,19 +11,44 @@ else
   exit 1
 fi
 # The hosted runner's mirror list selects Azure's archive, whose cold
-# downloads have held setup for over 40 minutes (#3439). Resolve package
-# indexes and archives through Ubuntu's official HTTPS endpoints, routing
-# `*-security` suites to `security.ubuntu.com` so freshly published security
-# packages do not 404 while `archive.ubuntu.com` mirrors are still syncing.
-sudo python3 - "$list" <<'PY'
+# downloads have held setup for over 40 minutes (#3439), so Ubuntu's official
+# HTTPS endpoints come first, routing `*-security` suites to
+# `security.ubuntu.com` so freshly published security packages do not 404
+# while `archive.ubuntu.com` mirrors are still syncing. Each source resolves
+# through apt's `mirror+file:` transport with the runner's mirrors as fallback
+# whenever the official endpoints are unreachable.
+mirrors() {
+  local official=$1 fallback=$2
+  shift 2
+  local extra="" candidate
+  for candidate in "$@"; do
+    if [ -f "$candidate" ]; then
+      extra=$(awk '!/^[[:space:]]*($|#)/ { print $1 }' "$candidate")
+      if [ -n "$extra" ]; then
+        break
+      fi
+    fi
+  done
+  {
+    printf '%s\n' "$official"
+    printf '%s\n' "${extra:-$fallback}"
+  } | sed -e 's|/*$||' | awk 'NF && !seen[$0]++ { printf "%s\tpriority:%d\n", $0, ++n }'
+}
+archive_mirrors=/etc/apt/waterui-archive-mirrors.txt
+security_mirrors=/etc/apt/waterui-security-mirrors.txt
+mirrors https://archive.ubuntu.com/ubuntu http://azure.archive.ubuntu.com/ubuntu \
+  /etc/apt/apt-mirrors.txt | sudo tee "$archive_mirrors" > /dev/null
+mirrors https://security.ubuntu.com/ubuntu http://azure.archive.ubuntu.com/ubuntu \
+  /etc/apt/apt-mirrors-security.txt /etc/apt/apt-mirrors.txt | sudo tee "$security_mirrors" > /dev/null
+sudo python3 - "$list" "$archive_mirrors" "$security_mirrors" <<'PY'
 import pathlib
 import re
 import sys
 
-ARCHIVE_URI = "https://archive.ubuntu.com/ubuntu"
-SECURITY_URI = "https://security.ubuntu.com/ubuntu"
+ARCHIVE_URI = f"mirror+file:{sys.argv[2]}"
+SECURITY_URI = f"mirror+file:{sys.argv[3]}"
 UBUNTU_URI_RE = re.compile(
-    r"^(?:mirror\+file:/etc/apt/apt-mirrors(?:-security)?\.txt"
+    r"^(?:mirror\+file:/etc/apt/(?:apt-mirrors(?:-security)?|waterui-(?:archive|security)-mirrors)\.txt"
     r"|https?://(?:(?:azure\.)?archive|security)\.ubuntu\.com/ubuntu/?)$"
 )
 LIST_LINE_RE = re.compile(
@@ -138,14 +163,16 @@ if updated != original:
     path.write_text(updated, encoding="utf-8")
 PY
 # A stalled mirror connection otherwise holds the step until the job's own
-# timeout; each fetch gives up after 30 s and the whole refresh after 5 min.
-# `--error-on=any` fails the refresh when an index cannot be fetched; apt
-# otherwise exits 0 with an empty index, and the job dies later at the
-# install with "Unable to locate package".
+# timeout; apt retries a failed fetch on the same mirror before the mirror
+# method moves on, so one retry at 15 s keeps failover to the next mirror well
+# inside the 5 minute refresh deadline. `--error-on=any` fails the refresh when
+# an index cannot be fetched from any mirror; apt otherwise exits 0 with an
+# empty index, and the job dies later at the install with "Unable to locate
+# package".
 if ! timeout 300 sudo apt-get update --error-on=any \
-  -o Acquire::Retries=10 \
-  -o Acquire::http::Timeout=30 \
-  -o Acquire::https::Timeout=30 \
+  -o Acquire::Retries=1 \
+  -o Acquire::http::Timeout=15 \
+  -o Acquire::https::Timeout=15 \
   -o Dir::Etc::SourceList="$list" \
   -o Dir::Etc::SourceParts=/dev/null; then
   echo "::error::refreshing the Ubuntu apt index failed or exceeded its 5 minute deadline"
