@@ -128,3 +128,6 @@ jobs:
           if-no-files-found: error
           compression-level: 9
           retention-days: 30
+      - name: Restore head checkout
+        if: always() && steps.pair.outputs.head != ''
+        run: git checkout "${{ steps.pair.outputs.head }}"
