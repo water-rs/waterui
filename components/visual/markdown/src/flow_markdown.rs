@@ -947,9 +947,33 @@ fn init_markdown_parser() -> Parser {
 
 fn collect_block_ranges(tree: &Tree, text_len: usize) -> Vec<BlockRange> {
     let mut blocks = Vec::new();
-    let root = tree.root_node();
-    let mut cursor = root.walk();
-    for child in root.named_children(&mut cursor) {
+    collect_block_ranges_from_node(tree.root_node(), text_len, &mut blocks);
+
+    if blocks.is_empty() && text_len > 0 {
+        blocks.push(BlockRange {
+            range: 0..text_len,
+            kind: FlowElementKind::Text,
+        });
+    }
+
+    blocks
+}
+
+fn collect_block_ranges_from_node(
+    node: tree_sitter::Node<'_>,
+    text_len: usize,
+    blocks: &mut Vec<BlockRange>,
+) {
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        // `tree-sitter-md` groups headings and their following blocks under
+        // nested `section` wrappers. Descend through `section` so each leaf
+        // markdown block gets its own slot, kind classification, and
+        // incremental cache entry.
+        if child.kind() == "section" {
+            collect_block_ranges_from_node(child, text_len, blocks);
+            continue;
+        }
         let start = child.start_byte();
         let end = child.end_byte().min(text_len);
         if start >= end {
@@ -960,15 +984,6 @@ fn collect_block_ranges(tree: &Tree, text_len: usize) -> Vec<BlockRange> {
             kind: classify_block_kind(child.kind()),
         });
     }
-
-    if blocks.is_empty() && text_len > 0 {
-        blocks.push(BlockRange {
-            range: 0..text_len,
-            kind: FlowElementKind::Text,
-        });
-    }
-
-    blocks
 }
 
 fn classify_block_kind(kind: &str) -> FlowElementKind {
@@ -2213,5 +2228,30 @@ mod tests {
             .map(|slot| slot.identity)
             .collect::<Vec<_>>();
         assert_eq!(after_append, after_tick);
+    }
+
+    #[test]
+    fn appending_tail_paragraph_under_heading_adds_new_block_slot() {
+        let slots = StateList::new();
+        let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), slots.clone());
+        state.recompute("# Section 0\n\nParagraph 0.\n\n", WatcherMetadata::new());
+        let before: Vec<u64> = slots
+            .snapshot()
+            .into_iter()
+            .map(|slot| slot.identity)
+            .collect();
+        assert_eq!(before.len(), 2);
+
+        state.recompute(
+            "# Section 0\n\nParagraph 0.\n\nAppended tail block.",
+            WatcherMetadata::new(),
+        );
+        let after: Vec<u64> = slots
+            .snapshot()
+            .into_iter()
+            .map(|slot| slot.identity)
+            .collect();
+        assert_eq!(after.len(), 3);
+        assert_eq!(&after[..2], &before[..]);
     }
 }
