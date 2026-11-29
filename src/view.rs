@@ -476,6 +476,30 @@ pub trait ViewExt: View + Sized {
         self.with(theme::Tint::new(color))
     }
 
+    /// Sets the ambient [`ControlSize`](crate::component::ControlSize) for
+    /// controls in this view's subtree that do not specify an explicit
+    /// `.size(...)`.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use waterui::prelude::*;
+    ///
+    /// # fn demo(enabled: Binding<bool>) -> impl View {
+    /// hstack((
+    ///     button("Apply").action(|| {}),
+    ///     toggle("Auto", &enabled),
+    /// ))
+    /// .control_size(ControlSize::Small)
+    /// # }
+    /// ```
+    fn control_size(
+        self,
+        size: crate::component::ControlSize,
+    ) -> Installed<Self, crate::component::ControlSize> {
+        Installed::new(self, size)
+    }
+
     /// Sets the shared icon size (in points) for icons in this view's subtree.
     ///
     /// Icons read the nearest [`IconSize`] in the environment and default to `24.0`
@@ -1208,6 +1232,29 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn border_with(self, border: Border) -> Metadata<Border, Self> {
         Metadata::new(self, border)
+    }
+
+    /// Applies a border stroked along `shape`'s outline.
+    ///
+    /// Equivalent to `.border_with(Border::new(color, width).shape(shape))`.
+    /// Like [`border`](ViewExt::border), this only strokes the outline and never
+    /// clips the wrapped view; apply `.clip(shape)` separately to clip content.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use waterui::prelude::*;
+    /// use waterui::theme::color::Accent;
+    ///
+    /// text("Pill").border_shape(Capsule, Accent, 1.0);
+    /// ```
+    fn border_shape(
+        self,
+        shape: impl Shape,
+        color: impl IntoSignal<Color> + 'static,
+        width: impl IntoSignalF32,
+    ) -> Metadata<Border, Self> {
+        Metadata::new(self, Border::new(color, width).shape(shape))
     }
 
     /// Applies a uniform scale transform to this view around its center.

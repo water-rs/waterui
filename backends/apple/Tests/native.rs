@@ -335,6 +335,13 @@ fn chrome_trials() -> Vec<Trial> {
             },
         ),
         Trial::test(
+            "split::collapsible_section_toggles_rows_disclosure_and_preserves_selection",
+            || {
+                split::collapsible_section_toggles_rows_disclosure_and_preserves_selection();
+                Ok(())
+            },
+        ),
+        Trial::test(
             "material_vibrancy::a_window_material_hosts_its_content_and_releases_it",
             || {
                 material_vibrancy::a_window_material_hosts_its_content_and_releases_it();
@@ -358,9 +365,10 @@ fn chrome_trials() -> Vec<Trial> {
     ]
 }
 
-fn trials() -> Vec<Trial> {
-    let mut tests = base_trials();
-    #[cfg(all(target_os = "macos", feature = "native-test"))]
+#[cfg(target_os = "macos")]
+fn macos_trials() -> Vec<Trial> {
+    let mut tests = Vec::new();
+    #[cfg(feature = "native-test")]
     {
         tests.extend([
             Trial::test("window::channel_connects_typed_declarations", || {
@@ -375,16 +383,13 @@ fn trials() -> Vec<Trial> {
         tests.extend(embedding_trials());
         tests.extend(navigation_trials());
         tests.extend(chrome_trials());
-        #[cfg(target_os = "macos")]
         tests.extend(material_reduce_transparency::trials());
         tests.extend(list_ax::trials());
         tests.extend(gesture_ax::trials());
         tests.extend(a11y_frame::trials());
         tests.extend(gesture_events::trials());
         tests.extend(transform_modifiers::trials());
-        #[cfg(target_os = "macos")]
         tests.extend(border_modifier::trials());
-        #[cfg(target_os = "macos")]
         tests.extend(shadow_modifier::trials());
         #[cfg(feature = "gpu_surface")]
         {
@@ -393,45 +398,66 @@ fn trials() -> Vec<Trial> {
             tests.extend(capture_order::trials());
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        tests.push(Trial::test(
-            "resolve::a_wheel_picker_on_macos_renders_and_syncs_selection",
-            || {
-                resolve::a_wheel_picker_on_macos_renders_and_syncs_selection();
-                Ok(())
-            },
-        ));
-    }
-    #[cfg(target_os = "ios")]
-    {
-        tests.push(Trial::test(
+    tests.push(Trial::test(
+        "resolve::a_wheel_picker_on_macos_renders_and_syncs_selection",
+        || {
+            resolve::a_wheel_picker_on_macos_renders_and_syncs_selection();
+            Ok(())
+        },
+    ));
+    tests.extend(row_major_table::trials());
+    #[cfg(all(
+        feature = "menu",
+        feature = "slider",
+        feature = "toggle",
+        feature = "picker",
+        feature = "stepper",
+        feature = "text_field",
+        feature = "date_picker"
+    ))]
+    tests.extend(control_size::trials());
+    tests
+}
+
+#[cfg(target_os = "ios")]
+fn ios_trials() -> Vec<Trial> {
+    let mut tests = vec![
+        Trial::test(
             "resolve::a_wheel_picker_spaces_rows_at_the_swiftui_pitch",
             || {
                 resolve::a_wheel_picker_spaces_rows_at_the_swiftui_pitch();
                 Ok(())
             },
-        ));
-        tests.push(Trial::test(
+        ),
+        Trial::test(
             "resolve::a_radio_picker_on_ios_renders_a_radio_group",
             || {
                 resolve::a_radio_picker_on_ios_renders_a_radio_group();
                 Ok(())
             },
-        ));
-        tests.extend(tabs::trials());
-        tests.extend(menus_ios::trials());
-        tests.extend(navigation::trials());
-        tests.extend(controller_bounds::trials());
-        // A Catalyst window carries no container bands, so the suite's
-        // mount precondition cannot hold there (#3556). Its own Catalyst
-        // title-bar case runs instead.
-        #[cfg(not(catalyst))]
-        tests.extend(safe_area::trials());
-        #[cfg(catalyst)]
-        tests.extend(safe_area::catalyst_trials());
-        tests.extend(offset::trials());
-    }
+        ),
+    ];
+    tests.extend(tabs::trials());
+    tests.extend(menus_ios::trials());
+    tests.extend(navigation::trials());
+    tests.extend(controller_bounds::trials());
+    // A Catalyst window carries no container bands, so the suite's
+    // mount precondition cannot hold there (#3556). Its own Catalyst
+    // title-bar case runs instead.
+    #[cfg(not(catalyst))]
+    tests.extend(safe_area::trials());
+    #[cfg(catalyst)]
+    tests.extend(safe_area::catalyst_trials());
+    tests.extend(offset::trials());
+    tests
+}
+
+fn trials() -> Vec<Trial> {
+    let mut tests = base_trials();
+    #[cfg(target_os = "macos")]
+    tests.extend(macos_trials());
+    #[cfg(target_os = "ios")]
+    tests.extend(ios_trials());
     tests.extend(migration::trials());
     tests.extend(transition::trials());
     tests.extend(dismiss::trials());
@@ -440,8 +466,6 @@ fn trials() -> Vec<Trial> {
     tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
     tests.extend(apple_content::trials());
-    #[cfg(target_os = "macos")]
-    tests.extend(row_major_table::trials());
     tests.extend(disclosure::trials());
     #[cfg(feature = "avatar")]
     tests.extend(avatar::trials());
@@ -3752,6 +3776,128 @@ mod split {
         assert_eq!(table.table_view().style(), NSTableViewStyle::Plain);
         assert!(!table.is_sidebar());
     }
+
+    fn mounted_section_disclosures(
+        root: &PlatformView,
+    ) -> Vec<cocoa_ui::Retained<cocoa_ui::appkit::disclosure::DisclosureButton>> {
+        use cocoa_ui::appkit::SectionHeader;
+        let mut found = Vec::new();
+        let mut stack = vec![view::retain_base(root)];
+        while let Some(v) = stack.pop() {
+            if let Ok(header) = v.clone().downcast::<SectionHeader>()
+                && let Some(button) = header.disclosure_button()
+            {
+                found.push(button);
+            }
+            stack.extend(view::subviews(&v));
+        }
+        found
+    }
+
+    /// A collapsible `Section::expanded(&binding)` mounts a native `AppKit`
+    /// disclosure control on its section header, collapses/expands rows on
+    /// user activation and external binding writes, updates accessibility
+    /// expanded state, and preserves selection on hidden rows.
+    pub fn collapsible_section_toggles_rows_disclosure_and_preserves_selection() {
+        use cocoa_ui::objc2_app_kit::NSAccessibility as _;
+        use cocoa_ui::objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use waterui::reactive::{Signal as _, SignalExt as _};
+        use waterui::text::font::{FontSlot as _, Footnote};
+
+        let first_open = binding(true);
+        let second_open = binding(false);
+        let selection = binding(Some(1_usize));
+
+        let leaf = resolve::render_with(
+            List::content((
+                Section::new("Pinned")
+                    .footer("Pinned footer")
+                    .expanded(&first_open)
+                    .content((
+                        (|| text("Alpha")).tag(1_usize),
+                        (|| text("Beta")).tag(2_usize),
+                    )),
+                Section::new("Archive")
+                    .expanded(&second_open)
+                    .content(((|| text("Gamma")).tag(3_usize),)),
+            ))
+            .selection(&selection),
+            |env| {
+                waterui::theme::install_font_signal::<Footnote>(
+                    env,
+                    binding(Footnote::DEFAULT).computed(),
+                );
+            },
+        );
+        let table = sidebar_table(leaf.view()).expect("list mounts a ListTableView");
+        // Size and lay out the table so `NSTableView` realizes its visible header/row views.
+        let frame = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(320.0, 480.0));
+        leaf.view().setFrame(frame);
+        table.setFrame(frame);
+        table.layoutSubtreeIfNeeded();
+        let ns_table = table.table_view();
+        // Flat rows initially on non-sidebar AppKit:
+        // Pinned header + spacer + Alpha + Beta + Pinned footer + Archive header = 6.
+        assert_eq!(
+            ns_table.numberOfRows(),
+            6,
+            "expanded Pinned (header+spacer+2+footer) + collapsed Archive (header) = 6 flat rows"
+        );
+
+        let disclosures = mounted_section_disclosures(leaf.view());
+        assert_eq!(
+            disclosures.len(),
+            2,
+            "both collapsible sections must mount native DisclosureButton controls"
+        );
+        let pinned_button = disclosures
+            .iter()
+            .find(|btn| {
+                btn.accessibilityLabel()
+                    .is_some_and(|l| l.to_string() == "Pinned")
+            })
+            .expect("Pinned disclosure button exists");
+        assert!(pinned_button.is_expanded());
+        assert!(pinned_button.isAccessibilityExpanded());
+
+        // Activating the Pinned disclosure button collapses Pinned and preserves selection on Alpha (1).
+        pinned_button.activate();
+        assert!(
+            !first_open.snapshot(),
+            "activating the disclosure button must flip the expanded binding to false"
+        );
+        assert_eq!(
+            ns_table.numberOfRows(),
+            2,
+            "both sections collapsed leaves only their 2 section headers"
+        );
+        assert_eq!(
+            selection.snapshot(),
+            Some(1_usize),
+            "collapsing a section must not clear selection on hidden rows"
+        );
+
+        // External write `second_open.set(true)` expands Archive (adds Gamma -> 3 flat rows).
+        second_open.set(true);
+        assert_eq!(
+            ns_table.numberOfRows(),
+            3,
+            "expanding Archive externally must reveal its row"
+        );
+
+        // External write `first_open.set(true)` restores Pinned's spacer + 2 rows + footer -> 7 flat rows,
+        // and restores visual selection on Alpha (flat row 2: Header(0)=0, Spacer=1, Alpha=2).
+        first_open.set(true);
+        assert_eq!(
+            ns_table.numberOfRows(),
+            7,
+            "re-expanding Pinned must restore its spacer, rows, and footer"
+        );
+        assert!(
+            ns_table.selectedRowIndexes().containsIndex(2),
+            "re-expanding Pinned must restore table visual selection on Alpha (row 2)"
+        );
+    }
 }
 
 /// Text over a `Material` background on `AppKit`: the content lives inside
@@ -4382,6 +4528,14 @@ mod gpu_surface {
             Trial::test(
                 "gpu_surface::solid_color_masked_by_circle_renders_red_circle_over_backdrop",
                 solid_color_masked_by_circle_renders_red_circle_over_backdrop,
+            ),
+            Trial::test(
+                "gpu_surface::gradient_stroked_circle_renders_gradient_ring_over_backdrop",
+                gradient_stroked_circle_renders_gradient_ring_over_backdrop,
+            ),
+            Trial::test(
+                "gpu_surface::border_shape_strokes_capsule_without_clipping_content",
+                border_shape_strokes_capsule_without_clipping_content,
             ),
         ]
     }
@@ -5477,6 +5631,163 @@ mod gpu_surface {
                 && center[0] > center[1].saturating_add(80)
                 && center[0] > center[2].saturating_add(80),
             "center inside circle mask must be red, got {center:?}"
+        );
+        Ok(())
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn gradient_stroked_circle_renders_gradient_ring_over_backdrop() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::ViewExt as _;
+        use waterui::graphics::{Color, Gradient};
+        use waterui::layout::{Size, UnitPoint};
+        use waterui::shape::{Circle, ShapeExt as _};
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_layout::stack::zstack;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(100.0, 100.0), Duration::from_secs(10));
+        let view = zstack((
+            Color::srgb(0, 180, 0),
+            Circle
+                .stroke(
+                    Gradient::linear(
+                        [Color::srgb(255, 0, 0), Color::srgb(0, 0, 255)],
+                        UnitPoint::LEADING,
+                        UnitPoint::TRAILING,
+                    ),
+                    10.0,
+                )
+                .size(100.0, 100.0),
+        ));
+
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("gradient stroked circle render_to_rgba failed: {error}"))?;
+        let width = result.width() as usize;
+        let height = result.height() as usize;
+        let pixel = |fx: f64, fy: f64| -> [u8; 4] {
+            let x = ((width as f64) * fx).clamp(0.0, (width - 1) as f64) as usize;
+            let y = ((height as f64) * fy).clamp(0.0, (height - 1) as f64) as usize;
+            let offset = (y * width + x) * 4;
+            result.rgba_data()[offset..offset + 4].try_into().unwrap()
+        };
+
+        let corner = pixel(0.04, 0.04);
+        assert!(
+            corner[1] > 140
+                && corner[1] > corner[0].saturating_add(60)
+                && corner[1] > corner[2].saturating_add(60),
+            "corner outside stroked circle must keep green backdrop, got {corner:?}"
+        );
+        let center = pixel(0.50, 0.50);
+        assert!(
+            center[1] > 140
+                && center[1] > center[0].saturating_add(60)
+                && center[1] > center[2].saturating_add(60),
+            "center inside stroked circle must keep green backdrop, got {center:?}"
+        );
+        let left_ring = pixel(0.05, 0.50);
+        assert!(
+            left_ring[0] > 140 && left_ring[0] > left_ring[2].saturating_add(50),
+            "left ring of gradient stroked circle must be red-dominant, got {left_ring:?}"
+        );
+        let right_ring = pixel(0.95, 0.50);
+        assert!(
+            right_ring[2] > 140 && right_ring[2] > right_ring[0].saturating_add(50),
+            "right ring of gradient stroked circle must be blue-dominant, got {right_ring:?}"
+        );
+        Ok(())
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn border_shape_strokes_capsule_without_clipping_content() -> Result<(), Failed> {
+        use std::time::Duration;
+
+        use cocoa_ui::ColorScheme;
+        use waterui::ViewExt as _;
+        use waterui::graphics::Color;
+        use waterui::layout::Size;
+        use waterui::shape::Capsule;
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{
+            block_on_main, install_gpu, refresh_theme, window_environment,
+        };
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
+        use waterui_layout::stack::zstack;
+
+        let runtime = pollster::block_on(GpuRuntime::new())
+            .map_err(|error| format!("the GPU runtime: {error}"))?;
+        let (mut env, theme) = window_environment(mtm());
+        install_gpu(&mut env, runtime);
+        refresh_theme(&theme, ColorScheme::Light);
+
+        let renderer = AppleBackend::new(mtm()).offscreen(&env);
+        let request = RenderRequest::new(Size::new(160.0, 80.0), Duration::from_secs(10));
+        let view = zstack((
+            Color::srgb(0, 180, 0),
+            Color::srgb(240, 240, 240).size(160.0, 80.0).border_shape(
+                Capsule,
+                Color::srgb(220, 20, 20),
+                8.0,
+            ),
+        ));
+
+        let result = block_on_main(30.0, renderer.render_to_rgba(view, &env, request))
+            .map_err(|error| format!("capsule border render_to_rgba failed: {error}"))?;
+        let width = result.width() as usize;
+        let height = result.height() as usize;
+        let pixel = |fx: f64, fy: f64| -> [u8; 4] {
+            let x = ((width as f64) * fx).clamp(0.0, (width - 1) as f64) as usize;
+            let y = ((height as f64) * fy).clamp(0.0, (height - 1) as f64) as usize;
+            let offset = (y * width + x) * 4;
+            result.rgba_data()[offset..offset + 4].try_into().unwrap()
+        };
+
+        let top_rim = pixel(0.50, 0.05);
+        assert!(
+            top_rim[0] > 160
+                && top_rim[0] > top_rim[1].saturating_add(80)
+                && top_rim[0] > top_rim[2].saturating_add(80),
+            "top rim of capsule border must be red, got {top_rim:?}"
+        );
+        let left_rim = pixel(0.025, 0.50);
+        assert!(
+            left_rim[0] > 160
+                && left_rim[0] > left_rim[1].saturating_add(80)
+                && left_rim[0] > left_rim[2].saturating_add(80),
+            "left arc of capsule border must be red, got {left_rim:?}"
+        );
+        let center = pixel(0.50, 0.50);
+        assert!(
+            center[0] > 210 && center[1] > 210 && center[2] > 210,
+            "center must keep white content, got {center:?}"
+        );
+        let corner = pixel(0.025, 0.05);
+        assert!(
+            corner[0] > 210 && corner[1] > 210 && corner[2] > 210,
+            "capsule border must not clip rectangular content at corners, got {corner:?}"
         );
         Ok(())
     }
@@ -7530,7 +7841,7 @@ mod safe_area {
         let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         let surface = find_view::<ScrollView>(&mount.host).expect("scroll mounts a UIScrollView");
@@ -7622,7 +7933,7 @@ mod safe_area {
         let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         show_keyboard(&mount);
@@ -7663,7 +7974,7 @@ mod safe_area {
                     "Form",
                     scroll(vstack((
                         spacer().size(390.0, 560.0),
-                        field("Message", &value).size(350.0, 44.0),
+                        field("Message", &value).width(350.0).height(44.0),
                         spacer().size(390.0, 380.0),
                     ))),
                 ))),
@@ -8041,7 +8352,7 @@ mod safe_area {
             "Form",
             scroll(vstack((
                 spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
+                field("Message", &value).width(350.0).height(44.0),
                 spacer().size(390.0, 380.0),
             )))
             .background(Color::new(Srgb::new(0.2, 0.4, 0.8))),
@@ -8457,7 +8768,7 @@ mod safe_area {
         let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         show_keyboard(&mount);
@@ -8496,7 +8807,7 @@ mod safe_area {
         let value = binding::<Str>(Str::from(""));
         let mount = mount(scroll(vstack((
             spacer().size(390.0, 560.0),
-            field("Message", &value).size(350.0, 44.0),
+            field("Message", &value).width(350.0).height(44.0),
             spacer().size(390.0, 380.0),
         ))));
         show_keyboard(&mount);
@@ -8517,7 +8828,7 @@ mod safe_area {
             spacer().size(390.0, 430.0),
             scroll(vstack((
                 spacer().size(350.0, 120.0),
-                field("Nested", &value).size(350.0, 44.0),
+                field("Nested", &value).width(350.0).height(44.0),
                 spacer().size(350.0, 300.0),
             )))
             .size(350.0, 200.0),
@@ -8566,7 +8877,7 @@ mod safe_area {
         let mount = mount(vstack((
             scroll(vstack((
                 spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
+                field("Message", &value).width(350.0).height(44.0),
                 spacer().size(390.0, 380.0),
             ))),
             card("toolbar").size(390.0, 56.0),
@@ -8591,7 +8902,7 @@ mod safe_area {
             (0..40).map(SelfId::new).collect::<Vec<_>>(),
             move |item| {
                 if *item == field_row {
-                    waterui::OneOf2::A(field("Notes", &value).size(350.0, 44.0))
+                    waterui::OneOf2::A(field("Notes", &value).width(350.0).height(44.0))
                 } else {
                     waterui::OneOf2::B(text(format!("row-{}", *item)))
                 }
@@ -8984,7 +9295,7 @@ mod safe_area {
             "Form",
             scroll(vstack((
                 spacer().size(390.0, 560.0),
-                field("Message", &value).size(350.0, 44.0),
+                field("Message", &value).width(350.0).height(44.0),
                 spacer().size(390.0, 380.0),
             ))),
         ));
@@ -21989,5 +22300,283 @@ mod a11y_invalid {
             value.set(Str::from("ok@example.com"));
             assert_eq!(field.accessibilityHint(mtm), None);
         }
+    }
+}
+
+#[cfg(all(
+    target_os = "macos",
+    feature = "menu",
+    feature = "slider",
+    feature = "toggle",
+    feature = "picker",
+    feature = "stepper",
+    feature = "text_field",
+    feature = "date_picker"
+))]
+mod control_size {
+    use std::num::NonZeroI32;
+
+    use cocoa_ui::objc2::Message;
+    use cocoa_ui::objc2_app_kit::{
+        NSButton, NSControl, NSControlSize, NSDatePicker, NSPopUpButton, NSSegmentedControl,
+        NSSlider, NSStepper, NSSwitch, NSTextField,
+    };
+    use cocoa_ui::view::subviews;
+    use cocoa_ui::{PlatformView, Retained};
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::form::picker::date::{Date, DatePicker};
+    use waterui::component::form::picker::{Picker, PickerItem, PickerStyle};
+    use waterui::component::menu::Menu;
+    use waterui::prelude::{ControlSize, Str, button, field, slider, stepper, toggle};
+    use waterui::reactive::binding;
+    use waterui_core::id::Id;
+
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "control_size::ambient_control_size_propagates_to_all_eight_controls",
+                || {
+                    ambient_control_size_propagates_to_all_eight_controls();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "control_size::explicit_size_overrides_ambient_control_size_on_all_eight_controls",
+                || {
+                    explicit_size_overrides_ambient_control_size_on_all_eight_controls();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn id(raw: i32) -> Id {
+        Id::from(NonZeroI32::new(raw).expect("non-zero test id"))
+    }
+
+    fn find_control<T: Message + cocoa_ui::objc2::DowncastTarget + 'static>(
+        root: &PlatformView,
+    ) -> Option<Retained<T>> {
+        if let Some(found) = root.downcast_ref::<T>() {
+            return Some(Message::retain(found));
+        }
+        for sub in subviews(root) {
+            if let Some(found) = find_control::<T>(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn find_editable_text_field(root: &PlatformView) -> Option<Retained<NSTextField>> {
+        if let Some(field) = root.downcast_ref::<NSTextField>()
+            && field.isEditable()
+        {
+            return Some(Message::retain(field));
+        }
+        for sub in subviews(root) {
+            if let Some(found) = find_editable_text_field(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn picker_items() -> Vec<PickerItem<Id>> {
+        vec![
+            PickerItem::new(id(1), "One".into()),
+            PickerItem::new(id(2), "Two".into()),
+        ]
+    }
+
+    fn ambient_control_size_propagates_to_all_eight_controls() {
+        let on = binding(false);
+        let slider_val = binding(0.5_f64);
+        let choice = binding(id(1));
+        let step = binding(1_i32);
+        let text_val = binding(Str::from_static("hello"));
+        let date = binding(Date::new(2025, 6, 15).expect("valid test date"));
+
+        // Small-default controls under ambient ExtraSmall map to AppKit Small.
+        let btn_leaf = resolve::render(
+            button("Save")
+                .action(|| {})
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let btn = find_control::<NSButton>(btn_leaf.view()).expect("Button mounts NSButton");
+        assert_eq!(NSControl::controlSize(&btn), NSControlSize::Small);
+
+        let toggle_leaf = resolve::render(
+            toggle("Enable", &on)
+                .switch()
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let sw =
+            find_control::<NSSwitch>(toggle_leaf.view()).expect("Switch Toggle mounts NSSwitch");
+        assert_eq!(NSControl::controlSize(&sw), NSControlSize::Small);
+
+        let checkbox_leaf = resolve::render(
+            toggle("Agree", &on)
+                .checkbox()
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let cb = find_control::<NSButton>(checkbox_leaf.view())
+            .expect("Checkbox Toggle mounts NSButton");
+        assert_eq!(NSControl::controlSize(&cb), NSControlSize::Small);
+
+        let menu_leaf = resolve::render(
+            Menu::new("Actions", (button("Ping").action(|| {}),))
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let menu_btn =
+            find_control::<NSPopUpButton>(menu_leaf.view()).expect("Menu mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&menu_btn), NSControlSize::Small);
+
+        let picker_menu_leaf = resolve::render(
+            Picker::new("Choice", picker_items(), &choice)
+                .style(PickerStyle::Menu)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let popup = find_control::<NSPopUpButton>(picker_menu_leaf.view())
+            .expect("Menu Picker mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&popup), NSControlSize::Small);
+
+        let picker_seg_leaf = resolve::render(
+            Picker::new("Mode", picker_items(), &choice)
+                .style(PickerStyle::Segmented)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let seg = find_control::<NSSegmentedControl>(picker_seg_leaf.view())
+            .expect("Segmented Picker mounts NSSegmentedControl");
+        assert_eq!(NSControl::controlSize(&seg), NSControlSize::Small);
+
+        let stepper_leaf =
+            resolve::render(stepper("Count", &step).control_size(ControlSize::ExtraSmall));
+        let st = find_control::<NSStepper>(stepper_leaf.view()).expect("Stepper mounts NSStepper");
+        assert_eq!(NSControl::controlSize(&st), NSControlSize::Small);
+
+        let tf_leaf =
+            resolve::render(field("Email", &text_val).control_size(ControlSize::ExtraSmall));
+        let tf = find_editable_text_field(tf_leaf.view())
+            .expect("TextField mounts editable NSTextField");
+        assert_eq!(NSControl::controlSize(&tf), NSControlSize::Small);
+
+        let dp_leaf =
+            resolve::render(DatePicker::new("Date", &date).control_size(ControlSize::ExtraSmall));
+        let dp =
+            find_control::<NSDatePicker>(dp_leaf.view()).expect("DatePicker mounts NSDatePicker");
+        assert_eq!(NSControl::controlSize(&dp), NSControlSize::Small);
+
+        // Slider's default is ExtraSmall, so ambient Large maps to AppKit Large.
+        let slider_leaf =
+            resolve::render(slider("Volume", &slider_val).control_size(ControlSize::Large));
+        let sl = find_control::<NSSlider>(slider_leaf.view()).expect("Slider mounts NSSlider");
+        assert_eq!(NSControl::controlSize(&sl), NSControlSize::Large);
+    }
+
+    fn explicit_size_overrides_ambient_control_size_on_all_eight_controls() {
+        let on = binding(false);
+        let slider_val = binding(0.5_f64);
+        let choice = binding(id(1));
+        let step = binding(1_i32);
+        let text_val = binding(Str::from_static("hello"));
+        let date = binding(Date::new(2025, 6, 15).expect("valid test date"));
+
+        // Explicit Large overrides ambient ExtraSmall on all Small-default controls.
+        let btn_leaf = resolve::render(
+            button("Save")
+                .size(ControlSize::Large)
+                .action(|| {})
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let btn = find_control::<NSButton>(btn_leaf.view()).expect("Button mounts NSButton");
+        assert_eq!(NSControl::controlSize(&btn), NSControlSize::Large);
+
+        let toggle_leaf = resolve::render(
+            toggle("Enable", &on)
+                .switch()
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let sw =
+            find_control::<NSSwitch>(toggle_leaf.view()).expect("Switch Toggle mounts NSSwitch");
+        assert_eq!(NSControl::controlSize(&sw), NSControlSize::Large);
+
+        let checkbox_leaf = resolve::render(
+            toggle("Agree", &on)
+                .checkbox()
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let cb = find_control::<NSButton>(checkbox_leaf.view())
+            .expect("Checkbox Toggle mounts NSButton");
+        assert_eq!(NSControl::controlSize(&cb), NSControlSize::Large);
+
+        let menu_leaf = resolve::render(
+            Menu::new("Actions", (button("Ping").action(|| {}),))
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let menu_btn =
+            find_control::<NSPopUpButton>(menu_leaf.view()).expect("Menu mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&menu_btn), NSControlSize::Large);
+
+        let picker_menu_leaf = resolve::render(
+            Picker::new("Choice", picker_items(), &choice)
+                .style(PickerStyle::Menu)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let popup = find_control::<NSPopUpButton>(picker_menu_leaf.view())
+            .expect("Menu Picker mounts NSPopUpButton");
+        assert_eq!(NSControl::controlSize(&popup), NSControlSize::Large);
+
+        let picker_seg_leaf = resolve::render(
+            Picker::new("Mode", picker_items(), &choice)
+                .style(PickerStyle::Segmented)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let seg = find_control::<NSSegmentedControl>(picker_seg_leaf.view())
+            .expect("Segmented Picker mounts NSSegmentedControl");
+        assert_eq!(NSControl::controlSize(&seg), NSControlSize::Large);
+
+        let stepper_leaf = resolve::render(
+            stepper("Count", &step)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let st = find_control::<NSStepper>(stepper_leaf.view()).expect("Stepper mounts NSStepper");
+        assert_eq!(NSControl::controlSize(&st), NSControlSize::Large);
+
+        let tf_leaf = resolve::render(
+            field("Email", &text_val)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let tf = find_editable_text_field(tf_leaf.view())
+            .expect("TextField mounts editable NSTextField");
+        assert_eq!(NSControl::controlSize(&tf), NSControlSize::Large);
+
+        let dp_leaf = resolve::render(
+            DatePicker::new("Date", &date)
+                .size(ControlSize::Large)
+                .control_size(ControlSize::ExtraSmall),
+        );
+        let dp =
+            find_control::<NSDatePicker>(dp_leaf.view()).expect("DatePicker mounts NSDatePicker");
+        assert_eq!(NSControl::controlSize(&dp), NSControlSize::Large);
+
+        // Explicit ExtraSmall overrides ambient Large on Slider -> Regular.
+        let slider_leaf = resolve::render(
+            slider("Volume", &slider_val)
+                .size(ControlSize::ExtraSmall)
+                .control_size(ControlSize::Large),
+        );
+        let sl = find_control::<NSSlider>(slider_leaf.view()).expect("Slider mounts NSSlider");
+        assert_eq!(NSControl::controlSize(&sl), NSControlSize::Regular);
     }
 }
