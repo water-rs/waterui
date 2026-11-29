@@ -658,7 +658,7 @@ jobs:
             ANDROID_HOME="${ANDROID_HOME:-}" ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-}" \
             ANDROID_NDK_ROOT="${ANDROID_NDK_ROOT:-}" ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-}" \
             JAVA_HOME="${JAVA_HOME:-}" \
-            "${nix_env[@]}" \
+            ${nix_env[@]+"${nix_env[@]}"} \
             bash -s <<'SCRIPT'
           set -uo pipefail
           export PATH="$HOME/.cargo/bin${WATERUI_NIX_PATH:+:$WATERUI_NIX_PATH}:$PATH"

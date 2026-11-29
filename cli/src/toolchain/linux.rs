@@ -755,49 +755,45 @@ async fn native_capabilities_satisfied(
     resolved_dependencies: &BTreeSet<String>,
     wpe_selected: bool,
 ) -> bool {
-    if !pkg_config_available(host).await
-        || host.which("cc").await.is_err()
-        || host.which("ld").await.is_err()
-        || !libclang_available(host).await
-    {
-        return false;
-    }
-    if wpe_selected && host.which("cmake").await.is_err() {
+    let (pkg_config_ok, cc_ok, ld_ok, libclang_ok, cmake_ok) = futures_util::join!(
+        pkg_config_available(host),
+        async { host.which("cc").await.is_ok() },
+        async { host.which("ld").await.is_ok() },
+        libclang_available(host),
+        async { !wpe_selected || host.which("cmake").await.is_ok() },
+    );
+    if !(pkg_config_ok && cc_ok && ld_ok && libclang_ok && cmake_ok) {
         return false;
     }
 
-    let mut modules: Vec<&str> = CORE_CAPABILITY_MODULES.to_vec();
+    let mut modules: Vec<&'static str> = CORE_CAPABILITY_MODULES.to_vec();
     if wpe_selected {
         modules.extend(WPE_NATIVE_MODULES);
     }
-    let mut probes = Vec::with_capacity(modules.len());
-    for &module in &modules {
-        probes.push(pkg_config_module_present(host, module));
-    }
-    let presence_results = futures_util::stream::iter(probes)
-        .buffered(8)
-        .collect::<Vec<_>>()
-        .await;
-    if !presence_results
+    let presence_probes: Vec<_> = modules
+        .into_iter()
+        .map(|module| pkg_config_module_present(host, module))
+        .collect();
+    let versioned_probes: Vec<_> = VERSIONED_NATIVE_LIBRARIES
+        .iter()
+        .copied()
+        .filter(|library| resolved_dependencies.contains(library.required_by))
+        .map(|library| probe_native_library(host, library))
+        .collect();
+    let (presence_results, versioned_results) = futures_util::join!(
+        futures_util::stream::iter(presence_probes)
+            .buffered(8)
+            .collect::<Vec<_>>(),
+        futures_util::stream::iter(versioned_probes)
+            .buffered(8)
+            .collect::<Vec<_>>(),
+    );
+    presence_results
         .into_iter()
         .all(|result| matches!(result, Ok(true)))
-    {
-        return false;
-    }
-
-    for &library in VERSIONED_NATIVE_LIBRARIES
-        .iter()
-        .filter(|library| resolved_dependencies.contains(library.required_by))
-    {
-        if !matches!(
-            probe_native_library(host, library).await,
-            Ok(NativeLibraryStatus::Satisfied)
-        ) {
-            return false;
-        }
-    }
-
-    true
+        && versioned_results
+            .into_iter()
+            .all(|result| matches!(result, Ok(NativeLibraryStatus::Satisfied)))
 }
 
 /// Outcome of probing one [`VersionedNativeLibrary`] with `pkg-config`.
