@@ -1545,9 +1545,11 @@ impl<E: crate::text::TextEngine> NavigationSplitRenderState<E> {
     }
 
     /// Materialize the content/detail columns the live selection demands before
-    /// any measure pass reads them. Building belongs to a selection change — a
-    /// probe only ever reads what is retained — so this runs in the layout-time
-    /// prepare pass, and keeps whichever compact variant the column last built.
+    /// any measure pass reads them, and prepare every retained column subtree
+    /// so nested widgets that materialize during `prepare` are built before
+    /// measurement. Building belongs to a selection change — a probe only ever
+    /// reads what is retained — so this runs in the layout-time prepare pass,
+    /// and keeps whichever compact variant the column last built.
     pub(crate) fn prepare_columns(
         &mut self,
         renderer: &mut HydrolysisRenderer<E>,
@@ -1569,6 +1571,14 @@ impl<E: crate::text::TextEngine> NavigationSplitRenderState<E> {
         if let Some(selected) = detail_selection {
             let compact = self.detail.as_ref().is_some_and(|(_, compact, _)| *compact);
             self.ensure_detail(selected, compact, renderer, env);
+        }
+        self.primary.prepare_for_measure(renderer);
+        self.placeholder.prepare_for_measure(renderer);
+        if let Some((_, _, content)) = &mut self.content {
+            content.prepare_for_measure(renderer);
+        }
+        if let Some((_, _, detail)) = &mut self.detail {
+            detail.prepare_for_measure(renderer);
         }
     }
 
