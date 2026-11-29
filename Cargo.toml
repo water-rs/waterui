@@ -406,7 +406,7 @@ iana-time-zone = "0.1"
 dirs = "7"
 pulldown-cmark = "0.13"
 tree-sitter = "0.27"
-tree-sitter-md = "0.5.3"
+tree-sitter-md = "0.5.4"
 
 
 [dependencies]
@@ -838,16 +838,6 @@ suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
 # 0.62.
 homedir = { git = "https://github.com/water-rs/homedir", branch = "windows-0.62-signed" }
 clipboard-rs = { git = "https://github.com/water-rs/clipboard-rs", branch = "windows-0.62-signed" }
-# tree-sitter-md 0.5.3's wasm32 build compiles tree-sitter-language's
-# `wasm/unsupported/tree-sitter-0.26` shims, which #error against the
-# tree-sitter 0.27 this workspace carries — the grammar needs its build
-# adapted to 0.27, proposed upstream as
-# tree-sitter-grammars/tree-sitter-markdown#265 and unreleased. The patch
-# is that PR's branch on our own fork, so `markdown`/`flow-markdown` build
-# for the web (water-rs/waterui#1349). Drop it once a `tree-sitter-md`
-# release includes the fix.
-tree-sitter-md = { git = "https://github.com/lexoliu/tree-sitter-markdown", branch = "wasm-tree-sitter-0.27" }
-
 # Split repositories depend on `waterui-accessibility` and `waterui-interaction`
 # from git until their first crates.io release; resolve them to the in-tree
 # workspace crates so only one copy exists in the graph.

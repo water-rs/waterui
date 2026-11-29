@@ -11654,8 +11654,9 @@ checksum = "d0af592be68c579aa78a16846bd19422978c3c52e438523d45ff5d1bff1f9d4a"
 
 [[package]]
 name = "tree-sitter-md"
-version = "0.5.3"
-source = "git+https://github.com/lexoliu/tree-sitter-markdown?branch=wasm-tree-sitter-0.27#e6a5e1ef87ab6b801272b4854d0cc2e73b79b1fa"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8ed661bfe3c264961425f77cd89ad2998bf5d629e71ce8bab1e5d7e940d6246e"
 dependencies = [
  "cc",
  "tree-sitter-language",
