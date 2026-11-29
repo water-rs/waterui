@@ -663,35 +663,38 @@ pub fn media_block_10() -> impl View {
             );
         }
     }
-    let terminal = Terminal;
+    let _ = GpuView::new(Terminal);
     let typed = Binding::new(Str::from(""));
     let interrupt = Binding::new(false);
     let submit = Binding::new(false);
     let pointer_x = Binding::new(0.0_f64);
 
+    use waterui::canvas::Canvas;
     use waterui::graphics::input::{Code, Key, Modifiers, NamedKey, SurfaceInputEvent};
 
-    GpuView::new(terminal).on_input(move |event| match event {
-        // IME and injected insertions arrive as text events, never as `Key`
-        SurfaceInputEvent::TextInput(text) | SurfaceInputEvent::CompositionCommit(text) => {
-            typed.set(text.clone())
-        }
-        // `key` is the logical key; `code` is the physical one, for layout-independent bindings
-        SurfaceInputEvent::Key {
-            pressed: true,
-            code: Code::KeyC,
-            modifiers,
-            ..
-        } if modifiers.contains(Modifiers::CONTROL) => interrupt.set(true),
-        SurfaceInputEvent::Key {
-            pressed: true,
-            key: Key::Named(NamedKey::Enter),
-            ..
-        } => submit.set(true),
-        // remember the pointer: under `.context_menu` the secondary press never reaches here
-        SurfaceInputEvent::PointerMove { position } => pointer_x.set(position.x),
-        _ => (),
-    })
+    Canvas::new(move |_cx| {})
+        .on_input(move |event| match event {
+            // IME and injected insertions arrive as text events, never as `Key`
+            SurfaceInputEvent::TextInput(text) | SurfaceInputEvent::CompositionCommit(text) => {
+                typed.set(text.clone())
+            }
+            // `key` is the logical key; `code` is the physical one, for layout-independent bindings
+            SurfaceInputEvent::Key {
+                pressed: true,
+                code: Code::KeyC,
+                modifiers,
+                ..
+            } if modifiers.contains(Modifiers::CONTROL) => interrupt.set(true),
+            SurfaceInputEvent::Key {
+                pressed: true,
+                key: Key::Named(NamedKey::Enter),
+                ..
+            } => submit.set(true),
+            // remember the pointer: under `.context_menu` the secondary press never reaches here
+            SurfaceInputEvent::PointerMove { position } => pointer_x.set(position.x),
+            _ => (),
+        })
+        .on_ime_caret(|| Option::<waterui::layout::Rect>::None)
 }
 
 // ---------------------------------------------------------------------------

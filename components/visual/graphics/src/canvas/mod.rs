@@ -68,13 +68,20 @@ mod text;
 mod view;
 
 use alloc::boxed::Box;
+#[cfg(feature = "input")]
+use alloc::rc::Rc;
 use core::fmt;
 
 use nami::{Computed, SignalExt as _};
 pub use waterui_core::Angle;
+#[cfg(feature = "input")]
+use waterui_core::layout::Rect;
 use waterui_core::layout::{Affine2, Size};
 use waterui_core::reactive::signal::IntoComputed;
 use waterui_core::{Environment, Str, View};
+
+#[cfg(feature = "input")]
+use crate::input::SurfaceInputEvent;
 
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub(crate) use scene::lower_drawing;
@@ -101,6 +108,11 @@ pub use size::CanvasSize;
 pub use text::TextPlacement;
 pub use view::CanvasView;
 
+#[cfg(feature = "input")]
+pub(crate) type CanvasInputHandler = Rc<dyn Fn(&SurfaceInputEvent)>;
+#[cfg(feature = "input")]
+pub(crate) type CanvasCaretQuery = Rc<dyn Fn() -> Option<Rect>>;
+
 /// A view drawn by vector commands.
 ///
 /// See the [module documentation](self) for the model. A canvas with no
@@ -111,6 +123,10 @@ pub struct Canvas {
     intrinsic: Computed<Option<Size>>,
     label: Computed<Option<Str>>,
     value: Computed<Option<Str>>,
+    #[cfg(feature = "input")]
+    input: Option<CanvasInputHandler>,
+    #[cfg(feature = "input")]
+    caret: Option<CanvasCaretQuery>,
     /// The box in points, set by the mounted canvas as layout moves it.
     size: CanvasSize,
 }
@@ -129,8 +145,30 @@ impl Canvas {
             intrinsic: Computed::constant(None),
             label: Computed::constant(None),
             value: Computed::constant(None),
+            #[cfg(feature = "input")]
+            input: None,
+            #[cfg(feature = "input")]
+            caret: None,
             size: CanvasSize::new(),
         }
+    }
+
+    /// Receives pointer, keyboard, scroll and IME events the backend routes to
+    /// this canvas.
+    #[cfg(feature = "input")]
+    #[must_use]
+    pub fn on_input(mut self, handler: impl Fn(&SurfaceInputEvent) + 'static) -> Self {
+        self.input = Some(Rc::new(handler));
+        self
+    }
+
+    /// Answers where the canvas's text caret is, in canvas-local logical
+    /// points, for input-method candidate panels.
+    #[cfg(feature = "input")]
+    #[must_use]
+    pub fn on_ime_caret(mut self, query: impl Fn() -> Option<Rect> + 'static) -> Self {
+        self.caret = Some(Rc::new(query));
+        self
     }
 
     /// Lays the canvas out into `size`, which then follows its box and is

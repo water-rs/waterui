@@ -30,6 +30,7 @@ use waterui_graphics::backend::{
     resolve_scene_proposal, scene_stretch_axis,
 };
 use waterui_graphics::canvas::CanvasView;
+use waterui_graphics::input::SurfaceInputEvent;
 
 use super::layers::{Ctx, Wake};
 use super::resources::{Backend, Registry};
@@ -47,11 +48,29 @@ use cocoa_ui::uikit::HostView;
 /// compositor holds on the GPU beside the app's own.
 const IMAGE_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
+/// The `Resize` an input-receiving canvas was last told of, so one is
+/// delivered per change of logical size or scale and never per frame.
+#[derive(Debug, Default)]
+struct DeliveredResize(Cell<Option<(KurboSize, f32)>>);
+
+impl DeliveredResize {
+    fn record(&self, size: KurboSize, scale: f32) -> bool {
+        let next = Some((size, scale));
+        if self.0.get() == next {
+            return false;
+        }
+        self.0.set(next);
+        true
+    }
+}
+
 /// What a canvas keeps while mounted.
 pub struct Host {
     mtm: MainThreadMarker,
     view: Retained<HostView>,
     scene: Rc<RefCell<CanvasView>>,
+    wants_input_events: bool,
+    delivered_resize: DeliveredResize,
     registry: Rc<Registry>,
     resources: SceneResources,
     layout: LayoutSize,
@@ -135,10 +154,21 @@ impl Host {
             reason = "view boxes are logical points well inside f32"
         )]
         let (width, height) = (bounds.size.width as f32, bounds.size.height as f32);
-        self.layout.set(&LayoutSize::change(
-            KurboSize::new(f64::from(width), f64::from(height)),
-            None,
-        ));
+        let logical = KurboSize::new(f64::from(width), f64::from(height));
+        if self.wants_input_events {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a display scale is a small factor that f32 holds exactly"
+            )]
+            let scale_f32 = scale as f32;
+            if self.delivered_resize.record(logical, scale_f32) {
+                self.scene.borrow_mut().input(&SurfaceInputEvent::Resize {
+                    size: logical,
+                    scale: scale_f32,
+                });
+            }
+        }
+        self.layout.set(&LayoutSize::change(logical, None));
         let now = Instant::now();
         let installed = self.content.borrow().is_some();
         let update = if installed {
@@ -311,6 +341,7 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
     cocoa_ui::layer::ensure_layer(platform);
     let registry = Rc::new(Registry::default());
     let backend = Rc::new(Backend::new(Rc::clone(&registry), IMAGE_BUDGET_BYTES));
+    let wants_input_events = view.wants_input_events();
     let scene = Rc::new(RefCell::new(view));
     let host = Rc::new_cyclic(|weak: &Weak<Host>| {
         let tick = weak.clone();
@@ -320,6 +351,8 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             view: host_view.clone(),
             published: Cell::new(scene.borrow().intrinsic_size()),
             scene: Rc::clone(&scene),
+            wants_input_events,
+            delivered_resize: DeliveredResize::default(),
             registry: Rc::clone(&registry),
             resources: {
                 let resources = SceneResources::new(backend);
@@ -362,31 +395,8 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
     };
     scene.borrow_mut().set_invalidator(Some(invalidator));
 
-    // A pass runs whenever the view's box, window or scale may have moved.
-    host_view.set_layout_handler({
-        let weak = Rc::downgrade(&host);
-        move |_| {
-            if let Some(host) = weak.upgrade() {
-                host.frame();
-            }
-        }
-    });
-    host_view.set_window_handler({
-        let weak = Rc::downgrade(&host);
-        move |_| {
-            if let Some(host) = weak.upgrade() {
-                host.frame();
-            }
-        }
-    });
-    host_view.set_backing_changed_handler({
-        let weak = Rc::downgrade(&host);
-        move |_| {
-            if let Some(host) = weak.upgrade() {
-                host.frame();
-            }
-        }
-    });
+    let input = install_input(&host_view, &host, mtm);
+    install_host_handlers(&host_view, &host, input.as_deref());
 
     let mut leaf = NativeLeaf::new(
         platform,
@@ -395,17 +405,125 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
         },
     );
     leaf.keep(host_view);
-    leaf.keep(Unmount(host));
+    leaf.keep(Unmount { host, input });
     leaf
 }
 
+fn install_host_handlers(view: &HostView, host: &Rc<Host>, input: Option<&PlatformView>) {
+    // A pass runs whenever the view's box, window or scale may have moved.
+    view.set_layout_handler({
+        let weak = Rc::downgrade(host);
+        let input_weak = input.map(cocoa_ui::objc2::rc::Weak::new);
+        move |_| {
+            if let Some(host) = weak.upgrade() {
+                if let Some(input) = input_weak
+                    .as_ref()
+                    .and_then(cocoa_ui::objc2::rc::Weak::load)
+                {
+                    let bounds = cocoa_ui::view::bounds(&host.view);
+                    cocoa_ui::view::set_frame(
+                        &input,
+                        cocoa_ui::Rect::new(0.0, 0.0, bounds.size.width, bounds.size.height),
+                    );
+                }
+                host.frame();
+            }
+        }
+    });
+    view.set_window_handler({
+        let weak = Rc::downgrade(host);
+        move |_| {
+            if let Some(host) = weak.upgrade() {
+                host.frame();
+            }
+        }
+    });
+    view.set_backing_changed_handler({
+        let weak = Rc::downgrade(host);
+        move |_| {
+            if let Some(host) = weak.upgrade() {
+                host.frame();
+            }
+        }
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn platform_input_view(mtm: MainThreadMarker) -> Retained<cocoa_ui::appkit::input_view::InputView> {
+    cocoa_ui::appkit::input_view::InputView::new(mtm)
+}
+
+#[cfg(target_os = "ios")]
+fn platform_input_view(mtm: MainThreadMarker) -> Retained<cocoa_ui::uikit::input_view::InputView> {
+    cocoa_ui::uikit::input_view::InputView::new(mtm)
+}
+
+/// Installs the input responder overlay when the canvas registered an input
+/// handler, forwarding translated [`SurfaceInputEvent`]s and IME caret bounds.
+fn install_input(
+    view: &Retained<HostView>,
+    host: &Rc<Host>,
+    mtm: MainThreadMarker,
+) -> Option<Retained<PlatformView>> {
+    if !host.wants_input_events {
+        return None;
+    }
+    let input = platform_input_view(mtm);
+    let weak = Rc::downgrade(host);
+    let translator = crate::gpu_input::Translator::default();
+    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = Rc::new(move |event| {
+        let Some(host) = weak.upgrade() else {
+            return;
+        };
+        for event in translator.translate(&event) {
+            host.scene.borrow_mut().input(&event);
+        }
+    });
+    input.set_event_handler({
+        let deliver = Rc::clone(&deliver);
+        move |event| deliver(event)
+    });
+    let caret = {
+        let weak = Rc::downgrade(host);
+        move || {
+            weak.upgrade().and_then(|host| {
+                host.scene.borrow().ime_caret().map(|rect| {
+                    cocoa_ui::Rect::new(
+                        rect.origin().x,
+                        rect.origin().y,
+                        rect.size().width,
+                        rect.size().height,
+                    )
+                })
+            })
+        }
+    };
+    #[cfg(target_os = "macos")]
+    input.set_caret_provider(caret);
+    #[cfg(target_os = "ios")]
+    input.set_text_input_client(Rc::new(crate::gpu_text::GpuSurfaceTextClient::new(
+        deliver,
+        caret,
+        cocoa_ui::objc2::rc::Weak::new(&*input),
+    )));
+    let platform: &PlatformView = view;
+    cocoa_ui::view::add_subview(platform, input.as_ref());
+    Some(Retained::into_super(input))
+}
+
 /// Clears the content's invalidator and stops the clock when the leaf goes.
-struct Unmount(Rc<Host>);
+struct Unmount {
+    host: Rc<Host>,
+    input: Option<Retained<PlatformView>>,
+}
 
 impl Drop for Unmount {
     fn drop(&mut self) {
-        self.0.clock.stop();
-        self.0.scene.borrow_mut().set_invalidator(None);
-        self.0.view.clear_handlers();
+        self.host.clock.stop();
+        self.host.scene.borrow_mut().set_invalidator(None);
+        if let Some(input) = &self.input {
+            cocoa_ui::view::remove_from_superview(input);
+        }
+        self.host.view.clear_handlers();
     }
 }

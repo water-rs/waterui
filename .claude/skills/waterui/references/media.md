@@ -362,15 +362,16 @@ next `render` (omitting `.params(..)` on parameterized content fails to compile)
 Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoComputed<Option<Str>>`).
 
 Input for self-drawn views (a terminal, an editor, a game board) arrives through
-`GpuView::on_input(|event: &SurfaceInputEvent| ..)` — a UI-thread `Fn`, so it may
-capture cloned bindings — or, for a `SceneContent`, by returning `true` from
-`wants_input_events` and handling `input(&mut self, event)`. Positions are logical and
+`Canvas::on_input(|event: &SurfaceInputEvent| ..)` (for 2D vector and shaped-glyph drawing) or
+`GpuView::on_input(|event: &SurfaceInputEvent| ..)` (for render-thread GPU content) — both
+UI-thread `Fn`s, so they may capture cloned bindings. Positions are logical and
 local to the surface. What changes correctness:
 
 ```rust
+use waterui::canvas::Canvas;
 use waterui::graphics::input::{Code, Key, Modifiers, NamedKey, SurfaceInputEvent};
 
-GpuView::new(terminal)
+Canvas::new(move |cx| { /* vector and glyph drawing */ })
     .on_input(move |event| match event {
         // IME and injected insertions arrive as text events, never as `Key`
         SurfaceInputEvent::TextInput(text) | SurfaceInputEvent::CompositionCommit(text) => {
@@ -394,8 +395,8 @@ GpuView::new(terminal)
 - Under an enclosing `.context_menu` with items, a secondary press focuses the surface but is
   not delivered as a `PointerButton`: the menu claims it. Build per-click menu contents from
   state the surface already tracks, such as the last pointer position.
-- Move input-method candidate panels with `.on_ime_caret(|| Option<Rect>)`, a surface-local
-  `waterui::graphics::gpu::Rect`.
+- Move input-method candidate panels with `.on_ime_caret(|| Option<Rect>)` (`waterui::layout::Rect`
+  on `Canvas`, `waterui::graphics::gpu::Rect` on `GpuView`, both in surface-local logical points).
 
 Built-in filters are `FilterViewExt` methods on any view (prelude; feature `effects`, on by
 default through `gpu`), each parameter an `impl IntoSignalF32` (a literal or a signal) unless
