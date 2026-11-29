@@ -77,6 +77,7 @@ mod split;
 pub mod surface_view;
 mod tabs;
 pub mod text_input;
+mod tooltip;
 mod trait_change;
 pub mod view_controller;
 mod window;
@@ -131,6 +132,7 @@ pub use table::{
 };
 pub use tabs::{TabContentController, TabSpec, TabsController};
 pub use text_field::{SecureField, TextField};
+pub use tooltip::ToolTipInteraction;
 #[cfg(feature = "native-test")]
 pub use view_controller::AppearanceCounts;
 pub use view_controller::ViewController;

@@ -1212,6 +1212,17 @@ impl NativeBackend for AppleBackend {
         crate::components::cursor::realize_cursor_metadata(metadata, &self.entry(env))
     }
 
+    fn tooltip<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<waterui_controls::tooltip::Tooltip, C>,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("tooltip");
+        let metadata = metadata.map_content(C::into_child);
+        crate::components::tooltip::realize_tooltip_metadata(metadata, &self.entry(env))
+    }
+
     fn draggable<C: ChildView<Self>>(
         &mut self,
         metadata: Metadata<waterui_interaction::drag_drop::Draggable, C>,

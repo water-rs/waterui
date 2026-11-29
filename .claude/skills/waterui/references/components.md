@@ -256,7 +256,8 @@ content — every presentation calls it, so state shared between presentations l
 `Binding`s the caller owns and the builder captures. `placed_edge` lets the content grow
 out of, or point at, the anchor from the right side after a flip, and handlers inside
 the overlay can extract `Dismiss` (`|dismiss: Dismiss| dismiss.dismiss()`) to close it.
-This is the popover and tooltip primitive.
+This is the popover primitive; for plain hover/focus/long-press text tooltips, attach
+`.tooltip("Close tab")` (any `impl IntoText`, empty string hides) directly to any view.
 
 ## Scrolling
 

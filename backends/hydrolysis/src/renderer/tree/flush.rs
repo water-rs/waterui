@@ -46,6 +46,7 @@ fn with_caster_clip<E: TextEngine, R>(
             | WrapperEffect::ReportSize(_)
             | WrapperEffect::MaterialGroup
             | WrapperEffect::Transition(_)
+            | WrapperEffect::Tooltip(_)
             | WrapperEffect::AnchoredOverlay(_) => with_caster_clip(&wrapper.child, f),
             #[cfg(feature = "menu")]
             WrapperEffect::ContextMenu(_) => with_caster_clip(&wrapper.child, f),
@@ -723,6 +724,11 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         node.child
                             .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
                         value.flush(renderer, ctx, child_env);
+                    }
+                    WrapperEffect::Tooltip(value) => {
+                        value.flush(renderer, ctx, child_env);
+                        node.child
+                            .flush(renderer, ctx, child_env, kurbo::Affine::IDENTITY);
                     }
                     WrapperEffect::LayoutPriority(_) | WrapperEffect::ReportSize(_) => {
                         // Layout-only: nothing to apply while drawing.

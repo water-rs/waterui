@@ -703,6 +703,7 @@ mod tests {
             floating: waterui_shape::floating::Floating,
             ignore_safe_area: waterui_layout::safe_area::IgnoreSafeArea,
             cursor: waterui_interaction::cursor::Cursor,
+            tooltip: waterui_controls::tooltip::Tooltip,
             draggable: waterui_interaction::drag_drop::Draggable,
             drop_destination: waterui_interaction::drag_drop::DropDestination,
             hittable: waterui_interaction::interaction::Hittable,

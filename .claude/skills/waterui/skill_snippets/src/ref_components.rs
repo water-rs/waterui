@@ -322,6 +322,7 @@ pub fn components_block_10() -> impl View {
                 .dismissal(Dismissal::OutsideInteraction) // or Manual — only the binding closes it
                 .placed_edge(&placed), // the edge actually used, after any flip
         )
+        .tooltip("More options")
 }
 
 // ---------------------------------------------------------------------------

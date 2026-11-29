@@ -715,6 +715,11 @@ pub trait WidgetTheme {
         super::snackbar::default_snackbar_look(env)
     }
 
+    /// The look of `.tooltip(...)` hover/focus overlays.
+    fn tooltip(&self, env: &Environment) -> super::TooltipLook {
+        super::tooltip::default_tooltip_look(env)
+    }
+
     /// The look of a `.floating()` surface and the tokens semantic controls
     /// adopt when placed inside it.
     fn floating(&self, env: &Environment) -> super::FloatingLook {

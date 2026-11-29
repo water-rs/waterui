@@ -141,6 +141,16 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         Self::wrap(effect, child, env, renderer)
     }
 
+    pub(crate) fn build_tooltip_wrapper(
+        effect: crate::widgets::layout::tooltip::TooltipEffect<E>,
+        content: impl View,
+        env: &Environment,
+        renderer: &mut SemanticCore<E>,
+    ) -> Self {
+        let child = Self::build_view(content, env, renderer);
+        Self::wrap(WrapperEffect::Tooltip(effect), child, env, renderer)
+    }
+
     /// Wraps the already built `child` in a [`WrapperNode`] applying
     /// `effect`, for an effect that reads the child it wraps.
     fn wrap(

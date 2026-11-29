@@ -17,3 +17,4 @@ pub mod snackbar;
 pub mod spacer;
 #[cfg(feature = "table")]
 pub mod table;
+pub mod tooltip;

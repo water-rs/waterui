@@ -19,3 +19,6 @@ pub use waterui_controls::context_menu;
 
 /// Secure and dynamic-range metadata module.
 pub use waterui_controls::secure;
+
+/// Tooltip metadata module.
+pub use waterui_controls::tooltip;

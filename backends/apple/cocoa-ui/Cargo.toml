@@ -507,6 +507,7 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     # iPad idiom.
     "UIDevice",
     "UIControl",
+    "UIToolTipInteraction",
     "UIButton",
     "UISwitch",
     "NSLayoutAnchor",

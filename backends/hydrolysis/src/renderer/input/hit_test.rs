@@ -5849,6 +5849,25 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.register_hover_target(key, bounds, None, None, Some(Rc::new(RefCell::new(action))));
     }
 
+    pub(crate) fn register_hover_enter_exit_target<Enter, Exit>(
+        &mut self,
+        key: InteractionKey,
+        bounds: kurbo::Rect,
+        on_enter: Enter,
+        on_exit: Exit,
+    ) where
+        Enter: 'static + FnMut(&Environment) -> bool,
+        Exit: 'static + FnMut(&Environment) -> bool,
+    {
+        self.register_hover_target(
+            key,
+            bounds,
+            Some(Rc::new(RefCell::new(on_enter))),
+            None,
+            Some(Rc::new(RefCell::new(on_exit))),
+        );
+    }
+
     pub(crate) fn register_hover_move_target<F>(
         &mut self,
         key: InteractionKey,

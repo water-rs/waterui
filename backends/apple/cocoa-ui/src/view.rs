@@ -806,6 +806,15 @@ pub fn set_accessibility_label(view: &PlatformView, label: &str) {
     }
 }
 
+/// Sets or clears `view`'s hover tooltip on `AppKit`.
+#[cfg(target_os = "macos")]
+pub fn set_tooltip<V: AsRef<PlatformView> + ?Sized>(view: &V, tooltip: Option<&str>) {
+    let ns = tooltip
+        .filter(|s| !s.is_empty())
+        .map(objc2_foundation::NSString::from_str);
+    view.as_ref().setToolTip(ns.as_deref());
+}
+
 /// Applies `role` to `view` and marks it an accessibility element.
 pub fn set_accessibility_role(view: &PlatformView, role: crate::accessibility::Role) {
     use crate::accessibility::set_role;
