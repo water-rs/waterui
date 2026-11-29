@@ -424,6 +424,7 @@ fn decorated_list_look() -> ListLook {
             delete: plain_chrome(),
         },
     )
+    .style_metrics(crate::theme::ListStyleMetrics::plain())
 }
 
 #[test]

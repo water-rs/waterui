@@ -16,23 +16,13 @@
 //! Every look draws left to right; Hydrolysis mirrors it in a right-to-left
 //! layout.
 
-use core::time::Duration;
-
-use cherenkov_record::{Paint, WorkingColor};
 use waterui_controls::ControlSize;
-use waterui_core::Environment;
-use waterui_core::animation::Animation;
 use waterui_core::layout::LayoutDirection;
 use waterui_graphics::color::Color;
-use waterui_graphics::color::token::{
-    Border as BorderToken, Foreground, MutedForeground, SelectionContainer, Surface as SurfaceToken,
-};
+use waterui_graphics::color::token::{Foreground, MutedForeground};
 
 use super::look::{Label, SpecTint};
-use super::{
-    Border, Chrome, CornerShape, Driven, FocusIndicator, HitRegion, Motion, PressFeedback,
-    StateLayer, Surface, ToggleControl,
-};
+use super::{Chrome, ToggleControl};
 
 /// What Hydrolysis asks a theme's [`menu_picker`](super::WidgetTheme::menu_picker)
 /// or [`radio_group`](super::WidgetTheme::radio_group) look for: everything
@@ -308,64 +298,4 @@ impl WheelPickerLook {
     pub const fn get_unselected_label(&self) -> &Label {
         &self.unselected_label
     }
-}
-
-/// Default wheel picker look derived purely from the theme's colour tokens and
-/// the picker's [`ControlSize`], used until a style package overrides
-/// [`WidgetTheme::wheel_picker`](super::WidgetTheme::wheel_picker).
-#[must_use]
-pub fn default_wheel_picker_look(spec: &PickerSpec, env: &Environment) -> WheelPickerLook {
-    let (row_height, min_width) = match spec.size() {
-        ControlSize::ExtraSmall => (24.0, 120.0),
-        ControlSize::Small => (28.0, 144.0),
-        ControlSize::Large => (36.0, 192.0),
-        ControlSize::ExtraLarge => (40.0, 216.0),
-        // `ControlSize::Medium` and any future size variants use the medium drum metrics.
-        _ => (32.0, 168.0),
-    };
-    let motion = Motion::uniform(Animation::linear(Duration::from_millis(120)));
-    let surface_fill = Driven::follow(
-        Color::new(SurfaceToken).resolve(env),
-        |resolved: &WorkingColor, _| Paint::from(*resolved),
-    );
-    let border = Driven::follow(
-        Color::new(BorderToken).resolve(env),
-        |resolved: &WorkingColor, _| Border::new(1.0, Paint::from(*resolved)),
-    );
-    let drum = Chrome::new(
-        Surface::new(CornerShape::radius(10.0), surface_fill).border(border),
-        StateLayer::new(Color::new(Foreground)),
-        PressFeedback::new(),
-        FocusIndicator::Ring {
-            width: 2.0,
-            offset: 0.0,
-            color: spec.tint(),
-        },
-        motion.clone(),
-    )
-    .hit(HitRegion::NONE.slop(4.0));
-    let band_fill = Driven::follow(
-        Color::new(SelectionContainer).resolve(env),
-        |resolved: &WorkingColor, _| Paint::from(*resolved),
-    );
-    let selection_band = Chrome::new(
-        Surface::new(CornerShape::radius(6.0), band_fill),
-        StateLayer::new(Color::transparent()),
-        PressFeedback::new(),
-        FocusIndicator::Tint,
-        motion,
-    )
-    .pointer_only();
-    WheelPickerLook::new(
-        drum,
-        selection_band,
-        WheelPickerLayout {
-            min_width,
-            row_height,
-            visible_rows: 5,
-            horizontal_inset: 16.0,
-            label_spacing: 6.0,
-            highlight_inset: 6.0,
-        },
-    )
 }

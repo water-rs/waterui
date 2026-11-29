@@ -254,6 +254,7 @@ pub fn plain_list_look() -> crate::theme::ListLook {
             delete: plain_chrome(),
         },
     )
+    .style_metrics(crate::theme::ListStyleMetrics::plain())
 }
 
 /// A table look drawing nothing: columns at least 72 points wide, padded 32
@@ -353,6 +354,35 @@ pub fn plain_radio_group_look() -> crate::theme::RadioGroupLook {
             vertical_inset: 6.0,
             label_spacing: 8.0,
             row_spacing: 8.0,
+        },
+    )
+}
+
+/// A wheel picker look drawing nothing: a 5-row drum whose row height and
+/// minimum width scale with `spec.size()`, with 16-point horizontal insets and
+/// 6-point label spacing and selection-band inset.
+#[must_use]
+#[cfg(waterui_feature = "picker")]
+pub fn plain_wheel_picker_look(spec: &crate::theme::PickerSpec) -> crate::theme::WheelPickerLook {
+    use crate::theme::{WheelPickerLayout, WheelPickerLook};
+    use waterui_controls::ControlSize;
+    let (row_height, min_width) = match spec.size() {
+        ControlSize::ExtraSmall => (24.0, 120.0),
+        ControlSize::Small => (28.0, 144.0),
+        ControlSize::Large => (36.0, 192.0),
+        ControlSize::ExtraLarge => (40.0, 216.0),
+        _ => (32.0, 168.0),
+    };
+    WheelPickerLook::new(
+        plain_chrome(),
+        plain_chrome().pointer_only(),
+        WheelPickerLayout {
+            min_width,
+            row_height,
+            visible_rows: 5,
+            horizontal_inset: 16.0,
+            label_spacing: 6.0,
+            highlight_inset: 6.0,
         },
     )
 }
@@ -581,6 +611,7 @@ mod test_style {
         #[cfg(waterui_feature = "toggle")]
         fn checkbox(&self, _spec: &ToggleSpec, _env: &Environment) -> CheckboxLook {
             CheckboxLook::new(super::plain_toggle_control())
+                .with_mixed(super::plain_toggle_control())
         }
 
         #[cfg(waterui_feature = "stepper")]
@@ -620,6 +651,15 @@ mod test_style {
             _env: &Environment,
         ) -> crate::theme::SegmentedLook {
             super::plain_segmented_look()
+        }
+
+        #[cfg(waterui_feature = "picker")]
+        fn wheel_picker(
+            &self,
+            spec: &PickerSpec,
+            _env: &Environment,
+        ) -> crate::theme::WheelPickerLook {
+            super::plain_wheel_picker_look(spec)
         }
 
         #[cfg(waterui_feature = "slider")]

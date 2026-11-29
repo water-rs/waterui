@@ -455,17 +455,23 @@ pub fn list_row_horizontal_insets(
     }
 }
 
-/// Resolves the [`ListStyleMetrics`](crate::theme::ListStyleMetrics) for `look`,
-/// falling back to [`ListStyleMetrics::default_for`](crate::theme::ListStyleMetrics::default_for)
-/// when an unmigrated theme has not supplied explicit style metrics yet.
+/// Resolves the [`ListStyleMetrics`](crate::theme::ListStyleMetrics) for `look`.
+///
+/// Emits a [`contract_violation!`] when a theme omits [`ListLook::style_metrics`]
+/// and falls back to [`ListStyleMetrics::default_for`](crate::theme::ListStyleMetrics::default_for)
+/// in release builds.
 #[must_use]
 #[cfg(feature = "list")]
 pub fn resolved_list_style_metrics(
     look: &crate::theme::ListLook,
     style: waterui_controls::list::ListStyle,
 ) -> crate::theme::ListStyleMetrics {
-    look.get_style_metrics()
-        .unwrap_or_else(|| crate::theme::ListStyleMetrics::default_for(style))
+    look.get_style_metrics().unwrap_or_else(|| {
+        waterui_core::contract_violation!(
+            "ListLook missing ListStyleMetrics; themes must call ListLook::style_metrics"
+        );
+        crate::theme::ListStyleMetrics::default_for(style)
+    })
 }
 
 /// The spec of a list in `env` with presentation `style`.

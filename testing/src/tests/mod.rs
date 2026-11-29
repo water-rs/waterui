@@ -512,6 +512,7 @@ mod token_probe {
 
         fn checkbox(&self, _spec: &ToggleSpec, _env: &Environment) -> CheckboxLook {
             CheckboxLook::new(hydrolysis::testing::plain_toggle_control())
+                .with_mixed(hydrolysis::testing::plain_toggle_control())
         }
 
         fn stepper(&self, _spec: &StepperSpec, _env: &Environment) -> StepperLook {
@@ -543,6 +544,14 @@ mod token_probe {
             _env: &Environment,
         ) -> hydrolysis::theme::SegmentedLook {
             hydrolysis::testing::plain_segmented_look()
+        }
+
+        fn wheel_picker(
+            &self,
+            spec: &PickerSpec,
+            _env: &Environment,
+        ) -> hydrolysis::theme::WheelPickerLook {
+            hydrolysis::testing::plain_wheel_picker_look(spec)
         }
 
         fn slider(&self, _spec: &SliderSpec, _env: &Environment) -> SliderLook {
@@ -606,8 +615,10 @@ mod token_probe {
             hydrolysis::testing::plain_badge_look()
         }
 
-        fn list(&self, _spec: &ListSpec, _env: &Environment) -> ListLook {
-            hydrolysis::testing::plain_list_look()
+        fn list(&self, spec: &ListSpec, _env: &Environment) -> ListLook {
+            hydrolysis::testing::plain_list_look().style_metrics(
+                hydrolysis::theme::ListStyleMetrics::default_for(spec.style()),
+            )
         }
 
         fn table(&self, _env: &Environment) -> TableLook {
