@@ -87,7 +87,7 @@ impl Gpu {
                 let feats = adapter.get_texture_format_features(format);
                 if feats.allowed_usages.contains(TARGET_USAGES) {
                     if chosen.as_ref().is_none_or(|(_, _, old)| ts && !*old) {
-                        chosen = Some((adapter.clone(), format, ts));
+                        chosen = Some((adapter, format, ts));
                     }
                     break;
                 }

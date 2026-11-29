@@ -762,8 +762,9 @@ filtrate-derive = { path = "graphics/filtrate/derive" }
 # every glyph run repaid a HintingInstance reconfigure), the live atlas size
 # reported by patch-free resolves, the classic renderer's BumpBufferSizes with
 # grow-on-overflow re-render and deferred bump verification, the discarded
-# select arm's index clamped in prefix-sum lookups, and texel-centre padding of
-# image sampling in vello_gpu_shaders.
+# select arm's index clamped in prefix-sum lookups, texel-centre padding of
+# image sampling in vello_gpu_shaders, and overflow out-of-bounds guards in
+# `tile_alloc.wgsl` and `coarse.wgsl`.
 vello = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 vello_gpu = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 vello_common = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
