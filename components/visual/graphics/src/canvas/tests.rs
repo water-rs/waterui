@@ -880,3 +880,87 @@ fn image_source_decodes_png_bytes_and_rejects_corrupt_input() {
     let err = ImageSource::decode(b"not an image").expect_err("corrupt bytes fail to decode");
     assert!(matches!(err, ImageDecodeError::Decode(_)));
 }
+
+#[cfg(feature = "input")]
+#[test]
+fn canvas_without_input_handler_declines_input_events_and_caret() {
+    let scene = mount(Canvas::new(|_cx| {}));
+    assert!(!scene.wants_input_events());
+    assert_eq!(scene.ime_caret(), None);
+}
+
+#[cfg(feature = "input")]
+#[test]
+fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
+    use crate::input::{Code, Key, Modifiers, NamedKey, SurfaceInputEvent};
+
+    let pressed_enter = binding(false);
+    let caret_x = binding(12.0_f32);
+
+    let mut scene = mount(
+        Canvas::new({
+            let pressed_enter = pressed_enter.clone();
+            move |cx| {
+                cx.scope(pressed_enter, |cx, active| {
+                    let side = if *active { 24.0 } else { 8.0 };
+                    cx.fill(Rect::from_size(Size::new(side, side)), WorkingColor::WHITE);
+                });
+            }
+        })
+        .on_input({
+            let pressed_enter = pressed_enter.clone();
+            let caret_x = caret_x.clone();
+            move |event| {
+                if let SurfaceInputEvent::Key {
+                    pressed: true,
+                    key: Key::Named(NamedKey::Enter),
+                    ..
+                } = event
+                {
+                    pressed_enter.set(true);
+                    caret_x.set(28.0);
+                }
+            }
+        })
+        .on_ime_caret(move || {
+            Some(Rect::new(
+                Point::new(caret_x.snapshot(), 6.0),
+                Size::new(2.0, 18.0),
+            ))
+        }),
+    );
+
+    assert!(scene.wants_input_events());
+    assert_eq!(
+        scene.ime_caret(),
+        Some(draw::kurbo::Rect::new(12.0, 6.0, 14.0, 24.0))
+    );
+
+    let mut content = record(&mut scene);
+    let _ = content.take_change();
+    let invalidations = counting_invalidator(&mut scene);
+
+    scene.input(&SurfaceInputEvent::Key {
+        pressed: true,
+        key: Key::Named(NamedKey::Enter),
+        code: Code::Enter,
+        modifiers: Modifiers::empty(),
+        repeat: false,
+    });
+
+    assert!(pressed_enter.snapshot());
+    assert_eq!(
+        invalidations.get(),
+        1,
+        "mutating a scoped signal inside on_input schedules a host pass"
+    );
+    let _ = update(&mut scene);
+    assert!(matches!(
+        content.take_change(),
+        Some(ContentChange::Edit(_))
+    ));
+    assert_eq!(
+        scene.ime_caret(),
+        Some(draw::kurbo::Rect::new(28.0, 6.0, 30.0, 24.0))
+    );
+}

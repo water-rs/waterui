@@ -216,3 +216,35 @@ fn drag_on_handle_between_plain_panes_is_the_control() {
         "a drag between plain panes fires its full phase sequence"
     );
 }
+
+#[test]
+fn canvas_with_on_input_receives_pointer_and_focus_through_embedded_routing() {
+    use waterui::canvas::Canvas;
+    use waterui_core::layout::{Point, Rect, Size};
+
+    let events: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let view = Canvas::new(|_cx| {})
+        .on_input({
+            let events = Rc::clone(&events);
+            move |event| events.borrow_mut().push(format!("{event:?}"))
+        })
+        .on_ime_caret(|| Some(Rect::new(Point::new(10.0, 20.0), Size::new(2.0, 16.0))));
+
+    let mut runtime = runtime_with(AnyView::new(view));
+    for _ in 0..4 {
+        let _ = runtime.pump(false);
+    }
+
+    pointer_down(&mut runtime, 120.0, 80.0);
+    pointer_up(&mut runtime, 120.0, 80.0);
+
+    let recorded = events.borrow();
+    assert!(
+        recorded.iter().any(|e| e.starts_with("Focus(true)")),
+        "clicking an input-enabled Canvas grants embedded focus: {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|e| e.starts_with("PointerButton")),
+        "pointer press/release reaches Canvas::on_input: {recorded:?}"
+    );
+}

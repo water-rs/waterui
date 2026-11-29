@@ -4,12 +4,10 @@
 //! terminal, a text editor, a game — needs the keyboard, IME, pointer and
 //! scroll events that reach it, not just the pointer state a frame exposes.
 //!
-//! Two kinds of view receive them: a `GpuView` (with the `gpu`
-//! feature), whose engine-hosted GPU content gets them through its
-//! `on_input` handler, and a
-//! [`SceneContent`](crate::backend::SceneContent), which records into a
-//! `waterui_graphics::backend::draw::Recorder` and lets the backend decide how the scene reaches
-//! the screen.
+//! Self-drawn views receive them through [`Canvas::on_input`](crate::canvas::Canvas::on_input)
+//! (for target-neutral 2D vector and shaped-glyph drawing), `GpuView::on_input`
+//! (with the `gpu` feature, for render-thread GPU content), or a backend
+//! [`SceneContent`](crate::backend::SceneContent).
 //! Every backend used to invent its own adapter for this, so an engine had to
 //! be ported once per backend. This module is the single vocabulary they all
 //! speak: a backend translates its platform events into
@@ -124,7 +122,8 @@ pub enum ScrollPhase {
 
 /// One input event delivered to a view that asked for input.
 ///
-/// The receiver is a `GpuView`'s `on_input` handler or a
+/// The receiver is [`Canvas::on_input`](crate::canvas::Canvas::on_input), a
+/// `GpuView`'s `on_input` handler, or a
 /// [`SceneContent`](crate::backend::SceneContent) returning `true` from its
 /// `wants_input_events`.
 ///

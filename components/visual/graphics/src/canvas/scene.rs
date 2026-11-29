@@ -526,6 +526,10 @@ pub struct CanvasScene {
     intrinsic: Computed<Option<Size>>,
     label: Computed<Option<Str>>,
     value: Computed<Option<Str>>,
+    #[cfg(feature = "input")]
+    input: Option<super::CanvasInputHandler>,
+    #[cfg(feature = "input")]
+    caret: Option<super::CanvasCaretQuery>,
     _attribute_guards: [BoxWatcherGuard; 3],
     /// Holds the canvas's [`CanvasSize`] until the canvas unmounts.
     _size_claim: Claim,
@@ -540,6 +544,10 @@ impl CanvasScene {
             intrinsic,
             label,
             value,
+            #[cfg(feature = "input")]
+            input,
+            #[cfg(feature = "input")]
+            caret,
             size,
         } = canvas;
         let size_claim = size.claim();
@@ -562,6 +570,10 @@ impl CanvasScene {
             intrinsic,
             label,
             value,
+            #[cfg(feature = "input")]
+            input,
+            #[cfg(feature = "input")]
+            caret,
             _attribute_guards: attribute_guards,
             _size_claim: size_claim,
         }
@@ -670,5 +682,25 @@ impl SceneContent for CanvasScene {
 
     fn accessibility_value(&self) -> Option<String> {
         self.value.snapshot().map(|value| value.to_string())
+    }
+
+    #[cfg(feature = "input")]
+    fn wants_input_events(&self) -> bool {
+        self.input.is_some()
+    }
+
+    #[cfg(feature = "input")]
+    fn input(&mut self, event: &crate::input::SurfaceInputEvent) {
+        if let Some(handler) = &self.input {
+            handler(event);
+        }
+    }
+
+    #[cfg(feature = "input")]
+    fn ime_caret(&self) -> Option<crate::draw::kurbo::Rect> {
+        self.caret
+            .as_ref()
+            .and_then(|query| query())
+            .map(super::geometry::lower_rect)
     }
 }

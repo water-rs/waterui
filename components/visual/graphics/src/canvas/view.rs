@@ -89,6 +89,27 @@ impl CanvasView {
     pub fn accessibility_value(&self) -> Option<String> {
         self.scene.accessibility_value()
     }
+
+    /// Whether this canvas registered an input handler via [`Canvas::on_input`].
+    #[cfg(feature = "input")]
+    #[must_use]
+    pub fn wants_input_events(&self) -> bool {
+        SceneContent::wants_input_events(&self.scene)
+    }
+
+    /// Delivers one input event to the canvas's input handler.
+    #[cfg(feature = "input")]
+    pub fn input(&mut self, event: &crate::input::SurfaceInputEvent) {
+        SceneContent::input(&mut self.scene, event);
+    }
+
+    /// Answers where the canvas's text caret is, in logical canvas-local
+    /// coordinates.
+    #[cfg(feature = "input")]
+    #[must_use]
+    pub fn ime_caret(&self) -> Option<crate::draw::kurbo::Rect> {
+        SceneContent::ime_caret(&self.scene)
+    }
 }
 
 /// The form a backend with a generic scene mount hosts a canvas in.
@@ -125,6 +146,21 @@ impl SceneContent for CanvasView {
 
     fn accessibility_value(&self) -> Option<String> {
         Self::accessibility_value(self)
+    }
+
+    #[cfg(feature = "input")]
+    fn wants_input_events(&self) -> bool {
+        Self::wants_input_events(self)
+    }
+
+    #[cfg(feature = "input")]
+    fn input(&mut self, event: &crate::input::SurfaceInputEvent) {
+        Self::input(self, event);
+    }
+
+    #[cfg(feature = "input")]
+    fn ime_caret(&self) -> Option<crate::draw::kurbo::Rect> {
+        Self::ime_caret(self)
     }
 }
 

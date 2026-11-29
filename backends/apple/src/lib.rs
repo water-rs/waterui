@@ -66,11 +66,11 @@ pub(crate) mod frame_rate;
 mod frozen_frame;
 #[cfg(feature = "gpu_surface")]
 mod gpu_completion;
-#[cfg(feature = "gpu_surface")]
+#[cfg(any(feature = "canvas", feature = "gpu_surface"))]
 mod gpu_input;
 #[cfg(feature = "gpu_surface")]
 mod gpu_runtime;
-#[cfg(all(feature = "gpu_surface", target_os = "ios"))]
+#[cfg(all(any(feature = "canvas", feature = "gpu_surface"), target_os = "ios"))]
 mod gpu_text;
 #[cfg(feature = "inspector")]
 mod inspector;

@@ -237,7 +237,7 @@ std = ["waterui-core/std"]
 capture = ["waterui-core/capture", "waterui-backend-core/capture"]
 # `waterui::canvas`: the target-neutral drawing API, `waterui_graphics::canvas`.
 # Gates backend canvas realization (`waterui-apple/canvas`, Hydrolysis scene view).
-canvas = ["waterui-core/canvas"]
+canvas = ["waterui-core/canvas", "waterui-graphics/input"]
 chart = ["dep:waterui-chart", "waterui-core/chart"]
 barcode = ["dep:waterui-barcode", "waterui-core/barcode"]
 particle = ["dep:waterui-particle", "waterui-core/particle"]
