@@ -652,46 +652,25 @@ fn map_link(link: &FilterLink<'_>) -> Option<NativeStage> {
     use waterui_graphics::backend::filtrate::filters;
     use waterui_graphics::filter_view as fv;
     let base = link.param_base;
-    if link.downcast_ref::<fv::Brightness>().is_some()
-        || link.downcast_ref::<filters::Brightness<f32>>().is_some()
-    {
-        return Some(brightness(base));
+    macro_rules! param {
+        ($ty:ident, $f:expr) => {
+            if link.downcast_ref::<filters::$ty<fv::Reactive>>().is_some()
+                || link.downcast_ref::<filters::$ty<f32>>().is_some()
+            {
+                return Some($f(base));
+            }
+        };
     }
-    if link.downcast_ref::<fv::Contrast>().is_some()
-        || link.downcast_ref::<filters::Contrast<f32>>().is_some()
-    {
-        return Some(contrast(base));
-    }
-    if link.downcast_ref::<fv::Saturation>().is_some()
-        || link.downcast_ref::<filters::Saturation<f32>>().is_some()
-    {
-        return Some(saturation(base));
-    }
-    if link.downcast_ref::<fv::Grayscale>().is_some()
-        || link.downcast_ref::<filters::Grayscale<f32>>().is_some()
-    {
-        return Some(grayscale(base));
-    }
-    if link.downcast_ref::<fv::Exposure>().is_some()
-        || link.downcast_ref::<filters::Exposure<f32>>().is_some()
-    {
-        return Some(exposure(base));
-    }
-    if link.downcast_ref::<fv::Sepia>().is_some()
-        || link.downcast_ref::<filters::Sepia<f32>>().is_some()
-    {
-        return Some(sepia(base));
-    }
+    param!(Brightness, brightness);
+    param!(Contrast, contrast);
+    param!(Saturation, saturation);
+    param!(Grayscale, grayscale);
+    param!(Exposure, exposure);
+    param!(Sepia, sepia);
     if link.downcast_ref::<fv::Invert>().is_some() {
         return Some(invert());
     }
-    if link.downcast_ref::<fv::ColorMatrix>().is_some()
-        || link
-            .downcast_ref::<filters::ColorMatrix<fv::Reactive>>()
-            .is_some()
-    {
-        return Some(color_matrix(base));
-    }
+    param!(ColorMatrix, color_matrix);
     // The photo effects below are filtrate's own affine WGSL — constant
     // matrices, not Apple's `CIPhotoEffect*` presets.
     if link.downcast_ref::<filters::PhotoEffectMono>().is_some() {
@@ -2295,9 +2274,109 @@ pub fn mount(
 
 #[cfg(test)]
 mod tests {
-    use super::keyframe_sample_offsets;
+    use super::{keyframe_sample_offsets, plan};
     use core::time::Duration;
     use waterui_core::animation::{Animation, AnimationTrack, Repeat};
+    use waterui_graphics::backend::filtrate::filters;
+    use waterui_graphics::backend::{AnyEffect, ParamGuards};
+    use waterui_graphics::filter_view as fv;
+
+    #[test]
+    fn every_supported_concrete_form_plans() {
+        let mut guards = ParamGuards::default();
+        let mut reactive = || guards.bind(nami::binding::<f32>(0.5_f32));
+        let matrix: [fv::Reactive; 12] = std::array::from_fn(|_| reactive());
+        let cases: [(&str, AnyEffect); 22] = [
+            (
+                "brightness f32",
+                AnyEffect::filter(filters::Brightness(0.5_f32)),
+            ),
+            (
+                "brightness reactive",
+                AnyEffect::filter(filters::Brightness(reactive())),
+            ),
+            (
+                "contrast f32",
+                AnyEffect::filter(filters::Contrast(1.1_f32)),
+            ),
+            (
+                "contrast reactive",
+                AnyEffect::filter(filters::Contrast(reactive())),
+            ),
+            (
+                "saturation f32",
+                AnyEffect::filter(filters::Saturation(0.5_f32)),
+            ),
+            (
+                "saturation reactive",
+                AnyEffect::filter(filters::Saturation(reactive())),
+            ),
+            (
+                "grayscale f32",
+                AnyEffect::filter(filters::Grayscale(0.5_f32)),
+            ),
+            (
+                "grayscale reactive",
+                AnyEffect::filter(filters::Grayscale(reactive())),
+            ),
+            (
+                "exposure f32",
+                AnyEffect::filter(filters::Exposure(0.5_f32)),
+            ),
+            (
+                "exposure reactive",
+                AnyEffect::filter(filters::Exposure(reactive())),
+            ),
+            ("sepia f32", AnyEffect::filter(filters::Sepia(0.5_f32))),
+            (
+                "sepia reactive",
+                AnyEffect::filter(filters::Sepia(reactive())),
+            ),
+            ("invert", AnyEffect::filter(filters::Invert)),
+            (
+                "color_matrix f32",
+                AnyEffect::filter(filters::ColorMatrix([1.0_f32; 12])),
+            ),
+            (
+                "color_matrix reactive",
+                AnyEffect::filter(filters::ColorMatrix(matrix)),
+            ),
+            (
+                "photo_effect_mono",
+                AnyEffect::filter(filters::PhotoEffectMono),
+            ),
+            (
+                "photo_effect_noir",
+                AnyEffect::filter(filters::PhotoEffectNoir),
+            ),
+            (
+                "photo_effect_chrome",
+                AnyEffect::filter(filters::PhotoEffectChrome),
+            ),
+            (
+                "photo_effect_instant",
+                AnyEffect::filter(filters::PhotoEffectInstant),
+            ),
+            (
+                "photo_effect_fade",
+                AnyEffect::filter(filters::PhotoEffectFade),
+            ),
+            (
+                "photo_effect_tonal",
+                AnyEffect::filter(filters::PhotoEffectTonal),
+            ),
+            (
+                "photo_effect_transfer",
+                AnyEffect::filter(filters::PhotoEffectTransfer),
+            ),
+        ];
+        for (name, effect) in cases {
+            assert!(
+                plan(&[(effect, ParamGuards::default())]).is_some(),
+                "{name} should lower to a native filter plan"
+            );
+        }
+    }
 
     #[test]
     fn non_autoreversing_repeat_forever_keyframes_do_not_wrap_to_start() {
