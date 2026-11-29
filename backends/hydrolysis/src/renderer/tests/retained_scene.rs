@@ -1354,31 +1354,39 @@ fn collection_insertion_after_idle_starts_absent_then_grows() {
         .into_snapshot()
         .expect("initial frame must produce a snapshot");
     let sibling = bottom_row_color(&before);
-    let before_edge = top_edge(&before, sibling).expect("the bottom row renders at rest");
 
-    // A first dirty frame stamps the transition tick; then the tree goes
-    // idle for ten seconds with no frames at all — the fresh clock's first
-    // delta must still measure from the reconcile's own instant.
+    // A first dirty frame stamps the transition tick; let that push settle,
+    // then capture the pre-insertion baseline — a non-scrolling `VStack`
+    // centres its rows in the window, so pushing row 3 shifts row 2 before
+    // the idle stretch begins. The tree then goes idle for ten seconds with
+    // no frames at all — the fresh clock's first delta must still measure
+    // from the reconcile's own instant.
     list.push(SelfId::new(3));
     let _ = runtime.pump_at(false, start + Duration::from_millis(16));
-    let _ = runtime.pump_at(false, start + Duration::from_millis(1_032));
+    let seeded = runtime
+        .pump_at(true, start + Duration::from_millis(1_032))
+        .into_snapshot()
+        .expect("pre-insertion frame must produce a snapshot");
+    let before_edge =
+        top_edge(&seeded, sibling).expect("the following sibling renders before the insertion");
 
     // Insert row 1 after the idle: the slot is allocated on this frame —
-    // the bottom row drops a pitch — but the row itself starts at zero
+    // the following sibling drops — while the row itself starts at zero
     // presence, so the band inside its slot is still the background.
     list.insert(1, SelfId::new(1));
     let event = runtime
         .pump_at(true, start + Duration::from_secs(10))
         .into_snapshot()
         .expect("insertion event frame must produce a snapshot");
-    let event_edge = top_edge(&event, sibling).expect("the bottom row renders at the event");
+    let event_edge = top_edge(&event, sibling).expect("the following sibling renders at the event");
     assert!(
         event_edge >= before_edge + 20,
-        "the insertion allocates the new row's slot immediately: the bottom \
-         row drops a row pitch at the event (before {before_edge}, event \
-         {event_edge})"
+        "the insertion allocates the new row's slot immediately: the following \
+         sibling drops at the event (before {before_edge}, event {event_edge})"
     );
-    let band_y = before_edge + 10;
+    // Probe the inserted row's band centre — 10px spacing plus half of the
+    // 40px row above the following sibling's top edge.
+    let band_y = event_edge.saturating_sub(30);
     let band_event = pixel_at(&event, 200, band_y);
     let band_bg = background_pixel(&event);
     assert_eq!(
