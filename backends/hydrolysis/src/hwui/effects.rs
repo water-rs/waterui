@@ -425,51 +425,26 @@ fn map_link(link: &FilterLink<'_>) -> Option<Mapped> {
             return Some(Mapped::Color($f));
         }};
     }
-    if link.downcast_ref::<fv::Brightness>().is_some()
-        || link.downcast_ref::<filters::Brightness<f32>>().is_some()
-    {
-        color!(filters::Brightness<f32>, brightness);
+    macro_rules! color_param {
+        ($ty:ident, $f:expr) => {
+            if link.downcast_ref::<filters::$ty<fv::Reactive>>().is_some()
+                || link.downcast_ref::<filters::$ty<f32>>().is_some()
+            {
+                color!(filters::$ty<f32>, $f);
+            }
+        };
     }
-    if link.downcast_ref::<fv::Contrast>().is_some()
-        || link.downcast_ref::<filters::Contrast<f32>>().is_some()
-    {
-        color!(filters::Contrast<f32>, contrast);
-    }
-    if link.downcast_ref::<fv::Exposure>().is_some()
-        || link.downcast_ref::<filters::Exposure<f32>>().is_some()
-    {
-        color!(filters::Exposure<f32>, exposure);
-    }
-    if link.downcast_ref::<fv::Saturation>().is_some()
-        || link.downcast_ref::<filters::Saturation<f32>>().is_some()
-    {
-        color!(filters::Saturation<f32>, saturation);
-    }
-    if link.downcast_ref::<fv::Grayscale>().is_some()
-        || link.downcast_ref::<filters::Grayscale<f32>>().is_some()
-    {
-        color!(filters::Grayscale<f32>, grayscale);
-    }
-    if link.downcast_ref::<fv::Sepia>().is_some()
-        || link.downcast_ref::<filters::Sepia<f32>>().is_some()
-    {
-        color!(filters::Sepia<f32>, sepia);
-    }
-    if link.downcast_ref::<fv::HueRotation>().is_some()
-        || link.downcast_ref::<filters::HueRotation<f32>>().is_some()
-    {
-        color!(filters::HueRotation<f32>, hue_rotation);
-    }
+    color_param!(Brightness, brightness);
+    color_param!(Contrast, contrast);
+    color_param!(Exposure, exposure);
+    color_param!(Saturation, saturation);
+    color_param!(Grayscale, grayscale);
+    color_param!(Sepia, sepia);
+    color_param!(HueRotation, hue_rotation);
     if link.downcast_ref::<fv::Invert>().is_some() {
         color!(filters::Invert, invert);
     }
-    if link.downcast_ref::<fv::ColorMatrix>().is_some()
-        || link
-            .downcast_ref::<filters::ColorMatrix<fv::Reactive>>()
-            .is_some()
-    {
-        color!(filters::ColorMatrix<f32>, color_matrix);
-    }
+    color_param!(ColorMatrix, color_matrix);
     if link
         .downcast_ref::<filters::WhitePoint<fv::Reactive, fv::Reactive, fv::Reactive>>()
         .is_some()
