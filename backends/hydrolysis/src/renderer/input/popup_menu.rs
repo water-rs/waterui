@@ -350,7 +350,7 @@ impl PopupMenuStateGroup {
             || inner.anchored.iter().any(Signal::snapshot)
     }
 
-    #[cfg(any(feature = "text-field", feature = "secure-field"))]
+    #[cfg(feature = "menu")]
     pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
         Rc::ptr_eq(&self.0, &other.0)
     }
@@ -1635,7 +1635,7 @@ pub fn date_picker_window(
 }
 
 impl<E: crate::text::TextEngine> SemanticCore<E> {
-    #[cfg(any(feature = "text-field", feature = "secure-field"))]
+    #[cfg(feature = "menu")]
     pub(crate) const fn active_popup_menu_visible(&self) -> bool {
         self.popup_menu.active_popup_menu_group.is_some()
     }
