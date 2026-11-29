@@ -305,3 +305,50 @@ fn zstack_overlay_sibling_press_does_not_fall_through_to_the_row_tap() {
         "the press must not reach the tap region underneath the overlay"
     );
 }
+
+/// An overlay sized to `+inf` on one or both axes fills its parent `zstack`
+/// without imposing a window minimum on the unbounded axis, while preserving
+/// finite minima on any bounded axis.
+#[test]
+fn unbounded_overlay_clears_only_the_unbounded_window_minimum_axes() {
+    let open = Binding::new(false);
+    let view_open = open.clone();
+    let env = test_environment();
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        env.clone(),
+        AnyViewBuilder::<AnyView>::new(move || {
+            let open = view_open.clone();
+            AnyView::new(zstack((
+                vstack((text("Panel"),)).size(200.0, 120.0),
+                vstack((text("Banner"),)).size(f32::INFINITY, 40.0),
+                when(open, || {
+                    vstack((text("Viewer"),)).size(f32::INFINITY, f32::INFINITY)
+                }),
+            )))
+        }),
+        WINDOW.0,
+        WINDOW.1,
+        MinimalTestTheme::default(),
+    );
+    assert!(pump_until_settled(&mut runtime).is_some());
+    let partial_min = runtime
+        .renderer_mut()
+        .measure_content_minimum(&env)
+        .expect("the window tree is mounted");
+    assert!(
+        partial_min.width.abs() < f32::EPSILON,
+        "unbounded width must leave no window minimum width, got {partial_min:?}"
+    );
+    assert!(
+        (partial_min.height - 120.0).abs() < f32::EPSILON,
+        "bounded height minimum must be preserved, got {partial_min:?}"
+    );
+
+    open.set(true);
+    assert!(pump_until_settled(&mut runtime).is_some());
+    let full_min = runtime
+        .renderer_mut()
+        .measure_content_minimum(&env)
+        .expect("the window tree is mounted");
+    assert_eq!(full_min, waterui_core::layout::Size::zero());
+}

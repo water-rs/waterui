@@ -951,11 +951,16 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     }
 }
 
-/// `value` when it is a finite non-negative minimum, else `0.0` after a
-/// contract violation: the window then has no minimum on that axis.
+/// `value` when it is a finite non-negative minimum, `0.0` when the content
+/// reports `+∞` (an unbounded / filling view such as `.size(f32::INFINITY, ...)`
+/// that concretizes to the window's bounds and imposes no floor of its own), or
+/// `0.0` after a contract violation for `NaN`, `-∞`, or a negative extent.
 fn validated_minimum_axis(value: f32, axis: &str) -> f32 {
     if value.is_finite() && value >= 0.0 {
         return value;
+    }
+    if value == f32::INFINITY {
+        return 0.0;
     }
     contract_violation!(
         "hydrolysis window layout reported invalid minimum {axis}: {value}; the window has no minimum {axis}"
@@ -973,11 +978,35 @@ mod tests {
     }
 
     #[test]
+    fn an_unbounded_minimum_axis_imposes_no_window_floor() {
+        assert!(validated_minimum_axis(f32::INFINITY, "width").abs() < f32::EPSILON);
+        assert!(validated_minimum_axis(f32::INFINITY, "height").abs() < f32::EPSILON);
+    }
+
+    #[test]
     #[cfg_attr(
         debug_assertions,
         should_panic(expected = "reported invalid minimum height")
     )]
     fn an_invalid_minimum_axis_leaves_the_window_without_a_minimum() {
         assert!(validated_minimum_axis(f32::NAN, "height").abs() < f32::EPSILON);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "reported invalid minimum width")
+    )]
+    fn a_negative_minimum_axis_is_a_contract_violation() {
+        assert!(validated_minimum_axis(-1.0, "width").abs() < f32::EPSILON);
+    }
+
+    #[test]
+    #[cfg_attr(
+        debug_assertions,
+        should_panic(expected = "reported invalid minimum height")
+    )]
+    fn a_negative_infinity_minimum_axis_is_a_contract_violation() {
+        assert!(validated_minimum_axis(f32::NEG_INFINITY, "height").abs() < f32::EPSILON);
     }
 }
