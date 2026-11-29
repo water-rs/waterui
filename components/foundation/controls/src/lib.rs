@@ -75,6 +75,8 @@ pub use text_field::{TextField, TextFieldValue, field};
 pub mod text_selection;
 pub use text_selection::{CustomTextSelection, TextSelection};
 pub mod theme;
+pub mod tooltip;
+pub use tooltip::Tooltip;
 #[cfg(feature = "toggle")]
 pub mod toggle;
 #[cfg(feature = "toggle")]

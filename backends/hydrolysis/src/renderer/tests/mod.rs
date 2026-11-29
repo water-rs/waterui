@@ -2021,6 +2021,83 @@ fn link_emits_link_role_pointing_cursor_and_non_stretching_bounds() {
     );
 }
 
+#[test]
+fn tooltip_modifier_presents_on_hover_and_dismisses_on_exit() {
+    use crate::HeadlessRuntime;
+    use crate::platform::{InputEvent, PointerKind};
+    use waterui_core::handler::AnyViewBuilder;
+
+    let env = test_environment();
+    let view = std::cell::RefCell::new(Some(AnyView::new(vstack((
+        Color::srgb_hex("#224466")
+            .size(120.0, 48.0)
+            .tooltip("New Tab (Ctrl+Shift+T)"),
+        waterui::prelude::spacer(),
+    )))));
+    let builder = AnyViewBuilder::<AnyView>::new(move || {
+        view.borrow_mut().take().expect("test view builds once")
+    });
+    let mut runtime =
+        HeadlessRuntime::new_for_tests(env, builder, 320, 160, MinimalTestTheme::default());
+    for _ in 0..3 {
+        let _ = runtime.pump(false);
+    }
+
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: 160.0,
+        y: 24.0,
+    });
+    for _ in 0..3 {
+        let _ = runtime.pump(false);
+    }
+    assert_eq!(
+        runtime.anchored_overlay_frames().len(),
+        1,
+        "hovering a .tooltip(...) target presents one anchored tooltip frame"
+    );
+    let hovered_tree = runtime.accessibility_tree();
+    let hovered_tree = hovered_tree
+        .as_ref()
+        .expect("hover frame records accessibility tree");
+    assert!(
+        hovered_tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("New Tab (Ctrl+Shift+T)")),
+        "hovering a .tooltip(...) target presents the tooltip overlay"
+    );
+
+    runtime.push_input_event(InputEvent::PointerMove {
+        id: 1,
+        kind: PointerKind::Mouse,
+        x: 160.0,
+        y: 140.0,
+    });
+    let _ = runtime.pump(false);
+    let settled = std::time::Instant::now() + Duration::from_millis(250);
+    for _ in 0..3 {
+        let _ = runtime.pump_at(false, settled);
+    }
+    assert!(
+        runtime.anchored_overlay_frames().is_empty(),
+        "leaving the target dismisses the anchored tooltip frame, got {:?}",
+        runtime.anchored_overlay_frames()
+    );
+    let exited_tree = runtime.accessibility_tree();
+    let exited_tree = exited_tree
+        .as_ref()
+        .expect("exit frame records accessibility tree");
+    assert!(
+        !exited_tree
+            .nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some("New Tab (Ctrl+Shift+T)")),
+        "leaving the target dismisses the tooltip from the semantic tree: {exited_tree:?}"
+    );
+}
+
 #[cfg(feature = "accessibility")]
 #[test]
 fn accessibility_group_owns_preserved_child_semantics() {

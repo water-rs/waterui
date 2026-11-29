@@ -129,6 +129,7 @@ pub mod text;
 pub mod text_field;
 #[cfg(feature = "toggle")]
 pub mod toggle;
+pub mod tooltip;
 // Unconditional — like `empty`: `Metadata<TransitionSpec>` can be produced by
 // any view tree (`.transition(...)` lives on `View`), so no feature gates it.
 pub mod transition;

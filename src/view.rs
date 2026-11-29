@@ -721,6 +721,21 @@ pub trait ViewExt: View + Sized {
         Metadata::new(self, crate::cursor::Cursor::new(style))
     }
 
+    /// Attaches a plain-text or reactive tooltip to this view without changing
+    /// its layout.
+    ///
+    /// On macOS (`AppKit`) this binds the native `NSView.toolTip` property and
+    /// on iOS/iPadOS (`UIKit`) it installs a `UIToolTipInteraction`. On
+    /// Hydrolysis it presents a window-clamped tooltip bubble styled by the
+    /// active [`WidgetTheme`] on pointer hover, keyboard focus, or long-press.
+    /// An empty resolved string suppresses the tooltip.
+    fn tooltip(
+        self,
+        text: impl crate::text::IntoText,
+    ) -> Metadata<crate::metadata::tooltip::Tooltip, Self> {
+        Metadata::new(self, crate::metadata::tooltip::Tooltip::new(text))
+    }
+
     /// Adds a badge to this view.
     ///
     /// # Arguments

@@ -84,6 +84,7 @@ mod table;
 mod tabs;
 mod text_field;
 mod toggle;
+mod tooltip;
 mod widget;
 
 pub use avatar::{AvatarLook, AvatarMetrics};
@@ -149,6 +150,7 @@ pub use text_field::{Caret, FloatingLabel, TextFieldLook, TextFieldSpec};
 #[cfg(waterui_feature = "toggle")]
 pub use toggle::ToggleSpec;
 pub use toggle::{CheckboxLook, SwitchDrag, SwitchLook, ToggleBackdrop, ToggleControl};
+pub use tooltip::{TooltipLook, default_tooltip_look};
 pub use widget::{
     BadgeMetrics, InputFieldMetrics, InteractionFocusBinding, InteractionMotion,
     ListDividerMetrics, ListMetrics, ListRowMetrics, ListSectionMetrics,

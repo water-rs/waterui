@@ -1041,6 +1041,8 @@ native_backend! {
         ignore_safe_area: waterui_layout::safe_area::IgnoreSafeArea,
         /// A cursor.
         cursor: waterui_interaction::cursor::Cursor,
+        /// A tooltip.
+        tooltip: waterui_controls::tooltip::Tooltip,
         /// A drag source.
         draggable: waterui_interaction::drag_drop::Draggable,
         /// A drop destination.

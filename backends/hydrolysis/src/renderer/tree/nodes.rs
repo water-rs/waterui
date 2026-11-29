@@ -1179,6 +1179,9 @@ pub(super) enum WrapperEffect<E: crate::text::TextEngine> {
     /// content using [`SnackbarLook`](crate::theme::SnackbarLook).
     #[cfg(waterui_feature = "snackbar")]
     SnackbarHost(crate::widgets::layout::snackbar::SnackbarHostEffect<E>),
+    /// `.tooltip(...)`: presents a hover/focus/long-press tooltip bubble over
+    /// the wrapped content using [`TooltipLook`](crate::theme::TooltipLook).
+    Tooltip(crate::widgets::layout::tooltip::TooltipEffect<E>),
     /// A `.transition(...)` declaration (layout-spec.md §4.5): paint- and
     /// layout-transparent. The structural site that swaps the content claims
     /// it from the built instance; one nobody owns fails when reached.
@@ -1214,6 +1217,7 @@ impl<E: crate::text::TextEngine> WrapperEffect<E> {
                 | Self::GestureObserver(_)
                 | Self::DropDestination(_)
                 | Self::AnchoredOverlay(_)
+                | Self::Tooltip(_)
                 | Self::Sheet(_)
                 | Self::LifeCycle(_)
                 | Self::Task(_)

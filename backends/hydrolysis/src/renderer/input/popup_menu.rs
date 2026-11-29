@@ -1864,7 +1864,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.popup_menu.active_popup_menu_group = Some(group);
     }
 
-    #[cfg(feature = "menu")]
     pub(crate) fn register_anchored_overlay(&mut self, entry: RegisteredAnchoredOverlay<E>) {
         self.popup_menu.anchored_overlays.push(entry);
     }

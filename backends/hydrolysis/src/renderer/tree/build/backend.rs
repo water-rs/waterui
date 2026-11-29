@@ -1114,6 +1114,17 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         RenderNode::build_wrapper(WrapperEffect::Cursor(value), content, env, renderer)
     }
 
+    fn tooltip<C: ChildView<Self>>(
+        &mut self,
+        metadata: Metadata<waterui_controls::tooltip::Tooltip, C>,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("tooltip");
+        let Metadata { content, value } = metadata.map_content(C::into_child);
+        crate::widgets::layout::tooltip::build_tooltip_node(value, content, env, self.renderer)
+    }
+
     fn draggable<C: ChildView<Self>>(
         &mut self,
         metadata: Metadata<waterui_interaction::drag_drop::Draggable, C>,
