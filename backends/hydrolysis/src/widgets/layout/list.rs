@@ -635,7 +635,7 @@ struct RowSectionChrome {
 impl RowSectionChrome {
     const fn top_gap(&self, style_geom: ListStyleMetrics) -> f64 {
         if self.starts_later_section {
-            style_geom.inter_section_gap
+            style_geom.inter_section_gap as f64
         } else {
             0.0
         }
@@ -1192,7 +1192,7 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
     ) -> ProposalSize {
         row_width.map_or(ProposalSize::UNSPECIFIED, |row_width| {
             let (left, right) = list_row_horizontal_insets(insets, metrics, row_env);
-            let outer = style_geom.outer_horizontal_inset * 2.0;
+            let outer = f64::from(style_geom.outer_horizontal_inset) * 2.0;
             ProposalSize::new(
                 Some(f64_as_f32((row_width - outer - left - right).max(0.0))),
                 None,
@@ -1919,7 +1919,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
         // `min_row_height` is the floor every row is estimated and measured
         // against; unset, the style's or theme's one-line height applies.
         let row_floor = f64::from(effective_min_height.unwrap_or(list_metrics.one_line_row_height))
-            + style_geom.row_gap;
+            + f64::from(style_geom.row_gap);
         // A 0 floor still needs a positive seed estimate — measured extents
         // replace it row by row anyway.
         let row_estimate = row_floor.max(1.0);
@@ -2047,7 +2047,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                         continue;
                     };
                     let top_gap = if starts_later {
-                        style_geom.inter_section_gap
+                        f64::from(style_geom.inter_section_gap)
                     } else {
                         0.0
                     };
@@ -2076,7 +2076,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                     {
                         continue;
                     }
-                    let outer_inset = style_geom.outer_horizontal_inset;
+                    let outer_inset = f64::from(style_geom.outer_horizontal_inset);
                     let header_rect = kurbo::Rect::new(
                         slot_rect.x0 + outer_inset,
                         slot_rect.y0 + top_gap,
@@ -2148,7 +2148,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                         row_insets.as_ref(),
                         effective_min_height,
                         list_metrics,
-                    ) + style_geom.row_gap
+                    ) + f64::from(style_geom.row_gap)
                         + chrome.total_height(&list_metrics, style_geom);
                     state
                         .extent_index
@@ -2177,12 +2177,12 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
             // The chrome a row owns is not part of the row: a section title is
             // its own node, and the row's bounds are the band left between the
             // header and the footer — the same split the draw pass makes.
-            let outer_inset = style_geom.outer_horizontal_inset;
+            let outer_inset = f64::from(style_geom.outer_horizontal_inset);
             let row_rect = kurbo::Rect::new(
                 slot_rect.x0 + outer_inset,
                 slot_rect.y0 + top_gap + header_height,
                 (slot_rect.x1 - outer_inset).max(slot_rect.x0 + outer_inset),
-                (slot_rect.y1 - footer_height - style_geom.row_gap)
+                (slot_rect.y1 - footer_height - f64::from(style_geom.row_gap))
                     .max(slot_rect.y0 + top_gap + header_height),
             );
             let key_base = row_a11y_key_base(row_id);
@@ -2677,8 +2677,8 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
     let min_row_height = state.borrow().effective_min_row_height(style_geom);
     // `min_row_height` is the floor every row is estimated and measured
     // against; unset, the style's or theme's one-line height applies.
-    let row_floor =
-        f64::from(min_row_height.unwrap_or(list_metrics.one_line_row_height)) + style_geom.row_gap;
+    let row_floor = f64::from(min_row_height.unwrap_or(list_metrics.one_line_row_height))
+        + f64::from(style_geom.row_gap);
     // A 0 floor still needs a positive seed estimate — measured extents
     // replace it row by row anyway.
     let row_estimate = row_floor.max(1.0);
@@ -2857,7 +2857,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                     };
                     let starts_later = section_index > 0;
                     let slot_height = if starts_later {
-                        style_geom.inter_section_gap
+                        f64::from(style_geom.inter_section_gap)
                     } else {
                         0.0
                     } + f64::from(list_metrics.section_header_height);
@@ -2903,7 +2903,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 row_insets.as_ref(),
                 min_row_height,
                 list_metrics,
-            ) + style_geom.row_gap
+            ) + f64::from(style_geom.row_gap)
                 + chrome.total_height(&list_metrics, style_geom);
             {
                 let state_ref = state.borrow();
@@ -3013,7 +3013,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
     }
 
     let mut visible_header_ids: Vec<ListItemId> = Vec::new();
-    let outer_inset = style_geom.outer_horizontal_inset;
+    let outer_inset = f64::from(style_geom.outer_horizontal_inset);
     let header_horizontal_inset = f64::from(list_metrics.horizontal_inset) + outer_inset;
     for (section_index, first_row_id, resting_y, slot_height) in collapsed_headers {
         let slot_rect =
@@ -3027,7 +3027,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
             continue;
         };
         let top_gap = if starts_later {
-            style_geom.inter_section_gap
+            f64::from(style_geom.inter_section_gap)
         } else {
             0.0
         };
@@ -3109,12 +3109,12 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
             slot_rect.x1,
             slot_rect.y1 - footer_height,
         );
-        let outer_inset = style_geom.outer_horizontal_inset;
+        let outer_inset = f64::from(style_geom.outer_horizontal_inset);
         let row_rect = kurbo::Rect::new(
             row_slot.x0 + outer_inset,
             row_slot.y0,
             (row_slot.x1 - outer_inset).max(row_slot.x0 + outer_inset),
-            (row_slot.y1 - style_geom.row_gap).max(row_slot.y0),
+            (row_slot.y1 - f64::from(style_geom.row_gap)).max(row_slot.y0),
         );
         let (row_can_delete, row_movable_span) = {
             let state_ref = state.borrow();
@@ -3241,8 +3241,9 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                     .read_signal(&color::Border.resolve(&row_env).computed())
             });
         ctx.draw_context(|draw| {
+            let corner_radius = f64::from(style_geom.corner_radius);
             if let Some(surface) = legacy_card_surface {
-                let radii = chrome.card_radii(style_geom.corner_radius);
+                let radii = chrome.card_radii(corner_radius);
                 let shape = kurbo::RoundedRect::from_rect(row_rect, radii);
                 draw.fill(shape, surface);
                 if let Some(fill) = selection_fill {
@@ -3250,7 +3251,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 }
             } else if legacy_unmigrated && list_style == ListStyle::Sidebar {
                 if let Some(fill) = selection_fill {
-                    let pill = kurbo::RoundedRect::from_rect(row_rect, style_geom.corner_radius);
+                    let pill = kurbo::RoundedRect::from_rect(row_rect, corner_radius);
                     draw.fill(pill, fill);
                 }
             } else {
@@ -3258,15 +3259,12 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                 if selected && look.has_selected_row() {
                     look.record_selected_row(&mut *draw, row_rect);
                 } else if let Some(fill) = selection_fill {
-                    if style_geom.corner_radius > 0.0 {
+                    if corner_radius > 0.0 {
                         if look.has_section_card() {
-                            let radii = chrome.card_radii(style_geom.corner_radius);
+                            let radii = chrome.card_radii(corner_radius);
                             draw.fill(kurbo::RoundedRect::from_rect(row_rect, radii), fill);
                         } else {
-                            draw.fill(
-                                kurbo::RoundedRect::from_rect(row_rect, style_geom.corner_radius),
-                                fill,
-                            );
+                            draw.fill(kurbo::RoundedRect::from_rect(row_rect, corner_radius), fill);
                         }
                     } else {
                         draw.fill(row_rect, fill);
@@ -3730,7 +3728,9 @@ fn visible_section_cards<E: crate::text::TextEngine>(
 ) -> Vec<kurbo::Rect> {
     let mut cards = Vec::new();
     let mut active: Option<(Option<usize>, f64, f64, bool)> = None;
-    let outer_inset = style_geom.outer_horizontal_inset;
+    let outer_inset = f64::from(style_geom.outer_horizontal_inset);
+    let corner_radius = f64::from(style_geom.corner_radius);
+    let row_gap = f64::from(style_geom.row_gap);
     let card_x0 = viewport.x0 + outer_inset;
     let card_x1 = (viewport.x1 - outer_inset).max(card_x0);
     for &(index, _, resting_y, row_height, _) in rows {
@@ -3742,7 +3742,7 @@ fn visible_section_cards<E: crate::text::TextEngine>(
         let header_h = chrome.header_height(&list_metrics);
         let footer_h = chrome.footer_height(&list_metrics);
         let row_y0 = resting_y + top_gap + header_h;
-        let row_y1 = (resting_y + row_height - footer_h - style_geom.row_gap).max(row_y0);
+        let row_y1 = (resting_y + row_height - footer_h - row_gap).max(row_y0);
         match active {
             Some((sec, y0, _, _)) if sec == chrome.section_index => {
                 active = Some((sec, y0, row_y1, chrome.is_section_last));
@@ -3752,14 +3752,14 @@ fn visible_section_cards<E: crate::text::TextEngine>(
                     let final_y1 = if closed_bottom {
                         y1
                     } else {
-                        y1 + style_geom.corner_radius
+                        y1 + corner_radius
                     };
                     cards.push(kurbo::Rect::new(card_x0, y0, card_x1, final_y1));
                 }
                 let start_y0 = if chrome.is_section_first {
                     row_y0
                 } else {
-                    row_y0 - style_geom.corner_radius
+                    row_y0 - corner_radius
                 };
                 active = Some((
                     chrome.section_index,
@@ -3774,7 +3774,7 @@ fn visible_section_cards<E: crate::text::TextEngine>(
         let final_y1 = if closed_bottom {
             y1
         } else {
-            y1 + style_geom.corner_radius
+            y1 + corner_radius
         };
         cards.push(kurbo::Rect::new(card_x0, y0, card_x1, final_y1));
     }

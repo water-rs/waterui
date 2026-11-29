@@ -502,10 +502,10 @@ pub fn list_intrinsic_for_first_row<E: crate::text::TextEngine, C>(
     let min_height = list.min_row_height().or(style_geom.default_min_row_height);
     let row_height =
         list_row_height_for_content(f64::from(content_size.height), insets, min_height, metrics)
-            + style_geom.row_gap;
+            + f64::from(style_geom.row_gap);
 
     let horizontal_inset = f64::from(metrics.horizontal_inset);
-    let outer_inset = style_geom.outer_horizontal_inset * 2.0;
+    let outer_inset = f64::from(style_geom.outer_horizontal_inset) * 2.0;
     let mut row_width = horizontal_inset.mul_add(2.0, f64::from(content_size.width)) + outer_inset;
     if editing && list.edits().has_move() {
         row_width += f64::from(metrics.move_control_width + metrics.trailing_control_spacing);
@@ -520,7 +520,7 @@ pub fn list_intrinsic_for_first_row<E: crate::text::TextEngine, C>(
     let mut section_height = 0.0;
     for (section_index, span) in list.sections().spans(contents).into_iter().enumerate() {
         if section_index > 0 {
-            section_height += style_geom.inter_section_gap;
+            section_height += f64::from(style_geom.inter_section_gap);
         }
         let expanded = span
             .section

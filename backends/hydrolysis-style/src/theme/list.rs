@@ -129,13 +129,13 @@ pub enum ListSeparatorMode {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ListStyleMetrics {
     /// Horizontal outer inset applied to each row's visual rect and section card.
-    pub outer_horizontal_inset: f64,
+    pub outer_horizontal_inset: f32,
     /// Corner radius of a row, section card, or selection pill.
-    pub corner_radius: f64,
+    pub corner_radius: f32,
     /// Vertical gap inserted above non-first sections.
-    pub inter_section_gap: f64,
+    pub inter_section_gap: f32,
     /// Vertical gap left below each row (for example, compact sidebar pills).
-    pub row_gap: f64,
+    pub row_gap: f32,
     /// Default minimum row height when `ListMinRowHeight` is unset; `None` uses
     /// [`ListMetrics::one_line_row_height`].
     pub default_min_row_height: Option<f32>,
