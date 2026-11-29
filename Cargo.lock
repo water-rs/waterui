@@ -12999,7 +12999,7 @@ dependencies = [
 [[package]]
 name = "waterui-browser-cef"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=main#c6582b03f62cbc71040c19e9035ccddb0bf25020"
+source = "git+https://github.com/water-rs/browsers?branch=main#ae6e5f0e79e36991350eec342ed445977260ca0a"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -13040,7 +13040,7 @@ dependencies = [
 [[package]]
 name = "waterui-browser-wpe"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=main#c6582b03f62cbc71040c19e9035ccddb0bf25020"
+source = "git+https://github.com/water-rs/browsers?branch=main#ae6e5f0e79e36991350eec342ed445977260ca0a"
 dependencies = [
  "cookie",
  "executor-core",
