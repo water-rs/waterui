@@ -14,13 +14,36 @@ fi
 # downloads have held setup for over 40 minutes (#3439), so Ubuntu's official
 # HTTPS endpoints come first, routing `*-security` suites to
 # `security.ubuntu.com` so freshly published security packages do not 404
-# while `archive.ubuntu.com` mirrors are still syncing. Each source resolves
-# through apt's `mirror+file:` transport with the runner's mirrors as fallback
-# whenever the official endpoints are unreachable.
+# while `archive.ubuntu.com` mirrors are still syncing. Each mirror is probed
+# before `apt-get update` so unreachable origins are omitted upfront instead of
+# stalling `apt`'s `mirror+file:` method for every individual index file.
+reachable_uris=""
+unreachable_uris=""
+mirror_reachable() {
+  local uri=$1
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  case " $reachable_uris " in
+    *" $uri "*) return 0 ;;
+  esac
+  case " $unreachable_uris " in
+    *" $uri "*) return 1 ;;
+  esac
+  if curl -fsSIL --connect-timeout 3 --max-time 5 "$uri/" >/dev/null 2>&1; then
+    reachable_uris="$reachable_uris $uri"
+    return 0
+  fi
+  echo "apt mirror unreachable ($uri); omitting from mirror list" >&2
+  unreachable_uris="$unreachable_uris $uri"
+  return 1
+}
+
+mirrors_out=""
 mirrors() {
   local official=$1 fallback=$2
   shift 2
-  local extra="" candidate
+  local extra="" candidate uri
   for candidate in "$@"; do
     if [ -f "$candidate" ]; then
       extra=$(awk '!/^[[:space:]]*($|#)/ { print $1 }' "$candidate")
@@ -29,17 +52,39 @@ mirrors() {
       fi
     fi
   done
-  {
-    printf '%s\n' "$official"
-    printf '%s\n' "${extra:-$fallback}"
-  } | sed -e 's|/*$||' | awk 'NF && !seen[$0]++ { printf "%s\tpriority:%d\n", $0, ++n }'
+  local all_uris=()
+  while IFS= read -r uri; do
+    [ -n "$uri" ] && all_uris+=("$uri")
+  done < <(
+    {
+      printf '%s\n' "$official"
+      printf '%s\n' "${extra:-$fallback}"
+    } | sed -e 's|/*$||' | awk 'NF && !seen[$0]++'
+  )
+  local reachable=()
+  for uri in "${all_uris[@]}"; do
+    if mirror_reachable "$uri"; then
+      reachable+=("$uri")
+    fi
+  done
+  if [ "${#reachable[@]}" -eq 0 ]; then
+    reachable=("${all_uris[@]}")
+  fi
+  mirrors_out=""
+  local i=0
+  for uri in "${reachable[@]}"; do
+    i=$((i + 1))
+    mirrors_out="${mirrors_out}${uri}"$'\t'"priority:${i}"$'\n'
+  done
 }
 archive_mirrors=/etc/apt/waterui-archive-mirrors.txt
 security_mirrors=/etc/apt/waterui-security-mirrors.txt
 mirrors https://archive.ubuntu.com/ubuntu http://azure.archive.ubuntu.com/ubuntu \
-  /etc/apt/apt-mirrors.txt | sudo tee "$archive_mirrors" > /dev/null
+  /etc/apt/apt-mirrors.txt
+printf '%s' "$mirrors_out" | sudo tee "$archive_mirrors" > /dev/null
 mirrors https://security.ubuntu.com/ubuntu http://azure.archive.ubuntu.com/ubuntu \
-  /etc/apt/apt-mirrors-security.txt /etc/apt/apt-mirrors.txt | sudo tee "$security_mirrors" > /dev/null
+  /etc/apt/apt-mirrors-security.txt /etc/apt/apt-mirrors.txt
+printf '%s' "$mirrors_out" | sudo tee "$security_mirrors" > /dev/null
 sudo python3 - "$list" "$archive_mirrors" "$security_mirrors" <<'PY'
 import pathlib
 import re
