@@ -228,6 +228,7 @@ struct AnnouncementChannelState {
     seq: u64,
     latest: Option<waterui_accessibility::AccessibilityAnnouncement>,
     dirty: bool,
+    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
     history: Option<Vec<waterui_accessibility::AccessibilityAnnouncement>>,
     wakes: Vec<Rc<dyn Fn()>>,
 }
@@ -245,6 +246,8 @@ pub struct AccessibilityAnnouncementChannel {
 #[cfg(feature = "accessibility")]
 impl AccessibilityAnnouncementChannel {
     pub(crate) fn new(record_history: bool, on_announce: Option<Rc<dyn Fn()>>) -> Self {
+        #[cfg(not(all(not(target_arch = "wasm32"), hydrolysis_cherenkov)))]
+        let _ = record_history;
         let mut wakes = Vec::new();
         if let Some(callback) = on_announce {
             wakes.push(callback);
@@ -254,6 +257,7 @@ impl AccessibilityAnnouncementChannel {
                 seq: 0,
                 latest: None,
                 dirty: false,
+                #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
                 history: record_history.then(Vec::new),
                 wakes,
             })),
@@ -275,6 +279,7 @@ impl AccessibilityAnnouncementChannel {
                 message: waterui_core::Str::from(String::from(message)),
                 priority,
             };
+            #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
             if let Some(history) = &mut state.history {
                 history.push(entry.clone());
             }
@@ -320,10 +325,12 @@ impl AccessibilityAnnouncementChannel {
             .map(|announcement| (state.seq, announcement.clone()))
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
     pub(crate) fn history(&self) -> Vec<waterui_accessibility::AccessibilityAnnouncement> {
         self.inner.borrow().history.clone().unwrap_or_default()
     }
 
+    #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
     pub(crate) fn take_history(&self) -> Vec<waterui_accessibility::AccessibilityAnnouncement> {
         self.inner
             .borrow_mut()
