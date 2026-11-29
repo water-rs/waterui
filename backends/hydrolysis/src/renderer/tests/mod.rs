@@ -31,6 +31,16 @@ mod chrome_safe_area;
 mod context_menu_occlusion;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod context_menu_presentation;
+#[cfg(all(
+    feature = "toggle",
+    feature = "menu",
+    feature = "slider",
+    feature = "picker",
+    feature = "stepper",
+    feature = "text-field",
+    feature = "date-picker"
+))]
+mod control_size;
 #[cfg(hydrolysis_cpu_painter)]
 mod cpu_refusals;
 #[cfg(hydrolysis_software_surface)]
@@ -2550,6 +2560,67 @@ fn a11y_children_combine_merges_labels_and_dispatches_descendant_custom_actions(
     assert_eq!(archived.get(), 1);
 }
 
+/// `AccessibilityState::invalid(Some(error))` sets AccessKit `Invalid::True`
+/// and links `error_message` to a node carrying the error text; clearing it
+/// removes both.
+#[cfg(feature = "accessibility")]
+#[test]
+fn a11y_state_invalid_exposes_accesskit_invalid_and_error_message() {
+    use waterui_accessibility::AccessibilityState;
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let error = Binding::new(Some(waterui_core::Str::from("Must be a valid email.")));
+    let view = text("Email").a11y_state(error.map(|err| AccessibilityState::new().invalid(err)));
+
+    capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 240.0, 60.0));
+
+    let invalid_update = renderer
+        .take_accessibility_tree_update()
+        .expect("invalid node must publish an accessibility tree");
+    let (_, target) = invalid_update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Email"))
+        .expect("Email node must exist");
+    assert_eq!(target.invalid(), Some(accesskit::Invalid::True));
+    let err_id = target
+        .error_message()
+        .expect("invalid node with error text must link error_message");
+    let err_node = invalid_update
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == err_id).then_some(node))
+        .expect("error_message node must exist in the published tree");
+    assert_eq!(err_node.label(), Some("Must be a valid email."));
+
+    let mut valid_renderer = test_renderer();
+    let valid_view = text("Email").a11y_state(AccessibilityState::new().invalid(None::<&str>));
+    capture_root_window(
+        &mut valid_renderer,
+        valid_view,
+        &env,
+        Rect::new(0.0, 0.0, 240.0, 60.0),
+    );
+    let valid_update = valid_renderer
+        .take_accessibility_tree_update()
+        .expect("valid node must publish an accessibility tree");
+    let (_, valid_target) = valid_update
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Email"))
+        .expect("Email node must exist");
+    assert_eq!(valid_target.invalid(), None);
+    assert_eq!(valid_target.error_message(), None);
+
+    let events =
+        crate::runner::android_accessibility::diff_events(Some(&valid_update), &invalid_update);
+    assert!(
+        !events.is_empty(),
+        "transitioning to invalid must emit Android accessibility change events"
+    );
+}
+
 /// A control that publishes its own value keeps it; an explicit `.a11y_value`
 /// is the override, exactly as `.a11y_label` is for the name.
 #[cfg(feature = "accessibility")]
@@ -3227,6 +3298,14 @@ pub struct MinimalTestTheme {
     /// The glass look the theme hands out for a glass background; `None`
     /// answers the trait's default, no glass.
     glass_look: Option<GlassLookFor>,
+    /// Every spec the theme was asked for a button look.
+    button_specs: Rc<RefCell<Vec<ButtonSpec>>>,
+    /// Every spec the theme was asked for a toggle look.
+    toggle_specs: Rc<RefCell<Vec<ToggleSpec>>>,
+    /// Every spec the theme was asked for a picker look.
+    picker_specs: Rc<RefCell<Vec<PickerSpec>>>,
+    /// Every spec the theme was asked for a segmented picker look.
+    segmented_specs: Rc<RefCell<Vec<crate::theme::SegmentedSpec>>>,
     /// Every spec the theme was asked for a stepper look.
     stepper_specs: Rc<RefCell<Vec<StepperSpec>>>,
     /// Every linear progress bar the theme's look realized, with the value
@@ -3604,6 +3683,7 @@ fn tab_highlight_strip(item: TabItemGeometry) -> Rect {
 
 impl WidgetTheme for MinimalTestTheme {
     fn button(&self, spec: &ButtonSpec, _env: &Environment) -> ButtonLook {
+        self.button_specs.borrow_mut().push(spec.clone());
         let chrome = self.button_chrome.clone().unwrap_or_else(invisible_chrome);
         let mut look = ButtonLook::new(chrome, self.button_label.clone().unwrap_or_default())
             .group_blend_space(self.button_group_blend_space);
@@ -3636,6 +3716,7 @@ impl WidgetTheme for MinimalTestTheme {
 
     #[cfg(feature = "toggle")]
     fn switch(&self, spec: &ToggleSpec, env: &Environment) -> SwitchLook {
+        self.toggle_specs.borrow_mut().push(spec.clone());
         self.switch_look.as_ref().map_or_else(
             || {
                 SwitchLook::new(
@@ -3648,7 +3729,8 @@ impl WidgetTheme for MinimalTestTheme {
     }
 
     #[cfg(feature = "toggle")]
-    fn checkbox(&self, _spec: &ToggleSpec, _env: &Environment) -> CheckboxLook {
+    fn checkbox(&self, spec: &ToggleSpec, _env: &Environment) -> CheckboxLook {
+        self.toggle_specs.borrow_mut().push(spec.clone());
         CheckboxLook::new(crate::testing::plain_toggle_control())
     }
 
@@ -3666,6 +3748,7 @@ impl WidgetTheme for MinimalTestTheme {
         spec: &crate::theme::SegmentedSpec,
         env: &Environment,
     ) -> crate::theme::SegmentedLook {
+        self.segmented_specs.borrow_mut().push(spec.clone());
         self.segmented_look
             .as_ref()
             .map_or_else(crate::testing::plain_segmented_look, |look| look(spec, env))
@@ -3705,12 +3788,14 @@ impl WidgetTheme for MinimalTestTheme {
     }
 
     #[cfg(any(feature = "picker", feature = "date-picker"))]
-    fn menu_picker(&self, _spec: &PickerSpec, _env: &Environment) -> MenuPickerLook {
+    fn menu_picker(&self, spec: &PickerSpec, _env: &Environment) -> MenuPickerLook {
+        self.picker_specs.borrow_mut().push(spec.clone());
         crate::testing::plain_menu_picker_look()
     }
 
     #[cfg(feature = "picker")]
-    fn radio_group(&self, _spec: &PickerSpec, _env: &Environment) -> RadioGroupLook {
+    fn radio_group(&self, spec: &PickerSpec, _env: &Environment) -> RadioGroupLook {
+        self.picker_specs.borrow_mut().push(spec.clone());
         let realizations = Rc::clone(&self.radio_indicator_realizations);
         let plain = crate::testing::plain_radio_group_look();
         RadioGroupLook::new(

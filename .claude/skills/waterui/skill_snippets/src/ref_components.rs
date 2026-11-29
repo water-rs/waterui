@@ -448,6 +448,18 @@ pub fn components_block_14() {
     };
 
     let _ = {
+        // Scope a ControlSize to every control in a subtree; explicit .size(..) overrides it:
+        hstack((
+            button("Apply").action(|| {}),
+            toggle("Auto", &enabled),
+            stepper("Count", &count),
+            field("Tag", &address),
+            button("Primary").size(ControlSize::Large).action(|| {}),
+        ))
+        .control_size(ControlSize::Small)
+    };
+
+    let _ = {
         toggle("Wi-Fi", &enabled) // &Binding<bool>
     };
     let _ = {
@@ -1173,8 +1185,11 @@ pub fn components_list_item_prose(records: StateList<Record>) {
         row("Storage", "3 GB"), // untagged: not selectable
     ))
     .multi_selection(&multi);
+    let records_open = Binding::new(true);
     let _ = List::content(
-        Section::new("Records").content(ForEach::new(records, |r: Record| text(r.title))),
+        Section::new("Records")
+            .expanded(&records_open)
+            .content(ForEach::new(records, |r: Record| text(r.title))),
     )
     .selection(&record_selection);
     // A row under `.disabled(true)` is inert to selection; there is no
@@ -1649,6 +1664,8 @@ pub fn components_a11y_explicit_prose() {
     };
 
     let _ = Divider.a11y_state(AccessibilityState::new().selected(true));
+    let _ = Divider.a11y_state(AccessibilityState::new().invalid(Some("Value is required.")));
+    let _ = Divider.a11y_state(AccessibilityState::new().invalid(None::<&str>));
     let _ = Divider.a11y_children(AccessibilityChildren::ExcludeDescendants);
     let _ = Divider.a11y_children(AccessibilityChildren::Combine);
     let _ = Divider.a11y_children(AccessibilityChildren::Automatic);
