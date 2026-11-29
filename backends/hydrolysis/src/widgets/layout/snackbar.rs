@@ -331,6 +331,13 @@ fn build_rendered_snackbar<E: TextEngine>(
     };
 
     let content = build_row_content(presentation, look);
+    #[cfg(feature = "accessibility")]
+    let content = Metadata::new(
+        Metadata::new(content, waterui_accessibility::AccessibilityRole::Status),
+        waterui_accessibility::AccessibilityLiveRegion::new(
+            waterui_accessibility::LiveRegion::Polite,
+        ),
+    );
     let enter_animation = look.enter_animation.clone();
     let shape = RoundedRectangle::new(look.corner_radius);
     let shadow = Shadow::splat(look.shadow_radius)
@@ -384,14 +391,10 @@ fn build_rendered_snackbar<E: TextEngine>(
     );
     let view = Padding::new(
         look.viewport_padding.clone(),
-        Frame::new(animated).alignment(position_alignment(position)),
-    );
-    #[cfg(feature = "accessibility")]
-    let view = Metadata::new(
-        Metadata::new(view, waterui_accessibility::AccessibilityRole::Status),
-        waterui_accessibility::AccessibilityLiveRegion::new(
-            waterui_accessibility::LiveRegion::Polite,
-        ),
+        Frame::new(animated)
+            .max_width(f32::INFINITY)
+            .max_height(f32::INFINITY)
+            .alignment(position_alignment(position)),
     );
 
     RetainedSubview::new(view)

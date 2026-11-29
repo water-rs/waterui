@@ -5211,3 +5211,128 @@ fn snackbar_exposes_status_polite_live_region_and_localized_close_label() {
         "snackbar close button must resolve the localized close label"
     );
 }
+
+#[cfg(all(feature = "accessibility", feature = "testing", hydrolysis_cherenkov))]
+#[test]
+fn plain_snackbar_exposes_status_polite_live_region_with_tight_message_bounds() {
+    use core::time::Duration;
+    use waterui_controls::button::button;
+    use waterui_controls::snackbar::{Snackbar, SnackbarManager};
+
+    let mut host = crate::runner::HeadlessRuntime::new_for_tests(
+        test_environment(),
+        || {
+            button("Notify")
+                .action(|manager: SnackbarManager| {
+                    manager.show(Snackbar::new("Copied to clipboard").duration(Duration::ZERO));
+                })
+                .snackbar_host()
+        },
+        900,
+        600,
+        MinimalTestTheme::default(),
+    );
+    host.pump(false);
+
+    let trigger = host
+        .accessibility_tree()
+        .expect("initial tree")
+        .nodes
+        .iter()
+        .find(|(_, node)| node.label() == Some("Notify"))
+        .map(|(id, _)| *id)
+        .expect("notify button");
+    assert!(
+        host.perform_accessibility_action(AccessibilityActionRequest {
+            action: AccessibilityAction::Click,
+            target_tree: AccessibilityTreeId::ROOT,
+            target_node: trigger,
+            data: None,
+        })
+    );
+    host.pump(false);
+
+    let tree = host.accessibility_tree().expect("tree with plain snackbar");
+    let status = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| {
+            node.role() == AccessibilityNodeRole::Status
+                && node.label() == Some("Copied to clipboard")
+        })
+        .map(|(_, node)| node)
+        .expect("plain snackbar must publish a Status node with its message");
+    assert_eq!(status.live(), Some(accesskit::Live::Polite));
+    let bounds = status.bounds().expect("plain snackbar must have bounds");
+    assert!(
+        bounds.width() < 288.0,
+        "plain snackbar status bounds ({bounds:?}) must hug the short message instead of inflating to the outer padded bar"
+    );
+}
+
+#[cfg(all(feature = "accessibility", feature = "testing", hydrolysis_cherenkov))]
+#[test]
+fn snackbar_position_anchors_bottom_and_top_in_viewport() {
+    use core::time::Duration;
+    use waterui_controls::button::button;
+    use waterui_controls::snackbar::{Snackbar, SnackbarManager, SnackbarPosition};
+
+    let measure_bounds = |position: SnackbarPosition, message: &'static str| {
+        let mut host = crate::runner::HeadlessRuntime::new_for_tests(
+            test_environment(),
+            move || {
+                button("Notify")
+                    .action(move |manager: SnackbarManager| {
+                        manager.show(
+                            Snackbar::new(message)
+                                .position(position)
+                                .duration(Duration::ZERO),
+                        );
+                    })
+                    .snackbar_host()
+            },
+            900,
+            600,
+            MinimalTestTheme::default(),
+        );
+        host.pump(false);
+        let trigger = host
+            .accessibility_tree()
+            .expect("initial tree")
+            .nodes
+            .iter()
+            .find(|(_, node)| node.label() == Some("Notify"))
+            .map(|(id, _)| *id)
+            .expect("notify button");
+        assert!(
+            host.perform_accessibility_action(AccessibilityActionRequest {
+                action: AccessibilityAction::Click,
+                target_tree: AccessibilityTreeId::ROOT,
+                target_node: trigger,
+                data: None,
+            })
+        );
+        host.pump(false);
+        host.accessibility_tree()
+            .expect("tree with snackbar")
+            .nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == AccessibilityNodeRole::Status && node.label() == Some(message)
+            })
+            .and_then(|(_, node)| node.bounds())
+            .expect("snackbar status node must carry viewport bounds")
+    };
+
+    let bottom = measure_bounds(SnackbarPosition::BottomCenter, "Bottom banner");
+    let top = measure_bounds(SnackbarPosition::TopCenter, "Top banner");
+
+    assert!(
+        bottom.y0 > 450.0 && bottom.y1 <= 600.0,
+        "BottomCenter snackbar must anchor near the bottom of the 600px viewport, got {bottom:?}"
+    );
+    assert!(
+        top.y0 >= 0.0 && top.y1 < 150.0,
+        "TopCenter snackbar must anchor near the top of the 600px viewport, got {top:?}"
+    );
+}
