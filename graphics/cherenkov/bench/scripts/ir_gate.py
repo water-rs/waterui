@@ -684,12 +684,15 @@ def icd_directories(environ=os.environ):
     return [pathlib.Path(root) / 'vulkan' / 'icd.d' for root in config + data if root]
 
 
-def lavapipe_icd(requested=None, directories=None):
+def lavapipe_icd(requested=None, directories=None, environ=os.environ):
     """Select the one registered Lavapipe driver by its library, whatever the manifest is called."""
     if requested is not None:
         candidates = [pathlib.Path(requested)]
+    elif directories is None and (driver_files := environ.get('VK_DRIVER_FILES')):
+        candidates = sorted({pathlib.Path(entry).resolve()
+                             for entry in driver_files.split(os.pathsep) if entry})
     else:
-        candidates = sorted({path.resolve() for directory in (directories or icd_directories())
+        candidates = sorted({path.resolve() for directory in (directories or icd_directories(environ))
                              for path in directory.glob('*.json')})
     matches = [path for path in candidates
                if pathlib.Path(json.loads(path.read_text())['ICD']['library_path']).name.startswith('libvulkan_lvp.so')]

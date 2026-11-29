@@ -148,7 +148,8 @@ jobs:
               - ".github/actions/setup-android-ndk/action.yml"
               - ".github/actions/install-android-platform/action.yml"
               - ".github/actions/setup-linux-deps/action.yml"
-              - ".github/actions/refresh-apt-index/refresh.sh"
+              - "flake.nix"
+              - "flake.lock"
             android_metadata:
               - "cli/Cargo.toml"
               - "Cargo.toml"
@@ -157,6 +158,8 @@ jobs:
             workflows:
               - ".github/workflows/**"
               - ".github/actions/**"
+              - "flake.nix"
+              - "flake.lock"
       - name: Compare Android scaffold metadata
         id: android-metadata
         if: steps.filter.outputs.android_metadata == 'true'
@@ -297,11 +300,12 @@ jobs:
         uses: ./.github/actions/cargo-sources
       # Only the license check below needs a native dependency (nasm, for a
       # build script) and it never runs a GUI/audio/video stack, so this job
-      # does not need the full setup-linux-deps package list.
-      - uses: ./.github/actions/refresh-apt-index
+      # uses the narrow `nasm` Nix profile.
+      - uses: ./.github/actions/setup-linux-deps
         if: needs.bump.result == 'success' && needs.changes.outputs.deps == 'true'
-      - run: sudo apt-get -o Acquire::Retries=10 install -y nasm
-        if: needs.bump.result == 'success' && needs.changes.outputs.deps == 'true'
+        with:
+          profile: nasm
+          runtime-fonts: "false"
       # The audit and deny checks run against the COMMITTED Cargo.lock — the
       # dependency set the workspace actually builds. A `cargo generate-lockfile`
       # step used to precede them; it silently re-resolved everything to the
@@ -509,13 +513,13 @@ jobs:
           spirv-tools: "true"
       # `sdkmanager` is the tool doctor's own remedy text names.
       - uses: ./.github/actions/install-android-platform
-      # Only the packages `LinuxSystemToolchain` probes inside `water doctor`
-      # on Ubuntu — host CLI and Android builds do not use nasm, libva,
-      # PipeWire, EGL, or libudev, and matching doctor's dpkg-query list avoids
-      # a second uncached `apt-get` pass inside `doctor --fix`.
+      # Only the capabilities `LinuxSystemToolchain` probes inside `water doctor`
+      # on Linux — host CLI and Android builds do not use nasm, libva,
+      # PipeWire, or libudev, and matching doctor's capability set lets
+      # `doctor --fix` succeed without invoking a distribution package manager.
       - uses: ./.github/actions/setup-linux-deps
         with:
-          packages: build-essential pkg-config libgtk-4-dev libpango1.0-dev libwayland-dev wayland-protocols libasound2-dev libgbm-dev libxcb1-dev libclang-dev libfontconfig-dev ca-certificates
+          profile: doctor
           runtime-fonts: "false"
       # Prebuilt helper binaries so `water doctor --fix` verifies their
       # presence without compiling host tools from source on every matrix leg;

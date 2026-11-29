@@ -151,6 +151,18 @@ impl Toolchain for LinuxSystemToolchain {
             return Ok(());
         }
 
+        // Which optional native bindings the project's resolved dependency
+        // graph selects. Their development packages are required only when
+        // the graph pulls the binding crate in — a plain project does not
+        // select `cros-libva`, so it must not be told to install `libva`.
+        let resolved_dependencies = resolved_dependency_names(host).await?;
+        // A selected WPE runtime builds its bridge from source with CMake,
+        // which every supported distribution packages under that name.
+        let wpe_selected = resolved_dependencies.normal.contains("waterui-browser-wpe");
+        if native_capabilities_satisfied(host, &resolved_dependencies.all, wpe_selected).await {
+            return Ok(());
+        }
+
         let Some(manager) = LinuxPackageManager::detect(host).await else {
             return Err(ToolchainError::unfixable(
                 "Unable to detect Linux package manager",
@@ -158,11 +170,6 @@ impl Toolchain for LinuxSystemToolchain {
             ));
         };
 
-        // Which optional native bindings the project's resolved dependency
-        // graph selects. Their development packages are required only when
-        // the graph pulls the binding crate in — a plain project does not
-        // select `cros-libva`, so it must not be told to install `libva`.
-        let resolved_dependencies = resolved_dependency_names(host).await?;
         let mut required_packages = manager.required_packages().to_vec();
         for library in VERSIONED_NATIVE_LIBRARIES
             .iter()
@@ -174,9 +181,6 @@ impl Toolchain for LinuxSystemToolchain {
                 required_packages.push(package);
             }
         }
-        // A selected WPE runtime builds its bridge from source with CMake,
-        // which every supported distribution packages under that name.
-        let wpe_selected = resolved_dependencies.normal.contains("waterui-browser-wpe");
         if wpe_selected && !required_packages.contains(&"cmake") {
             required_packages.push("cmake");
         }
@@ -673,10 +677,128 @@ const VERSIONED_NATIVE_LIBRARIES: &[VersionedNativeLibrary] = &[
 /// distribution's Mesa package or a source build on `PKG_CONFIG_PATH`.
 const REQUIRED_NATIVE_MODULES: &[&str] = &["egl"];
 
+/// Core pkg-config modules that demonstrate a host (such as Nix CI,
+/// `nix develop`, or NixOS) already satisfies Linux desktop build
+/// prerequisites without consulting a distribution package database.
+const CORE_CAPABILITY_MODULES: &[&str] = &[
+    "gtk4",
+    "pango",
+    "wayland-client",
+    "wayland-protocols",
+    "alsa",
+    "gbm",
+    "xcb",
+    "fontconfig",
+    "egl",
+];
+
 /// The WPE bridge's `pkg-config` build prerequisites — the modules
 /// `browser-wpe/native/CMakeLists.txt` asks for. They are probed only when
 /// the project's normal dependency graph selects `waterui-browser-wpe`.
 const WPE_NATIVE_MODULES: &[&str] = &["glib-2.0", "libsoup-3.0", "json-glib-1.0", "libdrm"];
+
+/// Returns `true` when `path` is a `libclang.so*` file or a directory
+/// containing one.
+async fn path_contains_libclang(path: &std::path::Path) -> bool {
+    if smol::fs::metadata(path)
+        .await
+        .is_ok_and(|metadata| metadata.is_file())
+    {
+        return path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("libclang.so"));
+    }
+    let Ok(mut entries) = smol::fs::read_dir(path).await else {
+        return false;
+    };
+    while let Some(entry) = entries.next().await {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("libclang.so"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when `libclang` is discoverable via `LIBCLANG_PATH` or
+/// `llvm-config --libdir` on `host`.
+async fn libclang_available(host: &Host) -> bool {
+    if let Some(path) = host.env("LIBCLANG_PATH").filter(|value| !value.is_empty())
+        && path_contains_libclang(std::path::Path::new(path)).await
+    {
+        return true;
+    }
+    if let Ok(output) = host.output("llvm-config", ["--libdir"]).await
+        && output.status.success()
+    {
+        let libdir = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !libdir.is_empty() && path_contains_libclang(std::path::Path::new(&libdir)).await {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` when the host already satisfies every native compiler,
+/// `libclang`, and `pkg-config` capability required by the project, without
+/// requiring a distribution package manager (`dpkg-query`, `rpm`, `pacman`,
+/// `apk`).
+async fn native_capabilities_satisfied(
+    host: &Host,
+    resolved_dependencies: &BTreeSet<String>,
+    wpe_selected: bool,
+) -> bool {
+    if !pkg_config_available(host).await
+        || host.which("cc").await.is_err()
+        || host.which("ld").await.is_err()
+        || !libclang_available(host).await
+    {
+        return false;
+    }
+    if wpe_selected && host.which("cmake").await.is_err() {
+        return false;
+    }
+
+    let mut modules: Vec<&str> = CORE_CAPABILITY_MODULES.to_vec();
+    if wpe_selected {
+        modules.extend(WPE_NATIVE_MODULES);
+    }
+    let mut probes = Vec::with_capacity(modules.len());
+    for &module in &modules {
+        probes.push(pkg_config_module_present(host, module));
+    }
+    let presence_results = futures_util::stream::iter(probes)
+        .buffered(8)
+        .collect::<Vec<_>>()
+        .await;
+    if !presence_results
+        .into_iter()
+        .all(|result| matches!(result, Ok(true)))
+    {
+        return false;
+    }
+
+    for &library in VERSIONED_NATIVE_LIBRARIES
+        .iter()
+        .filter(|library| resolved_dependencies.contains(library.required_by))
+    {
+        if !matches!(
+            probe_native_library(host, library).await,
+            Ok(NativeLibraryStatus::Satisfied)
+        ) {
+            return false;
+        }
+    }
+
+    true
+}
 
 /// Outcome of probing one [`VersionedNativeLibrary`] with `pkg-config`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1784,6 +1906,64 @@ mod host_tests {
             &[String::from("libpipewire-0.3-dev")]
         );
     }
+
+    fn complete_nix_machine() -> (TestMachine, String) {
+        let machine = TestMachine::new();
+        for tool in ["cc", "ld", "pkg-config"] {
+            machine.install(tool);
+        }
+        let libclang_file = machine.file("nix-libclang/libclang.so.19.1", "");
+        let libclang_dir = libclang_file
+            .parent()
+            .expect("libclang dir")
+            .to_string_lossy()
+            .into_owned();
+        for module in super::CORE_CAPABILITY_MODULES {
+            machine.respond_pkg_config_module(module, "1.0.0");
+        }
+        (machine, libclang_dir)
+    }
+
+    #[test]
+    fn ok_when_nix_provides_capabilities_without_package_manager() {
+        let (machine, libclang_dir) = complete_nix_machine();
+        stage_project(&machine, &["waterui", "cros-libva", "libspa"]);
+        machine.respond_pkg_config_module("libva", "1.22.0");
+        machine.respond_pkg_config_var("libva_version", "2.22.0");
+        machine.respond_pkg_config_module("libpipewire-0.3", "1.2.0");
+        let host = machine.host([(String::from("LIBCLANG_PATH"), libclang_dir)]);
+        smol::block_on(LinuxSystemToolchain.check(&host))
+            .expect("complete Nix-provided capabilities must pass without any package manager");
+    }
+
+    #[test]
+    fn ok_when_nix_provides_capabilities_without_dpkg_packages() {
+        // Even on an Ubuntu runner where `apt-get` and `dpkg-query` exist,
+        // Nix-provided capabilities satisfy `LinuxSystemToolchain` without
+        // demanding Ubuntu `.deb` packages.
+        let (machine, libclang_dir) = complete_nix_machine();
+        machine.install("apt-get");
+        machine.install("dpkg-query");
+        let host = machine.host([
+            (String::from("LIBCLANG_PATH"), libclang_dir),
+            (String::from("WATERUI_FAKE_DPKG_INSTALLED"), String::new()),
+        ]);
+        smol::block_on(LinuxSystemToolchain.check(&host))
+            .expect("Nix-provided capabilities must bypass dpkg-query");
+    }
+
+    #[test]
+    fn nix_host_still_fails_when_selected_versioned_library_is_too_old() {
+        let (machine, libclang_dir) = complete_nix_machine();
+        stage_project(&machine, &["waterui-video", "cros-libva"]);
+        machine.respond_pkg_config_module("libva", "1.14.0");
+        let host = machine.host([(String::from("LIBCLANG_PATH"), libclang_dir)]);
+        let result = smol::block_on(LinuxSystemToolchain.check(&host));
+        assert!(
+            matches!(result, Err(ToolchainError::Unfixable(_))),
+            "outdated libva on a package-manager-less host must fail: {result:?}"
+        );
+    }
 }
 
 /// `check_native_libraries` probes pkg-config through the fake dispatcher, so
@@ -1792,7 +1972,10 @@ mod host_tests {
 mod wpe_module_tests {
     use std::collections::BTreeSet;
 
-    use super::{LinuxPackageManager, WPE_NATIVE_MODULES, check_native_libraries};
+    use super::{
+        CORE_CAPABILITY_MODULES, LinuxPackageManager, WPE_NATIVE_MODULES, check_native_libraries,
+        native_capabilities_satisfied,
+    };
     use crate::toolchain::ToolchainError;
     use crate::toolchain::testing::TestMachine;
 
@@ -1840,5 +2023,64 @@ mod wpe_module_tests {
             false,
         ))
         .expect("the WPE modules are not prerequisites without the runtime");
+    }
+
+    #[test]
+    fn native_capabilities_accept_libclang_path_and_llvm_config() {
+        let machine = TestMachine::new();
+        for tool in ["cc", "ld", "pkg-config"] {
+            machine.install(tool);
+        }
+        for module in CORE_CAPABILITY_MODULES {
+            machine.respond_pkg_config_module(module, "1.0.0");
+        }
+        let libclang_dir = machine
+            .file("nix-libclang/libclang.so.1", "")
+            .parent()
+            .expect("libclang dir")
+            .to_string_lossy()
+            .into_owned();
+
+        // Without LIBCLANG_PATH or llvm-config, capabilities are incomplete.
+        let bare = machine.host(Vec::<(String, String)>::new());
+        assert!(!smol::block_on(native_capabilities_satisfied(
+            &bare,
+            &BTreeSet::new(),
+            false
+        )));
+
+        // LIBCLANG_PATH satisfies libclang discovery.
+        let via_env = machine.host([(String::from("LIBCLANG_PATH"), libclang_dir.clone())]);
+        assert!(smol::block_on(native_capabilities_satisfied(
+            &via_env,
+            &BTreeSet::new(),
+            false
+        )));
+
+        // WPE requires cmake + WPE pkg-config modules.
+        assert!(!smol::block_on(native_capabilities_satisfied(
+            &via_env,
+            &BTreeSet::new(),
+            true
+        )));
+        machine.install("cmake");
+        for module in WPE_NATIVE_MODULES {
+            machine.respond_pkg_config_module(module, "1.0.0");
+        }
+        assert!(smol::block_on(native_capabilities_satisfied(
+            &via_env,
+            &BTreeSet::new(),
+            true
+        )));
+
+        // llvm-config --libdir also satisfies libclang discovery when LIBCLANG_PATH is unset.
+        machine.install("llvm-config");
+        machine.respond("LLVM_CONFIG_LIBDIR", &libclang_dir);
+        let via_llvm_config = machine.host(Vec::<(String, String)>::new());
+        assert!(smol::block_on(native_capabilities_satisfied(
+            &via_llvm_config,
+            &BTreeSet::new(),
+            false
+        )));
     }
 }
