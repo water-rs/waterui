@@ -733,10 +733,6 @@ hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "m
 # `DecodedAudioFrame` types — and `waterkit-core` keeps the whole waterkit
 # graph on one source. waterkit-*, waterui-image and waterui-video-gpu are
 # patched by the block at the bottom of this table.
-# `block` 0.1.6 declares the Blocks ABI symbol as an uninhabited extern
-# static. This pinned fork changes only that declaration to the symbol's byte
-# storage and takes its address as the opaque class pointer.
-block = { git = "https://github.com/Dicklesworthstone/rust-block", rev = "b39ae859d1ee8e8cb5eef6a516471f1578d26b96" }
 
 # The `cherenkov`/`filtrate` families live in this repository under
 # `graphics/` (water-rs/waterui#1449) and publish from here. Components
