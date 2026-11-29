@@ -257,14 +257,22 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
     }
 
     /// The `impl_widget_behavior` `prepare` hook: reconciles a pending
-    /// membership change before measure and render touch `self.tabs`, and
-    /// builds the inserted tabs' sub-views — the measure pass that follows
-    /// has no renderer to build on.
+    /// membership change before measure and render touch `self.tabs`, builds
+    /// the inserted tabs' sub-views, and forwards `prepare_for_measure` so
+    /// nested widgets that materialize during `prepare` are ready before
+    /// measurement.
     pub(crate) fn prepare_tabs(&mut self, renderer: &mut HydrolysisRenderer<E>, env: &Environment) {
         self.reconcile();
         let theme = renderer.theme();
         let look = self.look(&theme, env);
         self.prebuild_labels_for_look(renderer, env, Some(&look));
+        for tab in &mut self.tabs {
+            tab.label.prepare_for_measure(renderer);
+            if let Some(icon) = &mut tab.icon {
+                icon.prepare_for_measure(renderer);
+            }
+            tab.content.prepare_for_measure(renderer);
+        }
     }
 
     /// Eagerly build each tab's content sub-view during node construction.

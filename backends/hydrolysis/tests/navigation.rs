@@ -772,3 +772,68 @@ fn navigation_search_submit_active_and_suggestions() {
         "setting search_active to false dismisses the field and hides suggestions"
     );
 }
+
+#[test]
+fn navigation_split_prepares_column_child_before_measure() {
+    let selection = Binding::new(Some(1i32));
+    let mut app = mount_rendered(
+        Environment::new(),
+        move || {
+            let selection = selection.clone();
+            vstack((NavigationSplitView::new(
+                &selection,
+                || text("Sidebar"),
+                |_| {
+                    NavigationView::new("Detail", text("Body")).navigation_toolbar(
+                        waterui::navigation::NavigationToolbar::default().item(
+                            waterui::navigation::NavigationToolbarItem::new(
+                                waterui::navigation::NavigationToolbarPlacement::TopBarTrailing,
+                                waterui::component::button(label("Delete").icon(text("x")))
+                                    .action(|| {}),
+                            ),
+                        ),
+                    )
+                },
+            ),))
+        },
+        WINDOW_WIDTH,
+        WINDOW_HEIGHT,
+    );
+    app.settle();
+    assert!(
+        find_button(app.tree(), "Delete").is_some(),
+        "detail toolbar button must be present after split layout"
+    );
+}
+
+#[test]
+fn tabs_prepares_content_child_before_measure() {
+    let selection = Binding::new(0usize);
+    let mut app = mount_rendered(
+        Environment::new(),
+        move || {
+            let selection = selection.clone();
+            vstack((Tabs::new(
+                &selection,
+                vec![Tab::new("Tab", || {
+                    NavigationView::new("Tab", text("Body")).navigation_toolbar(
+                        waterui::navigation::NavigationToolbar::default().item(
+                            waterui::navigation::NavigationToolbarItem::new(
+                                waterui::navigation::NavigationToolbarPlacement::TopBarTrailing,
+                                waterui::component::button(label("Delete").icon(text("x")))
+                                    .action(|| {}),
+                            ),
+                        ),
+                    )
+                })],
+            ),))
+        },
+        480,
+        640,
+    );
+    app.settle();
+    assert!(
+        find_button(app.tree(), "Delete").is_some(),
+        "tab toolbar button must be present after tabs layout"
+    );
+}
