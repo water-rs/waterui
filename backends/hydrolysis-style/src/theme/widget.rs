@@ -607,9 +607,7 @@ pub trait WidgetTheme {
     /// centered selection band [`Chrome`](super::Chrome), layout measures, and
     /// row label styles.
     #[cfg(waterui_feature = "picker")]
-    fn wheel_picker(&self, spec: &super::PickerSpec, env: &Environment) -> super::WheelPickerLook {
-        super::picker::default_wheel_picker_look(spec, env)
-    }
+    fn wheel_picker(&self, spec: &super::PickerSpec, env: &Environment) -> super::WheelPickerLook;
 
     /// Return how the slider of `spec` looks and responds, as plain data
     /// (water-rs/waterui#1434): the measures it is laid out by, its track,

@@ -6,26 +6,22 @@ use crate::renderer::{
     TrackAction, WidgetRenderContext,
 };
 use crate::theme::{
-    CheckboxLook, Custom, DISABLED_FOREGROUND_ALPHA, Driven, Inputs, SpecTint, SwitchDrag,
-    SwitchLook, ToggleControl, ToggleSpec, WidgetTheme,
+    CheckboxLook, SpecTint, SwitchDrag, SwitchLook, ToggleControl, ToggleSpec, WidgetTheme,
 };
 #[cfg(feature = "accessibility")]
 use accesskit::{
     Action as AccessibilityAction, Node as AccessibilityNode, Role as AccessibilityNodeRole,
     Toggled as AccessibilityToggled,
 };
-use cherenkov_record::{Draw as _, Paint};
-use kurbo::{BezPath, PathEl, Point, RoundedRect, RoundedRectRadii, Stroke, Vec2};
-use nami::{Signal as _, SignalExt as _};
+use kurbo::{Point, Vec2};
+use nami::Signal as _;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use waterui_controls::theme::color::{AccentForeground, Foreground, Surface};
 use waterui_controls::toggle::{ToggleConfig, ToggleStyle};
 use waterui_core::Environment;
 use waterui_core::contract_violation;
 use waterui_core::layout::{LayoutDirection, Size as LayoutSize};
 use waterui_core::layout::{ProposalSize, StretchAxis, ViewDimensions};
-use waterui_graphics::color::Color;
 use waterui_interaction::interaction::InteractionState;
 
 use crate::widgets::util::{label_beside_control_bounds, mirrored_in, widget_disabled};
@@ -34,24 +30,14 @@ use crate::widgets::util::{label_beside_control_bounds, mirrored_in, widget_disa
 #[derive(Clone)]
 enum ToggleLook {
     Switch(SwitchLook),
-    Checkbox {
-        look: CheckboxLook,
-        mixed: ToggleControl,
-    },
+    Checkbox(CheckboxLook),
 }
 
 impl ToggleLook {
     /// The look `theme` gives a toggle of `spec` in `env`.
     fn resolve(theme: &Rc<dyn WidgetTheme>, spec: &ToggleSpec, env: &Environment) -> Self {
         match drawn_style(spec.style()) {
-            ToggleStyle::Checkbox => {
-                let look = theme.checkbox(spec, env);
-                let mixed = look
-                    .mixed_control()
-                    .cloned()
-                    .unwrap_or_else(|| default_mixed_checkbox_control(look.control(), spec, env));
-                Self::Checkbox { look, mixed }
-            }
+            ToggleStyle::Checkbox => Self::Checkbox(theme.checkbox(spec, env)),
             _ => Self::Switch(theme.switch(spec, env)),
         }
     }
@@ -59,78 +45,21 @@ impl ToggleLook {
     const fn control(&self) -> &ToggleControl {
         match self {
             Self::Switch(look) => look.control(),
-            Self::Checkbox { look, .. } => look.control(),
+            Self::Checkbox(look) => look.control(),
         }
     }
 
-    const fn active_control(&self, mixed: bool) -> &ToggleControl {
+    fn active_control(&self, mixed: bool) -> &ToggleControl {
         match self {
-            Self::Checkbox {
-                mixed: mixed_control,
-                ..
-            } if mixed => mixed_control,
+            Self::Checkbox(look) if mixed => look.mixed_control().unwrap_or_else(|| {
+                contract_violation!(
+                    "CheckboxLook missing mixed ToggleControl; themes must call CheckboxLook::with_mixed"
+                );
+                look.control()
+            }),
             _ => self.control(),
         }
     }
-}
-
-/// Synthesizes a theme-token-driven mixed (indeterminate) checkbox control
-/// matching `base`'s geometry, hit region, and motion when the active theme's
-/// [`CheckboxLook`] does not supply a bespoke [`CheckboxLook::mixed_control`].
-fn default_mixed_checkbox_control(
-    base: &ToggleControl,
-    spec: &ToggleSpec,
-    env: &Environment,
-) -> ToggleControl {
-    let container_paint = Driven::follow(
-        spec.tint().resolve(env).zip(
-            &Color::new(Foreground)
-                .with_opacity(DISABLED_FOREGROUND_ALPHA)
-                .resolve(env),
-        ),
-        |&(tint, dim), inputs: &Inputs<'_, bool>| {
-            Paint::from(if inputs.state.contains(InteractionState::DISABLED) {
-                dim
-            } else {
-                tint
-            })
-        },
-    );
-    let dash_paint = Driven::follow(
-        Color::new(AccentForeground)
-            .resolve(env)
-            .zip(&Color::new(Surface).resolve(env)),
-        |&(fg, dim), inputs: &Inputs<'_, bool>| {
-            Paint::from(if inputs.state.contains(InteractionState::DISABLED) {
-                dim
-            } else {
-                fg
-            })
-        },
-    );
-    let part = Custom::new(
-        (container_paint, dash_paint),
-        |recorder, frame, (fill, dash)| {
-            let side = frame.width().min(frame.height());
-            let radius = (side / 9.0).max(2.0);
-            recorder.fill(
-                RoundedRect::from_rect(frame, RoundedRectRadii::from_single_radius(radius)),
-                fill,
-            );
-            let inset = frame.width() * 0.22;
-            let mid_y = frame.center().y;
-            let path = BezPath::from_vec(vec![
-                PathEl::MoveTo(Point::new(frame.x0 + inset, mid_y)),
-                PathEl::LineTo(Point::new(frame.x1 - inset, mid_y)),
-            ]);
-            recorder.stroke(path, Stroke::new((side / 9.0).max(2.0)), dash);
-        },
-    );
-    ToggleControl::new(base.size(), base.motion().clone())
-        .label_spacing(base.get_label_spacing())
-        .reach(base.get_reach())
-        .hit(*base.get_hit())
-        .part(part)
 }
 
 /// The spec of the toggle `config` describes in `env`.

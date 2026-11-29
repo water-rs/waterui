@@ -15,7 +15,7 @@ use hydrolysis::theme::{
     NavigationBarLook, NavigationSpec, PickerSpec, ProgressSpec, RadioGroupLook,
     ScrollIndicatorLook, SegmentedLook, SegmentedSpec, SheetLook, SliderLook, SliderSpec,
     SnackbarLook, StepperLook, StepperSpec, SwitchLook, TableLook, TabsLook, TabsSpec,
-    TextFieldLook, TextFieldSpec, ToggleSpec, WidgetTheme,
+    TextFieldLook, TextFieldSpec, ToggleSpec, WheelPickerLook, WidgetTheme,
 };
 use hydrolysis::{
     AccessibilityActivationPointError, FontFamilyResolution, HeadlessColorFormat, HeadlessRuntime,
@@ -93,6 +93,10 @@ impl WidgetTheme for ErasedStyle {
 
     fn segmented_picker(&self, spec: &SegmentedSpec, env: &Environment) -> SegmentedLook {
         self.0.segmented_picker(spec, env)
+    }
+
+    fn wheel_picker(&self, spec: &PickerSpec, env: &Environment) -> WheelPickerLook {
+        self.0.wheel_picker(spec, env)
     }
 
     fn slider(&self, spec: &SliderSpec, env: &Environment) -> SliderLook {

@@ -124,7 +124,7 @@ pub use navigation::{
 };
 pub use picker::{
     MenuPickerLayout, MenuPickerLook, PickerSpec, RadioGroupLook, RadioLayout, WheelPickerLayout,
-    WheelPickerLook, default_wheel_picker_look,
+    WheelPickerLook,
 };
 pub use progress::{
     IndicatorLayout, IndicatorLook, LinearLayout, LinearProgressLook, ProgressControl, ProgressSpec,

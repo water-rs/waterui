@@ -2984,19 +2984,9 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         .retain(|id, _| visible_ids.contains(id));
 
     let list_style = state.borrow().config.style();
-    let legacy_unmigrated = look.get_style_metrics().is_none();
     if look.has_backdrop() {
         ctx.draw_context(|draw| {
             look.record_backdrop(&mut *draw, surface_viewport);
-        });
-    } else if legacy_unmigrated
-        && matches!(list_style, ListStyle::Grouped | ListStyle::InsetGrouped)
-    {
-        let backdrop = ctx
-            .renderer_mut()
-            .read_signal(&color::Background.resolve(env).computed());
-        ctx.draw_context(|draw| {
-            draw.fill(surface_viewport, backdrop);
         });
     }
 
@@ -3231,69 +3221,21 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                     .read_signal(&color::SelectionContainer.resolve(&row_env).computed())
             }
         });
-        let legacy_card_surface = (legacy_unmigrated && list_style == ListStyle::InsetGrouped)
-            .then(|| {
-                ctx.renderer_mut()
-                    .read_signal(&color::Surface.resolve(&row_env).computed())
-            });
-        let legacy_grouped_border =
-            (legacy_unmigrated && list_style == ListStyle::Grouped).then(|| {
-                ctx.renderer_mut()
-                    .read_signal(&color::Border.resolve(&row_env).computed())
-            });
         ctx.draw_context(|draw| {
             let corner_radius = f64::from(style_geom.corner_radius);
-            if let Some(surface) = legacy_card_surface {
-                let radii = chrome.card_radii(corner_radius);
-                let shape = kurbo::RoundedRect::from_rect(row_rect, radii);
-                draw.fill(shape, surface);
-                if let Some(fill) = selection_fill {
-                    draw.fill(shape, fill);
-                }
-            } else if legacy_unmigrated && list_style == ListStyle::Sidebar {
-                if let Some(fill) = selection_fill {
-                    let pill = kurbo::RoundedRect::from_rect(row_rect, corner_radius);
-                    draw.fill(pill, fill);
-                }
-            } else {
-                look.record_row(&mut *draw, row_rect, index);
-                if selected && look.has_selected_row() {
-                    look.record_selected_row(&mut *draw, row_rect);
-                } else if let Some(fill) = selection_fill {
-                    if corner_radius > 0.0 {
-                        if look.has_section_card() {
-                            let radii = chrome.card_radii(corner_radius);
-                            draw.fill(kurbo::RoundedRect::from_rect(row_rect, radii), fill);
-                        } else {
-                            draw.fill(kurbo::RoundedRect::from_rect(row_rect, corner_radius), fill);
-                        }
+            look.record_row(&mut *draw, row_rect, index);
+            if selected && look.has_selected_row() {
+                look.record_selected_row(&mut *draw, row_rect);
+            } else if let Some(fill) = selection_fill {
+                if corner_radius > 0.0 {
+                    if look.has_section_card() {
+                        let radii = chrome.card_radii(corner_radius);
+                        draw.fill(kurbo::RoundedRect::from_rect(row_rect, radii), fill);
                     } else {
-                        draw.fill(row_rect, fill);
+                        draw.fill(kurbo::RoundedRect::from_rect(row_rect, corner_radius), fill);
                     }
-                }
-                if let Some(border) = legacy_grouped_border {
-                    if chrome.is_section_first {
-                        draw.fill(
-                            kurbo::Rect::new(
-                                row_rect.x0,
-                                row_rect.y0,
-                                row_rect.x1,
-                                row_rect.y0 + 1.0,
-                            ),
-                            border,
-                        );
-                    }
-                    if chrome.is_section_last {
-                        draw.fill(
-                            kurbo::Rect::new(
-                                row_rect.x0,
-                                row_rect.y1 - 1.0,
-                                row_rect.x1,
-                                row_rect.y1,
-                            ),
-                            border,
-                        );
-                    }
+                } else {
+                    draw.fill(row_rect, fill);
                 }
             }
             if motion.lifted() {

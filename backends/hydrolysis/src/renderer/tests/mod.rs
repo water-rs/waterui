@@ -3742,6 +3742,7 @@ impl WidgetTheme for MinimalTestTheme {
     fn checkbox(&self, spec: &ToggleSpec, _env: &Environment) -> CheckboxLook {
         self.toggle_specs.borrow_mut().push(spec.clone());
         CheckboxLook::new(crate::testing::plain_toggle_control())
+            .with_mixed(crate::testing::plain_toggle_control())
     }
 
     #[cfg(feature = "stepper")]
@@ -3823,11 +3824,11 @@ impl WidgetTheme for MinimalTestTheme {
     }
 
     #[cfg(feature = "picker")]
-    fn wheel_picker(&self, spec: &PickerSpec, env: &Environment) -> crate::theme::WheelPickerLook {
+    fn wheel_picker(&self, spec: &PickerSpec, _env: &Environment) -> crate::theme::WheelPickerLook {
         self.picker_specs.borrow_mut().push(spec.clone());
         self.wheel_picker_look
             .clone()
-            .unwrap_or_else(|| crate::theme::default_wheel_picker_look(spec, env))
+            .unwrap_or_else(|| crate::testing::plain_wheel_picker_look(spec))
     }
 
     #[cfg(feature = "slider")]
@@ -4043,8 +4044,11 @@ impl WidgetTheme for MinimalTestTheme {
     }
 
     #[cfg(feature = "list")]
-    fn list(&self, _spec: &ListSpec, _env: &Environment) -> ListLook {
-        self.list_look.clone().unwrap_or_else(plain_list_look)
+    fn list(&self, spec: &ListSpec, _env: &Environment) -> ListLook {
+        self.list_look.clone().unwrap_or_else(|| {
+            plain_list_look()
+                .style_metrics(crate::theme::ListStyleMetrics::default_for(spec.style()))
+        })
     }
 
     #[cfg(feature = "table")]
