@@ -5,11 +5,8 @@ use waterui::Str;
 use waterui::ViewExt as _;
 use waterui::accessibility::AccessibilityRole;
 use waterui::graphics::color::{Color, Working, WorkingColor};
-use waterui::layout::{Size, UnitPoint};
-use waterui::reactive::constant;
-use waterui_graphics::backend::Picture;
-use waterui_graphics::backend::draw::Draw as _;
-use waterui_graphics::backend::draw::kurbo::{Rect, Shape as _};
+use waterui::layout::{Rect, Size, UnitPoint};
+use waterui_graphics::canvas::{Canvas, Drawing};
 use waterui_graphics::{
     AnimatedMeshGradient, AnimatedMeshGradientConfig, Gradient, MeshGradient, ShaderPaintView,
 };
@@ -55,20 +52,19 @@ fn shader_paint_view() -> impl waterui::View {
 }
 
 /// A drawing that names itself, the way an SVG with a `<title>` does.
-fn labeled_picture_view() -> impl waterui::View {
-    let recording = Picture::record(|scene| {
-        scene.fill(
-            Rect::new(0.0, 0.0, 24.0, 24.0).to_path(0.1),
-            WorkingColor::BLACK,
+fn labeled_drawing_view() -> impl waterui::View {
+    let drawing = Drawing::record(Size::new(24.0, 24.0), |cx| {
+        cx.fill(
+            Rect::from_size(Size::new(24.0, 24.0)),
+            WorkingColor::new([0.0, 0.0, 0.0, 1.0]),
         );
     });
-    Picture::new(Size::new(24.0, 24.0), constant(recording))
-        .offered_label(Str::from("Warning sign"))
+    Canvas::from(drawing).offered_label(Str::from("Warning sign"))
 }
 
 /// The same drawing, named by the application instead.
-fn renamed_picture_view() -> impl waterui::View {
-    labeled_picture_view().a11y_label("Severe weather")
+fn renamed_drawing_view() -> impl waterui::View {
+    labeled_drawing_view().a11y_label("Severe weather")
 }
 
 fn assert_image_node(app: &mut SemanticApp, case: &str, label: &str) {
@@ -114,20 +110,20 @@ fn shader_paint_exposes_accessibility_image(app: &mut SemanticApp) {
     );
 }
 
-#[waterui::test(labeled_picture_view)]
-fn a_picture_offers_its_own_name(app: &mut SemanticApp) {
-    assert_image_node(app, "a-picture-offers-its-own-name", "Warning sign");
+#[waterui::test(labeled_drawing_view)]
+fn a_drawing_canvas_offers_its_own_name(app: &mut SemanticApp) {
+    assert_image_node(app, "a-drawing-canvas-offers-its-own-name", "Warning sign");
 }
 
-#[waterui::test(renamed_picture_view)]
-fn the_application_label_wins_over_the_pictures_own(app: &mut SemanticApp) {
+#[waterui::test(renamed_drawing_view)]
+fn the_application_label_wins_over_the_drawings_own(app: &mut SemanticApp) {
     assert_image_node(
         app,
-        "the-application-label-wins-over-the-pictures-own",
+        "the-application-label-wins-over-the-drawings-own",
         "Severe weather",
     );
     assert!(
         !app.query().label("Warning sign").exists(),
-        "the picture's own name must not reach the tree once the application named it"
+        "the drawing's own name must not reach the tree once the application named it"
     );
 }

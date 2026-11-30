@@ -278,8 +278,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             // A paint marker only: its child patches as on its own.
             Self::Fill(node) => node.child.patch(renderer),
             Self::Color(_) | Self::Text(_) | Self::Widget(_) => PatchOutcome::NONE,
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => PatchOutcome::NONE,
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => PatchOutcome::NONE,
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => PatchOutcome::NONE,
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => PatchOutcome::NONE,
             // A lazy stack keeps only visible item subtrees. Patch those retained
@@ -342,8 +344,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             // `size_drifted` re-probes the last proposal and answers the
             // drift, which the next `measure` clears by rewriting
             // `measured` (water-rs/waterui#1957).
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(node) => node.size_drifted(),
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => node.size_drifted(),
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => false,
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => node.size_drifted(),
             #[cfg(hydrolysis_gpu)]

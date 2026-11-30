@@ -21,7 +21,7 @@ use cherenkov_record::{
 
 use waterui_core::contract_violation;
 use waterui_graphics::backend::HeldResources;
-#[cfg(hydrolysis_scene_view)]
+#[cfg(hydrolysis_recorded_leaf)]
 use waterui_graphics::backend::{NextFrame, SceneUpdate};
 
 use super::backdrop::{
@@ -32,8 +32,10 @@ use super::cell::NodeCell;
 use super::container::{ContainerMember, solo_effect};
 use super::motion::{LayerMotion, Motion};
 use super::placement::Placement;
-#[cfg(hydrolysis_scene_view)]
-use super::program::SceneContentSource;
+#[cfg(hydrolysis_canvas)]
+use super::program::CanvasSource;
+#[cfg(hydrolysis_shader_paint)]
+use super::program::ShaderPaintSource;
 use super::program::{
     ChromeMaterial, InnerProgram, Item, LiveItem, LiveOpacity, MaterialRequest, ProducerContent,
     Program, RunKey, ScopeKey, ScopeLive, ScopeProps,
@@ -661,7 +663,7 @@ impl<E: crate::text::TextEngine> Default for SceneFrames<E> {
 
 impl<E: crate::text::TextEngine> SceneFrames<E> {
     /// Files `request`, made by the content `owner` presents.
-    #[cfg(hydrolysis_scene_view)]
+    #[cfg(hydrolysis_recorded_leaf)]
     fn file(&mut self, owner: &Rc<NodeCell<E>>, request: NextFrame) {
         match request {
             NextFrame::Idle => {}
@@ -726,7 +728,7 @@ pub struct CommitCx<'m, 'tx, 's, T: LayerTarget<E>, E: crate::text::TextEngine> 
     wakes: &'m mut dyn FnMut(&Rc<NodeCell<E>>) -> ProducerWake,
     /// Where the scene nodes this commit presents file the frames their
     /// content asks for next.
-    #[cfg_attr(not(any(trybuild, hydrolysis_scene_view)), expect(dead_code))]
+    #[cfg_attr(not(any(trybuild, hydrolysis_recorded_leaf)), expect(dead_code))]
     scene_frames: &'m mut SceneFrames<E>,
 }
 
@@ -1388,10 +1390,15 @@ fn lower_program<T: LayerTarget<E>, E: crate::text::TextEngine>(
         child_canvas,
     );
 
-    #[cfg(hydrolysis_scene_view)]
+    #[cfg(hydrolysis_canvas)]
     assert!(
-        items.is_empty() || !matches!(producer, Some(ProducerContent::Scene(_))),
-        "hydrolysis commit: a scene view's frame holds only its scene"
+        items.is_empty() || !matches!(producer, Some(ProducerContent::Canvas(_))),
+        "hydrolysis commit: a canvas frame holds only its recording"
+    );
+    #[cfg(hydrolysis_shader_paint)]
+    assert!(
+        items.is_empty() || !matches!(producer, Some(ProducerContent::ShaderPaint(_))),
+        "hydrolysis commit: a shader paint frame holds only its recording"
     );
     let held_content = commit_producer(cx, cell, layers, producer.as_ref());
     if let Some(old) = std::mem::replace(&mut layers.content_held, held_content) {
@@ -1565,7 +1572,7 @@ fn lower_inner<T: LayerTarget<E>, E: crate::text::TextEngine>(
 fn commit_producer<T: LayerTarget<E>, E: crate::text::TextEngine>(
     cx: &mut CommitCx<'_, '_, '_, T, E>,
     #[cfg_attr(
-        not(any(hydrolysis_scene_view, hydrolysis_gpu)),
+        not(any(hydrolysis_recorded_leaf, hydrolysis_gpu)),
         expect(unused_variables)
     )]
     cell: &Rc<NodeCell<E>>,
@@ -1577,11 +1584,13 @@ fn commit_producer<T: LayerTarget<E>, E: crate::text::TextEngine>(
         Some(ProducerContent::Hosted { runtime, bounds }) => {
             mount_hosted(cx, layers, runtime, *bounds);
         }
-        #[cfg(hydrolysis_scene_view)]
-        Some(ProducerContent::Scene(source)) => {
-            // Content updated in place keeps the set its installed
-            // recording named.
-            return mount_scene(cx, cell, &layers.frame, source)
+        #[cfg(hydrolysis_canvas)]
+        Some(ProducerContent::Canvas(source)) => {
+            mount_canvas(cx, cell, &layers.frame, source);
+        }
+        #[cfg(hydrolysis_shader_paint)]
+        Some(ProducerContent::ShaderPaint(source)) => {
+            return mount_shader_paint(cx, cell, &layers.frame, source)
                 .or_else(|| layers.content_held.clone());
         }
         #[cfg(hydrolysis_gpu)]
@@ -1596,7 +1605,7 @@ fn commit_producer<T: LayerTarget<E>, E: crate::text::TextEngine>(
             bounds,
             visible,
         }) => mount_external(cx, cell, layers, runtime, *bounds, *visible),
-        #[cfg(not(any(hydrolysis_scene_view, hydrolysis_gpu)))]
+        #[cfg(not(any(hydrolysis_recorded_leaf, hydrolysis_gpu)))]
         Some(_) => unreachable!("ProducerContent has no variants in this build"),
         None => {
             if let Some((layer, _)) = layers.install.take() {
@@ -1611,7 +1620,7 @@ fn commit_producer<T: LayerTarget<E>, E: crate::text::TextEngine>(
 /// when either differs from what it was last told, ahead of the frame the
 /// commit is about to start — the surface's first, and the first at every new
 /// size. `deliver` hands the event to the surface's handler.
-#[cfg(any(hydrolysis_scene_view, hydrolysis_gpu))]
+#[cfg(any(hydrolysis_canvas, hydrolysis_gpu))]
 fn announce_surface_size(
     tracker: &mut crate::renderer::ResizeTracker,
     bounds: kurbo::Rect,
@@ -1624,65 +1633,87 @@ fn announce_surface_size(
     }
 }
 
-/// Brings a scene view's content up to date for the presented frame: in
-/// place when it keeps its installed recording, otherwise recorded into
-/// its frame against the target's resource table, rebuilding it when the
-/// table changed since its last record. Returns the resources a new
-/// recording names; `None` when the installed recording stays.
-#[cfg(hydrolysis_scene_view)]
-fn mount_scene<T: LayerTarget<E>, E: crate::text::TextEngine>(
+#[cfg(hydrolysis_canvas)]
+fn mount_canvas<T: LayerTarget<E>, E: crate::text::TextEngine>(
     cx: &mut CommitCx<'_, '_, '_, T, E>,
     cell: &Rc<NodeCell<E>>,
     frame: &Layer,
-    source: &SceneContentSource,
-) -> Option<HeldResources> {
+    source: &CanvasSource,
+) {
+    use crate::renderer::tree::CanvasRuntime;
+
     let resources = T::resources(cx.host);
-    let stale = source.association.borrow().as_ref().is_some_and(|weak| {
-        weak.upgrade()
-            .is_none_or(|table| !Rc::ptr_eq(&table, resources))
-    });
-    if stale {
-        let mut content = source.content.borrow_mut();
-        content.rebuild_for_engine();
-        content.set_invalidator(Some(Rc::clone(&source.invalidator)));
-    }
-    *source.association.borrow_mut() = Some(Rc::downgrade(resources));
     #[expect(
         clippy::cast_possible_truncation,
-        reason = "scene content sizes are logical points well inside f32"
+        reason = "canvas sizes are logical points well inside f32"
     )]
-    let (width, height) = (source.bounds.width() as f32, source.bounds.height() as f32);
-    // A recording made against a replaced table is never updated: the
-    // content records anew on this one.
-    let update = (!stale).then(|| {
-        source.content.borrow_mut().update_scene(
-            resources.waterui(),
-            waterui_graphics::backend::SceneFrame {
-                width,
-                height,
-                time: source.time,
-            },
-        )
+    let scene_frame = waterui_graphics::backend::SceneFrame {
+        width: source.bounds.width() as f32,
+        height: source.bounds.height() as f32,
+        time: source.time,
+    };
+    let update = {
+        let mut rt = source.runtime.borrow_mut();
+        let CanvasRuntime { view, session, .. } = &mut *rt;
+        view.prepare(session, resources.waterui(), scene_frame)
+    };
+    if let SceneUpdate::Retained { next } = update {
+        cx.scene_frames.file(cell, next);
+        return;
+    }
+    {
+        let mut rt = source.runtime.borrow_mut();
+        if rt.view.wants_input_events() {
+            let CanvasRuntime { view, resize, .. } = &mut *rt;
+            announce_surface_size(resize, source.bounds, cx.display_scale, |event| {
+                view.input(event);
+            });
+        }
+    }
+    let mut next = NextFrame::Idle;
+    cx.tx[frame].record(|recorder| {
+        let mut rt = source.runtime.borrow_mut();
+        let CanvasRuntime { view, session, .. } = &mut *rt;
+        next = view.record(session, recorder, resources.waterui(), scene_frame);
     });
-    if let Some(SceneUpdate::Retained { next }) = update {
+    cx.scene_frames.file(cell, next);
+    cx.stats.installs += 1;
+}
+
+#[cfg(hydrolysis_shader_paint)]
+fn mount_shader_paint<T: LayerTarget<E>, E: crate::text::TextEngine>(
+    cx: &mut CommitCx<'_, '_, '_, T, E>,
+    cell: &Rc<NodeCell<E>>,
+    frame: &Layer,
+    source: &ShaderPaintSource,
+) -> Option<HeldResources> {
+    use crate::renderer::tree::ShaderPaintRuntime;
+
+    let resources = T::resources(cx.host);
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "shader paint sizes are logical points well inside f32"
+    )]
+    let scene_frame = waterui_graphics::backend::SceneFrame {
+        width: source.bounds.width() as f32,
+        height: source.bounds.height() as f32,
+        time: source.time,
+    };
+    let update = {
+        let mut rt = source.runtime.borrow_mut();
+        let ShaderPaintRuntime { scene, session, .. } = &mut *rt;
+        scene.prepare(session, resources.waterui(), scene_frame)
+    };
+    if let SceneUpdate::Retained { next } = update {
         cx.scene_frames.file(cell, next);
         return None;
     }
     let mut names = resources.waterui().recording();
-    let content = Rc::clone(&source.content);
-    if content.borrow().wants_input_events() {
-        announce_surface_size(
-            &mut source.resize.borrow_mut(),
-            source.bounds,
-            cx.display_scale,
-            |event| content.borrow_mut().input(event),
-        );
-    }
     let mut next = NextFrame::Idle;
     cx.tx[frame].record(|recorder| {
-        next = content
-            .borrow_mut()
-            .build_scene(recorder, &mut names, width, height);
+        let mut rt = source.runtime.borrow_mut();
+        let ShaderPaintRuntime { scene, session, .. } = &mut *rt;
+        next = scene.record(session, recorder, &mut names, scene_frame);
     });
     cx.scene_frames.file(cell, next);
     cx.stats.installs += 1;

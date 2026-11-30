@@ -16,8 +16,8 @@ use waterui_core::layout::{
     Layout, LayoutError, LayoutPlacement, PlacedSubview, Rect as LayoutRect, ResolvedExtent,
     SubviewPlacement, place_layout, resolve_layout_extent,
 };
-#[cfg(hydrolysis_scene_view)]
-use waterui_graphics::backend::scene_stretch_axis;
+#[cfg(hydrolysis_canvas)]
+use waterui_graphics::backend::canvas_stretch_axis;
 use waterui_layout::scroll::{Axis as ScrollAxis, scroll_stretch_axis};
 
 impl<E: crate::text::TextEngine> RenderNode<E> {
@@ -105,10 +105,14 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Retain(node) => node.child.stretch(),
             Self::Env(node) => node.child.stretch(),
             Self::Dynamic(node) => node.child.borrow().stretch(),
-            // Scene content that is naturally a size is content-sized and claims
+            // Canvas content that is naturally a size is content-sized and claims
             // no leftover space; content that has no size of its own fills.
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(node) => scene_stretch_axis(node.content.borrow().intrinsic_size()),
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => {
+                canvas_stretch_axis(node.runtime.borrow().view.intrinsic_size().snapshot())
+            }
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => StretchAxis::Both,
             // GPU content's stretch is the view's declared contract, fixed
             // at construction by `intrinsic_size`: a live `measure` answer
             // that resolves later is a size, not a new stretch declaration
@@ -237,12 +241,17 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             // Scene content that is naturally a size (an SVG's viewBox, a
             // formula's typeset box) answers with it on whichever axis the
             // container left open; content that is not fills the proposal.
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(node) => {
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => {
                 let dimensions = node.intrinsic_dimensions(proposal);
                 node.measured.set(Some((proposal, dimensions.size)));
                 dimensions
             }
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => ViewDimensions::new(Size::new(
+                proposal.width.unwrap_or(0.0),
+                proposal.height.unwrap_or(0.0),
+            )),
             // GPU content answers like a scene: content that is naturally a
             // size is content-sized; content without one fills the proposal.
             #[cfg(hydrolysis_gpu)]
@@ -473,8 +482,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             // Leaves: a scroll answers its offer, text measures itself, and
             // scene/GPU/external content answers its intrinsic size.
             Self::Color(_) | Self::Text(_) | Self::Scroll(_) => Ok(None),
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => Ok(None),
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => Ok(None),
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => Ok(None),
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => Ok(None),
         }
@@ -563,8 +574,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 node.item_cache.borrow_mut().prepare_for_measure(renderer);
             }
             Self::Color(_) | Self::Text(_) => {}
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => {}
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => {}
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => {}
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => {}
         }
@@ -965,8 +978,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             }
             // Color and GPU leaves render at flush from `ctx.bounds`.
             Self::Color(_) => {}
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => {}
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => {}
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => {}
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => {}
         }
@@ -1247,8 +1262,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         hash_frame(hasher, frame);
         match self {
             Self::Color(_) | Self::Text(_) | Self::Widget(_) => {}
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => {}
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => {}
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => {}
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => {}
             Self::Opacity(node) => node.child.signature_into(frame, hasher),
@@ -1422,8 +1439,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 .child
                 .resolve_scroll_item_target(item, cached_index, handle),
             Self::Scroll(_) | Self::Color(_) | Self::Text(_) | Self::Widget(_) => None,
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => None,
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => None,
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => None,
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => None,
         }

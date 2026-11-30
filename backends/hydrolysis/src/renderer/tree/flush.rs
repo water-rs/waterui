@@ -144,8 +144,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             | Self::LazyStack(_)
             | Self::Collection(_)
             | Self::Widget(_) => true,
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => true,
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => true,
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => true,
             #[cfg(waterui_feature = "effects")]
             Self::Filtered(_) => true,
             #[cfg(hydrolysis_gpu)]
@@ -188,13 +190,6 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         self.record_linked(renderer, ctx, env);
     }
 
-    #[cfg_attr(
-        all(feature = "accessibility", hydrolysis_scene_view),
-        expect(
-            clippy::used_underscore_binding,
-            reason = "feature-gated bindings are underscored for the builds that compile them out"
-        )
-    )]
     #[expect(
         clippy::too_many_lines,
         reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
@@ -858,25 +853,29 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 }
                 renderer.pop_render_owner();
             }
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(node) => {
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => {
                 renderer.state.counters.recorded_view_contents += 1;
-                // The drawing's own name and content, read every flush: content
-                // that follows a signal answers with what it currently draws.
                 let (content_label, content_value, wants_input) = {
-                    let content = node.content.borrow();
+                    let rt = node.runtime.borrow();
                     (
-                        content.accessibility_label(),
-                        content.accessibility_value(),
-                        content.wants_input_events(),
+                        rt.view.label().snapshot().map(|s| s.to_string()),
+                        rt.view.value().snapshot().map(|s| s.to_string()),
+                        rt.view.wants_input_events(),
                     )
                 };
                 renderer.push_render_owner(&node.accessibility_identity);
-                #[allow(
-                    clippy::let_unit_value,
-                    reason = "without the accessibility feature the stub returns (); with it the binding carries the focus id into the input-target registration below"
-                )]
-                let _focus_node = emit_graphics_image_accessibility(
+                #[cfg(feature = "accessibility")]
+                let focus_node = emit_graphics_image_accessibility(
+                    renderer,
+                    Some(ctx),
+                    env,
+                    content_label,
+                    content_value,
+                    wants_input,
+                );
+                #[cfg(not(feature = "accessibility"))]
+                emit_graphics_image_accessibility(
                     renderer,
                     Some(ctx),
                     env,
@@ -885,29 +884,58 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     wants_input,
                 );
                 renderer.pop_render_owner();
-                // The content re-records itself onto its keyed layer at
-                // `surface.update` every frame (#1324): the flush only
-                // presents the layer.
                 renderer.program().program_mut().producer =
-                    Some(mount::ProducerContent::Scene(mount::SceneContentSource {
-                        content: Rc::clone(&node.content),
-                        invalidator: Rc::clone(&node.invalidator),
-                        association: Rc::clone(&node.association),
-                        resize: Rc::clone(&node.resize),
+                    Some(mount::ProducerContent::Canvas(mount::CanvasSource {
+                        runtime: Rc::clone(&node.runtime),
                         bounds: ctx.bounds(),
                         time: renderer.frame_instant(),
                     }));
-                // Content that handles its own input receives the pointer,
-                // keyboard, IME and scroll events landing on its bounds, through
-                // the same routing an interactive `GpuView` uses.
                 if wants_input {
                     renderer.register_surface_input_target(
                         ctx.bounds(),
-                        Rc::clone(&node.content),
+                        Rc::clone(&node.runtime),
                         #[cfg(feature = "accessibility")]
-                        _focus_node,
+                        focus_node,
                     );
                 }
+            }
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => {
+                renderer.state.counters.recorded_view_contents += 1;
+                let (content_label, content_value) = {
+                    let rt = node.runtime.borrow();
+                    (
+                        rt.scene.label().snapshot().map(|s| s.to_string()),
+                        rt.scene.value().snapshot().map(|s| s.to_string()),
+                    )
+                };
+                renderer.push_render_owner(&node.accessibility_identity);
+                #[cfg(feature = "accessibility")]
+                let _ = emit_graphics_image_accessibility(
+                    renderer,
+                    Some(ctx),
+                    env,
+                    content_label,
+                    content_value,
+                    false,
+                );
+                #[cfg(not(feature = "accessibility"))]
+                emit_graphics_image_accessibility(
+                    renderer,
+                    Some(ctx),
+                    env,
+                    content_label,
+                    content_value,
+                    false,
+                );
+                renderer.pop_render_owner();
+                renderer.program().program_mut().producer = Some(
+                    mount::ProducerContent::ShaderPaint(mount::ShaderPaintSource {
+                        runtime: Rc::clone(&node.runtime),
+                        bounds: ctx.bounds(),
+                        time: renderer.frame_instant(),
+                    }),
+                );
             }
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => {
@@ -1373,14 +1401,14 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 }
                 renderer.pop_accessibility_owner();
             }
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(node) => {
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => {
                 let (content_label, content_value, wants_input) = {
-                    let content = node.content.borrow();
+                    let rt = node.runtime.borrow();
                     (
-                        content.accessibility_label(),
-                        content.accessibility_value(),
-                        content.wants_input_events(),
+                        rt.view.label().snapshot().map(|s| s.to_string()),
+                        rt.view.value().snapshot().map(|s| s.to_string()),
+                        rt.view.wants_input_events(),
                     )
                 };
                 renderer.push_accessibility_owner(&node.accessibility_identity);
@@ -1394,16 +1422,32 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 );
                 renderer.pop_accessibility_owner();
                 if wants_input {
-                    // The semantic walk registers the same input target the
-                    // rendered flush would — there is no layout to bound it,
-                    // so it is a focus-bookkeeping slot (keyboard traversal,
-                    // `.focused`), not a hit rect.
                     renderer.register_surface_input_target(
                         kurbo::Rect::ZERO,
-                        Rc::clone(&node.content),
+                        Rc::clone(&node.runtime),
                         focus_node,
                     );
                 }
+            }
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => {
+                let (content_label, content_value) = {
+                    let rt = node.runtime.borrow();
+                    (
+                        rt.scene.label().snapshot().map(|s| s.to_string()),
+                        rt.scene.value().snapshot().map(|s| s.to_string()),
+                    )
+                };
+                renderer.push_accessibility_owner(&node.accessibility_identity);
+                let _ = emit_graphics_image_accessibility(
+                    renderer,
+                    None,
+                    env,
+                    content_label,
+                    content_value,
+                    false,
+                );
+                renderer.pop_accessibility_owner();
             }
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => {

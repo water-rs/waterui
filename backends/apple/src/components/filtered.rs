@@ -3384,7 +3384,7 @@ mod tests {
 }
 
 /// The fixture the native trials mount: a filtered leaf through the real
-/// `build_filtered_parts` construction over a real `SceneView` GPU-surface
+/// `build_filtered_parts` construction over a real `GpuView` GPU-surface
 /// child on the parent's runtime, plus the probe handles each settle
 /// contract assertion needs. Compiled only with `native-test` on macOS;
 /// never in a production build, never on iOS.
@@ -3413,14 +3413,14 @@ pub mod native_test {
         MetalTexture, Mounted, PlatformView, Rc, RefCell, Retained, Weak, build_filtered_parts,
         fmt, output_pixel_format, render_frame, settle_capture_failure, wgpu,
     };
-    use crate::components::gpu_surface::native_test::{MountedSceneSurface, fixture_env};
+    use crate::components::gpu_surface::native_test::{MountedGpuSurface, fixture_env};
     use cocoa_ui::MainThreadMarker;
     use std::sync::Arc;
 
     /// A filtered leaf mounted through the production
     /// [`build_filtered_parts`] construction.
     ///
-    /// The child is a real `MountedSceneSurface` mounted into the host's
+    /// The child is a real `MountedGpuSurface` mounted into the host's
     /// hidden content subtree — `child` stays owned beside the leaf so a
     /// trial settles the child first and feeds the carrier the child's
     /// capturable answers back into the filtered settle.
@@ -3443,7 +3443,7 @@ pub mod native_test {
         /// the window's content view, the trials size this one.
         container: Retained<PlatformView>,
         /// The GPU-surface child mounted inside the hidden content subtree.
-        pub child: MountedSceneSurface,
+        pub child: MountedGpuSurface,
         /// The shared GPU runtime.
         pub runtime: GpuRuntime,
         /// The filling effect's encoded-frame count — `Some` on a
@@ -3713,7 +3713,7 @@ pub mod native_test {
     }
 
     impl MountedFilteredSurface {
-        /// Mounts the `SceneView` child through `build_surface_parts` and
+        /// Mounts the `GpuView` child through `build_surface_parts` and
         /// builds the filtered leaf over it with an empty effect chain —
         /// the settle contract under trial is the failure's, not an
         /// effect's. Async because adapter/device creation is; the trial
@@ -3769,7 +3769,7 @@ pub mod native_test {
         }
 
         /// An empty-chain filtered leaf whose hidden content is a nested
-        /// filtered leaf over the `SceneView` child; the nested leaf's
+        /// filtered leaf over the `GpuView` child; the nested leaf's
         /// [`FillEffect`] setup waits on the returned gate, so the outer
         /// leaf's captures defer on a live context until it is released.
         ///
@@ -3784,7 +3784,7 @@ pub mod native_test {
             mtm: MainThreadMarker,
         ) -> Result<(Self, SetupGate), String> {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
-            let child = MountedSceneSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
+            let child = MountedGpuSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
             let (release, gate) = oneshot::channel();
             let nested = filtered_parts(
                 mtm,
@@ -3812,7 +3812,7 @@ pub mod native_test {
             runtime: GpuRuntime,
             effects: Vec<Box<dyn ErasedEffect>>,
         ) -> Result<Self, String> {
-            let child = MountedSceneSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
+            let child = MountedGpuSurface::mount_in(mtm, &fixture_env(runtime.clone()))?;
             let parts = filtered_parts(mtm, &runtime, &child.platform_view(), effects);
             Ok(Self::assemble(mtm, parts, None, child, runtime))
         }
@@ -3821,7 +3821,7 @@ pub mod native_test {
             mtm: MainThreadMarker,
             parts: FilteredParts,
             nested: Option<FilteredParts>,
-            child: MountedSceneSurface,
+            child: MountedGpuSurface,
             runtime: GpuRuntime,
         ) -> Self {
             let container = PlatformView::new(mtm);

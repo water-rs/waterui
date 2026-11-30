@@ -342,8 +342,10 @@ pub enum ProducerContent {
         runtime: Rc<crate::hosted::HostedRuntime>,
         bounds: kurbo::Rect,
     },
-    #[cfg(hydrolysis_scene_view)]
-    Scene(SceneContentSource),
+    #[cfg(hydrolysis_canvas)]
+    Canvas(CanvasSource),
+    #[cfg(hydrolysis_shader_paint)]
+    ShaderPaint(ShaderPaintSource),
     #[cfg(hydrolysis_gpu)]
     Gpu {
         runtime: Rc<RefCell<crate::gpu_view::GpuContentRuntime>>,
@@ -358,16 +360,21 @@ pub enum ProducerContent {
     },
 }
 
-/// A `SceneView`'s content: it records at commit against the target's
+/// A `Canvas` leaf's content: it records at commit against the target's
 /// resources (§C).
-#[cfg(hydrolysis_scene_view)]
-pub struct SceneContentSource {
-    pub content: Rc<RefCell<Box<dyn waterui_graphics::backend::SceneContent>>>,
-    pub invalidator: waterui_graphics::backend::SceneInvalidator,
-    pub association: Rc<RefCell<Option<std::rc::Weak<crate::renderer::recording::SceneResources>>>>,
-    /// The size and scale the content's input handler was last told about,
-    /// shared with the node so it survives each flush's fresh source.
-    pub resize: Rc<RefCell<crate::renderer::ResizeTracker>>,
+#[cfg(hydrolysis_canvas)]
+pub struct CanvasSource {
+    pub runtime: Rc<RefCell<crate::renderer::tree::CanvasRuntime>>,
+    pub bounds: kurbo::Rect,
+    /// The instant of the frame the commit presents.
+    pub time: crate::time::Instant,
+}
+
+/// A `ShaderPaintView` leaf's content: it records at commit against the
+/// target's resources (§C).
+#[cfg(hydrolysis_shader_paint)]
+pub struct ShaderPaintSource {
+    pub runtime: Rc<RefCell<crate::renderer::tree::ShaderPaintRuntime>>,
     pub bounds: kurbo::Rect,
     /// The instant of the frame the commit presents.
     pub time: crate::time::Instant,

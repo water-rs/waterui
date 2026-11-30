@@ -2097,18 +2097,16 @@ mod generation_tests {
     use super::*;
     use crate::platform::{OffscreenGpuContext, PaintedWindow as _};
     use crate::renderer::tests::{MinimalTestTheme, test_environment};
-    use cherenkov_record::{
-        Draw as _, FontId, Glyph, GlyphRun, GlyphStyle, ImageId, Recorder, Sampling, WorkingColor,
-    };
     use core::time::Duration;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::rc::Rc;
     use std::time::Instant;
-    use waterui_core::{AnyView, handler::AnyViewBuilder};
-    use waterui_graphics::backend::{
-        FontSource, ImageData, NextFrame, RecordingResources, Registered, Rgba8, SceneContent,
-        SceneInvalidator, SceneView,
+    use waterui_core::layout::{Point as LPoint, Rect as LRect, Size as LSize};
+    use waterui_core::{AnyView, Binding, handler::AnyViewBuilder};
+    use waterui_graphics::canvas::{
+        Canvas, Font as CFont, Glyph, GlyphRun, ImageSource, PixelBuffer, PixelFormat, Sampling,
     };
+    use waterui_graphics::color::WorkingColor;
 
     /// Replaces `runtime`'s GPU context: the platform window is rebuilt on
     /// `gpu`'s own context id (its generation's own `SharedEngineState`, fresh
@@ -2139,117 +2137,42 @@ mod generation_tests {
         }
     }
 
-    /// Scene content that registers real resources — the installed Roboto
-    /// test font and a synthesized 4x4 image — on whatever
-    /// `RecordingResources` table the engine hands it, then names them into
-    /// the recording (which asserts the table that owns them) and draws a
-    /// fill, a glyph run and the image. Engine-bound `Registered` handles
-    /// and the invalidator are cleared by `rebuild_for_engine`; the
-    /// semantic `builds`/`installs` counters are ordinary view state and
-    /// survive replacement.
-    struct ResourceSceneContent {
-        builds: Rc<Cell<u32>>,
-        rebuilds: Rc<Cell<u32>>,
-        installs: Rc<Cell<u32>>,
-        latest: Rc<RefCell<Option<SceneInvalidator>>>,
-        font: Option<Registered<FontId>>,
-        image: Option<Registered<ImageId>>,
-    }
-
-    impl SceneContent for ResourceSceneContent {
-        fn build_scene(
-            &mut self,
-            recorder: &mut Recorder,
-            resources: &mut RecordingResources<'_>,
-            width: f32,
-            height: f32,
-        ) -> NextFrame {
-            let _ = (width, height);
-            self.builds.set(self.builds.get() + 1);
-            if self.font.is_none() {
-                self.font = Some(
-                    resources
-                        .font(FontSource::bytes(crate::text::fonts::installed_font_bytes(
-                            "Roboto",
-                        )))
-                        .expect("test font registers on the engine's resource table"),
+    fn resource_canvas(draws: Rc<Cell<u32>>, trigger: Binding<u32>) -> Canvas {
+        let font = CFont::from_bytes(crate::text::fonts::installed_font_bytes("Roboto"), 0);
+        let mut pixels = Vec::with_capacity(4 * 4 * 4);
+        for index in 0_u8..16 {
+            pixels.extend_from_slice(&[255, index * 16, 64, 255]);
+        }
+        let image = ImageSource::new(PixelBuffer::new(4, 4, PixelFormat::Rgba8, pixels))
+            .expect("valid image data");
+        Canvas::new(move |cx| {
+            let draws = Rc::clone(&draws);
+            cx.scope(trigger.clone(), move |cx, _| {
+                draws.set(draws.get() + 1);
+                cx.fill(
+                    LRect::new(LPoint::new(8.0, 8.0), LSize::new(32.0, 16.0)),
+                    WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
                 );
-            }
-            if self.image.is_none() {
-                let mut pixels = Vec::with_capacity(4 * 4 * 4);
-                for index in 0_u8..16 {
-                    pixels.extend_from_slice(&[255, index * 16, 64, 255]);
-                }
-                self.image = Some(
-                    resources
-                        .image(ImageData::<Rgba8>::new(4, 4, pixels).expect("valid image data"))
-                        .expect("test image registers on the engine's resource table"),
+                let glyphs: Vec<Glyph> = (10_u32..80)
+                    .step_by(7)
+                    .enumerate()
+                    .map(|(i, id)| Glyph {
+                        id,
+                        x: crate::num_cast::usize_as_f32(i).mul_add(7.0, 8.0),
+                        y: 38.0,
+                    })
+                    .collect();
+                cx.glyphs(
+                    GlyphRun::new(font.clone(), 16.0, glyphs),
+                    WorkingColor::new([0.0, 0.0, 1.0, 1.0]),
                 );
-            }
-            // Naming a `Registered` whose table is not this recording's
-            // table is `None` — the expectation itself proves the
-            // association retargeted the new engine's table after
-            // replacement.
-            let font_id = resources
-                .name(self.font.as_ref().expect("registered"))
-                .expect("the font is registered on the replacement engine's table");
-            let image_id = resources
-                .name(self.image.as_ref().expect("registered"))
-                .expect("the image is registered on the replacement engine's table");
-            // Red band across the top: fill pixels on the device.
-            recorder.fill(
-                kurbo::Rect::new(8.0, 8.0, 40.0, 24.0),
-                WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
-            );
-            // A row of real glyphs through the registered font: the band
-            // collects whatever outlines the face maps these ids to.
-            recorder.glyphs(
-                GlyphRun {
-                    font: font_id,
-                    size: 16.0,
-                    coords: Vec::new().into(),
-                    glyphs: (10_u32..80)
-                        .step_by(7)
-                        .enumerate()
-                        .map(|(i, id)| Glyph {
-                            id,
-                            x: crate::num_cast::usize_as_f32(i).mul_add(7.0, 8.0),
-                            y: 38.0,
-                            transform: None,
-                        })
-                        .collect::<Vec<_>>()
-                        .into(),
-                    style: GlyphStyle::Fill,
-                },
-                WorkingColor::new([0.0, 0.0, 1.0, 1.0]),
-            );
-            // The registered image, nearest-sampled so each texel lands on a
-            // deterministic 2x2 pixel block.
-            recorder.image(
-                image_id,
-                kurbo::Rect::new(8.0, 48.0, 16.0, 56.0),
-                Sampling::Nearest,
-            );
-            NextFrame::Idle
-        }
-
-        fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
-            if invalidator.is_some() {
-                self.installs.set(self.installs.get() + 1);
-            }
-            *self.latest.borrow_mut() = invalidator;
-        }
-
-        /// Engine-bound state drops: the `Registered` handles belong to the
-        /// old engine's table and — as the contract permits — the installed
-        /// invalidator, which the host re-installs before the next record.
-        /// Semantic counters stay.
-        fn rebuild_for_engine(&mut self) {
-            self.rebuilds.set(self.rebuilds.get() + 1);
-            self.latest.replace(None);
-            self.font = None;
-            self.image = None;
-        }
+                cx.image_sampled(
+                    image.clone(),
+                    LRect::new(LPoint::new(8.0, 48.0), LSize::new(8.0, 8.0)),
+                    Sampling::Nearest,
+                );
+            });
+        })
     }
 
     /// Where in the capture frame the driver reports the device lost: the
@@ -2339,36 +2262,23 @@ mod generation_tests {
         capture_survives_a_device_lost_mid_frame(LossPoll::Second);
     }
 
-    /// Mounts a resource-registering `SceneView` on a real GPU context,
+    /// Mounts a resource-registering `Canvas` on a real GPU context,
     /// destroys its device (the asynchronous device-lost callback must
     /// arrive within a bounded observation), swaps in a fresh context, and
     /// verifies the retained content rebuilds its engine state exactly once
     /// on the new table while ordinary frames and captures stay quiet.
     #[test]
     fn device_replacement_rebuilds_scene_resources_once() {
-        let builds = Rc::new(Cell::new(0_u32));
-        let rebuilds = Rc::new(Cell::new(0_u32));
-        let installs = Rc::new(Cell::new(0_u32));
-        let latest = Rc::new(RefCell::new(None));
+        let draws = Rc::new(Cell::new(0_u32));
+        let trigger = Binding::new(0_u32);
         let gpu_a = OffscreenGpuContext::for_tests();
         let mut runtime = HeadlessRuntime::new_for_tests_on_context(
             gpu_a,
             test_environment(),
             AnyViewBuilder::new({
-                let builds = Rc::clone(&builds);
-                let rebuilds = Rc::clone(&rebuilds);
-                let installs = Rc::clone(&installs);
-                let latest = Rc::clone(&latest);
-                move || {
-                    AnyView::new(SceneView::new(ResourceSceneContent {
-                        builds: Rc::clone(&builds),
-                        rebuilds: Rc::clone(&rebuilds),
-                        installs: Rc::clone(&installs),
-                        latest: Rc::clone(&latest),
-                        font: None,
-                        image: None,
-                    }))
-                }
+                let draws = Rc::clone(&draws);
+                let trigger = trigger.clone();
+                move || AnyView::new(resource_canvas(Rc::clone(&draws), trigger.clone()))
             }),
             96,
             64,
@@ -2376,15 +2286,8 @@ mod generation_tests {
         );
         let t0 = Instant::now();
         runtime.pump_at(true, t0);
-        assert_eq!(rebuilds.get(), 0, "first mount must not rebuild");
-        assert!(builds.get() >= 1, "first frame records the scene");
-        let builds_before_replacement = builds.get();
-        assert_eq!(installs.get(), 1, "mount installs the invalidator once");
+        assert_eq!(draws.get(), 1, "first frame draws the canvas once");
 
-        // Destroy the actual device through wgpu, then drive the device's own
-        // reclaim — the mechanism every frame's `reclaim_device` uses — so
-        // wgpu detects the loss lazily and delivers the platform-installed
-        // callback. Bounded wait: a missing callback fails, never skips.
         let surface = runtime.runtime.platform.surface().gpu();
         let device_loss = surface.device_loss().clone();
         surface.device().destroy();
@@ -2403,29 +2306,18 @@ mod generation_tests {
         let _replaced = replace_gpu_context(&mut runtime, gpu_b);
 
         let mut second = runtime.pump_at(true, t0 + Duration::from_millis(16));
-        assert_eq!(
-            rebuilds.get(),
-            1,
-            "replacement rebuilds content exactly once"
-        );
-        assert_eq!(installs.get(), 2, "invalidator re-installed after rebuild");
         let snapshot = second.snapshot.take().expect("capture after replacement");
         assert_eq!((snapshot.width(), snapshot.height()), (96, 64));
         let pixel = |x: usize, y: usize| {
             let offset = (y * 96 + x) * 4;
             &snapshot.rgba8()[offset..offset + 4]
         };
-        // The fill covers (8,8)..(40,24): real red pixels on the new device.
         assert!(pixel(24, 16)[0] > 200, "fill renders on the new device");
-        // The image's first texel is (255,0,64,255); nearest sampling pins it
-        // to a deterministic block on the NEW table's registration.
         assert_eq!(
             pixel(9, 49),
             &[255, 0, 64, 255],
             "registered image texel renders on the replacement device"
         );
-        // The glyphs are opaque blue: require strong B, weak R and G, so the
-        // red fill, image texels and an opaque background cannot pass.
         let glyph_ink = (26..42)
             .flat_map(|y| (8..80).map(move |x| (x, y)))
             .filter(|&(x, y)| {
@@ -2435,26 +2327,19 @@ mod generation_tests {
             .count();
         assert!(glyph_ink > 0, "registered font's blue glyphs render");
 
-        // Ordinary later frames and captures never rebuild again.
+        let draws_after_replacement = draws.get();
         runtime.pump_at(false, t0 + Duration::from_millis(32));
         runtime.pump_at(true, t0 + Duration::from_millis(48));
-        assert_eq!(rebuilds.get(), 1, "later frames do not rebuild again");
-        assert!(
-            builds.get() > builds_before_replacement,
-            "semantic view state survives replacement"
+        assert_eq!(
+            draws.get(),
+            draws_after_replacement,
+            "later frames retain the recorded canvas on the replacement device"
         );
 
-        // The re-installed invalidator is the retained semantic callback:
-        // firing it still requests a frame on the live renderer, so the
-        // fine-grained invalidation path resumed on the new engine.
-        let invalidator = latest
-            .borrow()
-            .clone()
-            .expect("the re-installed invalidator is held by the content");
-        invalidator();
+        trigger.set(1);
         assert!(
             runtime.runtime.renderer.root_is_dirty(),
-            "re-installed invalidator requests a frame on the new engine"
+            "retained signal invalidator requests a frame on the replacement engine"
         );
     }
 }

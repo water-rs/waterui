@@ -174,7 +174,7 @@ fn facade_features() {
         ("map", &["map"]),
         ("video", &["video", "video_player"]),
         ("canvas", &["canvas"]),
-        ("gpu", &["gpu_surface", "picture"]),
+        ("gpu", &["gpu_surface"]),
     ];
     // Each facade feature satisfied when any of the listed crate features is enabled.
     const REALIZED_BY_ANY: &[(&str, &[&str])] = &[

@@ -1,7 +1,7 @@
 //! The `gpu_surface` leaf: `Native<GpuView>` and
-//! `Native<ExternalFrameView>` and `Native<SceneView>` as a kit surface view
-//! presenting through a `CAMetalLayer` driven by a `CAMetalDisplayLink` —
-//! the platform's own presentation primitive.
+//! `Native<ExternalFrameView>` as a kit surface view presenting through a
+//! `CAMetalLayer` driven by a `CAMetalDisplayLink` — the platform's own
+//! presentation primitive.
 //!
 //! Cherenkov owns content rendering and composition: a
 //! [`GpuContentRenderer`] (`ExternalFrameRenderer` for external frames) draws
@@ -16,7 +16,6 @@ use alloc::boxed::Box;
 use alloc::rc::{Rc, Weak};
 use alloc::sync::Arc;
 use core::cell::{Cell, RefCell};
-use core::fmt;
 use core::num::NonZeroU32;
 
 use cocoa_ui::PlatformView;
@@ -44,9 +43,7 @@ use waterui_graphics::offscreen::OffscreenSize;
 
 use crate::contract::NativeLeaf;
 use crate::frame_rate::{VoteListener, WindowFrameRateVotes};
-#[cfg(all(feature = "native-test", target_os = "macos"))]
-use crate::gpu_runtime::SceneEngine;
-use crate::gpu_runtime::{EngineGeneration, display_rate};
+use crate::gpu_runtime::display_rate;
 use crate::presentation_time::PresentationTime;
 use crate::publication_park::PublicationPark;
 
@@ -62,9 +59,6 @@ mod platform {
 
 use platform::SurfaceView;
 
-#[path = "scene_surface.rs"]
-mod scene;
-
 #[path = "gpu_frame_pipeline.rs"]
 mod pipeline;
 
@@ -74,7 +68,7 @@ use pipeline::{FramePipeline, FrameRequest, RendererCreation, Step};
 type A11ySignalPair<'a> = (&'a Computed<Option<Str>>, &'a Computed<Option<Str>>);
 
 /// The semantic half of a mounted GPU surface: what is drawn, measured and
-/// fed input, shared by GPU producers, external frames and retained scenes.
+/// fed input, shared by GPU producers and external frames.
 trait HostedView {
     /// Measures the view against a layout proposal.
     fn measure(&self, proposal: ProposalSize) -> ViewDimensions;
@@ -102,45 +96,17 @@ trait HostedView {
     fn ime_caret(&self) -> Option<kurbo::Rect>;
     /// Runs the view's per-frame UI hook before the engine pass.
     fn before_frame(&self);
-    /// Fires the view's invalidation hook, when it has one — the same
-    /// notification a content signal runs. Views without one (GPU
-    /// content, external frames) invalidate nothing.
-    #[cfg_attr(
-        not(all(feature = "native-test", target_os = "macos")),
-        expect(
-            dead_code,
-            reason = "only the native-test fixture drives scene invalidation"
-        )
-    )]
-    fn invalidate(&self) {}
-    /// Whether the view's declared measurement dependency changed since the
-    /// last invalidation it emitted — the `takeMeasurementInvalidation` hook.
-    ///
-    /// `None` lets the surface keep its proposal/answer baseline check, which
-    /// is all a view whose `measure` is an open function of the proposal can
-    /// express. A view whose measurement depends on an explicit semantic
-    /// input overrides this and answers against that dependency instead: a
-    /// delivered proposal that names every axis keeps the under-proposal
-    /// answer identical on both sides of the input's change, so the
-    /// response-delta baseline can never observe it.
-    fn measurement_dependency_invalidated(&self) -> Option<bool> {
-        None
-    }
     /// Starts building the view's engine layer on `context` — the exact
     /// generation the caller is holding for the frames this renderer
     /// presents. The creation resolves on the engine's replies, never
     /// making the UI thread wait, to [`HostedError`] when the layer or its
-    /// engine cannot be created. `failure_sink` is the owner's
-    /// routed-failure channel: a shared engine generation delivers a batch
-    /// failure to every mounted participant through it, and the sink
-    /// enqueues that owner's `settle_failed` on the main queue.
+    /// engine cannot be created.
     fn renderer(
         &mut self,
         runtime: &GpuRuntime,
         context: &Arc<SharedGpuContext>,
         redraw: &RedrawHandle,
         size: OffscreenSize,
-        failure_sink: &Rc<dyn Fn(Arc<HostedLayerError>)>,
     ) -> RendererCreation;
 }
 
@@ -172,41 +138,19 @@ trait HostedRenderer {
     fn poll_frame(
         &mut self,
         cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Result<FrameOutcome, HostedError>>;
+    ) -> core::task::Poll<Result<Next, HostedError>>;
 
-    /// Composites the frame that resolved [`FrameOutcome::Rendered`] into
-    /// the host's texture.
+    /// Composites the produced frame into the host's texture.
     fn composite(&mut self, target: &wgpu::Texture, display: Display);
 
     /// Drops the submitted or resolved frame without waiting for it — the
     /// renderer and its producer stay.
     fn discard_frame(&mut self);
 
-    /// The retained generation evidence a submission's completion checks:
-    /// the scene engine's production generation — whose sealed outcome is
-    /// immutable once set — or `None` for renderers whose exact validity
-    /// is the context generation alone (generic GPU content).
-    fn submission_evidence(&self) -> Option<Rc<EngineGeneration>> {
-        None
-    }
-
     /// The surface's latest combined refresh-rate vote, if available.
     fn rate_vote(&self) -> Option<FrameRate> {
         None
     }
-}
-
-/// What a resolved frame left for the host's target.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum FrameOutcome {
-    /// The frame carries this surface's content: composite it; the engine
-    /// wants the next frame at `Next`.
-    Rendered(Next),
-    /// A scene mounted or invalidated after the shared batch it joined:
-    /// the frame carries no pixels for this surface, which is owed a later
-    /// frame — the target stays unwritten and the external capture defers
-    /// rather than stamping untouched pixels as this surface's frame.
-    Unproduced,
 }
 
 /// The hosted engine layers whose frames are a [`HostedFrame`] —
@@ -294,7 +238,7 @@ impl<R: LayerRenderer> HostedRenderer for Layered<R> {
     fn poll_frame(
         &mut self,
         cx: &mut core::task::Context<'_>,
-    ) -> core::task::Poll<Result<FrameOutcome, HostedError>> {
+    ) -> core::task::Poll<Result<Next, HostedError>> {
         let pending = self
             .pending
             .as_mut()
@@ -304,7 +248,7 @@ impl<R: LayerRenderer> HostedRenderer for Layered<R> {
         let rendered = rendered?;
         let next = rendered.next().clone();
         self.rendered = Some(rendered);
-        core::task::Poll::Ready(Ok(FrameOutcome::Rendered(next)))
+        core::task::Poll::Ready(Ok(next))
     }
 
     fn composite(&mut self, target: &wgpu::Texture, display: Display) {
@@ -325,42 +269,8 @@ impl<R: LayerRenderer> HostedRenderer for Layered<R> {
     }
 }
 
-/// What building or presenting a hosted renderer's frame can fail with —
-/// the one typed failure channel of the private HostedView/HostedRenderer/
-/// frame path. A failure settles the surface through
-/// [`settle_failed`]: reported once as a native rendering failure, then
-/// the instance stops scheduling until a new context generation
-/// legitimately rebinds it — never a same-context retry.
-#[derive(Debug)]
-enum HostedError {
-    /// The shared scene engine generation failed — the generation
-    /// owner's owned carrier, so every affected participant and later
-    /// mount sees the same typed failure without rerunning it.
-    Scene(Arc<HostedLayerError>),
-    /// The hosted cherenkov layer failed.
-    Layer(HostedLayerError),
-}
-
-impl fmt::Display for HostedError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Scene(error) => write!(f, "{error}"),
-            Self::Layer(error) => write!(f, "{error}"),
-        }
-    }
-}
-
-impl From<Arc<HostedLayerError>> for HostedError {
-    fn from(error: Arc<HostedLayerError>) -> Self {
-        Self::Scene(error)
-    }
-}
-
-impl From<HostedLayerError> for HostedError {
-    fn from(error: HostedLayerError) -> Self {
-        Self::Layer(error)
-    }
-}
+/// What building or presenting a hosted renderer's frame can fail with.
+type HostedError = HostedLayerError;
 
 impl HostedView for GpuContentLeaf {
     fn measure(&self, proposal: ProposalSize) -> ViewDimensions {
@@ -409,7 +319,6 @@ impl HostedView for GpuContentLeaf {
         context: &Arc<SharedGpuContext>,
         redraw: &RedrawHandle,
         size: OffscreenSize,
-        _failure_sink: &Rc<dyn Fn(Arc<HostedLayerError>)>,
     ) -> RendererCreation {
         // `engine_content` answers the same content object every time, so a
         // renderer rebuilt after device loss re-installs it with its state.
@@ -471,7 +380,6 @@ impl HostedView for ExternalFrameView {
         context: &Arc<SharedGpuContext>,
         redraw: &RedrawHandle,
         size: OffscreenSize,
-        _failure_sink: &Rc<dyn Fn(Arc<HostedLayerError>)>,
     ) -> RendererCreation {
         let stream: ExternalFrameStream = self.stream();
         let runtime = runtime.clone();
@@ -559,10 +467,6 @@ struct SurfaceState {
     /// The waker the renderer's creation and frames resolve through: it
     /// hops to the main queue and takes the pipeline's next step there.
     frame_waker: std::task::Waker,
-    /// Self-reference for the failure sink a bound renderer captures —
-    /// the only way a route inside `produce` can reach this owner
-    /// without borrowing presentation state mid-render.
-    weak_self: Weak<Self>,
     /// Physical size the presentation buffers are configured at.
     current_width: Cell<u32>,
     /// Physical size the presentation buffers are configured at.
@@ -859,7 +763,6 @@ impl SurfaceState {
             view: RefCell::new(view),
             pipeline: RefCell::new(FramePipeline::new()),
             frame_waker,
-            weak_self: weak.clone(),
             current_width: Cell::new(0),
             current_height: Cell::new(0),
             redraw_handle,
@@ -925,7 +828,6 @@ impl SurfaceState {
     /// the frame fails.
     fn render_into(
         &self,
-        view: &Retained<SurfaceView>,
         context: &Arc<SharedGpuContext>,
         texture: &wgpu::Texture,
         display: Display,
@@ -936,13 +838,9 @@ impl SurfaceState {
             .expect("a wgpu texture has a non-zero extent");
         let mut pipeline = self.pipeline.borrow_mut();
         pipeline.bind(context, || {
-            self.view.borrow_mut().renderer(
-                &self.runtime,
-                context,
-                &self.redraw_handle,
-                size,
-                &self.failure_sink(view, context.generation()),
-            )
+            self.view
+                .borrow_mut()
+                .renderer(&self.runtime, context, &self.redraw_handle, size)
         });
         let request = FrameRequest {
             size,
@@ -953,14 +851,8 @@ impl SurfaceState {
         Ok(
             match pipeline.step(&mut cx, request, || self.begin_frame())? {
                 Step::Awaiting => Produced::Awaiting,
-                Step::Unproduced => Produced::Unwritten,
                 Step::Ready => {
-                    // The composite retains the generation evidence its
-                    // completion checks: on the scene path the production
-                    // generation itself — sealed outcome immutable — so a late
-                    // completion can never be told productive readiness by a
-                    // mutable owner flag alone.
-                    let (next, scene_generation) = pipeline.composite(texture, display);
+                    let next = pipeline.composite(texture, display);
                     let needs_redraw = next != Next::Idle || self.dirty.get();
                     let next_rate = match &next {
                         Next::At { rate, .. } => Some(*rate),
@@ -974,10 +866,7 @@ impl SurfaceState {
                     if needs_redraw && matches!(pipelining, Pipelining::Continuous) {
                         pipeline.submit(&mut cx, request, || self.begin_frame())?;
                     }
-                    Produced::Wrote {
-                        needs_redraw,
-                        scene_generation,
-                    }
+                    Produced::Wrote { needs_redraw }
                 }
             },
         )
@@ -989,36 +878,6 @@ impl SurfaceState {
     fn begin_frame(&self) {
         self.dirty.set(false);
         self.view.borrow().before_frame();
-    }
-
-    /// The routed-failure channel a bound renderer captures at creation:
-    /// a shared engine generation delivers a batch failure to every
-    /// mounted participant, and the sink enqueues the owner's own settle
-    /// on the main queue — `settle_failed` keyed on the generation bound
-    /// at sink creation, so a settle that already landed for it is a
-    /// no-op.
-    fn failure_sink(
-        &self,
-        view: &Retained<SurfaceView>,
-        generation: u64,
-    ) -> Rc<dyn Fn(Arc<HostedLayerError>)> {
-        let weak = self.weak_self.clone();
-        let view = objc2::rc::Weak::new(&**view);
-        Rc::new(move |failure: Arc<HostedLayerError>| {
-            let weak = weak.clone();
-            let view = view.clone();
-            // The sink itself runs where `produce`/`prepare` call it —
-            // the main thread — so the settle hops through the local
-            // queue and needs no `Send` wrapper.
-            let mtm =
-                MainThreadMarker::new().expect("the routed-failure sink runs on the main thread");
-            cocoa_ui::main_queue::enqueue_local(mtm, move |_mtm| {
-                let (Some(state), Some(view)) = (weak.upgrade(), view.load()) else {
-                    return;
-                };
-                settle_failed(&state, &view, generation, HostedError::Scene(failure));
-            });
-        })
     }
 }
 
@@ -1110,17 +969,10 @@ enum Produced {
     /// target stays unwritten, and the completion waker asks for the next
     /// step.
     Awaiting,
-    /// The frame came out without this surface's content — a scene
-    /// mounted or invalidated after the shared batch it joined: the target
-    /// stays unwritten and the frame is owed.
-    Unwritten,
     /// The produced frame composited into the target.
     Wrote {
         /// Whether another frame should be scheduled.
         needs_redraw: bool,
-        /// The production generation's own sealed-outcome evidence — see
-        /// [`FrameRender::Wrote`].
-        scene_generation: Option<Rc<EngineGeneration>>,
     },
 }
 
@@ -1143,12 +995,6 @@ enum FrameRender {
     Wrote {
         /// Whether another frame should be scheduled.
         needs_redraw: bool,
-        /// The production generation's own sealed-outcome evidence,
-        /// retained until the completion runs: a scene batch's
-        /// [`EngineGeneration`] — `is_failed` is immutable once set — or
-        /// `None`, when the submission's validity is its exact context
-        /// generation alone.
-        scene_generation: Option<Rc<EngineGeneration>>,
         /// The imported view of the frame's target — `Some` only on an
         /// armed surface, which declares `COPY_SRC` on the import so the
         /// frozen-frame copy reads what the frame wrote.
@@ -1224,22 +1070,10 @@ fn render_to_metal_texture(
     // The completion marker submitted by the caller orders the composite
     // ahead of the callback that presents it.
     Ok(
-        match state.render_into(
-            view,
-            context,
-            &wgpu_texture,
-            display,
-            target_time,
-            pipelining,
-        )? {
+        match state.render_into(context, &wgpu_texture, display, target_time, pipelining)? {
             Produced::Awaiting => FrameRender::Awaiting,
-            Produced::Unwritten => FrameRender::Unwritten,
-            Produced::Wrote {
+            Produced::Wrote { needs_redraw } => FrameRender::Wrote {
                 needs_redraw,
-                scene_generation,
-            } => FrameRender::Wrote {
-                needs_redraw,
-                scene_generation,
                 imported: state.armed.is_some().then_some(wgpu_texture),
             },
         },
@@ -1809,7 +1643,7 @@ fn render_drawable(
             return DrawableUse::Released;
         }
     };
-    let (needs_redraw, scene_generation, imported) = match outcome {
+    let (needs_redraw, imported) = match outcome {
         FrameRender::PendingRebuild => {
             park_unrenderable_frame(state, view, context.generation());
             return DrawableUse::Released;
@@ -1828,9 +1662,8 @@ fn render_drawable(
         }
         FrameRender::Wrote {
             needs_redraw,
-            scene_generation,
             imported,
-        } => (needs_redraw, scene_generation, imported),
+        } => (needs_redraw, imported),
     };
 
     if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
@@ -1840,14 +1673,7 @@ fn render_drawable(
     publish_content_accessibility(state, view);
     update_presentation_demand(state, view);
 
-    submit_drawable_frame(
-        state,
-        view,
-        &context,
-        frame,
-        scene_generation,
-        imported.as_ref(),
-    );
+    submit_drawable_frame(state, view, &context, frame, imported.as_ref());
     DrawableUse::Submitted
 }
 
@@ -1858,12 +1684,10 @@ fn submit_drawable_frame(
     view: &Retained<SurfaceView>,
     context: &Arc<SharedGpuContext>,
     frame: DrawableFrame,
-    scene_generation: Option<Rc<EngineGeneration>>,
     imported: Option<&wgpu::Texture>,
 ) {
     let weak = Sendable(Rc::downgrade(state));
     let view = Sendable(view.clone());
-    let scene_generation = Sendable(scene_generation);
     let submitted_context = context.clone();
     let mut marker = context
         .device()
@@ -1901,7 +1725,6 @@ fn submit_drawable_frame(
                     &state,
                     view.get(),
                     frame,
-                    scene_generation.get().as_ref(),
                     &submitted_context,
                     &result,
                     frozen,
@@ -1920,7 +1743,6 @@ fn settle_submitted_frame(
     state: &Rc<SurfaceState>,
     view: &Retained<SurfaceView>,
     frame: DrawableFrame,
-    scene_generation: Option<&Rc<EngineGeneration>>,
     submitted_context: &Arc<SharedGpuContext>,
     result: &Result<(), crate::gpu_completion::SubmissionFailed>,
     frozen: Option<crate::frozen_frame::FrozenFrame>,
@@ -1940,14 +1762,7 @@ fn settle_submitted_frame(
             park_for_publication(state, view, submitted_context.generation());
         }
         Ok(()) => {
-            settle_frame_completion(
-                state,
-                view,
-                frame,
-                scene_generation,
-                submitted_context,
-                frozen,
-            );
+            settle_frame_completion(state, view, frame, submitted_context, frozen);
         }
     }
 }
@@ -1955,73 +1770,35 @@ fn settle_submitted_frame(
 /// What a still-open in-flight submission may do with the current epoch.
 enum CompletionValidity {
     /// The submitted context generation is still current: the frame's
-    /// ownership, generation evidence and device health were all checked
-    /// and the completion may settle readiness normally.
+    /// ownership and device health were checked and the completion may
+    /// settle readiness normally.
     Current,
     /// A newer publication already landed: the completion is stale — it
     /// releases only its own lease. It must never settle or overwrite a
     /// newer epoch's failure flag, readiness or watch; the owed work
     /// replays on the current generation.
     Obsolete,
-    /// The still-current generation's own failure, settled through
-    /// `settle_failed` against the exact generation it belongs to.
-    Failed {
-        /// The generation the failure belongs to — the renderer's own
-        /// or the sealed production generation's context generation.
-        generation: u64,
-        /// The typed error to report once.
-        error: HostedError,
-    },
 }
 
 /// The exact-generation validity check shared by the onscreen and
-/// external-capture completions, so neither can diverge: obsolescence
-/// first — a stale submission releases only its own lease — then, for a
-/// still-current generation only, the renderer's routed failure and the
-/// retained production generation's immutable sealed outcome. A failed
-/// submission never reaches here: the completion answers its own
-/// `Err(SubmissionFailed)` before validity runs.
+/// external-capture completions, so neither can diverge.
 fn submission_validity(
     state: &Rc<SurfaceState>,
-    scene_generation: Option<&Rc<EngineGeneration>>,
     submitted_context: &Arc<SharedGpuContext>,
 ) -> CompletionValidity {
-    // A newer publication before this completion makes the submission
-    // obsolete — even when it still carries old failure evidence, that
-    // evidence belongs to the dead epoch and never marks the current
-    // owner failed, completes its readiness or replaces its watch.
     if submitted_context.generation() != state.runtime.context().generation() {
         return CompletionValidity::Obsolete;
-    }
-    // A failure routed to this renderer between submission and
-    // completion settles on the owner through the sink's queued
-    // `settle_failed`; the batch sealed the retained production
-    // generation first, so the record below also covers the failure
-    // this completion would miss.
-    // A sealed production generation rejects its own completion —
-    // immutable on the retained generation the submission carried, not
-    // on whatever state the surface holds now.
-    if let Some(generation) = scene_generation
-        && let Some(failure) = generation.failure()
-    {
-        return CompletionValidity::Failed {
-            generation: generation.context().generation(),
-            error: HostedError::Scene(failure),
-        };
     }
     CompletionValidity::Current
 }
 
 /// A submitted onscreen frame's main-queue completion: releases the
 /// in-flight lease, then settles the owned frame's slot by the
-/// [`CompletionValidity`] contract — a stale completion only owes the
-/// work on the current generation, and a still-current one presents
-/// only after its failure and device evidence pass.
+/// [`CompletionValidity`] contract.
 fn settle_frame_completion(
     state: &Rc<SurfaceState>,
     view: &Retained<SurfaceView>,
     frame: DrawableFrame,
-    scene_generation: Option<&Rc<EngineGeneration>>,
     submitted_context: &Arc<SharedGpuContext>,
     frozen: Option<crate::frozen_frame::FrozenFrame>,
 ) {
@@ -2032,17 +1809,12 @@ fn settle_frame_completion(
             armed.recycle(copy);
         }
     };
-    match submission_validity(state, scene_generation, submitted_context) {
+    match submission_validity(state, submitted_context) {
         CompletionValidity::Obsolete => {
             // Stale: drop the slot — the owed frame replays on the
             // current context; readiness, failure and watch untouched.
             settle_copy(frozen);
             owe_and_reschedule(state, view);
-            return;
-        }
-        CompletionValidity::Failed { generation, error } => {
-            settle_copy(frozen);
-            settle_failed(state, view, generation, error);
             return;
         }
         CompletionValidity::Current => {}
@@ -2104,14 +1876,7 @@ fn settle_failed(
     generation: u64,
     error: HostedError,
 ) {
-    // The terminal carrier the `Failed` hold stores — the capture's
-    // terminal outcome forwards this same typed failure. The shared
-    // scene failure is already `Arc`'d on the generation; a hosted-layer
-    // failure wraps here — one record per owner.
-    let failure: Arc<dyn std::error::Error + Send + Sync> = match error {
-        HostedError::Scene(shared) => shared,
-        HostedError::Layer(error) => Arc::new(error),
-    };
+    let failure: Arc<dyn std::error::Error + Send + Sync> = Arc::new(error);
     // The failure IS the hold transition: the parked wait is armed on
     // the exact generation the failure happened under — `context_after`
     // never resolves on it, so the failed one is never retried, and a
@@ -2213,11 +1978,6 @@ fn handle_frame_completion(state: &Rc<SurfaceState>, view: &Retained<SurfaceView
 /// Whether the host laid this surface out with a measurement the renderer no
 /// longer gives — `takeMeasurementInvalidation`.
 fn take_measurement_invalidation(state: &SurfaceState) -> bool {
-    // A hosted view with an explicit measurement dependency owns its own
-    // baseline; it answers before the proposal/answer check does.
-    if let Some(changed) = state.view.borrow().measurement_dependency_invalidated() {
-        return changed;
-    }
     let Some(proposal) = state.last_proposal.get() else {
         return false;
     };
@@ -2582,7 +2342,7 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
                 return;
             }
         };
-        let (scene_generation, imported) = match outcome {
+        let imported = match outcome {
             FrameRender::PendingRebuild => {
                 complete_ready(&self.state);
                 // The capture's deferred frame replays through the redraw
@@ -2610,11 +2370,7 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
                 completion(Err(cocoa_ui::capture::CaptureError::Deferred));
                 return;
             }
-            FrameRender::Wrote {
-                scene_generation,
-                imported,
-                ..
-            } => (scene_generation, imported),
+            FrameRender::Wrote { imported, .. } => imported,
         };
         // This pass took a settled step another pass of the scope may have
         // deferred on; the completion wake that follows finds nothing left
@@ -2632,7 +2388,6 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
         }
         let weak = Sendable(Rc::downgrade(&self.state));
         let view = Sendable(self.view.clone());
-        let scene_generation = Sendable(scene_generation);
         let submitted_context = context.clone();
         let mut marker = context
             .device()
@@ -2652,15 +2407,7 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
                 &mut marker,
             )
         });
-        submit_external_marker(
-            &weak,
-            &view,
-            &scene_generation,
-            submitted_context,
-            marker,
-            frozen,
-            completion,
-        );
+        submit_external_marker(&weak, &view, submitted_context, marker, frozen, completion);
     }
 }
 
@@ -2671,7 +2418,6 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
 fn submit_external_marker(
     weak: &Sendable<std::rc::Weak<SurfaceState>>,
     view: &Sendable<Retained<SurfaceView>>,
-    scene_generation: &Sendable<Option<Rc<EngineGeneration>>>,
     submitted_context: Arc<SharedGpuContext>,
     marker: wgpu::CommandEncoder,
     frozen: Option<crate::frozen_frame::FrozenFrame>,
@@ -2679,7 +2425,6 @@ fn submit_external_marker(
 ) {
     let weak = Sendable(weak.get().clone());
     let view = Sendable(view.get().clone());
-    let scene_generation = Sendable(scene_generation.get().clone());
     let mut frozen = frozen.map(Sendable);
     let context = submitted_context.clone();
     crate::gpu_completion::submit_with_completion(
@@ -2693,20 +2438,9 @@ fn submit_external_marker(
             cocoa_ui::main_queue::enqueue(move |_mtm| {
                 let frozen = frozen.take().map(|Sendable(copy)| copy);
                 let Some(state) = weak.get().upgrade() else {
-                    // The capture's own lease retains its texture and
-                    // submission, not this host's `SurfaceState` — a
-                    // released native owner leaves the in-flight
-                    // submission no current epoch to validate against
-                    // and no readiness to settle.
-                    // The pixels may exist, but nothing left can vouch
-                    // for them: the submission settles as deferred —
-                    // never a synthesized success.
                     completion(Err(cocoa_ui::capture::CaptureError::Deferred));
                     return;
                 };
-                // Every arm but `Current`/`Ok(())` recycles the copy —
-                // the external render's pixels are what the surface
-                // shows, so its completion is the promotion gate.
                 let settle_copy = |frozen: Option<crate::frozen_frame::FrozenFrame>| {
                     if let (Some(armed), Some(copy)) = (state.armed.as_ref(), frozen) {
                         armed.recycle(copy);
@@ -2714,62 +2448,28 @@ fn submit_external_marker(
                 };
                 match result {
                     Err(_) => {
-                        // The generation that carried this frame died
-                        // in flight: the fence settled on a dead queue,
-                        // so there are no usable pixels to compose.
-                        // Arm publication so the redraw contract wakes
-                        // the parent once a live context lands.
                         settle_copy(frozen);
                         complete_ready(&state);
                         park_for_publication(&state, view.get(), submitted_context.generation());
                         completion(Err(cocoa_ui::capture::CaptureError::Deferred));
                     }
-                    // The same exact-generation contract as the
-                    // onscreen completion: a stale submission releases
-                    // only its own lease — its deferred result replays
-                    // the capture on the current context — and never
-                    // touches a newer epoch's readiness or watch.
-                    Ok(()) => {
-                        match submission_validity(
-                            &state,
-                            scene_generation.get().as_ref(),
-                            &submitted_context,
-                        ) {
-                            CompletionValidity::Obsolete => {
-                                settle_copy(frozen);
-                                completion(Err(cocoa_ui::capture::CaptureError::Deferred));
-                            }
-                            CompletionValidity::Failed { generation, error } => {
-                                settle_copy(frozen);
-                                settle_failed(&state, view.get(), generation, error);
-                                // The batch failure this completion
-                                // carried: the typed `Failed` the
-                                // freshly-settled hold now answers.
-                                completion(Err(state.park.capture_error()));
-                            }
-                            CompletionValidity::Current => {
-                                if state.park.is_held() {
-                                    // A hold landed between submission
-                                    // and this completion — the
-                                    // onscreen presentable check's
-                                    // counterpart: a failed surface
-                                    // answers its terminal outcome,
-                                    // a parked one defers to the
-                                    // publication wake.
-                                    settle_copy(frozen);
-                                    completion(Err(state.park.capture_error()));
-                                    return;
-                                }
-                                // Offscreen pixels are usable, but only a real
-                                // PresentedFrame receipt settles onscreen readiness
-                                // and the runtime's productive-generation accounting.
-                                if let (Some(armed), Some(copy)) = (state.armed.as_ref(), frozen) {
-                                    armed.promote(copy);
-                                }
-                                completion(Ok(()));
-                            }
+                    Ok(()) => match submission_validity(&state, &submitted_context) {
+                        CompletionValidity::Obsolete => {
+                            settle_copy(frozen);
+                            completion(Err(cocoa_ui::capture::CaptureError::Deferred));
                         }
-                    }
+                        CompletionValidity::Current => {
+                            if state.park.is_held() {
+                                settle_copy(frozen);
+                                completion(Err(state.park.capture_error()));
+                                return;
+                            }
+                            if let (Some(armed), Some(copy)) = (state.armed.as_ref(), frozen) {
+                                armed.promote(copy);
+                            }
+                            completion(Ok(()));
+                        }
+                    },
                 }
             });
         },
@@ -2849,8 +2549,8 @@ struct MountGuard {
     input: Option<Retained<cocoa_ui::PlatformView>>,
 }
 
-impl fmt::Debug for MountGuard {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+impl core::fmt::Debug for MountGuard {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("MountGuard").finish_non_exhaustive()
     }
 }
@@ -2976,8 +2676,8 @@ impl SubView for SurfaceSubView {
 
 // MARK: - Install
 
-/// The `gpu_surface` realizations — `Native<GpuContentLeaf>`,
-/// `Native<ExternalFrameView>`, and `Native<SceneView>` share presentation.
+/// The `gpu_surface` realizations — `Native<GpuContentLeaf>` and
+/// `Native<ExternalFrameView>` share presentation.
 pub fn realize_gpu_view(view: GpuContentLeaf, ctx: &RenderContext<'_>) -> NativeLeaf {
     build_surface(view, "GPU content", ctx)
 }
@@ -2986,19 +2686,9 @@ pub fn realize_external_frame_view(view: ExternalFrameView, ctx: &RenderContext<
     build_surface(view, "external frame", ctx)
 }
 
-pub fn realize_scene_view(
-    view: waterui_graphics::backend::SceneView,
-    ctx: &RenderContext<'_>,
-) -> NativeLeaf {
-    let Some(engines) = crate::gpu_runtime::scene_engine(ctx.env()) else {
-        return crate::gpu_runtime::unavailable_leaf(ctx.mtm(), "scene");
-    };
-    build_surface(scene::Scene::new(view, engines), "scene", ctx)
-}
-
 /// The leaf construction the GPU-surface realizations share —
-/// `GpuView`, `ExternalFrameView`, and `SceneView`. Without a GPU
-/// runtime the view (named `kind` in the report) mounts empty instead.
+/// `GpuView` and `ExternalFrameView`. Without a GPU runtime the view
+/// (named `kind` in the report) mounts empty instead.
 fn build_surface<V: HostedView + 'static>(
     view: V,
     kind: &str,
@@ -3153,7 +2843,7 @@ fn wire_view_handlers(platform_view: &Retained<SurfaceView>, state: &Rc<SurfaceS
 
 /// Harness-only reach for `Tests/native.rs`, the harness whose cases run
 /// on the process's real main thread under a true `MainThreadMarker`:
-/// mounts a `SceneView` through [`build_surface`] — the production leaf
+/// mounts a `GpuView` through [`build_surface_parts`] — the production leaf
 /// construction, so the `SurfaceState`, capturable registration, redraw
 /// handle and view handlers are the ones a real mount installs — then
 /// drives the completion settlement and routed-failure paths on it.
@@ -3162,23 +2852,25 @@ fn wire_view_handlers(platform_view: &Retained<SurfaceView>, state: &Rc<SurfaceS
 #[cfg(all(feature = "native-test", target_os = "macos"))]
 pub mod native_test {
     use alloc::sync::Arc;
+    use core::fmt;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::task::{Wake, Waker};
 
     use waterui_backend_core::Environment;
-    use waterui_graphics::backend::cherenkov::{
-        Display, Draw, Recorder, SurfaceError, WorkingColor,
-    };
-    use waterui_graphics::backend::{NextFrame, RecordingResources, SceneContent, SceneView};
+    use waterui_core::View;
+    use waterui_core::layout::{ProposalSize, Size, StretchAxis, ViewDimensions};
+    use waterui_graphics::backend::GpuContentLeaf;
+    use waterui_graphics::backend::cherenkov::SurfaceError;
     use waterui_graphics::gpu::runtime::HostedLayerError;
+    use waterui_graphics::{Context as GpuContext, Frame, GpuContent, GpuView};
 
     use super::{
-        Capturable, DrawableFrame, DrawableUse, FrameTime, GpuRuntime, HostedError,
-        MainThreadMarker, NativeLeaf, Pipelining, PresentationTime, Produced, Rc, RefCell,
-        Retained, SceneEngine, SurfaceState, SurfaceView, build_surface_parts,
-        defer_unwritten_external_frame, fmt, park_for_publication, render_drawable, scene,
+        Capturable, DrawableFrame, DrawableUse, GpuRuntime, HostedError, MainThreadMarker,
+        NativeLeaf, PresentationTime, Rc, RefCell, Retained, SurfaceState, SurfaceView,
+        build_surface_parts, defer_unwritten_external_frame, park_for_publication, render_drawable,
         settle_failed, wgpu,
     };
+    use crate::apple_content::{AppleContent, AppleMount, AppleView};
     use crate::contract::RenderContext;
     use waterui_graphics::input::SurfaceInputEvent;
 
@@ -3186,112 +2878,99 @@ pub mod native_test {
     /// flight.
     struct Awaited;
 
-    /// The smallest real `SceneContent`: records one fill — a mounted
-    /// scene that runs the true `Scene` → `ScenePart` → engine path.
-    struct FixtureContent;
-
-    impl SceneContent for FixtureContent {
-        fn build_scene(
-            &mut self,
-            recorder: &mut Recorder,
-            _resources: &mut RecordingResources<'_>,
-            width: f32,
-            height: f32,
-        ) -> NextFrame {
-            recorder.fill(
-                kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-                WorkingColor::WHITE,
-            );
-            NextFrame::Idle
-        }
-
-        fn rebuild_for_engine(&mut self) {}
+    /// Minimal `GpuContent` clearing the frame target to opaque white,
+    /// optionally requesting continuous redraws.
+    struct FixtureGpuContent {
+        animating: bool,
     }
 
-    /// Fixture content that takes input and records every event it is
-    /// handed.
-    struct InputRecordingContent {
-        events: Rc<RefCell<Vec<SurfaceInputEvent>>>,
+    impl GpuContent for FixtureGpuContent {
+        type Params = ();
+
+        fn setup(&mut self, _ctx: &GpuContext<'_>) {}
+
+        fn render(&mut self, frame: &mut Frame<'_>) {
+            let mut encoder =
+                frame
+                    .device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("gpu_surface native_test fixture clear"),
+                    });
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("gpu_surface native_test fixture pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: frame.view(),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::WHITE),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                });
+            }
+            frame.queue().submit(core::iter::once(encoder.finish()));
+            if self.animating {
+                frame.request_redraw();
+            }
+        }
     }
 
-    impl SceneContent for InputRecordingContent {
-        fn build_scene(
-            &mut self,
-            recorder: &mut Recorder,
-            _resources: &mut RecordingResources<'_>,
-            width: f32,
-            height: f32,
-        ) -> NextFrame {
-            recorder.fill(
-                kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-                WorkingColor::WHITE,
-            );
-            NextFrame::Idle
-        }
-
-        fn wants_input_events(&self) -> bool {
-            true
-        }
-
-        fn input(&mut self, event: &SurfaceInputEvent) {
-            self.events.borrow_mut().push(event.clone());
-        }
-
-        fn rebuild_for_engine(&mut self) {}
-    }
-
-    /// Self-animating fixture content: `build_scene` always answers
-    /// `NextFrame::Perpetual`, exercising the path that schedules the next
-    /// frame without un-producing this one.
-    struct AnimatingFixtureContent;
-
-    impl SceneContent for AnimatingFixtureContent {
-        fn build_scene(
-            &mut self,
-            recorder: &mut Recorder,
-            _resources: &mut RecordingResources<'_>,
-            width: f32,
-            height: f32,
-        ) -> NextFrame {
-            recorder.fill(
-                kurbo::Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-                WorkingColor::WHITE,
-            );
-            NextFrame::Perpetual
-        }
-
-        fn rebuild_for_engine(&mut self) {}
-    }
-
-    /// The fixture environment every mount shares — runtime, engine
-    /// owner and the `PresentationTime` anchor — so a mounted surface
-    /// (or a pair) binds one engine generation.
+    /// The fixture environment every mount shares — runtime and the
+    /// `PresentationTime` anchor.
     #[must_use]
     pub fn fixture_env(runtime: GpuRuntime) -> Environment {
         let mut env = Environment::new();
         env.insert(runtime);
-        env.insert(Rc::new(SceneEngine::new()));
         PresentationTime::install(&mut env);
         env
     }
 
-    /// A `SceneView` carrying [`FixtureContent`].
-    ///
-    /// The same GPU child the fixture mounts, as a value a
-    /// `ViewRenderer::render_to_rgba` trial passes straight in, so the leaf mounts
-    /// through the production `Native<SceneView>` path itself.
-    #[must_use]
-    pub fn fixture_scene_view() -> SceneView {
-        SceneView::new(FixtureContent)
+    /// A `GpuView` carrying opaque-white [`FixtureGpuContent`].
+    pub fn fixture_gpu_view() -> impl View {
+        GpuView::new(FixtureGpuContent { animating: false })
     }
 
-    /// A mounted `SceneView` surface kept alive for a trial's assertions.
-    ///
-    /// `leaf` holds the surface registration, capturable and view
-    /// handlers the production mount installed; the private fields keep
-    /// the owned pieces each settlement path needs.
+    struct FailedSurfaceAppleContent;
+
+    impl AppleContent for FailedSurfaceAppleContent {
+        type View = cocoa_ui::PlatformView;
+
+        fn make_view(&mut self, mount: &mut AppleMount<'_>) -> Retained<Self::View> {
+            let mounted = MountedGpuSurface::mount_in(mount.mtm(), mount.env())
+                .expect("the fixture environment mounts a GPU surface");
+            mounted.settle_failure(mounted.current_generation());
+            let view = mounted.platform_view();
+            mount.keep(mounted);
+            view
+        }
+
+        fn measure(&self, _view: &Self::View, proposal: ProposalSize) -> ViewDimensions {
+            ViewDimensions::new(Size::new(
+                proposal.width.unwrap_or(64.0),
+                proposal.height.unwrap_or(64.0),
+            ))
+        }
+
+        fn stretch_axis(&self) -> StretchAxis {
+            StretchAxis::Both
+        }
+    }
+
+    /// A `View` mounting a real `SurfaceView` whose current generation has
+    /// settled a typed [`HostedLayerError::Surface`] failure.
+    pub fn fixture_failed_gpu_view() -> impl View {
+        AppleView::new(FailedSurfaceAppleContent)
+    }
+
+    /// A mounted `GpuContentLeaf` surface kept alive for a trial's assertions.
     #[must_use]
-    pub struct MountedSceneSurface {
+    pub struct MountedGpuSurface {
         /// The mounted leaf — dropping it unmounts the surface.
         pub leaf: NativeLeaf,
         state: Rc<SurfaceState>,
@@ -3302,9 +2981,9 @@ pub mod native_test {
         fixture_window: RefCell<Option<cocoa_ui::appkit::Window>>,
     }
 
-    impl fmt::Debug for MountedSceneSurface {
+    impl fmt::Debug for MountedGpuSurface {
         fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.debug_struct("MountedSceneSurface")
+            f.debug_struct("MountedGpuSurface")
                 .field("presented", &self.frame_presented())
                 .finish_non_exhaustive()
         }
@@ -3339,30 +3018,18 @@ pub mod native_test {
         }
     }
 
-    impl MountedSceneSurface {
-        /// Creates the shared GPU runtime and mounts a `SceneView`
-        /// through [`build_surface`], the production leaf construction.
-        /// Async because adapter/device creation is; the trial drives
-        /// the future with its own executor (`pollster` is a dev-dep —
-        /// unavailable in-crate).
+    impl MountedGpuSurface {
+        /// Creates the shared GPU runtime and mounts a `GpuView` through
+        /// [`build_surface_parts`], the production leaf construction.
         ///
         /// # Errors
         ///
         /// When the runner has no GPU adapter.
-        ///
-        /// # Panics
-        ///
-        /// When the surface's own mount machinery misbehaves (the
-        /// production asserts it would hit on any real mount).
         #[expect(
             clippy::future_not_send,
             reason = "the mount is a main-thread fixture: Rc<SurfaceState>, the MainThreadMarker and the Objective-C views stay on the trial's main thread"
         )]
         pub async fn mount(mtm: MainThreadMarker) -> Result<Self, String> {
-            // `startup::initialize` installs process-global state (the
-            // tracing dispatcher, executors); the native-test harness
-            // performs it once on this same main thread before any
-            // trial runs — the mount relies on that explicit setup.
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
             Self::mount_in(mtm, &fixture_env(runtime))
         }
@@ -3383,19 +3050,18 @@ pub mod native_test {
         ) -> Result<(Self, Rc<RefCell<Vec<SurfaceInputEvent>>>), String> {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
             let events = Rc::new(RefCell::new(Vec::new()));
-            let mounted = Self::mount_in_view(
-                mtm,
-                &fixture_env(runtime),
-                SceneView::new(InputRecordingContent {
-                    events: Rc::clone(&events),
+            let leaf = GpuContentLeaf::from(
+                GpuView::new(FixtureGpuContent { animating: false }).on_input({
+                    let events = Rc::clone(&events);
+                    move |event| events.borrow_mut().push(event.clone())
                 }),
-            )?;
+            );
+            let mounted = Self::mount_in_leaf(mtm, &fixture_env(runtime), leaf)?;
             Ok((mounted, events))
         }
 
-        /// Mounts a surface whose content self-animates — `build_scene`
-        /// always answers `true` — through the same production path as
-        /// [`Self::mount`].
+        /// Mounts a surface whose content self-animates through
+        /// `frame.request_redraw()`.
         ///
         /// # Errors
         ///
@@ -3406,45 +3072,35 @@ pub mod native_test {
         )]
         pub async fn mount_animating(mtm: MainThreadMarker) -> Result<Self, String> {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
-            Self::mount_in_view(
+            Self::mount_in_leaf(
                 mtm,
                 &fixture_env(runtime),
-                SceneView::new(AnimatingFixtureContent),
+                GpuContentLeaf::from(GpuView::new(FixtureGpuContent { animating: true })),
             )
         }
 
-        /// Mounts the surface under an environment the caller prepared —
-        /// the shared `GpuRuntime`, `SceneEngine` and `PresentationTime`
-        /// it already holds — so a fixture that mounts this surface as a
-        /// child (the filtered-leaf trials) renders it on the parent's own
-        /// runtime and context generation.
+        /// Mounts the surface under an environment the caller prepared.
         ///
         /// # Errors
         ///
-        /// When `env` carries no `GpuRuntime` or `SceneEngine`.
+        /// When `env` carries no `GpuRuntime`.
         pub fn mount_in(mtm: MainThreadMarker, env: &Environment) -> Result<Self, String> {
-            Self::mount_in_view(mtm, env, SceneView::new(FixtureContent))
+            Self::mount_in_leaf(
+                mtm,
+                env,
+                GpuContentLeaf::from(GpuView::new(FixtureGpuContent { animating: false })),
+            )
         }
 
-        /// Mounts a surface around the caller's `SceneView` under `env` —
-        /// the body [`Self::mount_in`] shares with mounts whose content
-        /// differs (self-animating fixture content).
-        ///
-        /// # Errors
-        ///
-        /// When `env` carries no `GpuRuntime` or `SceneEngine`.
-        fn mount_in_view(
+        fn mount_in_leaf(
             mtm: MainThreadMarker,
             env: &Environment,
-            view: SceneView,
+            leaf: GpuContentLeaf,
         ) -> Result<Self, String> {
             let runtime =
                 crate::gpu_runtime::runtime(env).ok_or("the environment carries no GpuRuntime")?;
-            let engines = crate::gpu_runtime::scene_engine(env)
-                .ok_or("the environment carries no SceneEngine")?;
             let ctx = RenderContext::new(env, mtm);
-            let (leaf, capturable) =
-                build_surface_parts(scene::Scene::new(view, engines), runtime.clone(), &ctx);
+            let (leaf, capturable) = build_surface_parts(leaf, runtime.clone(), &ctx);
             Ok(Self {
                 state: capturable.state.clone(),
                 view: capturable.view.clone(),
@@ -3453,109 +3109,6 @@ pub mod native_test {
                 runtime,
                 fixture_window: RefCell::new(None),
             })
-        }
-
-        /// Installs the hosted scene renderer through the real
-        /// [`SurfaceState::render_into`] on the runtime's live context —
-        /// the production `HostedView::renderer` → `ScenePart::new` →
-        /// `generation.mount` path `render_drawable` takes — presenting one
-        /// real frame into a texture so the shared generation is
-        /// genuinely produced.
-        ///
-        /// # Errors
-        ///
-        /// When renderer creation or the frame's encode fails.
-        pub fn install_scene_renderer(&self) -> Result<(), String> {
-            self.render_scene_frame_at(FrameTime::now())
-        }
-
-        /// Mounts two surfaces into one environment — the same
-        /// `SceneEngine` engine owner and `PresentationTime` anchor — so
-        /// their renderers share the live [`EngineGeneration`]. The first
-        /// member's `produce` then produces the batch the second member's
-        /// frame comes out unproduced from — the mount-after-batch case
-        /// an unwritten target comes from.
-        ///
-        /// # Errors
-        ///
-        /// When runtime creation or either mount fails.
-        #[expect(
-            clippy::future_not_send,
-            reason = "the mount is a main-thread fixture: Rc<SurfaceState>, the MainThreadMarker and the Objective-C views stay on the trial's main thread"
-        )]
-        pub async fn mount_pair(mtm: MainThreadMarker) -> Result<(Self, Self), String> {
-            let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
-            let env = fixture_env(runtime);
-            Ok((Self::mount_in(mtm, &env)?, Self::mount_in(mtm, &env)?))
-        }
-
-        /// Runs [`SurfaceState::render_into`] for one explicit
-        /// `target_time` — the frame `produce` stamps the shared batch
-        /// under — until it composites, so a sibling surface's later
-        /// render at the same timestamp reads the already-produced batch.
-        /// Between steps the main run loop turns until the renderer's
-        /// creation or frame settles: its completion wake is the only
-        /// thing that advances them.
-        ///
-        /// # Errors
-        ///
-        /// When renderer creation or the frame fails, the frame comes out
-        /// unwritten, or a step does not settle within the bound.
-        pub fn render_scene_frame_at(&self, target_time: FrameTime) -> Result<(), String> {
-            let context = self.runtime.context();
-            let texture = context.device().create_texture(&wgpu::TextureDescriptor {
-                label: Some("gpu surface native-test scene target"),
-                size: wgpu::Extent3d {
-                    width: 64,
-                    height: 64,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8UnormSrgb,
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                    | wgpu::TextureUsages::TEXTURE_BINDING,
-                view_formats: &[],
-            });
-            loop {
-                let produced = self
-                    .state
-                    .render_into(
-                        &self.view,
-                        &context,
-                        &texture,
-                        Display::default(),
-                        target_time,
-                        Pipelining::PerTarget,
-                    )
-                    .map_err(|error| error.to_string())?;
-                match produced {
-                    Produced::Wrote { .. } => return Ok(()),
-                    Produced::Unwritten => {
-                        return Err("the frame carried no content for this surface".into());
-                    }
-                    Produced::Awaiting => self.settle_step()?,
-                }
-            }
-        }
-
-        /// Turns the main run loop until the attached surface has a live
-        /// renderer holding no frame and its link is paused — nothing the
-        /// link or a completion does can then touch the surface before the
-        /// trial's next synchronous step.
-        ///
-        /// # Errors
-        ///
-        /// When the surface does not settle within the bound.
-        pub fn settle_presentation(&self) -> Result<(), String> {
-            if crate::native_test_support::pump_main_until(30.0, || {
-                self.state.pipeline.borrow().idle() && self.link_paused()
-            }) {
-                Ok(())
-            } else {
-                Err("the surface's renderer and link did not settle".into())
-            }
         }
 
         /// Turns the main run loop until the renderer's creation or frame
@@ -3570,29 +3123,12 @@ pub mod native_test {
             }
         }
 
-        /// Maps a `CACurrentMediaTime` timestamp onto this surface's
-        /// `FrameTime` axis — the same `presentation_time.map` a delivered
-        /// drawable's `target_time` goes through — so a trial can produce
-        /// the shared batch at the exact timestamp a delivered frame
-        /// carries.
-        pub fn map_frame_time(&self, media_time: f64) -> FrameTime {
-            self.state.presentation_time.map(media_time)
-        }
-
         /// Issues one real drawable frame through `render_drawable`
-        /// itself at the given media timestamp. The drawable is checked
-        /// out of a standalone `CAMetalLayer` on the live context's
-        /// device — a link-bound layer forbids `nextDrawable` — so the
-        /// frame carries an empty owner: `present` can never mint a
-        /// receipt on it and its drop settles nothing on the surface's
-        /// presenter. Answers whether a drawable was delivered.
+        /// itself at the given media timestamp.
         pub fn deliver_frame(&self, media_time: f64) -> bool {
             self.deliver(media_time).is_some()
         }
 
-        /// One drawable through `render_drawable`, as
-        /// [`deliver_frame`](Self::deliver_frame) issues it: what the
-        /// drawable carried away, `None` when no drawable was issued.
         fn deliver(&self, media_time: f64) -> Option<DrawableUse> {
             use cocoa_ui::objc2_core_foundation::CGSize;
             use cocoa_ui::objc2_quartz_core::CAMetalLayer;
@@ -3608,12 +3144,7 @@ pub mod native_test {
         }
 
         /// Delivers drawables at `media_time` through `render_drawable`
-        /// until one carries a produced frame away, turning the main run
-        /// loop while the renderer's creation or frame is in flight —
-        /// the completion wake a real link waits on. Answers whether that
-        /// drawable's target was written: `false` when the produced frame
-        /// carried no content for this surface, the drawable dropped
-        /// unpresented and the frame owed.
+        /// until one carries a produced frame away.
         ///
         /// # Errors
         ///
@@ -3628,22 +3159,6 @@ pub mod native_test {
             }
         }
 
-        /// Delivers one drawable at `media_time` through `render_drawable`
-        /// with no run-loop turn: whether a produced frame wrote its
-        /// target (`false` when the frame carried no content for this
-        /// surface, the drawable dropped unpresented and the frame owed).
-        ///
-        /// # Errors
-        ///
-        /// When no drawable is issued, it is released unrendered, or the
-        /// renderer's creation or frame is still in flight.
-        pub fn deliver_settled_frame(&self, media_time: f64) -> Result<bool, String> {
-            self.deliver_written(media_time)
-                .unwrap_or_else(|Awaited| Err("the renderer's frame is still in flight".into()))
-        }
-
-        /// One drawable's outcome: written or not, a failure, or
-        /// [`Awaited`] while the renderer's creation or frame is in flight.
         fn deliver_written(&self, media_time: f64) -> Result<Result<bool, String>, Awaited> {
             Ok(match self.deliver(media_time) {
                 None => Err("the standalone layer issued no drawable".into()),
@@ -3663,8 +3178,7 @@ pub mod native_test {
                 .is_some_and(|attached| attached.presenter.is_paused())
         }
 
-        /// Whether the attached epoch still owes a frame — the flag the
-        /// unwritten-frame guard re-arms.
+        /// Whether the attached epoch still owes a frame.
         pub fn frame_owed(&self) -> bool {
             self.state
                 .presentation
@@ -3673,19 +3187,7 @@ pub mod native_test {
                 .is_some_and(|attached| attached.demand.frame_owed.get())
         }
 
-        /// Fires the hosted scene's invalidator — the "invalidated
-        /// after the batch" case: `produced_for` clears and a redraw is
-        /// requested. Synchronous: nothing the link or a queued redraw
-        /// did before matters, and nothing can re-prepare the scene
-        /// before the trial's next synchronous render.
-        pub fn invalidate_scene(&self) {
-            self.state.view.borrow().invalidate();
-        }
-
-        /// Drives the production `defer_unwritten_external_frame` — the
-        /// settle an external render runs when its frame comes out
-        /// unproduced — so the trial observes the deferred frame's replay
-        /// through the capture scope's own redraw notification.
+        /// Drives the production `defer_unwritten_external_frame`.
         pub fn defer_external_frame(&self) {
             defer_unwritten_external_frame(&self.state);
         }
@@ -4019,26 +3521,7 @@ pub mod native_test {
             settle_failed(&self.state, &self.view, generation, self.fixture_failure());
         }
 
-        /// Routes a batch failure through the production `failure_sink` —
-        /// the channel `EngineGeneration::settle_failed` delivers through
-        /// — so the owner's `settle_failed` lands on the next main-queue
-        /// turn exactly as a routed failure does. Pump the main queue to
-        /// land it.
-        pub fn route_failure(&self, generation: u64) {
-            self.state.failure_sink(&self.view, generation)(self.fixture_layer_failure());
-        }
-
-        /// The typed carrier a real surface rejection produces — the same
-        /// `HostedLayerError::Surface` `resize` answers for an extent over
-        /// the device maximum. No renderable texture input can produce an
-        /// `Err` from `render_prepared_external_texture` (the platform's
-        /// maximum texture dimension equals the surface's rejection
-        /// bound), so trials drive the settle entries directly with this
-        /// real carrier.
-        fn fixture_layer_failure(&self) -> Arc<HostedLayerError> {
-            // The real rejection bound: `resize`'s `TooLarge` reports the
-            // live device's limit, not a constant — the two must agree or
-            // the typed carrier diverges from the surface's own error.
+        fn fixture_failure(&self) -> HostedError {
             let max = self
                 .state
                 .runtime
@@ -4046,16 +3529,11 @@ pub mod native_test {
                 .device()
                 .limits()
                 .max_texture_dimension_2d;
-            Arc::new(HostedLayerError::Surface(SurfaceError::TooLarge {
+            HostedLayerError::Surface(SurfaceError::TooLarge {
                 width: u32::MAX,
                 height: u32::MAX,
                 max,
-            }))
-        }
-
-        /// The `HostedError` `settle_failed` takes for the fixture carrier.
-        fn fixture_failure(&self) -> HostedError {
-            HostedError::Scene(self.fixture_layer_failure())
+            })
         }
 
         /// The drawable pixel size configured on the live presenter —

@@ -22,7 +22,6 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Instant;
 
-use cherenkov_record::Recorder;
 use nami::Signal as _;
 use serde::Deserialize;
 use waterui::ViewExt as _;
@@ -32,7 +31,7 @@ use waterui_controls::text_field::field;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::{AnyView, Binding, Str};
 use waterui_form::secure::{Secure, secure};
-use waterui_graphics::backend::{NextFrame, RecordingResources, SceneContent, SceneView};
+use waterui_graphics::canvas::Canvas;
 use waterui_graphics::gpu::{
     Context as GpuContext, ExternalFrameSource, ExternalFrameView, Frame as GpuFrame, FrameOutput,
 };
@@ -649,36 +648,6 @@ impl GpuContent for InputProbe {
     fn render(&mut self, _frame: &mut GpuFrame<'_>) {}
 }
 
-struct SceneProbe {
-    log: ProbeLog,
-}
-
-impl SceneContent for SceneProbe {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        NextFrame::Idle
-    }
-
-    fn wants_input_events(&self) -> bool {
-        true
-    }
-
-    fn input(&mut self, event: &SurfaceInputEvent) {
-        self.log.0.borrow_mut().push(event.clone());
-    }
-
-    fn ime_caret(&self) -> Option<kurbo::Rect> {
-        probe_caret()
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
 /// A source that publishes nothing: the view's own hooks are under test.
 struct SourceProbe;
 
@@ -694,13 +663,22 @@ enum Surface {
     Gpu,
     /// An `ExternalFrameView` with an input handler.
     External,
-    /// A `SceneView` whose content wants input.
+    /// A `Canvas` whose drawing asks for input.
     Scene,
 }
 
 fn surface_view(surface: Surface, log: ProbeLog) -> AnyView {
     let surface = match surface {
-        Surface::Scene => AnyView::new(SceneView::new(SceneProbe { log })),
+        Surface::Scene => AnyView::new(
+            Canvas::new(|_cx| {})
+                .on_input(move |event| log.0.borrow_mut().push(event.clone()))
+                .on_ime_caret(|| {
+                    Some(waterui_core::layout::Rect::new(
+                        waterui_core::layout::Point::new(10.0, 20.0),
+                        waterui_core::layout::Size::new(2.0, 18.0),
+                    ))
+                }),
+        ),
         Surface::Gpu => AnyView::new(
             GpuView::new(InputProbe)
                 .on_input(move |event| log.0.borrow_mut().push(event.clone()))

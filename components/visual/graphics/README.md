@@ -6,11 +6,11 @@ GPU and engine rendering primitives for WaterUI applications.
 
 `waterui-graphics` hosts the rendering contracts a WaterUI backend consumes:
 
+- **Canvas** - a target-neutral 2D vector, glyph, image and drawing view lowered natively on Apple (Core Animation) and on Cherenkov elsewhere
 - **GpuView** - a view driven by a `GpuContent` producer drawing raw wgpu frames
-- **SceneView** - a view whose `SceneContent` records vector scenes into `waterui_graphics::backend::draw::Recorder`
 - **ShaderPaintView** - a view painted by a WGSL fragment shader
-- **Gradients** - `Gradient` (linear, radial, angular), the signal-driven `MeshGradient`, the canvas-drawn `AnimatedMeshGradient`, and the GPU-animated `FlowingGradient`
-- **OffscreenRenderer** - headless rendering of either kind of content to `OffscreenImage`
+- **Gradients** - `Gradient` (linear, radial, angular), the canvas-drawn `MeshGradient` and `AnimatedMeshGradient`, and the GPU-animated `FlowingGradient`
+- **OffscreenRenderer** - headless rendering of `Drawing`s to `OffscreenImage` on either GPU or CPU
 - **Effects** - GPU filter, transition and capture effects applied to arbitrary views
 
 GPU paths run at display refresh rates and support HDR surfaces when the host offers one.
@@ -75,30 +75,20 @@ GpuView::new(RenderSide::new())
 Per-view hooks also exist for input (`on_input`), the IME caret
 (`on_ime_caret`), and accessibility (`offered_label`, `offered_value`).
 
-### SceneView - Vector Scenes
+### Canvas - Target-Neutral 2D Vector Drawing
 
-`SceneContent` records a vector scene into a `waterui_graphics::backend::draw::Recorder` each frame;
-the engine resources it names come from `RecordingResources`:
+`Canvas` records reactive 2D geometry, paints, shaped text and static `Drawing`s once at mount and updates operands in place without re-running its closure:
 
 ```rust
-use waterui::graphics::backend::{RecordingResources, SceneContent, SceneView, draw};
+use waterui::canvas::{Canvas, Circle};
+use waterui::color::Srgb;
+use waterui::layout::Point;
+use waterui::prelude::*;
 
-struct Graph;
-
-impl SceneContent for Graph {
-    fn build_scene(
-        &mut self,
-        recorder: &mut draw::Recorder,
-        resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> bool {
-        // Record drawing commands; return true when the scene changed.
-        true
-    }
-}
-
-let view = SceneView::new(Graph);
+let view = Canvas::new(|cx| {
+    cx.fill(Circle::new(Point::new(50.0, 50.0), 40.0), Srgb::from_u8(56, 189, 248));
+})
+.size(100.0, 100.0);
 ```
 
 ### ShaderPaintView - WGSL Shaders Made Easy
@@ -175,8 +165,8 @@ pub trait ExternalFrameSource: 'static {
 ### Offscreen Rendering
 
 `GpuRuntime::render_content(content, size, scale).await` renders a `GpuContent`
-to an `OffscreenImage` without a window; `OffscreenRenderer` does the same for
-scene content on either the GPU or CPU (`OffscreenRenderer::cpu`).
+to an `OffscreenImage` without a window; `OffscreenRenderer::render_drawing`
+does the same for a `canvas::Drawing` on either the GPU or CPU (`OffscreenRenderer::cpu`).
 
 ## API Overview
 
@@ -191,12 +181,11 @@ scene content on either the GPU or CPU (`OffscreenRenderer::cpu`).
 - `GpuRuntime` - Shared wgpu runtime for offscreen and host-driven rendering
 - `preferred_surface_format(caps, prefer_hdr)` - Pick a surface format, HDR preferred
 
-### Scene Module
+### Backend Module (`waterui_graphics::backend`)
 
-- `SceneView::new(content)` - Create a view from a `SceneContent`
-- `SceneResources` - Engine resource registry a host builds with `new(Rc<Engine<B>>)`; `recording()` opens a `RecordingResources` for each recording
-- `RecordingResources` - The registration half handed to `build_scene`: `name`/`hold` plus `font`/`image`/`image16f`/`shader`
-- `Picture` - A retained recorded scene
+- `CanvasView` / `CanvasSession` - Mounted `Canvas` leaf and its target-scoped recording session
+- `ShaderPaintScene` / `ShaderPaintSession` - Cherenkov scene lowering for `ShaderPaintView`
+- `SceneResources` / `RecordingResources` - Target-scoped resource registry and per-recording handle tracker (`font`, `image`, `image16f`, `shader`, `text`)
 
 ### Re-exported Dependencies
 

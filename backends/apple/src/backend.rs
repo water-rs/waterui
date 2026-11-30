@@ -605,7 +605,7 @@ impl NativeBackend for AppleBackend {
     #[cfg(waterui_feature = "canvas")]
     fn canvas(
         &mut self,
-        native: waterui_graphics::canvas::CanvasView,
+        native: waterui_graphics::backend::CanvasView,
         env: &Environment,
         (): (),
     ) -> NativeLeaf {
@@ -649,56 +649,6 @@ impl NativeBackend for AppleBackend {
     ) -> NativeLeaf {
         mark_reached!("external_frame");
         crate::components::gpu_surface::realize_external_frame_view(native, &self.entry(env))
-    }
-
-    #[cfg(any(
-        waterui_feature = "gpu",
-        waterui_feature = "cpu",
-        waterui_feature = "canvas"
-    ))]
-    fn scene(
-        &mut self,
-        native: waterui_graphics::backend::SceneView,
-        env: &Environment,
-        (): (),
-    ) -> NativeLeaf {
-        mark_reached!("scene");
-        #[cfg(feature = "gpu_surface")]
-        return crate::components::gpu_surface::realize_scene_view(native, &self.entry(env));
-        #[cfg(not(feature = "gpu_surface"))]
-        {
-            drop(native);
-            report_unprovided(
-                "waterui-apple without its `gpu_surface` feature",
-                "waterui_graphics::backend::SceneView",
-            );
-            self.empty((), env, ())
-        }
-    }
-
-    #[cfg(any(
-        waterui_feature = "gpu",
-        waterui_feature = "cpu",
-        waterui_feature = "canvas"
-    ))]
-    fn picture(
-        &mut self,
-        native: waterui_graphics::backend::Picture,
-        env: &Environment,
-        (): (),
-    ) -> NativeLeaf {
-        mark_reached!("picture");
-        #[cfg(feature = "picture")]
-        return crate::components::picture::realize_picture(native, &self.entry(env));
-        #[cfg(not(feature = "picture"))]
-        {
-            drop(native);
-            report_unprovided(
-                "waterui-apple without its `picture` feature",
-                "waterui_graphics::backend::Picture",
-            );
-            self.empty((), env, ())
-        }
     }
 
     #[cfg(waterui_feature = "video")]

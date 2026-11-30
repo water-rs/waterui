@@ -699,7 +699,7 @@ pub fn media_block_10() -> impl View {
 
 // ---------------------------------------------------------------------------
 // media.md § "## Graphics and codes" (prose): `.offered_label(..)` / `.offered_value(..)`,
-// `.on_ime_caret(..)`, and a `SceneContent` handling input. Not counted as a rust
+// `.on_ime_caret(..)`, and `Canvas` / `GpuView` handling input. Not counted as a rust
 // block.
 // ---------------------------------------------------------------------------
 pub fn media_gpu_input_prose<C: waterui::graphics::GpuContent<Params = ()>>(

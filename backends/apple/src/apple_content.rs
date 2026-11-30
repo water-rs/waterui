@@ -584,23 +584,11 @@ mod tests {
             #[cfg(any(waterui_feature = "gpu", waterui_feature = "cpu"))]
             shader_paint: waterui_graphics::ShaderPaintView,
             #[cfg(waterui_feature = "canvas")]
-            canvas: waterui_graphics::canvas::CanvasView,
+            canvas: waterui_graphics::backend::CanvasView,
             #[cfg(waterui_feature = "gpu")]
             gpu: waterui_graphics::backend::GpuContentLeaf,
             #[cfg(waterui_feature = "gpu")]
             external_frame: waterui_graphics::gpu::external::ExternalFrameView,
-            #[cfg(any(
-                waterui_feature = "gpu",
-                waterui_feature = "cpu",
-                waterui_feature = "canvas"
-            ))]
-            scene: waterui_graphics::backend::SceneView,
-            #[cfg(any(
-                waterui_feature = "gpu",
-                waterui_feature = "cpu",
-                waterui_feature = "canvas"
-            ))]
-            picture: waterui_graphics::backend::Picture,
             #[cfg(waterui_feature = "video")]
             video: waterui_backend_core::video::video::NativeVideoConfig,
             #[cfg(waterui_feature = "video")]

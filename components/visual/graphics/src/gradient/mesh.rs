@@ -344,8 +344,8 @@ mod tests {
 
     #[test]
     fn body_lowers_to_a_canvas_leaf_scaling_vertices_to_the_box() {
-        use crate::canvas::CanvasView;
-        use crate::draw::{Command, MeshColorInterpolation, Paint as DrawPaint};
+        use crate::backend::{CanvasSession, CanvasView, SceneFrame};
+        use crate::draw::{Command, Instant, MeshColorInterpolation, Paint as DrawPaint};
         use crate::scene::resources::tests::null_resources;
 
         let env = Environment::new();
@@ -358,10 +358,15 @@ mod tests {
             .expect("MeshGradient::body lowers through Canvas to CanvasView");
 
         let (table, _events) = null_resources();
-        let mut resources = table.recording();
+        let mut session = CanvasSession::new();
+        let frame = SceneFrame {
+            width: 300.0,
+            height: 200.0,
+            time: Instant::now(),
+        };
         let mut content =
             crate::draw::Content::record(&crate::draw::LayoutSize::new(), |recorder| {
-                leaf.build_scene(recorder, &mut resources, 300.0, 200.0);
+                leaf.record(&mut session, recorder, &table, frame);
             });
         let snapshot = content.snapshot();
         let [Command::Fill { paint, .. }] = snapshot.commands() else {

@@ -10,7 +10,6 @@
 //! repeated poll, brings the next step.
 
 use alloc::boxed::Box;
-use alloc::rc::Rc;
 use alloc::sync::Arc;
 use core::task::{Context, Poll};
 
@@ -21,8 +20,7 @@ use waterui_graphics::offscreen::OffscreenSize;
 
 use waterui_frame_rate::FrameRate;
 
-use super::{FrameOutcome, HostedError, HostedRenderer};
-use crate::gpu_runtime::EngineGeneration;
+use super::{HostedError, HostedRenderer};
 
 /// A hosted renderer's creation on one context generation.
 pub(super) type RendererCreation =
@@ -64,8 +62,8 @@ enum Frame {
     Idle,
     /// Submitted; the render thread is producing it.
     InFlight,
-    /// Produced: composited into the next target, or owed again.
-    Done(FrameOutcome),
+    /// Produced: composited into the next target.
+    Done(Next),
 }
 
 /// What one step left the host to do with its target.
@@ -74,9 +72,6 @@ pub(super) enum Step {
     /// Creation or a frame is in flight: the target stays unwritten, and
     /// the completion wake asks for the next step.
     Awaiting,
-    /// The frame came out without this surface's latest staged state: the
-    /// target stays unwritten and a new frame is owed.
-    Unproduced,
     /// A produced frame is ready to composite into the target.
     Ready,
 }
@@ -137,7 +132,7 @@ impl FramePipeline {
 
     /// Whether a live renderer holds no frame — none in flight, none
     /// produced and waiting for a target.
-    #[cfg(all(target_os = "macos", any(test, feature = "native-test")))]
+    #[cfg(all(target_os = "macos", test))]
     pub(super) fn idle(&self) -> bool {
         matches!(
             self.bound.as_ref().map(|bound| &bound.stage),
@@ -243,11 +238,7 @@ impl FramePipeline {
         };
         match frame {
             Frame::Idle | Frame::InFlight => Step::Awaiting,
-            Frame::Done(FrameOutcome::Rendered(_)) => Step::Ready,
-            Frame::Done(FrameOutcome::Unproduced) => {
-                *frame = Frame::Idle;
-                Step::Unproduced
-            }
+            Frame::Done(_) => Step::Ready,
         }
     }
 
@@ -292,11 +283,7 @@ impl FramePipeline {
     ///
     /// When no produced frame is ready — the host composites only after a
     /// [`Step::Ready`].
-    pub(super) fn composite(
-        &mut self,
-        target: &wgpu::Texture,
-        display: Display,
-    ) -> (Next, Option<Rc<EngineGeneration>>) {
+    pub(super) fn composite(&mut self, target: &wgpu::Texture, display: Display) -> Next {
         let Some(Bound {
             stage: Stage::Live { renderer, frame },
             ..
@@ -304,12 +291,11 @@ impl FramePipeline {
         else {
             panic!("a GPU surface composites only a produced frame");
         };
-        let Frame::Done(FrameOutcome::Rendered(next)) = core::mem::replace(frame, Frame::Idle)
-        else {
+        let Frame::Done(next) = core::mem::replace(frame, Frame::Idle) else {
             panic!("a GPU surface composites only a produced frame");
         };
         renderer.composite(target, display);
-        (next, renderer.submission_evidence())
+        next
     }
 
     pub(super) fn rate_vote(&self) -> Option<FrameRate> {
@@ -355,7 +341,7 @@ mod tests {
     use waterui_graphics::offscreen::OffscreenSize;
 
     use super::{FramePipeline, FrameRequest, RendererCreation, Step};
-    use crate::components::gpu_surface::{FrameOutcome, HostedError, HostedRenderer};
+    use crate::components::gpu_surface::{HostedError, HostedRenderer};
 
     /// What the probe renderer saw, and the frame the trial resolves.
     #[derive(Default)]
@@ -365,15 +351,15 @@ mod tests {
         composited: Cell<u32>,
         discarded: Cell<u32>,
         dropped: Cell<u32>,
-        outcome: RefCell<Option<Result<FrameOutcome, HostedError>>>,
+        outcome: RefCell<Option<Result<Next, HostedError>>>,
         waker: RefCell<Option<Waker>>,
     }
 
     impl Probe {
         /// The render thread's reply: the frame resolves and wakes its
         /// poller.
-        fn resolve(&self, outcome: FrameOutcome) {
-            *self.outcome.borrow_mut() = Some(Ok(outcome));
+        fn resolve(&self, next: Next) {
+            *self.outcome.borrow_mut() = Some(Ok(next));
             if let Some(waker) = self.waker.borrow_mut().take() {
                 waker.wake();
             }
@@ -393,7 +379,7 @@ mod tests {
             Ok(())
         }
 
-        fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<FrameOutcome, HostedError>> {
+        fn poll_frame(&mut self, cx: &mut Context<'_>) -> Poll<Result<Next, HostedError>> {
             if let Some(outcome) = self.0.outcome.borrow_mut().take() {
                 return Poll::Ready(outcome);
             }
@@ -518,7 +504,7 @@ mod tests {
         assert_eq!(begun, 1, "the frame's UI side ran ahead of its submission");
         assert!(pipeline.awaiting(), "the host asks the link for no ticks");
 
-        probe.resolve(FrameOutcome::Rendered(Next::Idle));
+        probe.resolve(Next::Idle);
         assert_eq!(
             woken.0.load(Ordering::SeqCst),
             1,
@@ -532,9 +518,8 @@ mod tests {
                 .expect("the produced frame is ready"),
             Step::Ready
         );
-        let (next, evidence) = pipeline.composite(&target(&context), Display::default());
+        let next = pipeline.composite(&target(&context), Display::default());
         assert_eq!(next, Next::Idle);
-        assert!(evidence.is_none());
         assert_eq!(probe.composited.get(), 1);
         assert_eq!(
             probe.submitted.get(),
@@ -656,12 +641,12 @@ mod tests {
         pipeline
             .step(&mut cx, request(), || {})
             .expect("the frame is submitted");
-        probe.resolve(FrameOutcome::Rendered(Next::Idle));
+        probe.resolve(Next::Idle);
         assert_eq!(
             pipeline.step(&mut cx, request(), || {}).expect("ready"),
             Step::Ready
         );
-        let (next, _) = pipeline.composite(&target(&context), Display::default());
+        let next = pipeline.composite(&target(&context), Display::default());
         assert_eq!(next, Next::Idle);
         let settled = woken.0.load(Ordering::SeqCst);
         assert!(!pipeline.awaiting());
@@ -673,30 +658,5 @@ mod tests {
             "nothing is owed a wake"
         );
         assert_eq!(probe.submitted.get(), 1);
-    }
-
-    /// A frame that came out without this surface's content reports
-    /// unproduced once and leaves the renderer free for the owed frame.
-    #[test]
-    fn an_unproduced_frame_is_owed_again() {
-        let context = context();
-        let probe = Rc::new(Probe::default());
-        let (_wakes, waker) = wakes();
-        let mut cx = Context::from_waker(&waker);
-        let mut pipeline = FramePipeline::new();
-        pipeline.bind(&context, || creation(&probe, None));
-        pipeline
-            .step(&mut cx, request(), || {})
-            .expect("the frame is submitted");
-        probe.resolve(FrameOutcome::Unproduced);
-        assert_eq!(
-            pipeline.step(&mut cx, request(), || {}).expect("settled"),
-            Step::Unproduced
-        );
-        assert!(pipeline.idle());
-        pipeline
-            .step(&mut cx, request(), || {})
-            .expect("the owed frame is submitted");
-        assert_eq!(probe.submitted.get(), 2);
     }
 }

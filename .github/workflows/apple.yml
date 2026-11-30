@@ -354,7 +354,7 @@ jobs:
         run: cargo clippy --timings -pwaterui-apple --locked --features map -- -D warnings
       # The no-GPU shape is the default component set minus the features
       # that depend on GPU support (`gpu_surface` and what requires it:
-      # `applied_filter`, `view_effect`, `picture`, `resolved_gradient`).
+      # `applied_filter`, `view_effect`, `resolved_gradient`).
       # The list is derived from the manifest's own `default` table rather
       # than a hardcoded copy, so a newly ported component joins the shape
       # automatically and only the GPU set is subtracted. `--no-default-features`
@@ -366,7 +366,7 @@ jobs:
           features="$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "waterui-apple") | .features.default[]' \
             | grep -vx -e gpu_surface -e applied_filter -e view_effect \
-                -e picture -e resolved_gradient \
+                -e resolved_gradient \
             | paste -sd, -)"
           echo "non-GPU feature set: ${features}"
           cargo clippy --timings -pwaterui-apple --locked \
@@ -455,7 +455,7 @@ jobs:
           features="$(cargo metadata --no-deps --format-version 1 \
             | jq -r '.packages[] | select(.name == "waterui-apple") | .features.default[]' \
             | grep -vx -e gpu_surface -e applied_filter -e view_effect \
-                -e picture -e resolved_gradient \
+                -e resolved_gradient \
             | paste -sd, -)"
           echo "non-GPU feature set: ${features}"
           cargo clippy --timings -pwaterui-apple --locked \

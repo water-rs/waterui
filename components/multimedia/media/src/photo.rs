@@ -1185,12 +1185,14 @@ mod tests {
     };
     use crate::Url;
     use image::ImageEncoder as _;
-    use waterui::graphics::backend::draw::{Content, FontId, ImageId, ImageLimits, LayoutSize};
-    use waterui::graphics::backend::{
-        FontSource, Handle, ImageData, ResourceError, ResourceHandle, Rgba8, Rgba16F, SceneBackend,
-        SceneContent, SceneResources,
+    use waterui::graphics::backend::draw::{
+        Content, FontId, ImageId, ImageLimits, Instant, LayoutSize,
     };
-    use waterui::graphics::canvas::{Canvas, CanvasView};
+    use waterui::graphics::backend::{
+        CanvasSession, CanvasView, FontSource, Handle, ImageData, ResourceError, ResourceHandle,
+        Rgba8, Rgba16F, SceneBackend, SceneFrame, SceneResources,
+    };
+    use waterui::graphics::canvas::Canvas;
     use waterui_capture::ContentLedger;
     use waterui_core::handler::BoxedEventAction;
     use waterui_core::{AnyView, Binding, Environment, Signal, View, reactive::watcher::Context};
@@ -1416,7 +1418,7 @@ mod tests {
         }
     }
 
-    fn mounted_content(image: ReactiveImage) -> Box<dyn SceneContent> {
+    fn mounted_content(image: ReactiveImage) -> CanvasView {
         let env = Environment::new();
         let body = AnyView::new(image.body(&env));
         let container = body
@@ -1426,17 +1428,21 @@ mod tests {
             });
         let (_, (canvas,)) = container.into_inner();
 
-        (AnyView::new(canvas.body(&env))
+        *AnyView::new(canvas.body(&env))
             .downcast::<CanvasView>()
-            .unwrap_or_else(|_| panic!("a canvas mounts as a canvas view"))) as _
+            .unwrap_or_else(|_| panic!("a canvas mounts as a canvas view"))
     }
 
-    fn settle_frame(content: &mut dyn SceneContent, resources: &SceneResources) {
-        let mut recording = resources.recording();
+    fn settle_frame(content: &mut CanvasView, resources: &SceneResources) {
+        let mut session = CanvasSession::new();
+        let frame = SceneFrame {
+            width: 8.0,
+            height: 8.0,
+            time: Instant::now(),
+        };
         let recorded = Content::record(&LayoutSize::new(), |recorder| {
-            content.build_scene(recorder, &mut recording, 8.0, 8.0);
+            content.record(&mut session, recorder, resources, frame);
         });
-        let _held = recording.finish();
         drop(recorded);
     }
 
@@ -1460,7 +1466,7 @@ mod tests {
         env: Environment,
         ledger: ContentLedger,
         handle: ReactiveImageHandle,
-        content: Box<dyn SceneContent>,
+        content: CanvasView,
         resources: SceneResources,
         generation: Rc<Cell<usize>>,
         load_state: Rc<RefCell<PhotoLoadState>>,
@@ -1515,7 +1521,7 @@ mod tests {
             begin_source_load(&handle, &on_event, &env, &generation, &load_state, &sink);
 
         handle.set(Image::new(vec![255; 4], 1, 1));
-        settle_frame(&mut *content, &resources);
+        settle_frame(&mut content, &resources);
 
         let fired = events.borrow();
         let [event] = fired.as_slice() else {
@@ -1572,7 +1578,7 @@ mod tests {
             begin_source_load(&handle, &on_event, &env, &generation, &load_state, &sink);
 
         handle.set(Image::new(vec![255; 4], 1, 1));
-        settle_frame(&mut *content, &resources);
+        settle_frame(&mut content, &resources);
         assert_eq!(
             ledger.pending().snapshot(),
             0,
@@ -1594,7 +1600,7 @@ mod tests {
         );
         assert_eq!(*events.borrow(), vec![String::from("Loaded")]);
 
-        settle_frame(&mut *content, &resources);
+        settle_frame(&mut content, &resources);
         assert_eq!(events.borrow().len(), 1);
     }
 
@@ -1644,7 +1650,7 @@ mod tests {
             },
         );
 
-        settle_frame(&mut *content, &resources);
+        settle_frame(&mut content, &resources);
         assert!(
             events.borrow().is_empty(),
             "a frame of a replaced source reports nothing"
@@ -1660,7 +1666,7 @@ mod tests {
         );
 
         handle.set(Image::new(vec![255; 4], 1, 1));
-        settle_frame(&mut *content, &resources);
+        settle_frame(&mut content, &resources);
         assert_eq!(events.borrow().len(), 1);
     }
 

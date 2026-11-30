@@ -34,7 +34,6 @@ default = [
     "multi_date_picker",
     "navigation",
     "picker",
-    "picture",
     "secure_field",
     "slider",
     "stepper",
@@ -64,7 +63,6 @@ multi_date_picker = ["waterui-backend-core/multi-date-picker"]
 navigation = ["menu", "waterui-backend-core/navigation"]
 picker = ["waterui-backend-core/picker"]
 plain = []
-picture = ["waterui-graphics/cpu"]
 secure_field = ["waterui-backend-core/secure-field"]
 slider = ["waterui-backend-core/slider"]
 stepper = ["waterui-backend-core/stepper"]
@@ -75,7 +73,6 @@ view_effect = ["gpu_surface", "waterui-backend-core/effects"]
 webview = ["dep:waterui-webview", "dep:cookie", "cocoa-ui/webview", "waterui-backend-core/webview"]
 webview-cef = [
     "gpu_surface",
-    "picture",
     "dep:waterui-webview",
     "dep:waterui-browser-cef",
     "waterui-backend-core/webview",

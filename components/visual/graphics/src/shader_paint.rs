@@ -21,7 +21,6 @@ extern crate alloc;
 use alloc::borrow::Cow;
 #[cfg(feature = "gpu")]
 use alloc::rc::Rc;
-use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::fmt;
 #[cfg(feature = "gpu")]
@@ -42,10 +41,8 @@ use waterui_core::{Environment, IntoSignalF32, Native, NativeView, Str, View, co
 use crate::draw::{Draw as _, Paint, Recorder, ShaderId, ShaderPaint, kurbo::Rect};
 #[cfg(feature = "gpu")]
 use crate::gpu::{Context, Frame};
+use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate, invalidate_on_change};
 use crate::scene::resources::{RecordingResources, Registered, SceneResources};
-use crate::scene_view::{
-    NextFrame, SceneContent, SceneFrame, SceneInvalidator, SceneUpdate, invalidate_on_change,
-};
 use crate::source::ShaderSource;
 #[cfg(feature = "gpu")]
 use crate::{GpuContent, GpuView};
@@ -186,23 +183,6 @@ impl ShaderPaintView {
         self
     }
 
-    /// Lowers this view into [`SceneContent`] that fills its box with
-    /// [`Paint::Shader`] — the realization self-drawn backends run on both the
-    /// GPU and CPU painters.
-    #[must_use]
-    pub fn into_scene_content(self) -> impl SceneContent {
-        ShaderPaintScene {
-            fragment: self.fragment,
-            continuous: self.continuous,
-            params: self.params,
-            label: self.label,
-            value: self.value,
-            watchers: None,
-            registered: None,
-            recorded: None,
-        }
-    }
-
     /// Lowers this view into a [`GpuView`] running its fragment on the
     /// engine's `wgpu` device — the realization native backends without
     /// scene-level `Paint::Shader` run.
@@ -254,90 +234,78 @@ impl RecordedState {
     }
 }
 
-struct ShaderPaintScene {
+/// Engine-generation state for a mounted [`ShaderPaintScene`].
+#[derive(Default)]
+pub struct ShaderPaintSession {
+    target: Option<usize>,
+    registered: Option<(bool, Registered<ShaderId>)>,
+    recorded: Option<RecordedState>,
+}
+
+impl fmt::Debug for ShaderPaintSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShaderPaintSession").finish_non_exhaustive()
+    }
+}
+
+impl ShaderPaintSession {
+    /// Creates an uninstalled session ready for its first target.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Concrete scene realization of [`ShaderPaintView`] for self-drawn backends
+/// that execute [`Paint::Shader`] on their Cherenkov GPU or CPU painter.
+pub struct ShaderPaintScene {
     fragment: Cow<'static, str>,
     continuous: Computed<bool>,
     params: Vec<Computed<f32>>,
     label: Computed<Option<Str>>,
     value: Computed<Option<Str>>,
     watchers: Option<Vec<BoxWatcherGuard>>,
-    registered: Option<(bool, Registered<ShaderId>)>,
-    recorded: Option<RecordedState>,
+}
+
+impl fmt::Debug for ShaderPaintScene {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ShaderPaintScene").finish_non_exhaustive()
+    }
 }
 
 impl ShaderPaintScene {
+    /// Lowers `view` into its Cherenkov scene producer.
+    #[must_use]
+    pub fn new(view: ShaderPaintView) -> Self {
+        Self {
+            fragment: view.fragment,
+            continuous: view.continuous,
+            params: view.params,
+            label: view.label,
+            value: view.value,
+            watchers: None,
+        }
+    }
+
     fn snapshot_params(&self) -> Vec<f32> {
         self.params.iter().map(Signal::snapshot).collect()
     }
-}
 
-impl SceneContent for ShaderPaintScene {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> NextFrame {
-        let continuous = self.continuous.snapshot();
-        let params = self.snapshot_params();
-        let params_bits: Vec<u32> = params.iter().map(|v| v.to_bits()).collect();
-        let next = if continuous {
-            NextFrame::Perpetual
-        } else {
-            NextFrame::Idle
-        };
-
-        if self
-            .registered
-            .as_ref()
-            .is_none_or(|(was_continuous, _)| *was_continuous != continuous)
-        {
-            let source = ShaderSource::wgsl(self.fragment.clone());
-            let source = if continuous {
-                source.time_dependent()
-            } else {
-                source
-            };
-            match resources.shader(source) {
-                Ok(handle) => self.registered = Some((continuous, handle)),
-                Err(error) => {
-                    self.registered = None;
-                    contract_violation!("shader paint failed to register: {error}");
-                }
-            }
+    /// Checks whether `session` already holds a current recording on
+    /// `resources` for `frame`.
+    pub fn prepare(
+        &self,
+        session: &mut ShaderPaintSession,
+        resources: &SceneResources,
+        frame: SceneFrame,
+    ) -> SceneUpdate {
+        if session.target != Some(resources.table_id()) {
+            session.registered = None;
+            session.recorded = None;
+            session.target = None;
+            return SceneUpdate::Record;
         }
-
-        if width > 0.0
-            && height > 0.0
-            && let Some((_, handle)) = &self.registered
-            && let Some(shader) = resources.name(handle)
-        {
-            recorder.fill(
-                Rect::new(0.0, 0.0, f64::from(width), f64::from(height)),
-                Paint::Shader(ShaderPaint {
-                    shader,
-                    uniforms: params,
-                }),
-            );
-        }
-
-        self.recorded = Some(RecordedState {
-            continuous,
-            params_bits,
-            width_bits: width.to_bits(),
-            height_bits: height.to_bits(),
-        });
-        next
-    }
-
-    fn rebuild_for_engine(&mut self) {
-        self.registered = None;
-        self.recorded = None;
-    }
-
-    fn update_scene(&mut self, _resources: &SceneResources, frame: SceneFrame) -> SceneUpdate {
-        let Some(recorded) = &self.recorded else {
+        let Some(recorded) = &session.recorded else {
             return SceneUpdate::Record;
         };
         let continuous = self.continuous.snapshot();
@@ -355,12 +323,80 @@ impl SceneContent for ShaderPaintScene {
         }
     }
 
-    fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
+    /// Records the shader paint into `recorder` for `frame`, registering its
+    /// WGSL fragment against `resources` when needed.
+    pub fn record(
+        &self,
+        session: &mut ShaderPaintSession,
+        recorder: &mut Recorder,
+        resources: &mut RecordingResources<'_>,
+        frame: SceneFrame,
+    ) -> NextFrame {
+        let target_id = resources.scene_resources().table_id();
+        if session.target != Some(target_id) {
+            session.registered = None;
+            session.recorded = None;
+            session.target = Some(target_id);
+        }
+
+        let continuous = self.continuous.snapshot();
+        let params = self.snapshot_params();
+        let params_bits: Vec<u32> = params.iter().map(|v| v.to_bits()).collect();
+        let next = if continuous {
+            NextFrame::Perpetual
+        } else {
+            NextFrame::Idle
+        };
+
+        if session
+            .registered
+            .as_ref()
+            .is_none_or(|(was_continuous, _)| *was_continuous != continuous)
+        {
+            let source = ShaderSource::wgsl(self.fragment.clone());
+            let source = if continuous {
+                source.time_dependent()
+            } else {
+                source
+            };
+            match resources.shader(source) {
+                Ok(handle) => session.registered = Some((continuous, handle)),
+                Err(error) => {
+                    session.registered = None;
+                    contract_violation!("shader paint failed to register: {error}");
+                }
+            }
+        }
+
+        if frame.width > 0.0
+            && frame.height > 0.0
+            && let Some((_, handle)) = &session.registered
+            && let Some(shader) = resources.name(handle)
+        {
+            recorder.fill(
+                Rect::new(0.0, 0.0, f64::from(frame.width), f64::from(frame.height)),
+                Paint::Shader(ShaderPaint {
+                    shader,
+                    uniforms: params,
+                }),
+            );
+        }
+
+        session.recorded = Some(RecordedState {
+            continuous,
+            params_bits,
+            width_bits: frame.width.to_bits(),
+            height_bits: frame.height.to_bits(),
+        });
+        next
+    }
+
+    /// Installs or clears the callback fired when `continuous` or any shader
+    /// parameter signal changes.
+    pub fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
         self.watchers = invalidator.map(|inv| {
-            let mut watchers = Vec::with_capacity(3 + self.params.len());
+            let mut watchers = Vec::with_capacity(1 + self.params.len());
             watchers.push(invalidate_on_change(&inv, &self.continuous));
-            watchers.push(invalidate_on_change(&inv, &self.label));
-            watchers.push(invalidate_on_change(&inv, &self.value));
             for param in &self.params {
                 watchers.push(invalidate_on_change(&inv, param));
             }
@@ -368,12 +404,16 @@ impl SceneContent for ShaderPaintScene {
         });
     }
 
-    fn accessibility_label(&self) -> Option<String> {
-        self.label.snapshot().map(|label| label.to_string())
+    /// The reactive accessible name signal offered by the shader paint.
+    #[must_use]
+    pub const fn label(&self) -> &Computed<Option<Str>> {
+        &self.label
     }
 
-    fn accessibility_value(&self) -> Option<String> {
-        self.value.snapshot().map(|value| value.to_string())
+    /// The reactive accessible value signal offered by the shader paint.
+    #[must_use]
+    pub const fn value(&self) -> &Computed<Option<Str>> {
+        &self.value
     }
 }
 
@@ -695,10 +735,10 @@ mod tests {
         FontId, ImageData, ImageId, ImageLimits, ImageStorage, Instant, LayoutSize, ResourceError,
         Rgba8, Rgba16F,
     };
+    use crate::host::{NextFrame, SceneFrame, SceneUpdate};
     use crate::scene::resources::{
         Handle, ResourceHandle, SceneBackend, SceneResources, ShaderBackend,
     };
-    use crate::scene_view::{NextFrame, SceneContent, SceneFrame, SceneUpdate};
     use crate::source::FontSource;
 
     use super::*;
@@ -843,15 +883,16 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     }
 
     #[test]
-    fn scene_content_retains_static_recordings_and_invalidates_on_signal_changes() {
+    fn shader_paint_scene_retains_static_recordings_and_recovers_on_new_target() {
         let continuous = Binding::new(false);
         let param0 = Binding::new(1.0_f32);
-        let mut scene = ShaderPaintView::new(FRAGMENT)
-            .expect("valid fragment shader")
-            .continuous(continuous.clone())
-            .params([param0.computed(), nami::constant(2.0_f32).computed()])
-            .expect("within param limit")
-            .into_scene_content();
+        let mut scene = ShaderPaintScene::new(
+            ShaderPaintView::new(FRAGMENT)
+                .expect("valid fragment shader")
+                .continuous(continuous.clone())
+                .params([param0.computed(), nami::constant(2.0_f32).computed()])
+                .expect("within param limit"),
+        );
 
         let wakes = Rc::new(Cell::new(0_usize));
         let wakes_ref = Rc::clone(&wakes);
@@ -860,24 +901,27 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let size = LayoutSize::new();
         let backend = Rc::new(DummyShaders { next: Cell::new(0) });
         let table = SceneResources::with_shaders(Rc::clone(&backend), backend);
+        let mut session = ShaderPaintSession::new();
+        let frame = SceneFrame {
+            width: 40.0,
+            height: 20.0,
+            time: Instant::now(),
+        };
+        assert_eq!(
+            scene.prepare(&mut session, &table, frame),
+            SceneUpdate::Record
+        );
+
         let mut recording = table.recording();
         let content = crate::draw::Content::record(&size, |recorder| {
-            let next = scene.build_scene(recorder, &mut recording, 40.0, 20.0);
+            let next = scene.record(&mut session, recorder, &mut recording, frame);
             assert_eq!(next, NextFrame::Idle);
         });
         let _held = recording.finish();
         assert!(!content.is_empty());
 
-        let retained = scene.update_scene(
-            &table,
-            SceneFrame {
-                width: 40.0,
-                height: 20.0,
-                time: Instant::now(),
-            },
-        );
         assert_eq!(
-            retained,
+            scene.prepare(&mut session, &table, frame),
             SceneUpdate::Retained {
                 next: NextFrame::Idle
             }
@@ -886,14 +930,7 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         param0.set(3.0);
         assert_eq!(wakes.get(), 1);
         assert_eq!(
-            scene.update_scene(
-                &table,
-                SceneFrame {
-                    width: 40.0,
-                    height: 20.0,
-                    time: Instant::now(),
-                },
-            ),
+            scene.prepare(&mut session, &table, frame),
             SceneUpdate::Record
         );
 
@@ -901,23 +938,29 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(wakes.get(), 2);
         let mut recording = table.recording();
         let _ = crate::draw::Content::record(&size, |recorder| {
-            let next = scene.build_scene(recorder, &mut recording, 40.0, 20.0);
+            let next = scene.record(&mut session, recorder, &mut recording, frame);
             assert_eq!(next, NextFrame::Perpetual);
         });
         let _held = recording.finish();
         assert_eq!(
-            scene.update_scene(
-                &table,
-                SceneFrame {
-                    width: 40.0,
-                    height: 20.0,
-                    time: Instant::now(),
-                },
-            ),
+            scene.prepare(&mut session, &table, frame),
             SceneUpdate::Retained {
                 next: NextFrame::Perpetual
             }
         );
+
+        // Replacing the target forces a fresh record without losing the invalidator.
+        let replacement_backend = Rc::new(DummyShaders {
+            next: Cell::new(10),
+        });
+        let replacement_table =
+            SceneResources::with_shaders(Rc::clone(&replacement_backend), replacement_backend);
+        assert_eq!(
+            scene.prepare(&mut session, &replacement_table, frame),
+            SceneUpdate::Record
+        );
+        param0.set(4.0);
+        assert_eq!(wakes.get(), 3);
     }
 
     #[cfg(feature = "gpu")]

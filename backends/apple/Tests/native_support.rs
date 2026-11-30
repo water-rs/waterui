@@ -1144,12 +1144,12 @@ pub mod toolbar_reach {
 /// Re-exports the GPU-surface mounted-scene fixtures.
 ///
 /// The `native_test` module inside `components::gpu_surface` builds a real
-/// `SceneView` mount and drives the production failure drain and
+/// `GpuView` mount and drives the production failure drain and
 /// completion settlement paths on it.
 #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
 pub mod gpu_surface {
     pub use crate::components::gpu_surface::native_test::{
-        MountedSceneSurface, WakeProbe, fixture_env, fixture_scene_view,
+        MountedGpuSurface, WakeProbe, fixture_env, fixture_failed_gpu_view, fixture_gpu_view,
     };
     pub use crate::gpu_completion::{SubmissionFailed, submit_with_completion};
 
@@ -1168,15 +1168,10 @@ pub mod transition {
 }
 
 /// Re-exports the pieces a [`ViewRenderer`](waterui_capture::ViewRenderer) trial needs.
-///
-/// The Apple backend/offscreen renderer, the shared-runtime handles a sealed
-/// generation is reached through, and the failure carriers the cause chain
-/// asserts on.
 #[cfg(all(any(target_os = "macos", catalyst), feature = "gpu_surface"))]
 pub mod view_renderer {
     pub use crate::backend::AppleBackend;
     pub use crate::components::view_renderer::AppleOffscreenRenderer;
-    pub use crate::gpu_runtime::{EngineGeneration, SceneEngine, scene_engine};
     pub use waterui_graphics::gpu::GpuRuntime;
     pub use waterui_graphics::gpu::runtime::HostedLayerError;
 
@@ -1191,7 +1186,7 @@ pub mod view_renderer {
 /// Re-exports the filtered mounted-surface fixtures.
 ///
 /// The `native_test` module inside `components::filtered` mounts a filtered
-/// leaf over a real `SceneView` GPU-surface child through the production
+/// leaf over a real `GpuView` GPU-surface child through the production
 /// `build_filtered_parts` construction, for the settle-contract trials.
 #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
 pub mod filtered {

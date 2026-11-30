@@ -43,8 +43,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Fill(node) => node.child.accessibility_label(renderer),
             Self::Dynamic(node) => node.child.borrow().accessibility_label(renderer),
             Self::Color(_) | Self::Scroll(_) | Self::Collection(_) | Self::LazyStack(_) => None,
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => None,
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => None,
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => None,
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => None,
         }

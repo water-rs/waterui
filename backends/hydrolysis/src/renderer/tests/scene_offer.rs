@@ -20,19 +20,15 @@ use std::rc::Rc;
 #[cfg(hydrolysis_gpu)]
 use std::sync::{Arc, Mutex};
 
-use cherenkov_record::Recorder;
 use waterui::widget::Divider;
 use waterui::{AnyView, Color, View, ViewExt as _};
 use waterui_core::Environment;
 use waterui_core::id::SelfId;
 use waterui_core::layout::{LayoutError, Rect, ResolvedExtent, StretchAxis, ViewDimensions};
 use waterui_core::views::ForEach;
-use waterui_graphics::backend::{
-    NextFrame, RecordingResources, SceneContent, SceneInvalidator, SceneView,
-};
+use waterui_graphics::canvas::Canvas;
 #[cfg(hydrolysis_gpu)]
 use waterui_graphics::gpu::{Context as GpuContext, Frame as GpuFrame};
-use waterui_graphics::input::SurfaceInputEvent;
 #[cfg(hydrolysis_gpu)]
 use waterui_graphics::{GpuContent, GpuView};
 use waterui_layout::LazyContainer;
@@ -63,58 +59,14 @@ impl GpuContent for PaneProbe {
     fn render(&mut self, _frame: &mut GpuFrame<'_>) {}
 }
 
-/// The same pane as self-drawn scene content — the `SceneView` leaf a
-/// hydroterm-style window carries.
-struct ScenePane;
-
-impl SceneContent for ScenePane {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        NextFrame::Idle
-    }
-
-    fn set_invalidator(&mut self, _invalidator: Option<SceneInvalidator>) {}
-
-    fn rebuild_for_engine(&mut self) {}
-
-    fn wants_input_events(&self) -> bool {
-        true
-    }
-
-    fn input(&mut self, _event: &SurfaceInputEvent) {}
+fn scene_pane() -> Canvas {
+    Canvas::new(|_cx| {}).on_input(|_| {})
 }
 
-/// The same pane but content-sized: an input-receiving scene that reports a
-/// natural size, the way a terminal pane sizes to its cell grid.
-struct IntrinsicScenePane;
-
-impl SceneContent for IntrinsicScenePane {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        NextFrame::Idle
-    }
-
-    fn intrinsic_size(&self) -> Option<Size> {
-        Some(Size::new(400.0, 600.0))
-    }
-
-    fn wants_input_events(&self) -> bool {
-        true
-    }
-
-    fn input(&mut self, _event: &SurfaceInputEvent) {}
-
-    fn rebuild_for_engine(&mut self) {}
+fn intrinsic_scene_pane() -> Canvas {
+    Canvas::new(|_cx| {})
+        .intrinsic_size(Size::new(400.0, 600.0))
+        .on_input(|_| {})
 }
 
 /// The issue's reproduction for water-rs/waterui#1958: a `GpuContent` whose
@@ -236,7 +188,7 @@ fn pane_view(kind: Pane) -> AnyView {
     match kind {
         #[cfg(hydrolysis_gpu)]
         Pane::GpuSurface => AnyView::new(GpuView::new(PaneProbe).on_input(|_| {})),
-        Pane::Scene => AnyView::new(SceneView::new(ScenePane)),
+        Pane::Scene => AnyView::new(scene_pane()),
     }
 }
 
@@ -467,9 +419,7 @@ fn lazy_stack_panes_split_the_divider_width() {
     let lazy_pane = || {
         LazyContainer::new(
             HStackLayout::default(),
-            ForEach::new(vec![SelfId::new(0_usize)], |_| {
-                SceneView::new(IntrinsicScenePane)
-            }),
+            ForEach::new(vec![SelfId::new(0_usize)], |_| intrinsic_scene_pane()),
         )
     };
     let tree = hstack((lazy_pane(), Divider.width(DIVIDER_WIDTH), lazy_pane())).spacing(0.0);
@@ -543,9 +493,9 @@ fn input_scene_view_panes_split_the_divider_width() {
     let env = test_environment();
     let mut renderer = test_renderer();
     let tree = hstack((
-        SceneView::new(IntrinsicScenePane),
+        intrinsic_scene_pane(),
         Divider.width(DIVIDER_WIDTH),
-        SceneView::new(IntrinsicScenePane),
+        intrinsic_scene_pane(),
     ))
     .spacing(0.0);
     let node = RenderNode::build(AnyView::new(tree), &env, &mut renderer);
@@ -610,7 +560,7 @@ fn input_scene_view_panes_split_the_divider_width() {
 /// stream implements.
 ///
 /// The issue's reproduction is the unconstrained-axis pass: laid out through
-/// `resolve_scene_proposal(None, …)` the leaf answered the proposal (0 on
+/// `resolve_canvas_proposal(None, …)` the leaf answered the proposal (0 on
 /// the open axis) instead of the 100x200 `measure` reports.
 #[cfg(hydrolysis_gpu)]
 #[test]

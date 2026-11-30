@@ -269,8 +269,8 @@ fn fit_image_to_limits(
 /// recording that names it may still be drawn; when the last such set drops,
 /// the entry leaves its cache and lets go of its registration.
 pub struct SceneResources {
-    /// The `SceneContent::build_scene` resource table, shared with every scene
-    /// view this engine draws.
+    /// The `waterui_graphics::backend::SceneResources` table, shared with every
+    /// `CanvasView` and `ShaderPaintScene` this engine draws.
     inner: waterui_graphics::backend::SceneResources,
     fonts: IdentityCache<FontKey, FontId>,
     images: IdentityCache<ImageKey, ImageId>,
@@ -512,8 +512,8 @@ impl SceneResources {
         stats
     }
 
-    /// The table `SceneContent::build_scene` calls register through.
-    #[cfg(hydrolysis_scene_view)]
+    /// The table recorded leaves (`Canvas`, `ShaderPaintView`) register through.
+    #[cfg(hydrolysis_recorded_leaf)]
     pub(crate) const fn waterui(&self) -> &waterui_graphics::backend::SceneResources {
         &self.inner
     }

@@ -1753,43 +1753,34 @@ pub struct EnvNode<E: crate::text::TextEngine> {
     pub(super) child: RenderNode<E>,
 }
 
-#[cfg(hydrolysis_scene_view)]
-pub struct SceneViewNode<E: crate::text::TextEngine> {
+#[cfg(hydrolysis_canvas)]
+pub struct CanvasRuntime {
+    pub(crate) view: waterui_graphics::backend::CanvasView,
+    pub(crate) session: waterui_graphics::backend::CanvasSession,
+    pub(crate) resize: crate::renderer::ResizeTracker,
+    pub(super) _watchers: [nami::watcher::BoxWatcherGuard; 3],
+}
+
+#[cfg(hydrolysis_canvas)]
+pub struct CanvasNode<E: crate::text::TextEngine> {
     pub(super) accessibility_identity: Rc<()>,
     pub(crate) core: NodeCore<E>,
-    /// The owned scene content, re-drawn each flush (it reads its own reactive
-    /// inputs in `build_scene`). `RefCell` because `build_scene` needs `&mut` but
-    /// `flush` takes `&self`.
-    pub(super) content: Rc<RefCell<Box<dyn waterui_graphics::backend::SceneContent>>>,
-    /// The semantic invalidator installed at build — the compositor re-installs
-    /// it after a `rebuild_for_engine` clears the content's engine-bound hooks,
-    /// so signal-driven frame requests keep working across a device swap.
-    pub(super) invalidator: waterui_graphics::backend::SceneInvalidator,
-    /// The engine resource-table identity `content` last recorded against —
-    /// `None` until its first mount, a `Weak` that expires with the pooled
-    /// engine's table. Shared into the node's recorded run so every commit
-    /// sees the same recorded identity.
-    pub(super) association:
-        Rc<RefCell<Option<std::rc::Weak<crate::renderer::recording::SceneResources>>>>,
-    /// The size and scale `content`'s input handler was last told about.
-    pub(super) resize: Rc<RefCell<crate::renderer::ResizeTracker>>,
+    pub(super) runtime: Rc<RefCell<CanvasRuntime>>,
     /// The `(proposal, answer)` this leaf last measured at — the mark
     /// [`RenderNode::take_layout_dirty`] reads through
-    /// [`Self::size_drifted`]: a scene whose natural size changes after
+    /// [`Self::size_drifted`]: a canvas whose natural size changes after
     /// mount (a reloaded image's viewBox) must not keep its first box
     /// inside a retained sub-view (water-rs/waterui#1957).
     pub(super) measured: Cell<Option<(ProposalSize, Size)>>,
 }
 
-#[cfg(hydrolysis_scene_view)]
-impl<E: crate::text::TextEngine> SceneViewNode<E> {
+#[cfg(hydrolysis_canvas)]
+impl<E: crate::text::TextEngine> CanvasNode<E> {
     /// The leaf's natural-size answer under `proposal` — the
     /// `measure_body` arm's own computation.
     pub(super) fn intrinsic_dimensions(&self, proposal: ProposalSize) -> ViewDimensions {
-        let resolved = waterui_graphics::backend::resolve_scene_proposal(
-            self.content.borrow().intrinsic_size(),
-            proposal,
-        );
+        let intrinsic = self.runtime.borrow().view.intrinsic_size().snapshot();
+        let resolved = waterui_graphics::backend::resolve_canvas_proposal(intrinsic, proposal);
         ViewDimensions::new(Size::new(
             resolved.width.unwrap_or(0.0),
             resolved.height.unwrap_or(0.0),
@@ -1797,9 +1788,7 @@ impl<E: crate::text::TextEngine> SceneViewNode<E> {
     }
 
     /// Whether a fresh probe at the last proposal answers a different
-    /// size than `measured` latched — the leaf's implicit layout mark:
-    /// there is no consumable flag; the next `measure` rewrites
-    /// `measured` and ends the drift report by itself.
+    /// size than `measured` latched — the leaf's implicit layout mark.
     pub(super) fn size_drifted(&self) -> bool {
         self.measured
             .get()
@@ -1807,8 +1796,22 @@ impl<E: crate::text::TextEngine> SceneViewNode<E> {
     }
 }
 
+#[cfg(hydrolysis_shader_paint)]
+pub struct ShaderPaintRuntime {
+    pub(crate) scene: waterui_graphics::backend::ShaderPaintScene,
+    pub(crate) session: waterui_graphics::backend::ShaderPaintSession,
+    pub(super) _watchers: [nami::watcher::BoxWatcherGuard; 2],
+}
+
+#[cfg(hydrolysis_shader_paint)]
+pub struct ShaderPaintNode<E: crate::text::TextEngine> {
+    pub(super) accessibility_identity: Rc<()>,
+    pub(crate) core: NodeCore<E>,
+    pub(super) runtime: Rc<RefCell<ShaderPaintRuntime>>,
+}
+
 /// A `GpuView` leaf that OWNS its [`GpuContentRuntime`] — the node
-/// analogue of [`SceneViewNode`], for a `Native<GpuView>` reached
+/// analogue of [`CanvasNode`], for a `Native<GpuView>` reached
 /// through the retained tree. Identity is structural: a reactive swap builds
 /// a fresh node with a fresh runtime (and a fresh one-shot engine-content
 /// install), while a per-frame re-flush re-binds the *same* runtime via an
@@ -1821,7 +1824,7 @@ pub struct GpuContentNode<E: crate::text::TextEngine> {
     pub(super) runtime: Rc<RefCell<crate::gpu_view::GpuContentRuntime>>,
     /// The `(proposal, answer)` this leaf last measured at — the mark
     /// [`RenderNode::take_layout_dirty`] reads through
-    /// [`Self::size_drifted`], as on [`SceneViewNode`]
+    /// [`Self::size_drifted`], as on [`CanvasNode`]
     /// (water-rs/waterui#1957).
     pub(super) measured: Cell<Option<(ProposalSize, Size)>>,
 }
@@ -2470,24 +2473,22 @@ impl<E: crate::text::TextEngine> TextNode<E> {
 }
 
 /// Emit an `Image`-role accessibility node for a self-drawn graphics leaf
-/// (`Canvas`/`SceneView`, `GpuSurface`, shapes/gradients) at its bounds, reading
+/// (`Canvas`, `ShaderPaintView`, `GpuSurface`, shapes/gradients) at its bounds, reading
 /// the role/label/value scoped into `env` by any `.a11y_role()` /
 /// `.a11y_label()` / `.a11y_value()` wrappers. These leaves draw their own
 /// pixels, so the node tree is the only place their semantic node can be
 /// emitted — mirroring `TextNode::emit_accessibility` for the text leaf.
 /// Suppressed when the subtree is accessibility-hidden.
 ///
-/// `default_label` is what the drawing says about itself
-/// ([`SceneContent::accessibility_label`](waterui_graphics::backend::SceneContent::accessibility_label)):
-/// a formula's `MathML`, say. It names the node only when the application named
-/// nothing, so `.a11y_label(…)` still wins.
+/// `default_label` is what the drawing says about itself: a formula's `MathML`,
+/// say. It names the node only when the application named nothing, so
+/// `.a11y_label(…)` still wins.
 ///
-/// `default_value` is the drawing's spoken content beside its name
-/// ([`SceneContent::accessibility_value`](waterui_graphics::backend::SceneContent::accessibility_value)),
-/// emitted under the same precedence: a scoped `.a11y_value(…)` wins it.
+/// `default_value` is the drawing's spoken content beside its name, emitted
+/// under the same precedence: a scoped `.a11y_value(…)` wins it.
 #[cfg(all(
     feature = "accessibility",
-    any(hydrolysis_scene_view, hydrolysis_gpu, hydrolysis_cherenkov)
+    any(hydrolysis_recorded_leaf, hydrolysis_gpu, hydrolysis_cherenkov)
 ))]
 pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
     renderer: &mut crate::renderer::SemanticCore<E>,
@@ -2528,7 +2529,7 @@ pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
 
 #[cfg(all(
     not(feature = "accessibility"),
-    any(hydrolysis_scene_view, hydrolysis_gpu)
+    any(hydrolysis_recorded_leaf, hydrolysis_gpu)
 ))]
 pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
     _renderer: &mut crate::renderer::SemanticCore<E>,
