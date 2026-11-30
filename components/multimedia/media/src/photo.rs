@@ -2,7 +2,7 @@
 //!
 //! `Photo` fetches an image from a local or remote [`Url`], decodes it, caches
 //! the decoded [`Image`] in the [`Environment`]'s [`PhotoCache`], and displays
-//! it through a persistent [`ReactiveImage`] surface, with optional static
+//! it through a persistent [`waterui_image::ReactiveImage`] surface, with optional static
 //! generic placeholder and failure views plus reactive [`PhotoStatus`]
 //! reporting.
 //!
@@ -32,6 +32,7 @@ use lru::LruCache;
 use std::path::Path;
 #[cfg(target_arch = "wasm32")]
 use waterkit_fs::WaterFs;
+use waterui_accessibility::{AccessibilityHidden, AccessibilityRole, default_role};
 use waterui_capture::ContentLedger;
 use waterui_capture::content_ledger::OwedContent;
 use waterui_core::contract_violation;
@@ -413,6 +414,8 @@ pub struct Photo<P = (), F = ()> {
     placeholder: P,
     /// Static failure builder shown when a source fails.
     on_failure: F,
+    /// Whether this photo is purely decorative and omitted from assistive technology.
+    decorative: bool,
     /// Persistent image surface updated when decoded frames arrive.
     content: ReactiveImage,
     /// Handle for publishing decoded frames into `content`.
@@ -425,6 +428,7 @@ impl<P, F> core::fmt::Debug for Photo<P, F> {
             .field("source", &self.source)
             .field("on_event", &self.on_event.is_some())
             .field("status", &self.status.is_some())
+            .field("decorative", &self.decorative)
             .field("content", &self.content)
             .field("content_handler", &self.content_handler)
             .finish_non_exhaustive()
@@ -463,6 +467,7 @@ impl Photo<(), ()> {
             status: None,
             placeholder: (),
             on_failure: (),
+            decorative: false,
             content,
             content_handler,
         }
@@ -493,6 +498,13 @@ impl<P, F> Photo<P, F> {
         self
     }
 
+    /// Marks this photo as purely decorative, omitting it from the accessibility tree.
+    #[must_use]
+    pub const fn decorative(mut self) -> Self {
+        self.decorative = true;
+        self
+    }
+
     /// Declares the placeholder view shown while a source is loading.
     #[must_use]
     pub fn placeholder<P2, V>(self, placeholder: P2) -> Photo<P2, F>
@@ -506,6 +518,7 @@ impl<P, F> Photo<P, F> {
             status: self.status,
             placeholder,
             on_failure: self.on_failure,
+            decorative: self.decorative,
             content: self.content,
             content_handler: self.content_handler,
         }
@@ -525,6 +538,7 @@ impl<P, F> Photo<P, F> {
             status: self.status,
             placeholder: self.placeholder,
             on_failure,
+            decorative: self.decorative,
             content: self.content,
             content_handler: self.content_handler,
         }
@@ -640,6 +654,7 @@ impl<P: PlaceholderSlot, F: FailureSlot> View for Photo<P, F> {
             status,
             placeholder,
             on_failure,
+            decorative,
             content,
             content_handler,
         } = self;
@@ -701,21 +716,37 @@ impl<P: PlaceholderSlot, F: FailureSlot> View for Photo<P, F> {
         let guard =
             subscribe_photo_source(&source, &load_state, owe, on_source_reset, start.clone());
 
-        let composed = match overlay_view {
-            Some(overlay) => OneOf2::B(zstack((content, overlay))),
-            None => OneOf2::A(content),
+        let layered = if decorative {
+            OneOf2::A(match overlay_view {
+                Some(overlay) => OneOf2::B(zstack((content, overlay))),
+                None => OneOf2::A(content),
+            })
+        } else {
+            OneOf2::B(match overlay_view {
+                Some(overlay) => OneOf2::B(zstack((
+                    Metadata::new(content, AccessibilityRole::Image),
+                    overlay,
+                ))),
+                None => OneOf2::A(content),
+            })
         };
 
-        Some(Metadata::new(
+        let inner = Metadata::new(
             Metadata::new(
-                composed,
+                layered,
                 LifeCycleHook::new(LifeCycle::Appear, {
                     let load_state = Rc::clone(&load_state);
                     move || appear_photo(&load_state, &start)
                 }),
             ),
             Retain::new((guard, source, load_state)),
-        ))
+        );
+
+        Some(if decorative {
+            OneOf2::A(Metadata::new(inner, AccessibilityHidden::new(true)))
+        } else {
+            OneOf2::B(default_role(env, inner, AccessibilityRole::Image))
+        })
     }
 }
 

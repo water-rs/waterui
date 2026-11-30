@@ -13430,6 +13430,7 @@ dependencies = [
  "waterkit-dialog",
  "waterkit-fs",
  "waterui",
+ "waterui-accessibility",
  "waterui-capture",
  "waterui-controls",
  "waterui-core",

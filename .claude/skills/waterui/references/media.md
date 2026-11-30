@@ -51,6 +51,9 @@ Image::new(rgba_pixels, 200, 150)        // in-memory RGBA8; asserts len == w * 
 serves decoded images from a shared bounded `PhotoCache` in `Environment` (64 MiB by default;
 override with `env.insert(PhotoCache::new(max_bytes))` or adjust live via
 `cache.set_max_bytes(max_bytes)`), so remounting a row in a lazy list does not refetch.
+`Photo` and `LivePhoto` publish `AccessibilityRole::Image` by default — name them with
+`.a11y_label(…)` and call `.decorative()` to omit decorative imagery from the accessibility
+tree.
 `Image` is the route for decoded or generated pixel buffers — `Image::from_encoded(&bytes)`
 decodes PNG/JPEG/… bytes to a `Result<Image, String>`. Both keep their natural size (only
 scaling down, aspect preserved) until `.resizable()`; then they fill the offer, and
