@@ -93,11 +93,6 @@ impl<E: crate::text::TextEngine> Clone for PopupWindowManager<E> {
 
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 impl<E: crate::text::TextEngine> PopupWindowManager<E> {
-    #[cfg(hydrolysis_winit)]
-    pub(crate) fn new(show: impl Fn(crate::runner::window::RootWindow<E>) + 'static) -> Self {
-        Self(Rc::new(show))
-    }
-
     pub(crate) const fn from_opener(
         opener: Rc<dyn Fn(crate::runner::window::RootWindow<E>)>,
     ) -> Self {

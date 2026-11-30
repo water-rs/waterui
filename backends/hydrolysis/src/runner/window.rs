@@ -385,7 +385,10 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
         }
     }
 
-    #[cfg(hydrolysis_winit)]
+    #[cfg(any(
+        hydrolysis_winit,
+        all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
+    ))]
     pub(super) fn set_suppress_state_echo(&mut self, suppress_state_echo: Rc<Cell<bool>>) {
         self.suppress_state_echo = suppress_state_echo;
     }
