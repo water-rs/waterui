@@ -230,6 +230,9 @@ markdown-math = ["flow-markdown", "waterui-markdown?/math", "waterui-core/markdo
 # Haptic and sensory feedback (`waterui::haptic`, `Feedback`, `Haptic`, `Intensity`,
 # `ViewExt::sensory_feedback`). Opt-in so applications without haptics pay none of it.
 haptics = ["waterui-interaction/haptics", "waterui-core/haptics"]
+# System-wide global keyboard shortcuts (`waterui::hotkey`, `GlobalShortcut`, `GlobalHotkey`).
+# Opt-in so applications without global hotkeys link none of the OS shortcut bindings.
+hotkey = ["waterui-interaction/hotkey", "waterui-controls/hotkey", "waterui-core/hotkey"]
 std = ["waterui-core/std"]
 # In-tree offscreen view capture (`CaptureHandle`, `CaptureScope`, `ViewExt::capture`)
 # and `NativeBackend::offscreen` wiring. Opt-in so `route_metadata_dyn` does not pull
@@ -273,6 +276,7 @@ all = [
     "barcode",
     "particle",
     "haptics",
+    "hotkey",
     "std",
     "gpu",
     "highlight",

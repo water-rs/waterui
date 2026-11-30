@@ -11,5 +11,7 @@ pub mod focus;
 pub mod gesture;
 #[cfg(feature = "haptics")]
 pub mod haptic;
+#[cfg(feature = "hotkey")]
+pub mod hotkey;
 pub mod interaction;
 pub mod key;

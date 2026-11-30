@@ -101,6 +101,7 @@ navigation-restoration = []
 flow-markdown = []
 markdown-math = []
 haptics = []
+hotkey = []
 capture = []
 canvas = []
 chart = []
@@ -132,6 +133,7 @@ all = [
     "barcode",
     "particle",
     "haptics",
+    "hotkey",
     "std",
     "gpu",
     "highlight",

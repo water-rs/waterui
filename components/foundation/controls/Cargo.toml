@@ -31,6 +31,7 @@ unicode-segmentation = { version = "1.13", optional = true }
 waterui-contract = { workspace = true, optional = true }
 waterui-shape = { workspace = true, default-features = false, optional = true }
 waterui-url = { workspace = true, optional = true }
+waterkit-hotkey = { workspace = true, optional = true }
 
 
 [features]
@@ -52,6 +53,7 @@ all = [
 avatar = ["dep:unicode-segmentation", "dep:waterui-shape"]
 dialog = ["dep:waterui-contract"]
 highlight = ["waterui-text/highlight"]
+hotkey = ["dep:waterkit-hotkey"]
 image = ["dep:waterui-url"]
 link = ["dep:waterui-url"]
 list = ["dep:waterui-contract"]

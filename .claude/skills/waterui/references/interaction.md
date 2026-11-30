@@ -260,6 +260,12 @@ search_panel()
   lock modifiers) rather than branching on `cfg!(target_vendor = "apple")`. For button
   actions, prefer `button(..).keyboard_shortcut(Shortcut::new(..).command())` so the
   backend arms the shortcut natively without needing focus.
+- System-wide global shortcuts (feature `hotkey`, `waterui::hotkey`) fire even while
+  another application holds focus (`RegisterEventHotKey` on macOS, `RegisterHotKey` on
+  Windows, XDG `GlobalShortcuts` portal on Wayland, root `GrabKey` on X11; unsupported on
+  iOS/Android/web): `GlobalShortcut::register(Shortcut::new(ShortcutNamedKey::F12), move |_| { ... }).await?`
+  (or pass a physical `Hotkey::new(Code::Backquote, HotkeyModifiers::CONTROL)`). Dropping
+  the returned `GlobalShortcut` unregisters the chord.
 - `field("Search", &query).on_submit(handler)` fires on Return in a line-limited
   field; with no line limit Return inserts a newline and never submits.
 

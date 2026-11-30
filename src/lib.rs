@@ -8,6 +8,8 @@ mod interaction_support;
 pub use interaction_support::{cursor, drag_drop, gesture, interaction};
 #[cfg(feature = "haptics")]
 pub use waterui_interaction::haptic;
+#[cfg(feature = "hotkey")]
+pub use waterui_interaction::hotkey;
 mod runtime;
 #[cfg(feature = "dialog")]
 pub use runtime::dialog;
@@ -63,6 +65,10 @@ pub mod prelude {
     pub use super::form;
     #[cfg(feature = "haptics")]
     pub use super::haptic::{Feedback, Haptic, Intensity};
+    #[cfg(feature = "hotkey")]
+    pub use super::hotkey::{
+        GlobalHotkey, GlobalShortcut, Hotkey, HotkeyError, HotkeyEvent, HotkeyKey, HotkeyModifiers,
+    };
     #[cfg(feature = "locale-datetime")]
     pub use super::locale::LocalizedDateTimeExt;
     #[cfg(feature = "image")]
@@ -340,6 +346,14 @@ pub use waterui_structural_transition::{
 #[doc(inline)]
 pub use haptic::{Feedback, Haptic, Intensity};
 
+/// System-wide global keyboard shortcut registration.
+#[cfg(feature = "hotkey")]
+#[doc(inline)]
+pub use hotkey::{
+    GlobalHotkey, GlobalShortcut, Hotkey, HotkeyCapabilities, HotkeyError, HotkeyEvent, HotkeyKey,
+    HotkeyModifiers,
+};
+
 pub use nami as reactive;
 pub use nami::SignalExt;
 #[doc(inline)]
@@ -462,6 +476,22 @@ mod haptic_tests {
             core::any::type_name::<crate::prelude::Feedback>(),
             core::any::type_name::<crate::prelude::Haptic>(),
             core::any::type_name::<crate::prelude::Intensity>(),
+        );
+    }
+}
+
+#[cfg(all(test, feature = "hotkey"))]
+mod hotkey_tests {
+    #[test]
+    fn facade_exports_hotkey_vocabulary_and_shortcut_conversion() {
+        let shortcut = crate::component::Shortcut::new(crate::component::ShortcutNamedKey::F12);
+        let hotkey: crate::Hotkey = shortcut.into();
+        assert_eq!(hotkey.modifiers(), crate::HotkeyModifiers::empty());
+        let _ = (
+            core::any::type_name::<crate::GlobalShortcut>(),
+            core::any::type_name::<crate::GlobalHotkey>(),
+            core::any::type_name::<crate::HotkeyError>(),
+            core::any::type_name::<crate::prelude::GlobalShortcut>(),
         );
     }
 }
