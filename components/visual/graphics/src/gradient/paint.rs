@@ -10,15 +10,11 @@
 extern crate alloc;
 
 use alloc::rc::Rc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
 use crate::draw::kurbo::{Affine, Point};
-use crate::draw::{
-    ColorStop, LinearGradient, MeshColorInterpolation, MeshGradient as DrawMeshGradient, Paint,
-    RadialGradient, SweepGradient, WorkingColor,
-};
+use crate::draw::{ColorStop, LinearGradient, Paint, RadialGradient, SweepGradient, WorkingColor};
 use nami::watcher::{BoxWatcherGuard, Context, WatcherGuard};
 use nami::{Computed, Signal, SignalExt};
 use waterui_color::Color;
@@ -248,7 +244,7 @@ fn stop_offset(offset: f32) -> f32 {
     }
 }
 
-pub(super) fn point(unit: UnitPoint, name: &str) -> Point {
+fn point(unit: UnitPoint, name: &str) -> Point {
     let finite = |value: f32, axis: &str| {
         if value.is_finite() {
             f64::from(value)
@@ -258,86 +254,6 @@ pub(super) fn point(unit: UnitPoint, name: &str) -> Point {
         }
     };
     Point::new(finite(unit.x, "x"), finite(unit.y, "y"))
-}
-
-/// The mesh a gradient with an invalid grid draws: one transparent patch.
-fn empty_mesh() -> DrawMeshGradient {
-    DrawMeshGradient::new(
-        1,
-        1,
-        vec![
-            Point::new(0.0, 0.0),
-            Point::new(1.0, 0.0),
-            Point::new(0.0, 1.0),
-            Point::new(1.0, 1.0),
-        ],
-        vec![WorkingColor::TRANSPARENT; 4],
-    )
-    .expect("a one-patch grid with four points and four colours is a valid mesh")
-}
-
-/// The mesh paint over a `columns` × `rows` grid of unit-space control points
-/// and their colours, row-major.
-///
-/// A grid with fewer than two vertices on a side, or a list that does not
-/// hold exactly `columns * rows` entries, is a contract violation: the mesh
-/// is one transparent patch.
-pub(super) fn mesh_paint(
-    columns: u32,
-    rows: u32,
-    points: Vec<UnitPoint>,
-    colors: Vec<WorkingColor>,
-    smooths_colors: bool,
-) -> DrawMeshGradient {
-    if columns < 2 || rows < 2 {
-        contract_violation!(
-            "mesh gradients need at least a 2x2 grid of vertices, got {columns}x{rows}; the mesh is one transparent patch"
-        );
-        return empty_mesh();
-    }
-    let vertices = columns as usize * rows as usize;
-    if points.len() != vertices {
-        contract_violation!(
-            "mesh gradients require exactly columns*rows control points, got {} for {vertices}; the mesh is one transparent patch",
-            points.len()
-        );
-        return empty_mesh();
-    }
-    if colors.len() != vertices {
-        contract_violation!(
-            "mesh gradients require exactly columns*rows colours, got {} for {vertices}; the mesh is one transparent patch",
-            colors.len()
-        );
-        return empty_mesh();
-    }
-    let points = points
-        .into_iter()
-        .map(|position| point(position, "mesh gradient vertex"))
-        .collect();
-    let colors = colors
-        .into_iter()
-        .map(|color| {
-            if color
-                .components
-                .iter()
-                .all(|component| component.is_finite())
-            {
-                color
-            } else {
-                contract_violation!(
-                    "mesh gradient vertex colour must be finite, got {color:?}; transparent is used"
-                );
-                WorkingColor::TRANSPARENT
-            }
-        })
-        .collect();
-    DrawMeshGradient::new(columns - 1, rows - 1, points, colors)
-        .expect("the checks above guarantee a non-empty grid with one entry per vertex")
-        .interpolation(if smooths_colors {
-            MeshColorInterpolation::Smoothstep
-        } else {
-            MeshColorInterpolation::Linear
-        })
 }
 
 #[derive(Debug, Clone)]
