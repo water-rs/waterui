@@ -37,6 +37,21 @@ class HydrolysisSession internal constructor(
      * [withNativePtr], which refuses it once [destroy] has handed it to the
      * native side.
      */
+    /**
+     * Wire code for [Window.color_space] pushed through [onNativeColorMode];
+     * declared ahead of [livePtr] so a callback fired during session creation
+     * finds initialized fields.
+     *
+     * `0` = automatic best (HDR -> wide gamut -> default), `1` = sRGB
+     * (`COLOR_MODE_DEFAULT`), `2` = preferred wide gamut, `3` = required wide
+     * gamut, `4` = required HDR.
+     */
+    var colorMode: Int = 0
+        private set
+
+    private val colorModeListeners = java.util.concurrent.CopyOnWriteArrayList<(Int) -> Unit>()
+    private var colorModePending = false
+
     // A `ViewModel` retains the session, never an `Activity`: the native
     // side resolves the `Application` out of the context, so only the
     // application context crosses JNI.
@@ -157,6 +172,7 @@ class HydrolysisSession internal constructor(
             placementPullPending = false
             softInputPending = null
             translucencyPending = false
+            colorModePending = false
             tearDown()
         } else {
             if (placementPullPending) {
@@ -170,6 +186,10 @@ class HydrolysisSession internal constructor(
             if (translucencyPending) {
                 translucencyPending = false
                 translucencyListeners.forEach { it(translucency) }
+            }
+            if (colorModePending) {
+                colorModePending = false
+                colorModeListeners.forEach { it(colorMode) }
             }
         }
     }
@@ -560,6 +580,17 @@ class HydrolysisSession internal constructor(
         translucencyListeners.remove(listener)
     }
 
+    /** Registers [listener] for window colour-mode requests, firing immediately with the current one. */
+    fun addColorModeListener(listener: (Int) -> Unit) {
+        colorModeListeners.add(listener)
+        listener(colorMode)
+    }
+
+    /** Drops [listener] when a host view detaches from its window. */
+    fun removeColorModeListener(listener: (Int) -> Unit) {
+        colorModeListeners.remove(listener)
+    }
+
     /** Forwards one system-back phase to the native session. */
     internal fun dispatchBack(phase: Int, edge: Int, progress: Double) {
         withNativePtr(NativeBridge::nativeBackEvent.name) { ptr ->
@@ -683,6 +714,19 @@ class HydrolysisSession internal constructor(
         translucency = next
         if (nativeDepth == 0) translucencyListeners.forEach { it(next) }
         else translucencyPending = true
+    }
+
+    /**
+     * Applies the window's colour-space request (`Window.setColorMode` on the
+     * host Activity). Delivered outside an active native borrow so any listener
+     * callback never re-enters a borrowed session.
+     */
+    @CalledFromNative
+    fun onNativeColorMode(next: Int) {
+        if (next == colorMode) return
+        colorMode = next
+        if (nativeDepth == 0) colorModeListeners.forEach { it(next) }
+        else colorModePending = true
     }
 
     /**

@@ -22,6 +22,7 @@ pub enum HostMethodId {
     BackAvailable,
     PlatformViewFocus,
     Translucency,
+    ColorMode,
     BandShow,
     BandClear,
     FrameCompleted,
@@ -30,7 +31,7 @@ pub enum HostMethodId {
 impl HostMethodId {
     /// Every id, in table order — the per-variant `dead_code` exemption for
     /// non-Android test builds and the test's order check both read it.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::RequestRedraw,
         Self::SoftInput,
         Self::AccessibilityTreeChanged,
@@ -41,6 +42,7 @@ impl HostMethodId {
         Self::BackAvailable,
         Self::PlatformViewFocus,
         Self::Translucency,
+        Self::ColorMode,
         Self::BandShow,
         Self::BandClear,
         Self::FrameCompleted,
@@ -96,6 +98,10 @@ pub const HOST_METHODS: &[HostMethod] = &[
     HostMethod {
         name: "onNativeTranslucency",
         signature: "(ZZI)V",
+    },
+    HostMethod {
+        name: "onNativeColorMode",
+        signature: "(I)V",
     },
     HostMethod {
         name: "onNativeBandShow",

@@ -158,6 +158,12 @@ impl UiKitScene {
     pub(super) fn mount(self: &Rc<Self>, process: &Process, executor: &AppleExecutor) {
         assert!(!self.mounted.replace(true), "a scene mounts once");
         let declaration = process.take_window();
+        assert_eq!(
+            declaration.present_mode,
+            waterui_backend_core::window::PresentMode::DisplaySynchronized,
+            "unsatisfiable window present_mode {:?}: UIKit offers only DisplaySynchronized",
+            declaration.present_mode
+        );
         let shared = &self.shared;
 
         let safe_area = nami::binding(EdgeInsets::default());
@@ -175,6 +181,7 @@ impl UiKitScene {
             process.gpu.clone(),
             view_handle,
             (1, 1),
+            crate::platform::WindowPresentation::from_parts(&declaration),
             Rc::clone(&display_moved),
         );
         let mut platform = UiKitHostWindow::new(

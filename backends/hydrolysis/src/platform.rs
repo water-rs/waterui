@@ -8,6 +8,8 @@ use nami::Signal;
 use waterui_backend_core::window::WindowParts as WuiWindow;
 #[cfg(hydrolysis_cherenkov)]
 use waterui_backend_core::window::WindowState;
+#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
 use waterui_core::contract_violation;
 use waterui_frame_rate::FrameRate;
 use waterui_interaction::cursor::CursorStyle;
@@ -15,24 +17,97 @@ use waterui_interaction::cursor::CursorStyle;
 #[cfg(hydrolysis_gpu_painter)]
 use crate::engine::format_output_color;
 
-/// The output request every Hydrolysis host surface is negotiated by:
-/// the engine selects compact SDR storage and upgrades for HDR content
-/// where the display chain carries it, paced FIFO, with a transparency-capable composite
-/// alpha mode iff the window is transparent (#2445).
+/// Creation-time window presentation policy forwarded from [`WuiWindow`].
+#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WindowPresentation {
+    pub present_mode: PresentMode,
+    pub color_space: Option<WindowColorSpace>,
+}
+
+#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+impl WindowPresentation {
+    #[must_use]
+    pub const fn from_parts<C, T>(window: &WuiWindow<C, T>) -> Self {
+        Self {
+            present_mode: window.present_mode,
+            color_space: window.color_space,
+        }
+    }
+
+    #[cfg(all(hydrolysis_winit, not(target_os = "macos"), hydrolysis_gpu_painter))]
+    #[must_use]
+    pub const fn has_explicit_request(self) -> bool {
+        !matches!(self.present_mode, PresentMode::DisplaySynchronized) || self.color_space.is_some()
+    }
+}
+
+#[cfg(all(any(hydrolysis_winit, hydrolysis_uikit), hydrolysis_gpu_painter))]
+const fn map_window_color_range(range: WindowColorRange) -> cherenkov_gpu::interop::ColorRange {
+    match range {
+        WindowColorRange::Standard => cherenkov_gpu::interop::ColorRange::Standard,
+        WindowColorRange::WideGamut => cherenkov_gpu::interop::ColorRange::WideGamut,
+        WindowColorRange::HighDynamicRange => cherenkov_gpu::interop::ColorRange::HighDynamicRange,
+    }
+}
+
+#[cfg(all(any(hydrolysis_winit, hydrolysis_uikit), hydrolysis_gpu_painter))]
+const fn window_color_space_request(
+    color_space: Option<WindowColorSpace>,
+) -> cherenkov_gpu::interop::ColorSpaceRequest {
+    match color_space {
+        None => cherenkov_gpu::interop::ColorSpaceRequest::Content,
+        Some(WindowColorSpace::Preferred(range)) => {
+            cherenkov_gpu::interop::ColorSpaceRequest::Range(
+                cherenkov_gpu::interop::ColorRangeInterval::new(
+                    cherenkov_gpu::interop::ColorRange::Standard,
+                    map_window_color_range(range),
+                ),
+            )
+        }
+        Some(WindowColorSpace::Required(range)) => {
+            let bound = map_window_color_range(range);
+            cherenkov_gpu::interop::ColorSpaceRequest::Range(
+                cherenkov_gpu::interop::ColorRangeInterval::new(bound, bound),
+            )
+        }
+    }
+}
+
 #[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
 #[cfg(hydrolysis_gpu_painter)]
-pub const fn hydrolysis_output_request(transparent: bool) -> cherenkov_gpu::interop::OutputRequest {
+pub const fn hydrolysis_output_request_for(
+    transparent: bool,
+    presentation: WindowPresentation,
+) -> cherenkov_gpu::interop::OutputRequest {
     cherenkov_gpu::interop::OutputRequest {
         transparent,
-        color_space: cherenkov_gpu::interop::ColorSpaceRequest::Content,
-        sync: cherenkov_gpu::DisplaySync::Synchronized,
+        color_space: window_color_space_request(presentation.color_space),
+        sync: match presentation.present_mode {
+            PresentMode::DisplaySynchronized => cherenkov_gpu::DisplaySync::Synchronized,
+            PresentMode::Unsynchronized => cherenkov_gpu::DisplaySync::Unsynchronized,
+        },
     }
+}
+
+/// The default output request a Hydrolysis host surface negotiates by when
+/// the window declares neither [`Window::present_mode`] nor
+/// [`Window::color_space`] (#2445).
+#[cfg(all(test, any(hydrolysis_winit, hydrolysis_uikit), hydrolysis_gpu_painter))]
+pub const fn hydrolysis_output_request(transparent: bool) -> cherenkov_gpu::interop::OutputRequest {
+    hydrolysis_output_request_for(
+        transparent,
+        WindowPresentation {
+            present_mode: PresentMode::DisplaySynchronized,
+            color_space: None,
+        },
+    )
 }
 
 /// Negotiates the output of a host-configured window surface — the
 /// engine's `select_content_output` over the surface's advertised capabilities
-/// with [`hydrolysis_output_request`], the display's reported headroom
-/// sampled alongside (#2445). The winit Linux and Windows hosts
+/// with [`hydrolysis_output_request_for`], the display's reported headroom
+/// sampled alongside (#2445, #2446). The winit Linux and Windows hosts
 /// configure their swapchains from the result; the macOS host
 /// hands the same request to the engine's `WindowTarget` instead.
 ///
@@ -46,13 +121,14 @@ pub fn negotiate_host_output(
     surface: &wgpu::Surface<'_>,
     adapter: &wgpu::Adapter,
     transparent: bool,
+    presentation: WindowPresentation,
     content_range: cherenkov_gpu::interop::ColorRange,
 ) -> Result<cherenkov_gpu::interop::OutputSelection, cherenkov::SurfaceError> {
     let caps = surface.get_capabilities(adapter);
     let mut selection = cherenkov_gpu::interop::select_content_output(
         &caps,
         adapter.get_info().backend,
-        hydrolysis_output_request(transparent),
+        hydrolysis_output_request_for(transparent, presentation),
         content_range,
     )?;
     selection.reported_headroom = surface.display_hdr_info(adapter).tone_map_headroom();
@@ -2119,6 +2195,8 @@ pub struct EngineWindowTarget<'a> {
     >,
     /// Whether the window composites with what lies behind it.
     pub(crate) transparent: bool,
+    /// Creation-time presentation policy (`present_mode` + `color_space`).
+    pub(crate) presentation: WindowPresentation,
     /// Whether the window crossed displays since the previous frame.
     pub(crate) display_moved: bool,
 }
@@ -4661,6 +4739,7 @@ mod winit_impl {
         /// output renegotiation keeps the same answer.
         #[cfg(not(target_os = "macos"))]
         transparent: bool,
+        presentation: super::WindowPresentation,
         #[cfg(not(target_os = "macos"))]
         config: wgpu::SurfaceConfiguration,
         /// The negotiated output the swapchain was configured by — the
@@ -4796,27 +4875,39 @@ mod winit_impl {
             surface: &wgpu::Surface<'static>,
             adapter: &wgpu::Adapter,
             transparent: bool,
+            presentation: super::WindowPresentation,
             content_range: cherenkov_gpu::interop::ColorRange,
         ) -> Result<cherenkov_gpu::interop::OutputSelection, GpuUnavailable> {
-            super::negotiate_host_output(surface, adapter, transparent, content_range).map_err(
-                |error| {
+            super::negotiate_host_output(surface, adapter, transparent, presentation, content_range)
+                .map_err(|error| {
                     let info = adapter.get_info();
+                    assert!(
+                        !(matches!(error, cherenkov::SurfaceError::UnsupportedTarget(_))
+                            && presentation.has_explicit_request()),
+                        "unsatisfiable window presentation ({presentation:?}) on {} ({:?}): {error}",
+                        info.name,
+                        info.backend
+                    );
                     GpuUnavailable::Output {
                         context: CONTEXT,
                         adapter: info.name,
                         reason: format!("{error} ({:?})", info.backend),
                     }
-                },
-            )
+                })
         }
 
         #[cfg(not(target_os = "macos"))]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "surface creation carries the adapter, geometry, compositing and presentation attributes together"
+        )]
         fn from_surface(
             surface: wgpu::Surface<'static>,
             gpu: EngineGpuContext,
             width: u32,
             height: u32,
             requires_transparency: bool,
+            presentation: super::WindowPresentation,
             on_x11: bool,
             window: Arc<NativeWindow>,
         ) -> Result<Self, GpuUnavailable> {
@@ -4836,6 +4927,7 @@ mod winit_impl {
                 &surface,
                 &handles.gpu_context().shared_device.adapter,
                 requires_transparency,
+                presentation,
                 cherenkov_gpu::interop::ColorRange::WideGamut,
             )?;
             let config = wgpu::SurfaceConfiguration {
@@ -4855,6 +4947,7 @@ mod winit_impl {
                 gpu,
                 handles,
                 transparent: requires_transparency,
+                presentation,
                 config,
                 selection,
                 content_range: cherenkov_gpu::interop::ColorRange::WideGamut,
@@ -4879,6 +4972,7 @@ mod winit_impl {
             window: Arc<NativeWindow>,
             shared_gpu: Option<&EngineGpuContext>,
             requires_transparency: bool,
+            presentation: super::WindowPresentation,
         ) -> Result<(Self, EngineGpuContext), GpuUnavailable> {
             let (gpu, surface) = if let Some(gpu) = shared_gpu {
                 // The instance lives inside the context's live generation —
@@ -4917,6 +5011,7 @@ mod winit_impl {
                     size.width,
                     size.height,
                     requires_transparency,
+                    presentation,
                     Self::window_is_x11(&window),
                     window,
                 )?,
@@ -4942,6 +5037,7 @@ mod winit_impl {
             window: Arc<NativeWindow>,
             shared_gpu: Option<&EngineGpuContext>,
             requires_transparency: bool,
+            presentation: super::WindowPresentation,
         ) -> Result<(Self, EngineGpuContext), GpuUnavailable> {
             let gpu = if let Some(gpu) = shared_gpu {
                 gpu.clone()
@@ -4958,6 +5054,7 @@ mod winit_impl {
                 Self {
                     handles: gpu.gpu.generation(),
                     gpu: gpu.clone(),
+                    presentation,
                     window,
                     size: (size.width.max(1), size.height.max(1)),
                     transparent: requires_transparency,
@@ -4996,6 +5093,7 @@ mod winit_impl {
                 &self.surface,
                 &shared.adapter,
                 self.transparent,
+                self.presentation,
                 self.content_range,
             ) {
                 Ok(selection) => {
@@ -5045,6 +5143,7 @@ mod winit_impl {
                 &self.surface,
                 &self.handles.gpu_context().shared_device.adapter,
                 transparent,
+                self.presentation,
                 self.content_range,
             ) {
                 Ok(selection) => selection,
@@ -5101,6 +5200,7 @@ mod winit_impl {
                     window: &self.window,
                     window_slot: &mut self.engine_window,
                     transparent: self.transparent,
+                    presentation: self.presentation,
                     display_moved: self.display_moved.replace(false),
                 },
             )
@@ -5447,7 +5547,23 @@ mod winit_impl {
         fn new(
             window: Arc<NativeWindow>,
             state: Rc<crate::engine::RasterEngineState>,
+            presentation: super::WindowPresentation,
         ) -> Result<Self, PainterUnavailable> {
+            assert_eq!(
+                presentation.present_mode,
+                super::PresentMode::DisplaySynchronized,
+                "unsatisfiable window present_mode {:?}: CPU software presentation offers only DisplaySynchronized",
+                presentation.present_mode
+            );
+            if let Some(super::WindowColorSpace::Required(
+                super::WindowColorRange::WideGamut | super::WindowColorRange::HighDynamicRange,
+            )) = presentation.color_space
+            {
+                panic!(
+                    "unsatisfiable window color_space {:?}: CPU software presentation offers only Standard (sRGB)",
+                    presentation.color_space
+                );
+            }
             let size = window.inner_size();
             let inner = super::SoftwareWindowSurface::new(
                 Arc::clone(&window),
@@ -5663,11 +5779,16 @@ mod winit_impl {
             wake: RedrawHandle,
             requires_transparency: bool,
         ) -> Result<Self, GpuUnavailable> {
-            Ok(
-                Self::new_with_shared_gpu(window, wake, None, requires_transparency, None)
-                    .await?
-                    .0,
+            Ok(Self::new_with_shared_gpu(
+                window,
+                wake,
+                None,
+                requires_transparency,
+                super::WindowPresentation::default(),
+                None,
             )
+            .await?
+            .0)
         }
 
         /// Queues a close request on the same path the OS close button
@@ -5697,10 +5818,16 @@ mod winit_impl {
             wake: RedrawHandle,
             shared_gpu: Option<&EngineGpuContext>,
             requires_transparency: bool,
+            presentation: super::WindowPresentation,
             application_icon: Option<winit::window::Icon>,
         ) -> Result<(Self, EngineGpuContext), GpuUnavailable> {
-            let (surface, gpu) =
-                WinitSurface::new(window.clone(), shared_gpu, requires_transparency).await?;
+            let (surface, gpu) = WinitSurface::new(
+                window.clone(),
+                shared_gpu,
+                requires_transparency,
+                presentation,
+            )
+            .await?;
             let host_wake = HostRedraw::new(move || wake.request_redraw());
             Ok((
                 Self::from_presentation(
@@ -5728,10 +5855,15 @@ mod winit_impl {
             wake: HostRedraw,
             shared_painter: Option<&WinitPainter>,
             requires_transparency: bool,
+            presentation_request: super::WindowPresentation,
             application_icon: Option<winit::window::Icon>,
         ) -> Result<(Self, WinitPainter), PainterUnavailable> {
-            let (presentation, painter) =
-                Self::open_presentation(&window, shared_painter, requires_transparency)?;
+            let (presentation, painter) = Self::open_presentation(
+                &window,
+                shared_painter,
+                requires_transparency,
+                presentation_request,
+            )?;
             Ok((
                 Self::from_presentation(
                     window,
@@ -5748,6 +5880,7 @@ mod winit_impl {
             window: &Arc<NativeWindow>,
             shared_painter: Option<&WinitPainter>,
             requires_transparency: bool,
+            presentation: super::WindowPresentation,
         ) -> Result<(WinitPresentation, WinitPainter), PainterUnavailable> {
             if let Some(painter) = shared_painter {
                 return match painter {
@@ -5757,6 +5890,7 @@ mod winit_impl {
                             Arc::clone(window),
                             Some(gpu),
                             requires_transparency,
+                            presentation,
                         ))?;
                         Ok((
                             WinitPresentation::Gpu(Box::new(surface)),
@@ -5765,7 +5899,11 @@ mod winit_impl {
                     }
                     #[cfg(hydrolysis_cpu_painter)]
                     WinitPainter::Cpu(cpu) => {
-                        let surface = WinitRasterSurface::new(Arc::clone(window), Rc::clone(cpu))?;
+                        let surface = WinitRasterSurface::new(
+                            Arc::clone(window),
+                            Rc::clone(cpu),
+                            presentation,
+                        )?;
                         Ok((
                             WinitPresentation::Cpu(surface),
                             WinitPainter::Cpu(Rc::clone(cpu)),
@@ -5788,6 +5926,7 @@ mod winit_impl {
                         Arc::clone(window),
                         None,
                         requires_transparency,
+                        presentation,
                     )) {
                         Ok((surface, gpu)) => {
                             tracing::info!(target: "hydrolysis::gpu", "window painter: GPU");
@@ -5807,7 +5946,8 @@ mod winit_impl {
                 }
                 let cpu =
                     crate::engine::RasterEngineState::new().map_err(PainterUnavailable::Cpu)?;
-                let surface = WinitRasterSurface::new(Arc::clone(window), Rc::clone(&cpu))?;
+                let surface =
+                    WinitRasterSurface::new(Arc::clone(window), Rc::clone(&cpu), presentation)?;
                 Ok((WinitPresentation::Cpu(surface), WinitPainter::Cpu(cpu)))
             }
 
@@ -5818,6 +5958,7 @@ mod winit_impl {
                     Arc::clone(window),
                     None,
                     requires_transparency,
+                    presentation,
                 ))?;
                 Ok((
                     WinitPresentation::Gpu(Box::new(surface)),
@@ -5831,7 +5972,8 @@ mod winit_impl {
                 tracing::info!(target: "hydrolysis::gpu", "window painter: CPU");
                 let cpu =
                     crate::engine::RasterEngineState::new().map_err(PainterUnavailable::Cpu)?;
-                let surface = WinitRasterSurface::new(Arc::clone(window), Rc::clone(&cpu))?;
+                let surface =
+                    WinitRasterSurface::new(Arc::clone(window), Rc::clone(&cpu), presentation)?;
                 Ok((WinitPresentation::Cpu(surface), WinitPainter::Cpu(cpu)))
             }
         }
@@ -7915,6 +8057,51 @@ mod winit_impl {
                 crate::platform::hydrolysis_output_request(transparent),
             )
             .map(|selection| selection.alpha_mode)
+        }
+
+        #[test]
+        fn window_presentation_maps_present_mode_and_color_space_to_output_request() {
+            use cherenkov_gpu::DisplaySync;
+            use cherenkov_gpu::interop::{ColorRange, ColorRangeInterval, ColorSpaceRequest};
+            use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
+
+            let default_req = crate::platform::hydrolysis_output_request(false);
+            assert_eq!(default_req.sync, DisplaySync::Synchronized);
+            assert_eq!(default_req.color_space, ColorSpaceRequest::Content);
+
+            let preferred = crate::platform::hydrolysis_output_request_for(
+                true,
+                crate::platform::WindowPresentation {
+                    present_mode: PresentMode::Unsynchronized,
+                    color_space: Some(WindowColorSpace::Preferred(WindowColorRange::WideGamut)),
+                },
+            );
+            assert!(preferred.transparent);
+            assert_eq!(preferred.sync, DisplaySync::Unsynchronized);
+            assert_eq!(
+                preferred.color_space,
+                ColorSpaceRequest::Range(ColorRangeInterval::new(
+                    ColorRange::Standard,
+                    ColorRange::WideGamut,
+                ))
+            );
+
+            let required = crate::platform::hydrolysis_output_request_for(
+                false,
+                crate::platform::WindowPresentation {
+                    present_mode: PresentMode::DisplaySynchronized,
+                    color_space: Some(WindowColorSpace::Required(
+                        WindowColorRange::HighDynamicRange,
+                    )),
+                },
+            );
+            assert_eq!(
+                required.color_space,
+                ColorSpaceRequest::Range(ColorRangeInterval::new(
+                    ColorRange::HighDynamicRange,
+                    ColorRange::HighDynamicRange,
+                ))
+            );
         }
 
         fn fake_adapter_info() -> wgpu::AdapterInfo {

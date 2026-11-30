@@ -634,7 +634,16 @@ pub fn navigation_window_builder_prose() {
     })
     .activation(Activation::OnClick)
     .app_id("cool.lexo.terminal")
-    .instance_name("dropdown");
+    .instance_name("dropdown")
+    .present_mode(waterui::window::PresentMode::DisplaySynchronized)
+    .color_space(waterui::window::WindowColorSpace::Preferred(
+        waterui::window::WindowColorRange::WideGamut,
+    ));
+    let _ = (
+        waterui::window::PresentMode::Unsynchronized,
+        waterui::window::WindowColorSpace::Required(waterui::window::WindowColorRange::Standard),
+        waterui::window::WindowColorRange::HighDynamicRange,
+    );
     attention.set(Some(UserAttention::Critical));
     window.handle().focus();
     let _ = (

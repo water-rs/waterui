@@ -109,8 +109,9 @@ mod imp {
     use nami::{Binding, Computed, Signal};
     use waterui_backend_core::Environment;
     use waterui_backend_core::window::{
-        Activation, ResolvedWindowBackground, UserAttention, Window, WindowHandle, WindowLevel,
-        WindowState, WindowStyle as WuiStyle, WindowToolbar,
+        Activation, PresentMode, ResolvedWindowBackground, UserAttention, Window, WindowColorRange,
+        WindowColorSpace, WindowHandle, WindowLevel, WindowState, WindowStyle as WuiStyle,
+        WindowToolbar,
     };
     use waterui_core::animation::ChangeAnimation;
     use waterui_core::handler::ViewBuilder;
@@ -445,6 +446,12 @@ mod imp {
         let mut keepalive = KeepAlive::default();
 
         declaration.arm_close_requests(env);
+        assert_eq!(
+            declaration.present_mode,
+            PresentMode::DisplaySynchronized,
+            "unsatisfiable window present_mode {:?}: AppKit Core Animation offers only DisplaySynchronized",
+            declaration.present_mode
+        );
 
         let style = style_mask(
             declaration.style.snapshot(),
@@ -631,6 +638,7 @@ mod imp {
         let leaf = (declaration.content)(env, mtm);
 
         let host = HostView::new(mtm, window.content_rect());
+        apply_appkit_color_space(&window, &host, declaration.color_space);
         host.add_subview(leaf.view());
         let leaf_view = cocoa_ui::view::retain_base(leaf.view());
         let leaf_content = leaf_view.clone();
@@ -836,6 +844,67 @@ mod imp {
                 application.activate();
             }
         });
+    }
+
+    /// Applies `color_space` to `window` and its `host` view per `#2446`:
+    /// `Standard` / `WideGamut` configure `NSWindow.colorSpace` (`sRGB` /
+    /// `Display P3`) and clamp the host view's dynamic range to `Standard`;
+    /// `HighDynamicRange` tags the host view `DynamicRange::High` when the
+    /// screen's potential EDR headroom exceeds `1.0`.
+    fn apply_appkit_color_space(
+        window: &cocoa_ui::appkit::Window,
+        host: &cocoa_ui::PlatformView,
+        color_space: Option<WindowColorSpace>,
+    ) {
+        use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
+
+        let Some(request) = color_space else {
+            return;
+        };
+        let p3 = window.screen_supports_display_p3();
+        let headroom = window.screen_potential_edr_headroom();
+        match request {
+            WindowColorSpace::Preferred(WindowColorRange::Standard)
+            | WindowColorSpace::Required(WindowColorRange::Standard) => {
+                window.set_srgb_color_space();
+                apply_to_view(DynamicRange::Standard, host);
+            }
+            WindowColorSpace::Preferred(WindowColorRange::WideGamut) => {
+                if p3 {
+                    window.set_display_p3_color_space();
+                } else {
+                    window.set_srgb_color_space();
+                }
+                apply_to_view(DynamicRange::Standard, host);
+            }
+            WindowColorSpace::Required(WindowColorRange::WideGamut) => {
+                assert!(
+                    p3,
+                    "unsatisfiable window color_space {request:?}: screen offers only Standard (sRGB)"
+                );
+                window.set_display_p3_color_space();
+                apply_to_view(DynamicRange::Standard, host);
+            }
+            WindowColorSpace::Preferred(WindowColorRange::HighDynamicRange) => {
+                if headroom > 1.0 {
+                    apply_to_view(DynamicRange::High, host);
+                } else {
+                    if p3 {
+                        window.set_display_p3_color_space();
+                    } else {
+                        window.set_srgb_color_space();
+                    }
+                    apply_to_view(DynamicRange::Standard, host);
+                }
+            }
+            WindowColorSpace::Required(WindowColorRange::HighDynamicRange) => {
+                assert!(
+                    headroom > 1.0,
+                    "unsatisfiable window color_space {request:?}: screen potential EDR headroom is {headroom} (<= 1.0, SDR only)"
+                );
+                apply_to_view(DynamicRange::High, host);
+            }
+        }
     }
 
     /// Applies `state` to the platform window — `applyState`'s switch.
@@ -1455,7 +1524,15 @@ mod imp {
         env: &Environment,
         mtm: MainThreadMarker,
     ) -> WindowHost {
+        use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
+
         let mut keepalive = KeepAlive::default();
+        assert_eq!(
+            declaration.present_mode,
+            PresentMode::DisplaySynchronized,
+            "unsatisfiable window present_mode {:?}: UIKit Core Animation offers only DisplaySynchronized",
+            declaration.present_mode
+        );
         // `WindowHandle::focus`: `UIKit` keeps one primitive —
         // `makeKeyAndVisible` orders the window front and makes it key.
         // The hook holds the window weakly: a request filed through a
@@ -1469,6 +1546,40 @@ mod imp {
             }
         });
         let host: Retained<HostView> = Retained::from(pending.controller.host_view());
+        if let Some(request) = declaration.color_space {
+            use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
+            let headroom = pending
+                .window
+                .windowScene()
+                .map_or(1.0, |scene| scene.screen().potentialEDRHeadroom());
+            match request {
+                WindowColorSpace::Preferred(
+                    WindowColorRange::Standard | WindowColorRange::WideGamut,
+                )
+                | WindowColorSpace::Required(
+                    WindowColorRange::Standard | WindowColorRange::WideGamut,
+                ) => {
+                    apply_to_view(DynamicRange::Standard, &host);
+                }
+                WindowColorSpace::Preferred(WindowColorRange::HighDynamicRange) => {
+                    apply_to_view(
+                        if headroom > 1.0 {
+                            DynamicRange::High
+                        } else {
+                            DynamicRange::Standard
+                        },
+                        &host,
+                    );
+                }
+                WindowColorSpace::Required(WindowColorRange::HighDynamicRange) => {
+                    assert!(
+                        headroom > 1.0,
+                        "unsatisfiable window color_space {request:?}: screen potential EDR headroom is {headroom} (<= 1.0)"
+                    );
+                    apply_to_view(DynamicRange::High, &host);
+                }
+            }
+        }
 
         // Background: the framework resolves the reactive background to a
         // colour — the theme background for opaque, the declared colour

@@ -434,6 +434,17 @@ The `Window` builder, precisely:
   platform to draw the user to the window (taskbar flash, Dock bounce) and the backend
   resets it to `None` when the window gains focus; `WindowHandle::request_attention(..)`
   writes the same binding.
+- `.present_mode(PresentMode)` — creation-time presentation pacing: `PresentMode::DisplaySynchronized`
+  (default) or `PresentMode::Unsynchronized` (`Mailbox` / `Immediate` on desktop swapchains,
+  `displaySyncEnabled = NO` on Hydrolysis macOS). Requesting `Unsynchronized` on a backend or
+  surface that offers only synchronized presentation (`AppKit`, `UIKit`, Android, web, CPU) panics
+  at surface creation.
+- `.color_space(WindowColorSpace)` — creation-time surface colour-space policy over
+  `WindowColorRange::{Standard, WideGamut, HighDynamicRange}`:
+  `WindowColorSpace::Preferred(range)` selects the widest advertised space up to `range` and falls
+  back to narrower spaces; `WindowColorSpace::Required(range)` requires a space in `range` and
+  panics at surface creation when unmet. Leaving `.color_space(..)` unset negotiates the backend's
+  best available space.
 
 `WindowState` variants: `Normal`, `Closed` (**the `Default`**), `Minimized`,
 `Maximized`, `Fullscreen`. `WindowState` is held in a binding, so opening, closing,

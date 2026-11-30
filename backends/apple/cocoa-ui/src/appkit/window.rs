@@ -21,8 +21,9 @@ use objc2::runtime::ProtocolObject;
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send};
 use objc2_app_kit::{
     NSAnimatablePropertyContainer, NSAnimationContext, NSAppearance, NSAppearanceCustomization,
-    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBackingStoreType, NSFloatingWindowLevel,
-    NSNormalWindowLevel, NSView, NSWindow, NSWindowDelegate, NSWindowLevel, NSWindowStyleMask,
+    NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSBackingStoreType, NSColorSpace,
+    NSDisplayGamut, NSFloatingWindowLevel, NSNormalWindowLevel, NSScreen, NSView, NSWindow,
+    NSWindowDelegate, NSWindowLevel, NSWindowStyleMask,
 };
 use objc2_foundation::{NSNotification, NSObject, NSObjectProtocol, NSString};
 
@@ -440,6 +441,42 @@ impl Window {
     /// it — `NSWindow.contentResizeIncrements`.
     pub fn set_content_resize_increments(&self, size: Size) {
         self.window.setContentResizeIncrements(size.into());
+    }
+
+    /// Sets `NSWindow.colorSpace` to sRGB (`NSColorSpace.sRGBColorSpace`).
+    pub fn set_srgb_color_space(&self) {
+        let space = NSColorSpace::sRGBColorSpace();
+        self.window.setColorSpace(Some(&space));
+    }
+
+    /// Sets `NSWindow.colorSpace` to Display P3 (`NSColorSpace.displayP3ColorSpace`).
+    pub fn set_display_p3_color_space(&self) {
+        let space = NSColorSpace::displayP3ColorSpace();
+        self.window.setColorSpace(Some(&space));
+    }
+
+    /// Whether the window's screen (or main screen when not yet placed) can
+    /// represent Display P3 (`NSScreen.canRepresentDisplayGamut(.P3)`).
+    #[must_use]
+    pub fn screen_supports_display_p3(&self) -> bool {
+        let mtm = MainThreadMarker::from(&*self.window);
+        self.window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .is_some_and(|screen| screen.canRepresentDisplayGamut(NSDisplayGamut::P3))
+    }
+
+    /// Potential extended dynamic range headroom of the window's screen (or
+    /// main screen when not yet placed), `1.0` when no screen is attached.
+    #[must_use]
+    pub fn screen_potential_edr_headroom(&self) -> f64 {
+        let mtm = MainThreadMarker::from(&*self.window);
+        self.window
+            .screen()
+            .or_else(|| NSScreen::mainScreen(mtm))
+            .map_or(1.0, |screen| {
+                screen.maximumPotentialExtendedDynamicRangeColorComponentValue()
+            })
     }
 
     /// Calls `handler` after the window becomes key, replacing any handler

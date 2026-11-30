@@ -1603,6 +1603,7 @@ impl WinitRunner {
             wake,
             self.painter.as_ref(),
             super::window_requires_transparency(window, &self.env),
+            crate::platform::WindowPresentation::from_parts(window),
             self.window_icon.clone(),
         );
         let (platform, painter) = match created {

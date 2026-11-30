@@ -321,6 +321,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
             window: native_window,
             window_slot,
             transparent,
+            presentation,
             display_moved,
         } = engine_target;
         let _render_span = tracing::debug_span!("hydrolysis_render_scene").entered();
@@ -335,7 +336,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
                 Rc::clone(&target.engine.engine),
                 native_window.window_target((target.width, target.height)),
                 (target.width, target.height),
-                crate::platform::hydrolysis_output_request(transparent),
+                crate::platform::hydrolysis_output_request_for(transparent, presentation),
                 self.host_wake(),
             )
             .map_err(FrameError::Surface)?;
@@ -512,6 +513,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         &mut self,
         target: &FrameRenderTarget<'_>,
         root: &web_sys::HtmlElement,
+        color_space: Option<waterui_backend_core::window::WindowColorSpace>,
         window_slot: &mut Option<
             CherenkovWindow<crate::engine::DomCherenkovSurface, crate::text::ParleyEngine>,
         >,
@@ -529,6 +531,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
                 Rc::clone(&target.engine.engine),
                 root.clone(),
                 (target.width, target.height),
+                color_space,
                 self.host_wake(),
             )
             .await

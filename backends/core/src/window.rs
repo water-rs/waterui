@@ -91,6 +91,8 @@ pub struct Window<C, T = ()> {
     attention: Binding<Option<UserAttention>>,
     resize_increments: Option<Computed<Size>>,
     icon: Binding<Option<WindowIcon>>,
+    present_mode: PresentMode,
+    color_space: Option<WindowColorSpace>,
     close_request: CloseRequest,
     focus_request: FocusRequest,
 }
@@ -263,6 +265,18 @@ pub struct WindowParts<C, T = ()> {
     /// identify an application by one icon: unsupported there, not faked
     /// through the Dock. The attribute does not cross the C ABI.
     pub icon: Binding<Option<WindowIcon>>,
+    /// How the window's presentation paces frames against the display refresh.
+    ///
+    /// Fixed when the window is created; an unsatisfiable mode panics at
+    /// surface creation naming the request and what the surface offered.
+    pub present_mode: PresentMode,
+    /// The window surface's requested colour space and dynamic range, or `None`
+    /// for the backend's best available space.
+    ///
+    /// Fixed when the window is created; an unsatisfiable [`WindowColorSpace::Required`]
+    /// request panics at surface creation naming the request and what the
+    /// surface offered.
+    pub color_space: Option<WindowColorSpace>,
     /// The close-request machine [`Window::on_close_request`] installs into,
     /// shared by `Rc` with [`WindowHandle`] and armed by the backend when the
     /// window is realized.
@@ -347,6 +361,8 @@ impl<C, T> Debug for Window<C, T> {
             .field("closable", &self.closable)
             .field("resizable", &self.resizable)
             .field("state", &self.state)
+            .field("present_mode", &self.present_mode)
+            .field("color_space", &self.color_space)
             .finish_non_exhaustive()
     }
 }
@@ -358,8 +374,70 @@ impl<C, T> Debug for WindowParts<C, T> {
             .field("closable", &self.closable)
             .field("resizable", &self.resizable)
             .field("state", &self.state)
+            .field("present_mode", &self.present_mode)
+            .field("color_space", &self.color_space)
             .finish_non_exhaustive()
     }
+}
+
+/// How a window's surface paces frame presentation against the display's
+/// vertical refresh.
+///
+/// Configured at window creation via [`Window::present_mode`]. Where a backend
+/// or surface offers only display-synchronized presentation (`AppKit`, `UIKit`,
+/// Android, browser canvases, CPU software presentation, or a swapchain that
+/// advertises neither `Mailbox` nor `Immediate`), requesting
+/// [`Self::Unsynchronized`] panics at surface creation naming the request and
+/// what the surface offered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "backends realize each present mode variant by variant; a new mode must fail their build instead of falling into a wildcard arm"
+)]
+pub enum PresentMode {
+    /// Synchronizes presentation with the display's refresh interval.
+    #[default]
+    DisplaySynchronized,
+    /// Presents completed frames without waiting for vertical refresh
+    /// (`Mailbox` or `Immediate` on swapchain targets, `displaySyncEnabled = NO`
+    /// on Metal window targets).
+    Unsynchronized,
+}
+
+/// Dynamic-range and colour-gamut class of a window's presentation surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "backends map each colour-range class variant by variant; a new class must fail their build instead of falling into a wildcard arm"
+)]
+pub enum WindowColorRange {
+    /// Standard dynamic range sRGB.
+    Standard,
+    /// Wide-gamut SDR (Display P3).
+    WideGamut,
+    /// Extended dynamic range or HDR (extended linear / sRGB / Display P3,
+    /// BT.2100 PQ or HLG).
+    HighDynamicRange,
+}
+
+/// Colour-space policy requested for a window's presentation surface at
+/// creation via [`Window::color_space`].
+///
+/// When unset (`None`), backends select their best advertised space (on
+/// Hydrolysis, compact SDR storage that upgrades to the best advertised HDR
+/// space once HDR content renders).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "backends realize Preferred and Required policies variant by variant; a new policy must fail their build instead of falling into a wildcard arm"
+)]
+pub enum WindowColorSpace {
+    /// Admits every colour-range class up to `0`, choosing the widest space the
+    /// surface offers within that ceiling and falling back to narrower classes.
+    Preferred(WindowColorRange),
+    /// Requires a colour space in exact class `0`; panics at surface creation
+    /// when the surface or display does not offer that class.
+    Required(WindowColorRange),
 }
 
 /// Wraps a window's content builder so each built root view installs the
@@ -1165,6 +1243,8 @@ impl<B: ViewBuilder> Window<WindowContent<B>> {
             attention: Binding::new(None),
             resize_increments: None,
             icon: Binding::new(None),
+            present_mode: PresentMode::default(),
+            color_space: None,
             close_request,
             focus_request: FocusRequest::new(),
         }
@@ -1229,6 +1309,30 @@ impl<C, T> Window<C, T> {
         self
     }
 
+    /// Set how the window paces presentation against the display refresh.
+    ///
+    /// Defaults to [`PresentMode::DisplaySynchronized`]. Fixed at window
+    /// creation; requesting [`PresentMode::Unsynchronized`] on a backend or
+    /// surface that cannot present unsynchronized panics when the window's
+    /// surface is created.
+    #[must_use]
+    pub const fn present_mode(mut self, mode: PresentMode) -> Self {
+        self.present_mode = mode;
+        self
+    }
+
+    /// Set the window surface's colour-space policy.
+    ///
+    /// When unset, the backend negotiates its best available colour space.
+    /// Fixed at window creation; an unsatisfiable [`WindowColorSpace::Required`]
+    /// request panics when the window's surface is created, naming the request
+    /// and what the surface offered.
+    #[must_use]
+    pub const fn color_space(mut self, color_space: WindowColorSpace) -> Self {
+        self.color_space = Some(color_space);
+        self
+    }
+
     /// Returns the window's current [`WindowState`] snapshot.
     #[must_use]
     pub fn current_state(&self) -> WindowState {
@@ -1271,6 +1375,8 @@ impl<C, T> Window<C, T> {
             attention,
             resize_increments,
             icon,
+            present_mode,
+            color_space,
             close_request,
             focus_request,
         } = self;
@@ -1299,6 +1405,8 @@ impl<C, T> Window<C, T> {
             attention,
             resize_increments,
             icon,
+            present_mode,
+            color_space,
             close_request,
             focus_request,
         }
@@ -1332,6 +1440,8 @@ impl<C, T> Window<C, T> {
             attention,
             resize_increments,
             icon,
+            present_mode,
+            color_space,
             close_request,
             focus_request,
         } = self;
@@ -1355,6 +1465,8 @@ impl<C, T> Window<C, T> {
             attention,
             resize_increments,
             icon,
+            present_mode,
+            color_space,
             close_request,
             focus_request,
         }
@@ -1763,6 +1875,8 @@ impl<C, T> WindowParts<C, T> {
             attention,
             resize_increments,
             icon,
+            present_mode,
+            color_space,
             close_request,
             focus_request,
         } = self;
@@ -1786,6 +1900,8 @@ impl<C, T> WindowParts<C, T> {
             attention,
             resize_increments,
             icon,
+            present_mode,
+            color_space,
             close_request,
             focus_request,
         }
@@ -2323,5 +2439,27 @@ mod tests {
             let _snackbar_host: SnackbarHost<_> = SnackbarHost::new(Probe);
             assert!(env.get::<SnackbarManager>().is_none());
         }
+    }
+
+    #[test]
+    fn window_present_mode_and_color_space_round_trip_through_parts_and_map() {
+        use super::{PresentMode, WindowColorRange, WindowColorSpace};
+
+        let env = Environment::new();
+        let default_parts = Window::new("Default", || ()).into_parts(&env);
+        assert_eq!(default_parts.present_mode, PresentMode::DisplaySynchronized);
+        assert_eq!(default_parts.color_space, None);
+
+        let configured = Window::new("Configured", || ())
+            .present_mode(PresentMode::Unsynchronized)
+            .color_space(WindowColorSpace::Required(WindowColorRange::WideGamut))
+            .map_content(|content| content)
+            .into_parts(&env)
+            .map_content(|content| content);
+        assert_eq!(configured.present_mode, PresentMode::Unsynchronized);
+        assert_eq!(
+            configured.color_space,
+            Some(WindowColorSpace::Required(WindowColorRange::WideGamut))
+        );
     }
 }

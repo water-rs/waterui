@@ -128,6 +128,8 @@ pub struct BrowserSurface {
     root: HtmlElement,
     /// The drawable size in device pixels.
     size: (u32, u32),
+    /// Requested window colour-space policy, fixed at creation.
+    color_space: Option<waterui_backend_core::window::WindowColorSpace>,
     /// The engine surface and mount, created on the first frame and
     /// replaced when the device chain no longer matches.
     engine_window: Option<
@@ -159,6 +161,7 @@ impl BrowserSurface {
             handles: generation,
             root,
             size: (width.max(1), height.max(1)),
+            color_space: None,
             engine_window: None,
         })
     }
@@ -308,6 +311,7 @@ impl BrowserSurface {
     ) -> (
         crate::renderer::FrameRenderTarget<'_>,
         &HtmlElement,
+        Option<waterui_backend_core::window::WindowColorSpace>,
         &mut Option<
             crate::renderer::CherenkovWindow<
                 crate::engine::DomCherenkovSurface,
@@ -323,6 +327,7 @@ impl BrowserSurface {
                 base_color,
             ),
             &self.root,
+            self.color_space,
             &mut self.engine_window,
         )
     }
@@ -570,6 +575,15 @@ impl PlatformWindow for BrowserWindow {
     }
 
     fn apply_properties<C, T>(&mut self, window: &WuiWindow<C, T>) {
+        if window.present_mode != waterui_backend_core::window::PresentMode::DisplaySynchronized {
+            let message = format!(
+                "unsatisfiable window present_mode {:?}: browser canvas presentation offers only DisplaySynchronized",
+                window.present_mode
+            );
+            report_fatal_error(&message);
+            panic!("{message}");
+        }
+        self.surface.color_space = window.color_space;
         self.document
             .set_title(window.display_title().snapshot().as_str());
 

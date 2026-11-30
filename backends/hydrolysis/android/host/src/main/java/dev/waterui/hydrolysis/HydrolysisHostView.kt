@@ -246,11 +246,13 @@ constructor(context: Context, internal val session: HydrolysisSession? = null) :
         super.onAttachedToWindow()
         session?.bind(this)
         session?.addTranslucencyListener(translucencyListener)
+        session?.addColorModeListener(colorModeListener)
         viewTreeObserver.addOnPreDrawListener(metricsPreDrawListener)
         pushMetrics()
     }
 
     override fun onDetachedFromWindow() {
+        session?.removeColorModeListener(colorModeListener)
         session?.removeTranslucencyListener(translucencyListener)
         viewTreeObserver.removeOnPreDrawListener(metricsPreDrawListener)
         // Nothing this view queued may reach the session after the detach:
@@ -450,6 +452,9 @@ constructor(context: Context, internal val session: HydrolysisSession? = null) :
         applyWindowTranslucency(translucent, blurBehind, blurRadiusPx)
     }
 
+    /** The session's colour-mode pushes, applied to the host Activity window. */
+    private val colorModeListener: (Int) -> Unit = { mode -> applyWindowColorMode(mode) }
+
     /** The window currently composites with what lies behind it. */
     private var windowTranslucent = false
 
@@ -522,6 +527,41 @@ constructor(context: Context, internal val session: HydrolysisSession? = null) :
         val windowManager = activity.getSystemService(WindowManager::class.java)
         val enabled = requestedBlurBehind && windowManager.isCrossWindowBlurEnabled
         activity.window.setBackgroundBlurRadius(if (enabled) requestedBlurRadiusPx else 0)
+    }
+
+    private fun applyWindowColorMode(request: Int) {
+        val activity = hostActivity()
+        val wideGamut = activity.resources.configuration.isScreenWideColorGamut
+        val hdr = activity.display?.isHdr == true
+        val mode =
+            when (request) {
+                0 ->
+                    when {
+                        hdr -> android.content.pm.ActivityInfo.COLOR_MODE_HDR
+                        wideGamut -> android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                        else -> android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
+                    }
+                1 -> android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
+                2 ->
+                    if (wideGamut) android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                    else android.content.pm.ActivityInfo.COLOR_MODE_DEFAULT
+                3 -> {
+                    check(wideGamut) {
+                        "unsatisfiable window color_space Required(WideGamut): display offers only Standard (sRGB)"
+                    }
+                    android.content.pm.ActivityInfo.COLOR_MODE_WIDE_COLOR_GAMUT
+                }
+                4 -> {
+                    check(hdr) {
+                        "unsatisfiable window color_space Required(HighDynamicRange): display offers wideGamut=$wideGamut, hdr=false"
+                    }
+                    android.content.pm.ActivityInfo.COLOR_MODE_HDR
+                }
+                else -> error("hydrolysis: unknown window colorMode code $request")
+            }
+        if (activity.window.colorMode != mode) {
+            activity.window.colorMode = mode
+        }
     }
 
     /**

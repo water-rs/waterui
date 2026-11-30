@@ -447,6 +447,12 @@ impl HostBridge {
             ],
         );
     }
+
+    /// `session.onNativeColorMode(colorMode)` — pushes the window's colour-space
+    /// request onto the Activity window (`Window.setColorMode`).
+    fn set_color_mode(&self, color_mode: i32) {
+        self.call(HostMethodId::ColorMode, &[JValue::Int(color_mode)]);
+    }
 }
 
 /// The `android.graphics.ColorSpace.Named` constant a band's hardware
@@ -758,6 +764,7 @@ pub struct AndroidHostWindow {
     /// the host callback carries. The HWUI painter rejects behind-window
     /// material outright, so the blur half exists only on the GPU build.
     translucent: bool,
+    color_mode_pushed: Option<i32>,
     #[cfg(not(hydrolysis_hwui))]
     blur_behind: Option<crate::renderer::material::BehindWindowLevel>,
     frame_transaction: FrameTransaction,
@@ -876,6 +883,17 @@ impl PlatformWindow for AndroidHostWindow {
     fn apply_properties<C, T>(&mut self, window: &WindowParts<C, T>) {
         if window.state.snapshot() == WindowState::Closed {
             return;
+        }
+        assert_eq!(
+            window.present_mode,
+            waterui_backend_core::window::PresentMode::DisplaySynchronized,
+            "unsatisfiable window present_mode {:?}: Android offers only DisplaySynchronized",
+            window.present_mode
+        );
+        let color_mode = android_color_mode_code(window.color_space);
+        if self.color_mode_pushed != Some(color_mode) {
+            self.color_mode_pushed = Some(color_mode);
+            self.bridge.set_color_mode(color_mode);
         }
         // The host sizes the window; the app's `Window::frame` binding is a
         // mount-time request — validated (never NaN) and then driven by the
@@ -1836,6 +1854,23 @@ fn hwui_runtime_window(
     )))
 }
 
+fn android_color_mode_code(
+    color_space: Option<waterui_backend_core::window::WindowColorSpace>,
+) -> i32 {
+    use waterui_backend_core::window::{WindowColorRange, WindowColorSpace};
+
+    match color_space {
+        None | Some(WindowColorSpace::Preferred(WindowColorRange::HighDynamicRange)) => 0,
+        Some(
+            WindowColorSpace::Preferred(WindowColorRange::Standard)
+            | WindowColorSpace::Required(WindowColorRange::Standard),
+        ) => 1,
+        Some(WindowColorSpace::Preferred(WindowColorRange::WideGamut)) => 2,
+        Some(WindowColorSpace::Required(WindowColorRange::WideGamut)) => 3,
+        Some(WindowColorSpace::Required(WindowColorRange::HighDynamicRange)) => 4,
+    }
+}
+
 fn android_host_window(
     metrics: MetricsSnapshot,
     #[cfg(hydrolysis_gpu_painter)] gpu: &AndroidGpuContext,
@@ -1859,6 +1894,7 @@ fn android_host_window(
         soft_input: None,
         platform_view_focus,
         translucent: false,
+        color_mode_pushed: None,
         #[cfg(not(hydrolysis_hwui))]
         blur_behind: None,
         // The session mounts parked — hidden until `onStart` and the
