@@ -2,6 +2,7 @@
 //! frame-driving core.
 //!
 //! - [`window`]: `FrameMode`/`RuntimeWindow` frame pump shared by all loops
+//! - [`desktop`]: shared desktop window management (mount, popups, focus, close, termination)
 //! - [`headless`]: pump-based runtime for tests and offscreen rendering
 //! - [`winit_runner`] / [`web_runner`]: desktop and browser event loops
 //! - [`fonts`]: resource font registration and CJK fallbacks
@@ -80,6 +81,11 @@ mod apple;
 pub mod android_metrics;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod content_tests;
+#[cfg(any(
+    hydrolysis_winit,
+    all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
+))]
+mod desktop;
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web")), allow(dead_code))]
 #[cfg_attr(
     hydrolysis_hwui,
@@ -168,10 +174,11 @@ use window::{WindowFrame, render_window};
 // Only the native headless/capture paths read frames back; the browser surface presents directly.
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 use window::{FrameReader, render_window_with_capture};
-// `runtime_window_origin` is reached by the winit runner and by headless's
+// `runtime_window_origin` is reached by desktop runners and by headless's
 // accessibility-action path.
 #[cfg(any(
     hydrolysis_winit,
+    all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov),
     all(
         not(target_arch = "wasm32"),
         feature = "accessibility",
@@ -180,8 +187,11 @@ use window::{FrameReader, render_window_with_capture};
 ))]
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 use window::runtime_window_origin;
-// The winit runner pumps events and window semantics through these.
-#[cfg(hydrolysis_winit)]
+// Desktop runners pump events and window semantics through these.
+#[cfg(any(
+    hydrolysis_winit,
+    all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
+))]
 use window::handle_input_events_with;
 #[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_winit)))]
 use window::pump_window_semantics;
