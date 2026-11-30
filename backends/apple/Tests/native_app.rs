@@ -2678,7 +2678,7 @@ mod capture_regions {
                 (host.safeAreaInsets().top - device_band.top).abs() < 0.01,
                 "precondition: the device band reaches the rehosted host"
             );
-            let subviews = unsafe { host.subviews() };
+            let subviews = host.subviews();
             let child = subviews
                 .firstObject()
                 .and_then(|v| v.downcast::<HostView>().ok())
