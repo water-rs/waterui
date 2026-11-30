@@ -90,10 +90,10 @@ fn the_context_menu_popup_presents_its_items_through_a_presentable_window() {
     let mut runtime = HeadlessRuntime::new_for_tests(
         {
             #[cfg_attr(
-                not(hydrolysis_winit),
+                not(hydrolysis_desktop_host),
                 expect(
                     clippy::redundant_clone,
-                    reason = "the clone keeps `env` alive for the winit-gated transparency assert below"
+                    reason = "the clone keeps `env` alive for the desktop-host-gated transparency assert below"
                 )
             )]
             env.clone()
@@ -121,7 +121,7 @@ fn the_context_menu_popup_presents_its_items_through_a_presentable_window() {
         runtime.popup_window(0).is_some(),
         "the secondary press must mount the context-menu popup"
     );
-    #[cfg(hydrolysis_winit)]
+    #[cfg(hydrolysis_desktop_host)]
     assert!(
         crate::runner::window_requires_transparency(
             runtime

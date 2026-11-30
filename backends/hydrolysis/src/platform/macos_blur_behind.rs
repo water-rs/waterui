@@ -48,10 +48,7 @@ objc2::define_class!(
 /// `underWindowBackground` is the material for both behind-window levels —
 /// Hydrolysis's own tint, cleared to under the content, supplies the
 /// level's colour, so the effect view only needs to blur.
-pub(super) fn install(
-    content_view: &NSView,
-    mtm: MainThreadMarker,
-) -> Retained<NSVisualEffectView> {
+pub fn install(content_view: &NSView, mtm: MainThreadMarker) -> Retained<NSVisualEffectView> {
     let this = BlurBehindView::alloc(mtm).set_ivars(());
     // SAFETY: `init` is `NSView`'s designated initializer, inherited by a
     // `define_class!` type that declares none of its own.

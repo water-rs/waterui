@@ -275,13 +275,13 @@ jobs:
             -- -D warnings
       - name: Clippy (hydrolysis, every non-webview feature + webview-system)
         if: inputs.full
-        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,winit,video,web,webview-system -- -D warnings
+        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,video,web,webview-system -- -D warnings
       - name: Clippy (hydrolysis, webview-cef)
         if: inputs.full
-        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features all-controls,accessibility,testing,gpu,winit,webview-cef -- -D warnings
+        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features all-controls,accessibility,testing,gpu,webview-cef -- -D warnings
       - name: Clippy (hydrolysis, webview-wpe)
         if: inputs.full
-        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features all-controls,accessibility,testing,gpu,winit,webview-wpe -- -D warnings
+        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features all-controls,accessibility,testing,gpu,webview-wpe -- -D warnings
       # `waterui-core`'s `nightly` feature turns on `feature(never_type)`, which
       # is a hard E0554 on the stable channel this job pins. Everything else the
       # crate has, it gets here.
@@ -305,13 +305,13 @@ jobs:
       # (#2047). Measured at 27 s on top of the default-feature graph.
       - name: Clippy (hydrolysis, checked feature set)
         if: inputs.full || inputs.affected == 'workspace' || contains(inputs.affected, 'hydrolysis')
-        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features accessibility,inspector-signals,testing,web,winit -- -D warnings
+        run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --all-targets --features accessibility,inspector-signals,testing,web -- -D warnings
       # Rustdoc under the same set: the comment-only owners pass documents
       # hydrolysis with `default = []`, so intra-doc links inside the runner
       # modules these features gate in are never resolved there (#2013).
       - name: Rustdoc (hydrolysis, checked feature set)
         if: inputs.full || inputs.affected == 'workspace' || contains(inputs.affected, 'hydrolysis')
-        run: RUSTDOCFLAGS="-D warnings" cargo doc --timings --locked --profile ci-check -p hydrolysis --no-deps --features accessibility,inspector-signals,testing,web,winit
+        run: RUSTDOCFLAGS="-D warnings" cargo doc --timings --locked --profile ci-check -p hydrolysis --no-deps --features accessibility,inspector-signals,testing,web
       - name: Check (hydrolysis, no features)
         if: inputs.full
         run: cargo check --timings --locked --profile ci-check -p hydrolysis --no-default-features --lib
@@ -501,7 +501,7 @@ jobs:
       # `cargo test` drives the binary on the real process main thread.
       - name: Test (hydrolysis WKWebView real engine)
         if: runner.os == 'macOS'
-        run: cargo test --timings --locked -p hydrolysis --features webview-system,winit --test real_engine_macos
+        run: cargo test --timings --locked -p hydrolysis --features webview-system --test real_engine_macos
       # The pilot's hit/miss evidence (#1145): the shim accumulates per-crate
       # counters in its stats db during the builds above, and `stow status`
       # prints them — it only shows them when the project config exists, so
@@ -598,18 +598,18 @@ jobs:
             --exclude hydrolysis \
             -E 'not binary(/^trybuild_/)'
       - name: Test (hydrolysis, every non-webview feature + webview-system)
-        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,winit,video,web,webview-system --profile ci
+        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,video,web,webview-system --profile ci
       - name: Test (hydrolysis, webview-cef)
-        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,winit,webview-cef --profile ci
+        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci
       - name: Test (hydrolysis, webview-wpe)
-        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,winit,webview-wpe --profile ci
+        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-wpe --profile ci
       # `nightly` is `feature(never_type)`, a hard E0554 on stable.
       - name: Test (waterui-core, every stable feature)
         run: cargo nextest run --timings --locked -p waterui-core --features std,serde,erased-dispatch --profile ci
       # Hydrolysis's doctests under the feature set its own CI ran (#1428);
       # nextest cannot enumerate doc tests, so this is a `cargo test` pass.
       - name: Test (hydrolysis doc tests)
-        run: cargo test --timings --locked --doc -p hydrolysis --features accessibility,inspector-signals,testing,web,winit
+        run: cargo test --timings --locked --doc -p hydrolysis --features accessibility,inspector-signals,testing,web
       - name: Upload Test Snapshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -688,11 +688,11 @@ jobs:
       - name: Test (hydrolysis, every non-webview feature + webview-system)
         env:
           MACOSX_DEPLOYMENT_TARGET: "27.0"
-        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,winit,video,web,webview-system --profile ci
+        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,frame-profile,gpu,cpu,inspector-signals,hwui,video-gpu,map-gpu,video,web,webview-system --profile ci
       - name: Test (hydrolysis, webview-cef)
         env:
           MACOSX_DEPLOYMENT_TARGET: "27.0"
-        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,winit,webview-cef --profile ci
+        run: cargo nextest run --timings --locked -p hydrolysis --features all-controls,accessibility,testing,gpu,webview-cef --profile ci
       - name: Test (waterui-core, every stable feature)
         run: cargo nextest run --timings --locked -p waterui-core --features std,serde,erased-dispatch --profile ci
       - name: Upload Test Snapshots
@@ -828,8 +828,8 @@ jobs:
   # `cfg(target_os = "android")`-gated, so no host leg ever compiles it;
   # linting the target instead of building it needs no NDK — every
   # dependency it reaches is pure Rust. Both feature extremes, as its own CI
-  # ran them: the checked set proves `winit` stays inert on Android, and the
-  # bare pass catches call sites a feature gates out.
+  # ran them: the checked set proves desktop-only features stay inert on
+  # Android, and the bare pass catches call sites a feature gates out.
   #
   # The nightly sweeps it under `full`; the fast gate also runs it when the
   # affected scope can reach the crate — `hydrolysis` or one of its reverse
@@ -858,7 +858,7 @@ jobs:
         uses: ./.github/actions/setup-linux-deps
         with:
           runtime-fonts: "false"
-      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --target aarch64-linux-android --features accessibility,inspector-signals,testing,web,winit -- -D warnings
+      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --target aarch64-linux-android --features accessibility,inspector-signals,testing,web -- -D warnings
       - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --target aarch64-linux-android --features accessibility,webview-system -- -D warnings
       - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --target aarch64-linux-android --no-default-features -- -D warnings
       - name: Pure HWUI dependency boundary
@@ -1005,12 +1005,11 @@ jobs:
 
   # Hydrolysis's Windows leg, beside the Android one for the same reason:
   # `cfg(target_os = "windows")` code — the winit platform's cursor,
-  # monitor and extended-style calls — is compiled nowhere else. The
-  # nightly's `windows.yml` lints the workspace natively with default
-  # features, and `winit` is not one of them, so cross-checking the target
-  # on ubuntu is the only coverage this code gets — none until now, which
-  # is how it accumulated 16 warnings (#1886). Linting needs no Windows
-  # SDK: every dependency it reaches is a type check, not a link.
+  # monitor, accessibility, and extended-style calls — is compiled nowhere
+  # else on PR checks. Cross-checking the target on ubuntu with `accessibility`
+  # covers both the default `gpu` host and `accesskit_winit` (#1886). Linting
+  # needs no Windows SDK: every dependency it reaches is a type check, not a
+  # link.
   #
   # The nightly sweeps it under `full`; the fast gate also runs it when the
   # affected scope can reach the crate, like the Android leg above.
@@ -1040,7 +1039,7 @@ jobs:
       # `cherenkov-gpu`'s build script compiles its fixed shaders to DXIL
       # through `dxc` for Windows targets (#2726).
       - uses: ./.github/actions/install-dxc
-      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --features winit --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo clippy --timings --locked --profile ci-check -p hydrolysis --features accessibility --target x86_64-pc-windows-msvc -- -D warnings
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:

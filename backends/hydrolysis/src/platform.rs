@@ -8,7 +8,7 @@ use nami::Signal;
 use waterui_backend_core::window::WindowParts as WuiWindow;
 #[cfg(hydrolysis_cherenkov)]
 use waterui_backend_core::window::WindowState;
-#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
 use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
 use waterui_core::contract_violation;
 use waterui_frame_rate::FrameRate;
@@ -18,14 +18,14 @@ use waterui_interaction::cursor::CursorStyle;
 use crate::engine::format_output_color;
 
 /// Creation-time window presentation policy forwarded from [`WuiWindow`].
-#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowPresentation {
     pub present_mode: PresentMode,
     pub color_space: Option<WindowColorSpace>,
 }
 
-#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
 impl WindowPresentation {
     #[must_use]
     pub const fn from_parts<C, T>(window: &WuiWindow<C, T>) -> Self {
@@ -42,7 +42,7 @@ impl WindowPresentation {
     }
 }
 
-#[cfg(all(any(hydrolysis_winit, hydrolysis_uikit), hydrolysis_gpu_painter))]
+#[cfg(all(any(hydrolysis_winit, hydrolysis_apple), hydrolysis_gpu_painter))]
 const fn map_window_color_range(range: WindowColorRange) -> cherenkov_gpu::interop::ColorRange {
     match range {
         WindowColorRange::Standard => cherenkov_gpu::interop::ColorRange::Standard,
@@ -51,7 +51,7 @@ const fn map_window_color_range(range: WindowColorRange) -> cherenkov_gpu::inter
     }
 }
 
-#[cfg(all(any(hydrolysis_winit, hydrolysis_uikit), hydrolysis_gpu_painter))]
+#[cfg(all(any(hydrolysis_winit, hydrolysis_apple), hydrolysis_gpu_painter))]
 const fn window_color_space_request(
     color_space: Option<WindowColorSpace>,
 ) -> cherenkov_gpu::interop::ColorSpaceRequest {
@@ -74,7 +74,7 @@ const fn window_color_space_request(
     }
 }
 
-#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
 #[cfg(hydrolysis_gpu_painter)]
 pub const fn hydrolysis_output_request_for(
     transparent: bool,
@@ -4515,20 +4515,8 @@ pub mod web_locale;
 #[cfg(hydrolysis_wayland_platform)]
 mod wayland_blur;
 
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-mod macos_display_link;
-
-#[cfg(all(hydrolysis_winit, hydrolysis_gpu_painter, target_os = "macos"))]
-mod macos_display_moves;
-
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-mod macos_blur_behind;
-
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-pub mod macos_appearance;
-
-#[cfg(all(hydrolysis_winit, target_os = "macos"))]
-pub mod macos_locale;
+#[cfg(hydrolysis_appkit)]
+pub mod macos_blur_behind;
 
 // Compiled under `test` on every host: the module's pure mapping seam is
 // covered off-device, while the zbus client inside stays Linux-gated.
@@ -4540,13 +4528,13 @@ pub mod linux_appearance;
 #[cfg(any(all(hydrolysis_winit, target_os = "linux"), test))]
 pub mod linux_locale;
 
-#[cfg(all(hydrolysis_winit, any(target_os = "macos", target_os = "windows")))]
+#[cfg(all(hydrolysis_winit, target_os = "windows"))]
 #[cfg(feature = "menu")]
 pub mod native_menu_bar;
 
 /// The GPU device chain an engine-presented window renders on, shared by
-/// every window of the process: the winit desktops and every `UIKit` scene.
-#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+/// every window of the process: the winit desktops and the Apple hosts.
+#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
 #[cfg(hydrolysis_gpu_painter)]
 #[derive(Clone, Debug)]
 pub struct EngineGpuContext {
@@ -4562,7 +4550,7 @@ pub struct EngineGpuContext {
     context: &'static str,
 }
 
-#[cfg(any(hydrolysis_winit, hydrolysis_uikit))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
 #[cfg(hydrolysis_gpu_painter)]
 impl EngineGpuContext {
     /// Opens the GPU device behind `instance`/`adapter` on the engine's

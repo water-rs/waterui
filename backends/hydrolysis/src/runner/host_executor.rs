@@ -43,9 +43,9 @@ pub trait HostWake: Debug + Send + Sync + 'static {
     fn wake(&self);
 }
 
-/// The `UIKit` host's wake: a coalesced block on the main dispatch queue, run
-/// by the main run loop.
-#[cfg(hydrolysis_uikit)]
+/// The Apple hosts' (`AppKit` and `UIKit`) wake: a coalesced block on the main
+/// dispatch queue, run by the main run loop.
+#[cfg(hydrolysis_apple)]
 impl HostWake for cocoa_ui::main_queue::MainQueueWake {
     fn wake(&self) {
         Self::wake(self);

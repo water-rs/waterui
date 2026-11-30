@@ -27,7 +27,7 @@
 //! * scrolling → `scrolling_counts`
 //! * GPU content under clips/effects → `gpu_content_under_clips_and_effects`
 //! * native-view interleaving → documented only: the `WebView` record
-//!   exists solely under `hydrolysis_macos_system_webview` (winit + macOS +
+//!   exists solely under `hydrolysis_macos_system_webview` (macOS + gpu +
 //!   webview-system) and the `WKWebView` bridge requires a real window — no
 //!   headless harness can mount it.
 //! * capture determinism → `repeated_fixed_clock_captures_are_identical`

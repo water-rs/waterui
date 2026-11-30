@@ -1,24 +1,27 @@
 //! The accessibility tree publish and action routing of an Apple view.
 //!
-//! One `accesskit_ios::SubclassingAdapter` per scene serves the view's
-//! accessibility elements from the renderer's tree. The adapter's handlers
-//! only stash: the initial tree is the last published update, and an action
-//! joins a queue the next frame transaction performs, so no handler enters
-//! the session while a transaction runs. The module exists only under the
-//! `accessibility` feature.
+//! One platform `SubclassingAdapter` (`accesskit_ios` on iOS, `accesskit_macos`
+//! on macOS) per window serves the view's accessibility elements from the
+//! renderer's tree. The adapter's handlers only stash: the initial tree is the
+//! last published update, and an action joins a queue the next frame
+//! transaction performs, so no handler enters the session while a transaction
+//! runs. The module exists only under the `accessibility` feature.
 
 #[cfg(feature = "accessibility")]
 pub(super) use enabled::AccessibilityBridge;
 
 #[cfg(feature = "accessibility")]
 mod enabled {
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
-    use accesskit::{
-        ActionHandler, ActionRequest, ActivationHandler, DeactivationHandler, TreeUpdate,
-    };
+    #[cfg(target_os = "ios")]
+    use accesskit::DeactivationHandler;
+    use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
+    #[cfg(target_os = "ios")]
     use accesskit_ios::SubclassingAdapter;
+    #[cfg(target_os = "macos")]
+    use accesskit_macos::SubclassingAdapter;
     use cocoa_ui::PlatformView;
     use waterui_core::Environment;
 
@@ -40,10 +43,14 @@ mod enabled {
     struct Activation {
         mailbox: Rc<Mailbox>,
         request_frame: Rc<dyn Fn()>,
+        active: Option<Rc<Cell<bool>>>,
     }
 
     impl ActivationHandler for Activation {
         fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
+            if let Some(active) = &self.active {
+                active.set(true);
+            }
             let cached = self.mailbox.last.borrow().clone();
             if cached.is_none() {
                 // No frame has produced a tree yet: schedule one, whose
@@ -66,15 +73,20 @@ mod enabled {
         }
     }
 
+    #[cfg(target_os = "ios")]
     struct Deactivation;
 
+    #[cfg(target_os = "ios")]
     impl DeactivationHandler for Deactivation {
         fn deactivate_accessibility(&mut self) {}
     }
 
-    /// The scene's adapter and the mailbox its handlers fill.
+    /// The window's adapter and the mailbox its handlers fill.
     pub(in crate::runner::apple) struct AccessibilityBridge {
+        #[cfg(target_os = "ios")]
         adapter: SubclassingAdapter,
+        #[cfg(target_os = "macos")]
+        adapter: RefCell<SubclassingAdapter>,
         mailbox: Rc<Mailbox>,
     }
 
@@ -86,26 +98,40 @@ mod enabled {
         pub(in crate::runner::apple) fn new(
             view: &PlatformView,
             request_frame: &Rc<dyn Fn()>,
+            active: Option<Rc<Cell<bool>>>,
         ) -> Self {
             let mailbox = Rc::new(Mailbox::default());
             let pointer = std::ptr::from_ref(view).cast_mut().cast();
+            let activation = Activation {
+                mailbox: Rc::clone(&mailbox),
+                request_frame: Rc::clone(request_frame),
+                active,
+            };
+            let actions = Actions {
+                mailbox: Rc::clone(&mailbox),
+                request_frame: Rc::clone(request_frame),
+            };
+            #[cfg(target_os = "ios")]
             // SAFETY: `pointer` names the live view the caller borrows, and
             // the adapter retains it.
-            let adapter = unsafe {
-                SubclassingAdapter::new(
-                    pointer,
-                    Activation {
-                        mailbox: Rc::clone(&mailbox),
-                        request_frame: Rc::clone(request_frame),
-                    },
-                    Actions {
-                        mailbox: Rc::clone(&mailbox),
-                        request_frame: Rc::clone(request_frame),
-                    },
-                    Deactivation,
-                )
-            };
+            let adapter =
+                unsafe { SubclassingAdapter::new(pointer, activation, actions, Deactivation) };
+            #[cfg(target_os = "macos")]
+            // SAFETY: `pointer` names the live view the caller borrows, and
+            // the adapter retains it.
+            let adapter =
+                RefCell::new(unsafe { SubclassingAdapter::new(pointer, activation, actions) });
             Self { adapter, mailbox }
+        }
+
+        /// Updates the adapter's view focus state on macOS and raises any
+        /// resulting accessibility focus events.
+        #[cfg(target_os = "macos")]
+        pub(in crate::runner::apple) fn update_focus_state(&self, focused: bool) {
+            let events = self.adapter.borrow_mut().update_view_focus_state(focused);
+            if let Some(events) = events {
+                events.raise();
+            }
         }
 
         /// Performs the actions assistive technologies queued since the last
@@ -145,7 +171,11 @@ mod enabled {
             self.mailbox.last.replace(Some(update.clone()));
             // The events are raised with no session state held by the
             // adapter, as its contract requires.
-            if let Some(events) = self.adapter.update_if_active(|| update) {
+            #[cfg(target_os = "ios")]
+            let events = self.adapter.update_if_active(|| update);
+            #[cfg(target_os = "macos")]
+            let events = self.adapter.borrow_mut().update_if_active(|| update);
+            if let Some(events) = events {
                 events.raise();
             }
         }

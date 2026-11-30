@@ -84,7 +84,7 @@ export WINIT_UNIX_BACKEND=wayland
 export WGPU_BACKEND="${WGPU_BACKEND_VALUE}"
 export HYDROLYSIS_WAYLAND_SECONDS="${RUN_SECONDS}"
 
-/usr/local/cargo/bin/cargo build -p hydrolysis --features winit --example "${EXAMPLE}"
+/usr/local/cargo/bin/cargo build -p hydrolysis --example "${EXAMPLE}"
 
 capture_screenshot() {
     local output_path="$1"

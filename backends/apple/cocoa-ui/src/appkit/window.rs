@@ -488,6 +488,15 @@ impl Window {
             .replace(Some(Rc::new(handler)));
     }
 
+    /// Calls `handler` after the window resigns key, replacing any handler
+    /// set before.
+    pub fn on_resigned_key(&self, handler: impl Fn() + 'static) {
+        self.delegate
+            .ivars()
+            .resigned_key
+            .replace(Some(Rc::new(handler)));
+    }
+
     /// Whether the window is collapsed into the Dock.
     #[must_use]
     pub fn is_miniaturized(&self) -> bool {
@@ -590,6 +599,7 @@ struct DelegateIvars {
     moved: RefCell<Option<Handler>>,
     live_resize_end: RefCell<Option<Handler>>,
     became_key: RefCell<Option<Handler>>,
+    resigned_key: RefCell<Option<Handler>>,
     miniaturized: RefCell<Option<Handler>>,
     deminiaturized: RefCell<Option<Handler>>,
     entered_fullscreen: RefCell<Option<Handler>>,
@@ -662,6 +672,13 @@ define_class!(
         fn window_did_become_key(&self, _notification: &NSNotification) {
             guarded("windowDidBecomeKey:", || {
                 DelegateIvars::fire(&self.ivars().became_key);
+            });
+        }
+
+        #[unsafe(method(windowDidResignKey:))]
+        fn window_did_resign_key(&self, _notification: &NSNotification) {
+            guarded("windowDidResignKey:", || {
+                DelegateIvars::fire(&self.ivars().resigned_key);
             });
         }
 

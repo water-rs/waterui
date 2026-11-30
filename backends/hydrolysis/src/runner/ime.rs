@@ -115,7 +115,7 @@ pub fn ime_owned_events(events: &[InputEvent], composing: bool) -> Vec<bool> {
     owned
 }
 
-#[cfg(any(target_os = "android", hydrolysis_uikit, test))]
+#[cfg(any(target_os = "android", hydrolysis_apple, test))]
 use crate::platform::KeyCode;
 #[cfg(any(target_os = "android", test))]
 use waterui_core::contract_violation;
@@ -146,7 +146,7 @@ pub fn hardware_key(key: &str) -> (KeyCode, keyboard_types::Key) {
 
 /// The legacy [`KeyCode`] a W3C logical key denotes — the identifier the
 /// renderer's key handlers match on.
-#[cfg(any(target_os = "android", hydrolysis_uikit, test))]
+#[cfg(any(target_os = "android", hydrolysis_apple, test))]
 pub fn key_code(logical_key: &keyboard_types::Key) -> KeyCode {
     match logical_key {
         keyboard_types::Key::Character(character) => KeyCode::Character(character.clone()),

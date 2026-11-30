@@ -46,7 +46,7 @@ use waterui_core::{Environment, Retain, contract_violation};
 use waterui_locale::regional::refresh_system_locale;
 use waterui_structural_transition::ReduceMotion;
 
-use super::session::AppleExecutor;
+use super::{AppleExecutor, framework_scheme};
 use crate::platform::EngineGpuContext;
 #[cfg(feature = "menu")]
 use crate::renderer::HydrolysisTextContextMenuMode;
@@ -63,7 +63,7 @@ use crate::runner::window::{RootWindow, RootWindows, split_open_and_watch_dorman
 use crate::runner::{install_window_registries, queue_window_opener};
 use crate::text::ParleyEngine;
 use crate::theme::WidgetTheme;
-use scene::{UiKitScene, framework_scheme};
+use scene::UiKitScene;
 
 /// The environment variable a launcher sets to name the level the
 /// application logs at — `water run --logs <level>` writes it.

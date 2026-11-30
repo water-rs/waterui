@@ -10,7 +10,9 @@ use std::rc::Rc;
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
+#[cfg(feature = "accessibility")]
 use accesskit::ActivationHandler;
+#[cfg(feature = "accessibility")]
 use accesskit_winit::{
     Adapter as AccessKitAdapter, Event as AccessKitEvent, WindowEvent as AccessKitWindowEvent,
 };
@@ -72,10 +74,6 @@ use super::window::{RootWindow, RootWindows};
 use crate::platform::linux_appearance::SystemAppearance as LinuxSystemAppearance;
 #[cfg(target_os = "linux")]
 use crate::platform::linux_locale::SystemLocale as LinuxSystemLocale;
-#[cfg(target_os = "macos")]
-use crate::platform::macos_appearance::SystemAppearance as MacosSystemAppearance;
-#[cfg(target_os = "macos")]
-use crate::platform::macos_locale::SystemLocale as MacosSystemLocale;
 use crate::platform::{WinitPainter, WinitWindow};
 use crate::renderer::HostRedraw;
 #[cfg(any(feature = "menu", feature = "color-picker"))]
@@ -91,6 +89,7 @@ pub(super) enum RunnerEvent {
     MountPendingWindows,
     DeclaredWindowStateChanged(DeclaredWindowId),
     RedrawWindow(WindowId),
+    #[cfg(feature = "accessibility")]
     AccessKit(AccessKitEvent),
     #[cfg(hydrolysis_wayland_platform)]
     X11VisibilitySignal,
@@ -515,17 +514,20 @@ fn install_console_close_handler(event_proxy: &winit::event_loop::EventLoopProxy
     }
 }
 
+#[cfg(feature = "accessibility")]
 impl From<AccessKitEvent> for RunnerEvent {
     fn from(value: AccessKitEvent) -> Self {
         Self::AccessKit(value)
     }
 }
 
+#[cfg(feature = "accessibility")]
 #[derive(Clone)]
 struct InitialAccessibilityTree {
     tree_update: accesskit::TreeUpdate,
 }
 
+#[cfg(feature = "accessibility")]
 impl ActivationHandler for InitialAccessibilityTree {
     fn request_initial_tree(&mut self) -> Option<accesskit::TreeUpdate> {
         Some(self.tree_update.clone())
@@ -618,15 +620,6 @@ pub fn run<W: Windows, M: AppMenuBar>(
     #[cfg(windows)]
     install_termination_handler(&event_proxy);
 
-    #[cfg(target_os = "macos")]
-    let system_appearance = MacosSystemAppearance::observe();
-    #[cfg(target_os = "macos")]
-    let (appearance, reduce_motion) = (
-        system_appearance.scheme(),
-        ReduceMotion::new(system_appearance.reduce_motion()),
-    );
-    #[cfg(target_os = "macos")]
-    let _system_locale = MacosSystemLocale::observe();
     #[cfg(target_os = "windows")]
     let system_color_scheme = nami::binding(ColorScheme::Light);
     #[cfg(target_os = "windows")]
@@ -714,11 +707,11 @@ pub fn run<W: Windows, M: AppMenuBar>(
     let window_icon = waterui_backend_core::ResourceContext::from_environment(desktop.env())
         .and_then(load_staged_window_icon);
 
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     #[cfg(feature = "menu")]
     let native_menu_bar =
         crate::platform::native_menu_bar::NativeMenuBar::install(&menu_items, desktop.env());
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[cfg(not(target_os = "windows"))]
     #[cfg(feature = "menu")]
     let _ = menu_items;
 
@@ -727,11 +720,13 @@ pub fn run<W: Windows, M: AppMenuBar>(
 
     let host = WinitHostState {
         window_icon,
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
+        #[cfg(target_os = "windows")]
         #[cfg(feature = "menu")]
         native_menu_bar,
         painter: None,
+        #[cfg(feature = "accessibility")]
         accesskit_adapters: HashMap::new(),
+        #[cfg(feature = "accessibility")]
         last_accessibility_updates: HashMap::new(),
         local_executor: Some(local_executor),
         local_runnable_rx,
@@ -780,11 +775,13 @@ pub fn run<W: Windows, M: AppMenuBar>(
 
 struct WinitHostState {
     window_icon: Option<winit::window::Icon>,
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(target_os = "windows")]
     #[cfg(feature = "menu")]
     native_menu_bar: crate::platform::native_menu_bar::NativeMenuBar,
     painter: Option<WinitPainter>,
+    #[cfg(feature = "accessibility")]
     accesskit_adapters: HashMap<WindowId, AccessKitAdapter>,
+    #[cfg(feature = "accessibility")]
     last_accessibility_updates: HashMap<WindowId, accesskit::TreeUpdate>,
     local_executor: Option<WinitMainThreadExecutor>,
     local_runnable_rx: Rc<mpsc::Receiver<Runnable>>,
@@ -1235,28 +1232,33 @@ impl DesktopHost for WinitHost<'_> {
         activates: bool,
         activation: Activation,
     ) {
-        let initial_tree_update = runtime.renderer.take_accessibility_tree_update().expect(
-            "hydrolysis winit accessibility: initial tree update missing after initial semantic rebuild",
-        );
-        let last_tree_update = initial_tree_update.clone();
-        let adapter = AccessKitAdapter::with_mixed_handlers(
-            self.event_loop,
-            runtime.platform.native_window(),
-            InitialAccessibilityTree {
-                tree_update: initial_tree_update,
-            },
-            self.state.event_proxy.clone(),
-        );
-        tracing::trace!(
-            target: "waterui::hydrolysis::a11y",
-            window_id = ?id,
-            title = runtime.window.title.snapshot().as_str(),
-            "created accesskit adapter for window"
-        );
-        self.state
-            .last_accessibility_updates
-            .insert(id, last_tree_update);
-        self.state.accesskit_adapters.insert(id, adapter);
+        #[cfg(feature = "accessibility")]
+        {
+            let initial_tree_update = runtime.renderer.take_accessibility_tree_update().expect(
+                "hydrolysis winit accessibility: initial tree update missing after initial semantic rebuild",
+            );
+            let last_tree_update = initial_tree_update.clone();
+            let adapter = AccessKitAdapter::with_mixed_handlers(
+                self.event_loop,
+                runtime.platform.native_window(),
+                InitialAccessibilityTree {
+                    tree_update: initial_tree_update,
+                },
+                self.state.event_proxy.clone(),
+            );
+            tracing::trace!(
+                target: "waterui::hydrolysis::a11y",
+                window_id = ?id,
+                title = runtime.window.title.snapshot().as_str(),
+                "created accesskit adapter for window"
+            );
+            self.state
+                .last_accessibility_updates
+                .insert(id, last_tree_update);
+            self.state.accesskit_adapters.insert(id, adapter);
+        }
+        #[cfg(not(feature = "accessibility"))]
+        let _ = id;
 
         #[cfg(hydrolysis_desktop_queries)]
         crate::runner::placement::apply_activation(
@@ -1310,8 +1312,13 @@ impl DesktopHost for WinitHost<'_> {
         }
         #[cfg(not(target_os = "windows"))]
         let _ = runtime;
-        self.state.accesskit_adapters.remove(&id);
-        self.state.last_accessibility_updates.remove(&id);
+        #[cfg(feature = "accessibility")]
+        {
+            self.state.accesskit_adapters.remove(&id);
+            self.state.last_accessibility_updates.remove(&id);
+        }
+        #[cfg(not(feature = "accessibility"))]
+        let _ = id;
     }
 
     fn on_windows_changed(
@@ -1348,30 +1355,34 @@ impl WinitRunner {
         #[cfg(target_os = "windows")]
         self.host
             .sync_windows_compositor_boost(self.desktop.windows());
-        let Some(runtime) = self.desktop.windows_mut().get_mut(&window_id) else {
-            return;
-        };
-        if let Some(adapter) = self.host.accesskit_adapters.get_mut(&window_id) {
-            if let Some(update) = runtime.renderer.take_accessibility_tree_update() {
-                self.host
-                    .last_accessibility_updates
-                    .insert(window_id, update.clone());
-                tracing::trace!(
-                    target: "waterui::hydrolysis::a11y",
-                    window_id = ?window_id,
-                    "publishing accessibility tree update on redraw"
-                );
-                adapter.update_if_active(|| update);
-            } else {
-                tracing::trace!(
-                    target: "waterui::hydrolysis::a11y",
-                    window_id = ?window_id,
-                    "no accessibility tree update available on redraw"
-                );
+        #[cfg(feature = "accessibility")]
+        {
+            let Some(runtime) = self.desktop.windows_mut().get_mut(&window_id) else {
+                return;
+            };
+            if let Some(adapter) = self.host.accesskit_adapters.get_mut(&window_id) {
+                if let Some(update) = runtime.renderer.take_accessibility_tree_update() {
+                    self.host
+                        .last_accessibility_updates
+                        .insert(window_id, update.clone());
+                    tracing::trace!(
+                        target: "waterui::hydrolysis::a11y",
+                        window_id = ?window_id,
+                        "publishing accessibility tree update on redraw"
+                    );
+                    adapter.update_if_active(|| update);
+                } else {
+                    tracing::trace!(
+                        target: "waterui::hydrolysis::a11y",
+                        window_id = ?window_id,
+                        "no accessibility tree update available on redraw"
+                    );
+                }
             }
         }
     }
 
+    #[cfg(feature = "accessibility")]
     fn accesskit_event(&mut self, event: AccessKitEvent) {
         let accessibility_active = Rc::clone(self.desktop.accessibility_active());
         let Some(runtime) = self.desktop.windows_mut().get_mut(&event.window_id) else {
@@ -1525,6 +1536,7 @@ impl ApplicationHandler<RunnerEvent> for WinitRunner {
             let Some(runtime) = self.desktop.windows_mut().get_mut(&window_id) else {
                 return;
             };
+            #[cfg(feature = "accessibility")]
             if let Some(adapter) = self.host.accesskit_adapters.get_mut(&window_id) {
                 adapter.process_event(runtime.platform.native_window(), &event);
             }
@@ -1566,13 +1578,6 @@ impl ApplicationHandler<RunnerEvent> for WinitRunner {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let _ = self.host.drain_local_executor_queue();
-        #[cfg(target_os = "macos")]
-        #[cfg(feature = "menu")]
-        self.host.native_menu_bar.pump_menu_events(
-            self.desktop
-                .focused_window()
-                .map(crate::renderer::WindowId::Winit),
-        );
         #[cfg(target_os = "windows")]
         #[cfg(feature = "menu")]
         self.host.native_menu_bar.pump_menu_events();
@@ -1642,6 +1647,7 @@ impl ApplicationHandler<RunnerEvent> for WinitRunner {
                     runtime.platform.native_window().request_redraw();
                 }
             }
+            #[cfg(feature = "accessibility")]
             RunnerEvent::AccessKit(event) => self.accesskit_event(event),
             #[cfg(any(unix, windows))]
             RunnerEvent::Terminate => {

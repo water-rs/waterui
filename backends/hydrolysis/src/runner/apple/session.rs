@@ -10,26 +10,22 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use cocoa_ui::main_queue::MainQueueWake;
 use nami::Signal as _;
 use waterui_backend_core::window::WindowState;
 use waterui_core::{Environment, contract_violation};
 
+use super::AppleExecutor;
 #[cfg(feature = "accessibility")]
 use super::accessibility::AccessibilityBridge;
 use super::surface::AppleViewSurface;
 #[cfg(any(feature = "text-field", feature = "secure-field"))]
 use super::text_input::ImeShared;
 use crate::platform::PaintedWindow;
-use crate::runner::host_executor::HostMainThreadExecutor;
 use crate::runner::window::{
     FrameHost, FrameOutcome, FrameTransaction, RootWindow, RuntimeWindow, WindowFrame,
     render_window, reports_ui_idle, run_frame_transaction,
 };
 use crate::text::ParleyEngine;
-
-/// The process-wide executor every Apple scene drains.
-pub(super) type AppleExecutor = HostMainThreadExecutor<MainQueueWake>;
 
 /// What a host window supplies the session beyond the platform contract.
 pub(super) trait AppleHostWindow: PaintedWindow<Presentation = AppleViewSurface> {

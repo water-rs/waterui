@@ -298,7 +298,7 @@ pub trait TextInputClient {
 /// `did_change_*` after. Platform-initiated edits are never announced. The
 /// notifier holds the view weakly; once the view is gone every call is a
 /// no-op. Main thread only.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TextInputNotifier {
     view: Weak<InputView>,
 }

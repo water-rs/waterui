@@ -112,6 +112,10 @@ pub fn trials() -> Vec<Trial> {
         ),
         case!(
             "appkit::input_view",
+            a_mouse_event_and_exit_report_top_left_coordinates_in_the_flipped_view
+        ),
+        case!(
+            "appkit::input_view",
             a_wheel_event_reports_its_gesture_and_momentum_phase
         ),
         case!(
@@ -979,6 +983,62 @@ fn a_mouse_press_and_release_carry_the_platform_click_count() {
             (false, PointerButton::Secondary, 2)
         ]
     );
+}
+
+/// `InputView` overrides `isFlipped` to `true`, so `convertPoint:fromView:`
+/// already yields top-left-origin view coordinates; a mouse press near the
+/// bottom of a 200x100 window (`AppKit` `y = 20`) must land at `y = 80`, and
+/// `mouseExited:` clears hover with `position: None`.
+fn a_mouse_event_and_exit_report_top_left_coordinates_in_the_flipped_view() {
+    use cocoa_ui::input::TouchKind;
+
+    let mtm = marker();
+    let view = InputView::new(mtm);
+    let window = Window::new(mtm, Rect::new(0.0, 0.0, 200.0, 100.0), WindowStyle::empty());
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    let events = recording(&view);
+    let press = NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+        NSEventType::LeftMouseDown,
+        NSPoint::new(30.0, 20.0),
+        NSEventModifierFlags::empty(),
+        0.0,
+        window.native().windowNumber(),
+        None,
+        1,
+        1,
+        1.0,
+    )
+    .expect("a mouse event constructs");
+    view.mouseDown(&press);
+    let positions = take(&events, |event| match event {
+        SurfaceEvent::PointerButton { position, .. } => Some((position.x, position.y)),
+        _ => None,
+    });
+    assert_eq!(positions, [(30.0, 80.0)]);
+
+    // SAFETY: `userData` is null and never dereferenced by `mouseExited:`.
+    let exit = unsafe {
+        NSEvent::enterExitEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_trackingNumber_userData(
+            NSEventType::MouseExited,
+            NSPoint::new(30.0, 20.0),
+            NSEventModifierFlags::empty(),
+            0.0,
+            window.native().windowNumber(),
+            None,
+            1,
+            0,
+            std::ptr::null_mut(),
+        )
+    }
+    .expect("an exit event constructs");
+    view.mouseExited(&exit);
+    let exits = take(&events, |event| match event {
+        SurfaceEvent::Hover { position, kind } => Some((position, kind)),
+        _ => None,
+    });
+    assert_eq!(exits, [(None, TouchKind::IndirectPointer)]);
+    window.close();
 }
 
 /// A wheel event's scroll phase follows `AppKit`'s gesture and momentum

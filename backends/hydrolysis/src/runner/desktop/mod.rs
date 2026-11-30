@@ -50,11 +50,13 @@ use crate::renderer::MenuShortcutRegistry;
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 use crate::renderer::PopupWindowManager;
 use crate::renderer::{FontFamilyResolution, HydrolysisRenderer};
+#[cfg(any(hydrolysis_winit, test))]
+use crate::runner::advance_runtime;
 use crate::runner::{
-    RenderDiagnosticsConfig, RuntimeWindow, advance_runtime, handle_input_events_with,
-    pump_window_semantics,
+    RenderDiagnosticsConfig, RuntimeWindow, handle_input_events_with, pump_window_semantics,
 };
 use crate::text::ParleyEngine;
+#[cfg(any(hydrolysis_winit, test))]
 use crate::time::Instant;
 
 /// Index of an app-declared window retained across close/reopen cycles.
@@ -262,6 +264,13 @@ pub trait DesktopHost {
         activates: bool,
     ) -> Option<(Self::WindowId, Self::PlatformWindow)>;
 
+    /// Returns the environment a mounted window's content runs under, layering
+    /// per-window bindings (such as `WindowSafeArea`) over `base`.
+    fn window_env(&self, platform: &Self::PlatformWindow, base: &Environment) -> Environment {
+        let _ = platform;
+        base.clone()
+    }
+
     /// Maps a host window id to the renderer's [`crate::renderer::WindowId`].
     fn renderer_window_id(&self, id: Self::WindowId) -> crate::renderer::WindowId;
 
@@ -353,6 +362,7 @@ pub struct DesktopState<Id, W: PaintedWindow> {
     #[cfg(feature = "accessibility")]
     accessibility_active: Rc<Cell<bool>>,
     render_diagnostics_config: RenderDiagnosticsConfig,
+    #[cfg(any(hydrolysis_winit, test))]
     outside_pointer_presses: u32,
     focused_window: Option<Id>,
     last_pointer_window: Option<Id>,
@@ -613,6 +623,7 @@ where
             #[cfg(feature = "accessibility")]
             accessibility_active,
             render_diagnostics_config,
+            #[cfg(any(hydrolysis_winit, test))]
             outside_pointer_presses: 0,
             focused_window: None,
             last_pointer_window: None,
@@ -642,6 +653,11 @@ where
         &self.termination
     }
 
+    #[cfg(hydrolysis_appkit)]
+    pub fn request_cancellable_termination(&self) {
+        self.termination.request(TerminationKind::Cancellable);
+    }
+
     pub fn request_required_termination(&self) {
         self.termination.request(TerminationKind::Required);
     }
@@ -654,7 +670,17 @@ where
         &mut self.windows
     }
 
-    #[cfg(any(all(target_os = "macos", feature = "menu"), test))]
+    #[cfg(hydrolysis_appkit)]
+    pub fn is_popup(&self, id: Id) -> bool {
+        self.popup_window_ids.contains(&id)
+    }
+
+    #[cfg(hydrolysis_appkit)]
+    pub fn has_open_popups(&self) -> bool {
+        !self.popup_window_ids.is_empty()
+    }
+
+    #[cfg(test)]
     pub const fn focused_window(&self) -> Option<Id> {
         self.focused_window
     }
@@ -736,23 +762,24 @@ where
         }
 
         let (id, mut platform) = host.create_platform_window(&window, &self.env, activates)?;
+        let window_env = host.window_env(&platform, &self.env);
         platform.apply_properties(&window);
         let renderer = self.create_window_renderer();
         let closable = window.closable;
-        window.arm_close_requests(&self.env);
+        window.arm_close_requests(&window_env);
         let mut runtime = RuntimeWindow::new_painted(
             window,
             platform,
             renderer,
             self.render_diagnostics_config,
-            &self.env,
+            &window_env,
         );
         runtime.renderer.set_window_id(host.renderer_window_id(id));
         runtime.renderer.set_window_closable(closable);
         if !activates {
             self.popup_window_ids.insert(id);
         }
-        let _ = pump_window_semantics(&mut runtime, &self.env);
+        let _ = pump_window_semantics(&mut runtime, &window_env);
         host.finish_window_mount(id, &mut runtime, activates, activation);
         Some((id, runtime))
     }
@@ -879,11 +906,12 @@ where
             .windows
             .get_mut(&window_id)
             .expect("close_window_target only names a window in `self.windows`");
+        let window_env = host.window_env(&runtime.platform, &self.env);
         // The request lands in the window's own event queue, so it takes the
         // identical path the title-bar close button takes — its `closable`
         // check lives there, in the one close path.
         host.request_window_close(runtime);
-        if Self::handle_runtime_input_events(runtime, &self.env, host) {
+        if Self::handle_runtime_input_events(runtime, &window_env, host) {
             self.reap_closed_window(host, window_id);
         }
     }
@@ -972,18 +1000,21 @@ where
     /// Records a raw device-level pointer press (for hosts that detect presses
     /// outside every app window by balancing device presses against window
     /// presses).
+    #[cfg(any(hydrolysis_winit, test))]
     pub const fn note_device_pointer_press(&mut self) {
         self.outside_pointer_presses += 1;
     }
 
     /// Records a pointer press that landed on one of the application's windows,
     /// cancelling one raw device-level press.
+    #[cfg(any(hydrolysis_winit, test))]
     pub const fn note_window_pointer_press(&mut self) {
         self.outside_pointer_presses = self.outside_pointer_presses.saturating_sub(1);
     }
 
     /// Dismisses every open popup window if any raw device-level pointer press
     /// went unmatched by a window-level press.
+    #[cfg(any(hydrolysis_winit, test))]
     pub fn dismiss_popups_if_outside_pressed(&mut self) {
         if self.outside_pointer_presses > 0 {
             self.outside_pointer_presses = 0;
@@ -1015,6 +1046,7 @@ where
     }
 
     /// Updates suspension state and returns the previous value.
+    #[cfg(any(hydrolysis_winit, test))]
     pub const fn set_suspended(&mut self, suspended: bool) -> bool {
         mem::replace(&mut self.suspended, suspended)
     }
@@ -1051,6 +1083,7 @@ where
 
     /// Advances gestures and scheduled work across all mounted windows and
     /// returns the earliest deadline to wake for.
+    #[cfg(any(hydrolysis_winit, test))]
     pub fn advance_windows(&mut self, now: Instant) -> Option<Instant> {
         let mut next_deadline: Option<Instant> = None;
         for runtime in self.windows.values_mut() {

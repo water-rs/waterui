@@ -328,3 +328,185 @@ impl TextInputClient for DocumentClient {
 fn to_i32(offset: usize) -> i32 {
     i32::try_from(offset).expect("a text field's offsets fit the editing protocol's i32")
 }
+
+#[cfg(all(test, feature = "text-field"))]
+mod tests {
+    use core::time::Duration;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    use std::time::Instant;
+
+    use cocoa_ui::text_input::{TextInputClient as _, TextInputNotifier};
+    use nami::Signal as _;
+    use waterui::ViewExt as _;
+    use waterui_controls::text_field::field;
+    use waterui_core::handler::AnyViewBuilder;
+    use waterui_core::{AnyView, Binding, Str};
+
+    use super::{DocumentClient, ImeShared};
+    use crate::HeadlessRuntime;
+    use crate::platform::{InputEvent, PointerButton, PointerKind};
+    use crate::renderer::tests::{MinimalTestTheme, test_environment};
+
+    const POINTER_ID: u64 = 11;
+
+    struct Harness {
+        runtime: HeadlessRuntime,
+        value: Binding<Str>,
+        ime: Rc<ImeShared>,
+        client: DocumentClient,
+        frames_requested: Rc<Cell<usize>>,
+        clock: Instant,
+    }
+
+    impl Harness {
+        fn focused_field(initial: &str) -> Self {
+            let value = Binding::new(Str::from(initial.to_owned()));
+            let view = RefCell::new(Some(AnyView::new(
+                field("Name", &value).width(300.0).height(60.0),
+            )));
+            let builder = AnyViewBuilder::<AnyView>::new(move || {
+                view.borrow_mut().take().expect("test view builds once")
+            });
+            let mut runtime = HeadlessRuntime::new_for_tests(
+                test_environment(),
+                builder,
+                400,
+                640,
+                MinimalTestTheme::default(),
+            );
+            let mut clock = Instant::now();
+            for _ in 0..6 {
+                clock += Duration::from_millis(16);
+                let _ = runtime.pump_at(false, clock);
+            }
+            let center = runtime.renderer().text_editing.text_input_targets[0]
+                .bounds
+                .center();
+            let x = crate::num_cast::f64_as_f32(center.x);
+            let y = crate::num_cast::f64_as_f32(center.y);
+            runtime.push_input_event(InputEvent::PointerDown {
+                id: POINTER_ID,
+                kind: PointerKind::Mouse,
+                x,
+                y,
+                button: PointerButton::Primary,
+            });
+            runtime.push_input_event(InputEvent::PointerUp {
+                id: POINTER_ID,
+                kind: PointerKind::Mouse,
+                x,
+                y,
+                button: PointerButton::Primary,
+            });
+            for _ in 0..6 {
+                clock += Duration::from_millis(16);
+                let _ = runtime.pump_at(false, clock);
+            }
+            assert!(
+                runtime.focused_text_input_state().is_some(),
+                "pressing the field must focus it"
+            );
+            let frames_requested = Rc::new(Cell::new(0usize));
+            let wake = Rc::clone(&frames_requested);
+            let ime = ImeShared::new(
+                TextInputNotifier::default(),
+                Rc::new(move || wake.set(wake.get() + 1)),
+            );
+            ime.sync_from_renderer(runtime.renderer().focused_editor_snapshot());
+            let client = DocumentClient(Rc::clone(&ime));
+            Self {
+                runtime,
+                value,
+                ime,
+                client,
+                frames_requested,
+                clock,
+            }
+        }
+
+        fn flush_and_sync(&mut self) {
+            self.ime.flush(self.runtime.renderer_mut());
+            self.clock += Duration::from_millis(16);
+            let _ = self.runtime.pump_at(false, self.clock);
+            self.ime
+                .sync_from_renderer(self.runtime.renderer().focused_editor_snapshot());
+        }
+
+        fn insert_text(&self, text: &str) {
+            let target = self
+                .client
+                .marked_range()
+                .unwrap_or_else(|| self.client.selection());
+            self.client.replace(target, text);
+        }
+    }
+
+    #[test]
+    fn macos_direct_commit_replays_through_document_client() {
+        let mut harness = Harness::focused_field("");
+        harness.insert_text("h");
+        harness.flush_and_sync();
+        harness.insert_text("i");
+        harness.flush_and_sync();
+        assert_eq!(harness.value.snapshot().as_str(), "hi");
+        assert_eq!(harness.client.selection(), 2..2);
+        assert_eq!(harness.client.marked_range(), None);
+        assert!(harness.frames_requested.get() >= 2);
+    }
+
+    #[test]
+    fn macos_cjk_composition_replays_through_document_client() {
+        // Replays macos-pinyin plus Japanese and Korean compositions through
+        // `TextInputClient` (`set_marked_text` -> candidate update -> commit).
+        for (preedit_a, preedit_b, committed, expected_utf16_len) in [
+            ("n i h a o", "你好", "你好", 2),
+            ("にほんご", "日本語", "日本語", 3),
+            ("ㅎㅏㄴ", "한글", "한글", 2),
+        ] {
+            let mut harness = Harness::focused_field("");
+            let len_a = preedit_a.encode_utf16().count();
+            harness.client.set_marked_text(preedit_a, len_a..len_a);
+            harness.flush_and_sync();
+            assert_eq!(harness.client.marked_range(), Some(0..len_a));
+
+            harness.client.set_marked_text(preedit_b, 0..0);
+            harness.flush_and_sync();
+            assert_eq!(
+                harness.client.marked_range(),
+                Some(0..preedit_b.encode_utf16().count())
+            );
+
+            harness.insert_text(committed);
+            harness.flush_and_sync();
+            assert_eq!(harness.value.snapshot().as_str(), committed);
+            assert_eq!(
+                harness.client.selection(),
+                expected_utf16_len..expected_utf16_len
+            );
+            assert_eq!(harness.client.marked_range(), None);
+        }
+    }
+
+    #[test]
+    fn macos_emoji_and_dead_key_replay_through_document_client() {
+        // macos-emoji: Character Viewer commits a non-BMP surrogate pair.
+        let mut emoji = Harness::focused_field("");
+        emoji.insert_text("🙂");
+        emoji.flush_and_sync();
+        assert_eq!(emoji.value.snapshot().as_str(), "🙂");
+        assert_eq!(emoji.client.selection(), 2..2);
+        assert_eq!(emoji.client.marked_range(), None);
+
+        // macos-deadkey: Option-e marks "´", then 'e' resolves to "é".
+        let mut dead = Harness::focused_field("");
+        dead.client.set_marked_text("´", 1..1);
+        dead.flush_and_sync();
+        assert_eq!(dead.client.marked_range(), Some(0..1));
+        dead.insert_text("é");
+        dead.flush_and_sync();
+        assert_eq!(dead.value.snapshot().as_str(), "é");
+        assert_eq!(dead.client.selection(), 1..1);
+        assert_eq!(dead.client.marked_range(), None);
+    }
+}

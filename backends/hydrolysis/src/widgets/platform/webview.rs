@@ -27,8 +27,8 @@
 ))]
 compile_error!(
     "the `webview-system` feature selects the macOS WKWebView bridge, which needs \
-     the `winit` feature (WKWebView is composed into the winit window's AppKit \
-     view). Enable `winit`, or link a browser engine crate \
+     the `gpu` feature (WKWebView is composed into the AppKit host window's view). \
+     Enable `gpu`, or link a browser engine crate \
      (`waterui-browser-cef`, `waterui-browser-wpe`) in the application instead."
 );
 

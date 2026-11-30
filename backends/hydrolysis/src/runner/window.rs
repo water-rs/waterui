@@ -386,11 +386,27 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
     }
 
     #[cfg(any(
-        hydrolysis_winit,
+        hydrolysis_desktop_host,
         all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
     ))]
     pub(super) fn set_suppress_state_echo(&mut self, suppress_state_echo: Rc<Cell<bool>>) {
         self.suppress_state_echo = suppress_state_echo;
+    }
+
+    /// Writes a platform-driven window state transition (miniaturize, zoom,
+    /// fullscreen) back into `Window::state` without echoing it to the
+    /// declared-window state watcher.
+    #[cfg(hydrolysis_appkit)]
+    pub(super) fn write_window_state_from_platform(
+        &self,
+        target: waterui_backend_core::window::WindowState,
+    ) {
+        if self.window.state.snapshot() == target {
+            return;
+        }
+        self.suppress_state_echo.set(true);
+        self.window.state.set(target);
+        self.suppress_state_echo.set(false);
     }
 }
 
@@ -689,6 +705,14 @@ pub(super) trait FrameHost {
         true
     }
 
+    /// Dispatches this frame's queued platform input events, returning whether
+    /// the window's content asked to close. Desktop hosts override this to
+    /// supply the window's live screen origin for popup positioning.
+    fn dispatch_input(&mut self) -> bool {
+        let (runtime, env) = self.parts();
+        handle_input_events(runtime, env)
+    }
+
     /// Collects the completion of a frame the painter submitted earlier, for
     /// a painter whose frames complete asynchronously.
     fn poll_submitted_frame(&mut self) {}
@@ -792,10 +816,7 @@ pub(super) fn run_frame_transaction<H: FrameHost>(
     host.frame_transaction().begin();
     host.drain_executor();
     host.before_input();
-    let should_close = (host.input_ready() && {
-        let (runtime, env) = host.parts();
-        handle_input_events(runtime, env)
-    }) || host.should_close();
+    let should_close = (host.input_ready() && host.dispatch_input()) || host.should_close();
     host.poll_submitted_frame();
     let mut deadline = {
         let (runtime, env) = host.parts();
@@ -1813,7 +1834,7 @@ pub(super) fn apply_window_background<P: PaintedWindow, E: crate::text::TextEngi
     background.clear(env)
 }
 
-#[cfg(hydrolysis_winit)]
+#[cfg(hydrolysis_desktop_host)]
 pub fn window_requires_transparency<C, T>(window: &WindowParts<C, T>, env: &Environment) -> bool {
     SurfaceBackground::of(window, env).transparent()
 }
@@ -2077,7 +2098,7 @@ pub(super) struct ScenePumpOutcome {
     pub(super) phases: FramePhases,
 }
 
-#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_winit)))]
+#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_desktop_host)))]
 pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngine>(
     runtime: &mut RuntimeWindow<P, E>,
     env: &Environment,
@@ -2087,7 +2108,7 @@ pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngin
     // `min_size`/`max_size` when present — are subscribed once on the
     // `RuntimeWindow` for its lifetime; the pump only consumes the values.
     runtime.platform.apply_properties(&runtime.window);
-    #[cfg(hydrolysis_winit)]
+    #[cfg(hydrolysis_desktop_host)]
     runtime
         .renderer
         .set_accessibility_root_label(runtime.window.title.snapshot().as_str());
@@ -2765,7 +2786,7 @@ crate::engine::cfg_async_fn! {
     } -> RenderWindowResult {
     let capture_snapshot = reader.captures();
     runtime.platform.apply_properties(&runtime.window);
-    #[cfg(hydrolysis_winit)]
+    #[cfg(hydrolysis_desktop_host)]
     runtime
         .renderer
         .set_accessibility_root_label(runtime.window.title.snapshot().as_str());

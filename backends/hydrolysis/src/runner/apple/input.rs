@@ -1,15 +1,16 @@
 //! `cocoa-ui` surface events as renderer input events.
 //!
-//! `UIKit` coordinates are logical points in the input view's space, which is
-//! the window's content space, so positions pass through without a density
-//! division. Text never arrives here: the input view applies it to the
-//! document client, and a view that reached this translator with a text event
-//! would be bypassing that contract.
+//! Both `AppKit` and `UIKit` `InputView`s deliver logical points in the input
+//! view's top-left-origin space, which is the window's content space, so
+//! positions pass through without a density division. Text never arrives here:
+//! both kits' input views apply it to the document client, and a view that
+//! reached this translator with a text event would be bypassing that contract.
 
 use std::collections::HashMap;
 
 use cocoa_ui::input::{
-    GesturePhase, PointerButtons, ScrollPhase, ScrollUnit, SurfaceEvent, TouchKind, TouchPhase,
+    GesturePhase, PointerButton as KitPointerButton, PointerButtons, ScrollPhase, ScrollUnit,
+    SurfaceEvent, TouchKind, TouchPhase,
 };
 
 use crate::platform::TouchPhase as RendererPhase;
@@ -17,11 +18,21 @@ use crate::platform::{InputEvent, KeyState, PointerButton, PointerKind};
 use crate::runner::ime::key_code;
 use waterui_core::contract_violation;
 
-/// Translates one scene's surface events, remembering the button each
+/// Translates one window's surface events, remembering the button each
 /// indirect-pointer press began with so its release names the same button.
 #[derive(Debug, Default)]
 pub(super) struct InputTranslator {
     held_buttons: HashMap<u64, PointerButton>,
+}
+
+const fn renderer_button(button: KitPointerButton) -> PointerButton {
+    match button {
+        KitPointerButton::Primary => PointerButton::Primary,
+        KitPointerButton::Secondary => PointerButton::Secondary,
+        KitPointerButton::Middle => PointerButton::Middle,
+        KitPointerButton::Back => PointerButton::Back,
+        KitPointerButton::Forward => PointerButton::Forward,
+    }
 }
 
 /// The first button a mask holds; a press with an empty mask is the primary one.
@@ -118,6 +129,35 @@ fn scroll_event(
     }
 }
 
+const fn pointer_button_event(
+    pressed: bool,
+    button: KitPointerButton,
+    position: kurbo::Point,
+) -> InputEvent {
+    let (x, y) = (
+        crate::num_cast::f64_as_f32(position.x),
+        crate::num_cast::f64_as_f32(position.y),
+    );
+    let button = renderer_button(button);
+    if pressed {
+        InputEvent::PointerDown {
+            id: MOUSE_HOVER_ID,
+            kind: PointerKind::Mouse,
+            x,
+            y,
+            button,
+        }
+    } else {
+        InputEvent::PointerUp {
+            id: MOUSE_HOVER_ID,
+            kind: PointerKind::Mouse,
+            x,
+            y,
+            button,
+        }
+    }
+}
+
 impl InputTranslator {
     /// The renderer event for one touch of `kind` changing to `phase`.
     fn touch_event(
@@ -172,10 +212,22 @@ impl InputTranslator {
     }
 
     /// The renderer event `event` stands for, if any. A text or composition
-    /// event, or an `AppKit`-only pointer variant, is a contract violation:
-    /// the `UIKit` input view produces none of them.
+    /// event is a contract violation: both kits' input views are
+    /// document-backed and never produce them.
     pub(super) fn translate(&mut self, event: SurfaceEvent) -> Option<InputEvent> {
         match event {
+            SurfaceEvent::PointerMove { position } => Some(InputEvent::PointerMove {
+                id: MOUSE_HOVER_ID,
+                kind: PointerKind::Mouse,
+                x: crate::num_cast::f64_as_f32(position.x),
+                y: crate::num_cast::f64_as_f32(position.y),
+            }),
+            SurfaceEvent::PointerButton {
+                pressed,
+                button,
+                position,
+                click_count: _,
+            } => Some(pointer_button_event(pressed, button, position)),
             // The renderer counts multi-tap runs itself from the input
             // conventions, so the platform's tap count is not read.
             SurfaceEvent::Touch {
@@ -236,21 +288,19 @@ impl InputTranslator {
                 Some(InputEvent::ModifiersChanged(modifiers.into()))
             }
             SurfaceEvent::KeyboardCancel => Some(InputEvent::KeyboardCancel),
-            // `UIKit` turns the paste shortcut into the `paste:` command.
+            // Both kits turn the paste shortcut into the `paste:` command.
             SurfaceEvent::Paste(text) => Some(InputEvent::Paste { text }),
-            // Keyboard focus of the input view follows the soft keyboard; the
-            // window's own focus is the scene's activation, reported by the
-            // lifecycle handlers.
+            // Keyboard focus of the input view follows the soft keyboard or
+            // first responder; the window's own focus is reported by the
+            // scene/window lifecycle handlers.
             SurfaceEvent::Focus(_) => None,
-            SurfaceEvent::PointerMove { .. }
-            | SurfaceEvent::PointerButton { .. }
-            | SurfaceEvent::TextInput(_)
+            SurfaceEvent::TextInput(_)
             | SurfaceEvent::CompositionStart
             | SurfaceEvent::CompositionUpdate { .. }
             | SurfaceEvent::CompositionCommit(_)
             | SurfaceEvent::CompositionCancel => {
                 contract_violation!(
-                    "the UIKit input view delivered {event:?}, which it never produces; the event is dropped"
+                    "the Apple input view delivered {event:?}, which a document-backed input view never produces; the event is dropped"
                 );
                 None
             }

@@ -1921,7 +1921,7 @@ fn pump_frame_transaction(
 /// where the headless one-shot `run` itself exists: not on Android or iOS,
 /// whose hosts mount `runner::android` / `runner::apple` instead.
 #[cfg(all(
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
