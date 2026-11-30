@@ -190,13 +190,6 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         self.record_linked(renderer, ctx, env);
     }
 
-    #[cfg_attr(
-        all(feature = "accessibility", hydrolysis_recorded_leaf),
-        expect(
-            clippy::used_underscore_binding,
-            reason = "feature-gated bindings are underscored for the builds that compile them out"
-        )
-    )]
     #[expect(
         clippy::too_many_lines,
         reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
@@ -872,11 +865,17 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     )
                 };
                 renderer.push_render_owner(&node.accessibility_identity);
-                #[allow(
-                    clippy::let_unit_value,
-                    reason = "without the accessibility feature the stub returns (); with it the binding carries the focus id into the input-target registration below"
-                )]
-                let _focus_node = emit_graphics_image_accessibility(
+                #[cfg(feature = "accessibility")]
+                let focus_node = emit_graphics_image_accessibility(
+                    renderer,
+                    Some(ctx),
+                    env,
+                    content_label,
+                    content_value,
+                    wants_input,
+                );
+                #[cfg(not(feature = "accessibility"))]
+                emit_graphics_image_accessibility(
                     renderer,
                     Some(ctx),
                     env,
@@ -896,7 +895,7 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                         ctx.bounds(),
                         Rc::clone(&node.runtime),
                         #[cfg(feature = "accessibility")]
-                        _focus_node,
+                        focus_node,
                     );
                 }
             }
@@ -911,7 +910,17 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     )
                 };
                 renderer.push_render_owner(&node.accessibility_identity);
+                #[cfg(feature = "accessibility")]
                 let _ = emit_graphics_image_accessibility(
+                    renderer,
+                    Some(ctx),
+                    env,
+                    content_label,
+                    content_value,
+                    false,
+                );
+                #[cfg(not(feature = "accessibility"))]
+                emit_graphics_image_accessibility(
                     renderer,
                     Some(ctx),
                     env,

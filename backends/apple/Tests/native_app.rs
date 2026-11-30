@@ -2633,7 +2633,7 @@ mod capture_regions {
     use waterui::graphics::color::WorkingColor;
     use waterui::layout::frame::Frame;
     use waterui_apple::native_test_support::{render, with_capture_rehost};
-    use waterui_core::layout::{Point as LPoint, Rect as LRect, Size};
+    use waterui_core::layout::{Rect as LRect, Size};
 
     use super::mtm;
 
@@ -2650,10 +2650,7 @@ mod capture_regions {
     fn a_rehosted_fixed_container_places_its_child_at_full_size() {
         let mtm = mtm();
         let canvas = Canvas::new(|cx| {
-            cx.fill(
-                LRect::new(LPoint::ZERO, Size::new(24.0, 24.0)),
-                WorkingColor::BLACK,
-            );
+            cx.fill(LRect::from_size(Size::new(24.0, 24.0)), WorkingColor::BLACK);
         })
         .intrinsic_size(Size::new(24.0, 24.0));
         let leaf = render(
