@@ -109,7 +109,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
-          cache: "false"
+          stow: "false"
 
       - name: Build the water CLI
         env:
@@ -182,7 +182,7 @@ jobs:
           # run-ios-device-tests.sh verifies the packaged archive's exports
           # with the llvm-nm shipped by this toolchain.
           components: llvm-tools-preview
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -294,7 +294,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: "1.99.1"
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain

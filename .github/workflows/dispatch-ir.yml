@@ -55,8 +55,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      - uses: ./.github/actions/cargo-sources
+          shared-key: dispatch-ir
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The lazy-list workload renders through Hydrolysis's GPU painter, which
       # needs Lavapipe on a runner without a GPU.
       - uses: ./.github/actions/setup-linux-deps

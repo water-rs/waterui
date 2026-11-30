@@ -78,8 +78,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      - uses: ./.github/actions/cargo-sources
+          shared-key: cherenkov-ir-${{ matrix.leg }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
       - uses: ./.github/actions/setup-linux-deps
         with:
           gpu: ${{ matrix.leg == 'gpu' }}
@@ -167,8 +167,8 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      - uses: ./.github/actions/cargo-sources
+          shared-key: cherenkov-ir-kernels
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
       - uses: ./.github/actions/setup-linux-deps
         with:
           extra: valgrind

@@ -70,7 +70,6 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_NET_RETRY: "10"
   RUSTUP_MAX_RETRIES: "10"
-  RUSTC_WRAPPER: ""
   CARGO_INCREMENTAL: "0"
 
 jobs:
@@ -85,9 +84,12 @@ jobs:
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: reachability-linux
+          workspaces: |
+            .
+            .github/tools/reachability
+            tests/reachability
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
       - uses: ./.github/actions/setup-linux-deps
         with:
           runtime-fonts: "false"
@@ -155,9 +157,15 @@ jobs:
         with:
           persist-credentials: false
       - name: Setup Rust & caches
-        uses: ./.github/actions/apple-rust-setup
+        uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-apple-darwin
+          shared-key: reachability-apple
+          workspaces: |
+            .
+            .github/tools/reachability
+            tests/reachability
+          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
       - uses: ./.github/actions/metal-toolchain
       - uses: actions/cache@v4
         id: reachability-tool

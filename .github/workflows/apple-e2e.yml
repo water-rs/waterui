@@ -119,9 +119,8 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   # e2e lanes build fully cold: some of what they measure is cold compile
-  # time, so no job in this suite restores or saves any Actions cache (no
-  # rust-cache, `cargo-sources`, or install-tool archive) and none runs
-  # a compile wrapper (sccache, stow). Caching is for the everyday gates.
+  # time, so no job in this suite restores or saves any Actions cache and none
+  # runs a compile wrapper (`stow: "false"`). Caching is for the everyday gates.
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   SHARD_TOTAL: 8
@@ -174,7 +173,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: stable
-          cache: "false"
+          stow: "false"
 
       - name: Build the water CLI
         if: inputs.cli_artifact == ''
@@ -263,7 +262,7 @@ jobs:
         with:
           toolchain: "1.99.1"
           targets: aarch64-apple-ios-sim
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -365,7 +364,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           toolchain: "1.99.1"
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -669,7 +668,7 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
-          cache: "false"
+          stow: "false"
       # install-action directly, not the cached install-tool wrapper: this
       # suite keeps no Actions cache.
       - uses: taiki-e/install-action@v2
@@ -741,7 +740,7 @@ jobs:
           # run-ios-device-tests.sh verifies the packaged archive's exports
           # with the llvm-nm shipped by this toolchain.
           components: llvm-tools-preview
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain
@@ -982,7 +981,7 @@ jobs:
         with:
           toolchain: "1.99.1"
           targets: aarch64-apple-ios-sim
-          cache: "false"
+          stow: "false"
 
       - name: Install the Metal toolchain
         uses: ./.github/actions/metal-toolchain

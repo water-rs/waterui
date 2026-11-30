@@ -21,11 +21,11 @@ description: >
 runs:
   using: composite
   steps:
-    # `stable` here only resolves the manifest and installs tools; the
-    # compile below runs on the declared toolchain.
+    # `stable` here only resolves the manifest; the compile below runs on the
+    # declared toolchain with stow wired against that compiler's fingerprint.
     - uses: ./.github/actions/setup-rust
       with:
-        cache: "false"
+        stow: "false"
     # The version comes from the manifest, not a literal in this file —
     # two sources of truth drift apart, which is the defect this leg exists
     # to close.
@@ -58,6 +58,10 @@ runs:
           echo "::error::the pinned compiler is not the declared rust-version $MSRV"
           exit 1
         fi
+    - uses: water-rs/stow@main
+      with:
+        shared-key: msrv
+        save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
     - uses: ./.github/actions/setup-linux-deps
       with:
         runtime-fonts: "false"

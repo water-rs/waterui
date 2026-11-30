@@ -23,8 +23,6 @@ jobs:
     runs-on: xcode-27
     env:
       CARGO_TERM_COLOR: always
-      # Same toolchain policy as ci.yml (#328): no compile wrapper on CI.
-      RUSTC_WRAPPER: ""
       CARGO_INCREMENTAL: 0
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
@@ -32,14 +30,8 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           targets: aarch64-apple-darwin
-          cache: "false"
-      # Sources-only restore — identical paths/key/restore-prefix to the
-      # `cargo-sources` archive written by apple.yml's rust job on `dev`/`main`
-      # and `main` pushes (source packages are toolchain-independent). This lane never
-      # saves and caches no `target`, so it can never evict the gate's
-      # compile cache.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: apple-bench
+          save-if: "false"
       # The benches run against the backend's real AppKit objects — no
       # seam, header or harness archive exists to link.
       - name: Benchmark (informational)
