@@ -42,13 +42,12 @@ use waterui_controls::theme::install_font_signal;
 use waterui_core::contract_violation;
 use waterui_core::extract::State;
 use waterui_core::id::Id;
-use waterui_core::layout::{
-    LayoutDirection, ProposalSize, Size as LayoutSize, ViewDimensions, layout_direction,
-};
+use waterui_core::layout::{LayoutDirection, ProposalSize, Size as LayoutSize, ViewDimensions};
 use waterui_core::{Environment, Metadata, Native};
 use waterui_graphics::color::Color;
 use waterui_interaction::focus::Focused;
 use waterui_interaction::interaction::{Disabled, InteractionState};
+use waterui_layout::layout_direction;
 use waterui_structural_transition::{ReduceMotion, TransitionProperties};
 use waterui_text::font::Body;
 
@@ -375,7 +374,7 @@ fn held_navigation_look(
     theme: &Rc<dyn WidgetTheme>,
     env: &Environment,
 ) -> (NavigationBarLook, bool) {
-    let spec = NavigationSpec::new(waterui_core::layout::layout_direction(env).snapshot());
+    let spec = NavigationSpec::new(layout_direction(env).snapshot());
     let requested = !held.as_ref().is_some_and(|(held, _)| *held == spec);
     if requested {
         *held = Some((spec, theme.navigation_bar(&spec, env)));

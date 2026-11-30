@@ -31,9 +31,10 @@ use nami::Binding;
 use waterui_backend_core::overlay::{logical_edge, place_anchored_overlay};
 use waterui_controls::anchored_overlay::{AnchorEdge, AnchorPlacement, Clamp, Dismissal};
 use waterui_core::Environment;
-use waterui_core::layout::{Size as LayoutSize, layout_direction};
+use waterui_core::layout::Size as LayoutSize;
 #[cfg(feature = "menu")]
 use waterui_graphics::animation::engine_animation;
+use waterui_layout::layout_direction;
 use waterui_structural_transition::{ReduceMotion, TransitionSpec};
 
 #[cfg(feature = "menu")]

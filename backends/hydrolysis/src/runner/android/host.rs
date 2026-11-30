@@ -1959,7 +1959,7 @@ impl AndroidSession {
             return Ok(None);
         };
 
-        let insets_direction = waterui_core::layout::layout_direction(&env).snapshot();
+        let insets_direction = waterui_layout::layout_direction(&env).snapshot();
         safe_area.set(metrics.container_metrics(insets_direction).logical());
         keyboard_area.set(metrics.keyboard_metrics(insets_direction).logical());
         let mut platform = android_host_window(
@@ -2044,7 +2044,7 @@ impl AndroidSession {
         // right-to-left, so the direction is a third input the compared
         // value carries — a direction-only move re-publishes both
         // regions (water-rs/waterui#1827).
-        let direction = waterui_core::layout::layout_direction(&self.env).snapshot();
+        let direction = waterui_layout::layout_direction(&self.env).snapshot();
         let container = metrics.container_metrics(direction);
         let keyboard = metrics.keyboard_metrics(direction);
         let (size_changed, container_changed, keyboard_changed) = {

@@ -9,8 +9,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use nami::impl_constant;
-use waterui_core::layout::{Affine2, Point, Vec2};
+use waterui_core::layout::Point;
 use waterui_core::{Angle, contract_violation};
+use waterui_layout::{Affine2, Vec2};
 
 use crate::canvas::names::Names;
 use crate::canvas::resource::ImageSource;

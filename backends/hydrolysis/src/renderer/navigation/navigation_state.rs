@@ -11,7 +11,8 @@ use waterui_backend_core::navigation::{
 };
 use waterui_core::contract_violation;
 use waterui_core::id::Id;
-use waterui_core::layout::{LayoutDirection, Size as LayoutSize, layout_direction};
+use waterui_core::layout::{LayoutDirection, Size as LayoutSize};
+use waterui_layout::layout_direction;
 use waterui_structural_transition::ReduceMotion;
 
 pub const ROOT_NAVIGATION_IDENTITY: u64 = 0;

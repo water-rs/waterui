@@ -13,8 +13,7 @@ use waterui_core::{
     layout::{
         HorizontalAlignment, LayoutDirection, LayoutError, LayoutInvalidationCallback,
         PlacedSubview, PlacementInput, Point, ProposalSize, Rect, ResolvedExtent, Size, SubView,
-        SubviewPlacement, VerticalAlignment, ViewDimensions, layout_direction,
-        with_memoized_children,
+        SubviewPlacement, VerticalAlignment, ViewDimensions, with_memoized_children,
     },
     view::ViewSequence,
     views::{AnyViews, Views},
@@ -22,7 +21,7 @@ use waterui_core::{
 
 use crate::scroll::{Axis as ScrollAxis, ScrollCollectionId, ScrollItemBinder};
 use crate::stack::{LazyStackAxis, lazy_stack_axis};
-use crate::{Layout, StretchAxis};
+use crate::{Layout, StretchAxis, layout_direction};
 
 struct DirectionalLayout {
     inner: Box<dyn Layout>,
@@ -288,10 +287,7 @@ impl<S> FixedContainer<S> {
     /// The layout in the layout direction `env` declares.
     fn directional(self, env: &waterui_core::Environment) -> Self {
         Self {
-            layout: Box::new(DirectionalLayout::new(
-                self.layout,
-                waterui_core::layout::layout_direction(env),
-            )),
+            layout: Box::new(DirectionalLayout::new(self.layout, layout_direction(env))),
             contents: self.contents,
         }
     }

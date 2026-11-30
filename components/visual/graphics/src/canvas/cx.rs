@@ -13,8 +13,9 @@ use std::collections::HashMap;
 
 use nami::watcher::{BoxWatcherGuard, Context};
 use nami::{Computed, Signal, SignalExt as _};
-use waterui_core::layout::{Affine2, Rect, Size};
+use waterui_core::layout::{Rect, Size};
 use waterui_core::{Environment, contract_violation};
+use waterui_layout::Affine2;
 #[cfg(feature = "text")]
 use waterui_text::styled::StyledStr;
 

@@ -13,11 +13,11 @@ use waterui_core::Environment;
 use waterui_core::animation::Animation;
 use waterui_core::layout::{
     LayoutDirection, ProposalSize, Size as LayoutSize, StretchAxis, ViewDimensions,
-    layout_direction,
 };
 use waterui_core::plugin::Plugin;
 use waterui_graphics::color::Color;
 use waterui_interaction::interaction::InteractionState;
+use waterui_layout::layout_direction;
 use waterui_text::Text;
 use waterui_text::font::Body;
 

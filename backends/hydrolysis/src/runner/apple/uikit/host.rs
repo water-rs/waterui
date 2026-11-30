@@ -27,10 +27,11 @@ use cocoa_ui::{MainThreadMarker, Retained};
 use nami::Signal as _;
 use waterui_backend_core::window::{WindowParts, WindowState};
 use waterui_core::Environment;
-use waterui_core::layout::{Size, layout_direction};
+use waterui_core::layout::Size;
 use waterui_frame_rate::FrameRate;
 use waterui_interaction::cursor::CursorStyle;
 
+use waterui_layout::layout_direction;
 use waterui_layout::padding::EdgeInsets;
 
 use super::super::input::InputTranslator;

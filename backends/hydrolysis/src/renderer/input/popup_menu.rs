@@ -69,7 +69,7 @@ use waterui_text::{font::Font, text as text_view};
 #[cfg(feature = "menu")]
 pub fn menu_look(theme: &Rc<dyn crate::theme::WidgetTheme>, env: &Environment) -> MenuLook {
     theme.menu(
-        &MenuSpec::new(waterui_core::layout::layout_direction(env).snapshot()),
+        &MenuSpec::new(waterui_layout::layout_direction(env).snapshot()),
         env,
     )
 }

@@ -4,7 +4,8 @@ use core::cell::Cell;
 
 use nami::{Signal, SignalExt as _, binding};
 use waterui_core::Environment;
-use waterui_core::layout::{Affine2, Point, Rect, Size};
+use waterui_core::layout::{Point, Rect, Size};
+use waterui_layout::Affine2;
 
 use super::names::Names;
 use super::paint::affine;

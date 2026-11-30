@@ -76,9 +76,10 @@ use nami::{Computed, SignalExt as _};
 pub use waterui_core::Angle;
 #[cfg(feature = "input")]
 use waterui_core::layout::Rect;
-use waterui_core::layout::{Affine2, Size};
+use waterui_core::layout::Size;
 use waterui_core::reactive::signal::IntoComputed;
 use waterui_core::{Environment, Str, View};
+use waterui_layout::Affine2;
 
 #[cfg(feature = "input")]
 use crate::input::SurfaceInputEvent;

@@ -16,8 +16,9 @@ use nami::Signal as _;
 use rustc_hash::FxHasher;
 use waterui_controls::theme;
 use waterui_core::Environment;
-use waterui_core::layout::{HorizontalAlignment, layout_direction};
+use waterui_core::layout::HorizontalAlignment;
 use waterui_graphics::color::Color;
+use waterui_layout::layout_direction;
 use waterui_text::font::FontWeight as TextFontWeight;
 use waterui_text::styled::{Style as TextStyle, StyledStr};
 

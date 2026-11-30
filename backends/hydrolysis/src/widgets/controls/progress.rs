@@ -16,7 +16,8 @@ use waterui_controls::progress::{ProgressConfig, ProgressStyle};
 use waterui_core::Environment;
 use waterui_core::contract_violation;
 use waterui_core::layout::Size as LayoutSize;
-use waterui_core::layout::{LayoutDirection, ProposalSize, ViewDimensions, layout_direction};
+use waterui_core::layout::{LayoutDirection, ProposalSize, ViewDimensions};
+use waterui_layout::layout_direction;
 
 /// A progress indicator's look: the theme's linear bar, or the indicator it
 /// draws in a square.

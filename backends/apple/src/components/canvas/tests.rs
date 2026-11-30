@@ -1888,7 +1888,7 @@ mod render {
     /// radial gradient is an ellipse and the shapes stay where they are.
     #[test]
     fn transformed_canvas_paints_move_the_paint_and_not_the_shape() {
-        use waterui_core::layout::{Affine2, Point as LPoint, Rect as LRect, Size as LSize};
+        use waterui_core::layout::{Point as LPoint, Rect as LRect, Size as LSize};
         use waterui_core::{Environment, View as _};
         use waterui_graphics::backend::SceneResources;
         use waterui_graphics::canvas::{
@@ -1896,6 +1896,7 @@ mod render {
             RadialGradient as CRadial, StrokeStyle,
         };
         use waterui_graphics::color::WorkingColor;
+        use waterui_layout::Affine2;
 
         let color = |r: f32, g: f32, b: f32| WorkingColor::new([r, g, b, 1.0]);
         let rect = |x: f32, y: f32, w: f32, h: f32| LRect::new(LPoint::new(x, y), LSize::new(w, h));

@@ -30,10 +30,10 @@ use std::rc::Rc;
 use waterui_core::contract_violation;
 #[cfg(feature = "navigation")]
 use waterui_core::layout::LayoutDirection;
-#[cfg(any(feature = "list", feature = "navigation"))]
-use waterui_core::layout::layout_direction;
 #[cfg(feature = "picker")]
 use waterui_form::picker::PickerStyle;
+#[cfg(any(feature = "list", feature = "navigation"))]
+use waterui_layout::layout_direction;
 
 #[cfg(feature = "table")]
 pub struct MeasuredTableMetrics {
