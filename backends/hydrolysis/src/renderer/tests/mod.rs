@@ -2095,6 +2095,40 @@ fn tooltip_modifier_presents_on_hover_and_dismisses_on_exit() {
     );
 }
 
+#[test]
+fn cursor_style_hidden_hit_tests_inside_bounds_and_restores_outside() {
+    use waterui::cursor::CursorStyle;
+    use waterui::prelude::spacer;
+    use waterui::reactive::{SignalExt as _, binding};
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let hidden = binding(true);
+    let view = vstack((
+        Color::srgb_hex("#112233")
+            .size(120.0, 80.0)
+            .cursor(hidden.select(CursorStyle::Hidden, CursorStyle::IBeam)),
+        spacer(),
+    ));
+    capture_root_window(&mut renderer, view, &env, Rect::new(0.0, 0.0, 320.0, 160.0));
+    assert_eq!(renderer.cursor_style_at(160.0, 40.0), CursorStyle::Hidden);
+    assert_eq!(renderer.cursor_style_at(160.0, 120.0), CursorStyle::Arrow);
+
+    hidden.set(false);
+    capture_root_window(
+        &mut renderer,
+        vstack((
+            Color::srgb_hex("#112233")
+                .size(120.0, 80.0)
+                .cursor(hidden.select(CursorStyle::Hidden, CursorStyle::IBeam)),
+            spacer(),
+        )),
+        &env,
+        Rect::new(0.0, 0.0, 320.0, 160.0),
+    );
+    assert_eq!(renderer.cursor_style_at(160.0, 40.0), CursorStyle::IBeam);
+}
+
 #[cfg(feature = "accessibility")]
 #[test]
 fn accessibility_group_owns_preserved_child_semantics() {

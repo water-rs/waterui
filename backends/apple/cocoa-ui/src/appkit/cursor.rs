@@ -11,7 +11,7 @@
 use objc2::AnyThread;
 use objc2::rc::Retained;
 use objc2_app_kit::{NSCursor, NSImage};
-use objc2_foundation::{NSPoint, NSString};
+use objc2_foundation::{NSPoint, NSSize, NSString};
 
 /// A system cursor style.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +49,8 @@ pub enum Cursor {
     Wait,
     /// A copy badge, for copy drags.
     Copy,
+    /// No visible pointer cursor.
+    Hidden,
 }
 
 // The legacy resize cursors are the directional `CursorStyle` values.
@@ -96,6 +98,10 @@ impl Cursor {
                 )
             }
             Self::Copy => NSCursor::dragCopyCursor(),
+            Self::Hidden => {
+                let image = NSImage::initWithSize(NSImage::alloc(), NSSize::new(1.0, 1.0));
+                NSCursor::initWithImage_hotSpot(NSCursor::alloc(), &image, NSPoint::ZERO)
+            }
         }
     }
 

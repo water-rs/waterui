@@ -47,6 +47,8 @@ pub enum CursorStyle {
     Wait,
     /// Copy cursor (for copy operations).
     Copy,
+    /// Hides the pointer cursor while inside the view's bounds.
+    Hidden,
 }
 
 impl_constant!(CursorStyle);
