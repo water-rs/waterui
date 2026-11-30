@@ -1854,7 +1854,7 @@ fn hwui_runtime_window(
     )))
 }
 
-fn android_color_mode_code(
+const fn android_color_mode_code(
     color_space: Option<waterui_backend_core::window::WindowColorSpace>,
 ) -> i32 {
     use waterui_backend_core::window::{WindowColorRange, WindowColorSpace};

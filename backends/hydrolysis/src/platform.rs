@@ -93,7 +93,7 @@ pub const fn hydrolysis_output_request_for(
 /// The default output request a Hydrolysis host surface negotiates by when
 /// the window declares neither [`Window::present_mode`] nor
 /// [`Window::color_space`] (#2445).
-#[cfg(all(test, any(hydrolysis_winit, hydrolysis_uikit), hydrolysis_gpu_painter))]
+#[cfg(all(test, hydrolysis_winit, hydrolysis_gpu_painter))]
 pub const fn hydrolysis_output_request(transparent: bool) -> cherenkov_gpu::interop::OutputRequest {
     hydrolysis_output_request_for(
         transparent,
