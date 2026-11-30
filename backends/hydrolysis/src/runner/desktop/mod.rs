@@ -654,6 +654,7 @@ where
         &mut self.windows
     }
 
+    #[cfg(any(all(target_os = "macos", feature = "menu"), test))]
     pub const fn focused_window(&self) -> Option<Id> {
         self.focused_window
     }

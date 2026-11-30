@@ -1135,10 +1135,13 @@ impl DesktopHost for WinitHost<'_> {
             );
         }
         #[cfg(target_os = "linux")]
-        if !self.state.linux_appearance.initial_read_done() {
-            return false;
+        {
+            self.state.linux_appearance.initial_read_done()
         }
-        true
+        #[cfg(not(target_os = "linux"))]
+        {
+            true
+        }
     }
 
     fn resolve_placement_monitor(
