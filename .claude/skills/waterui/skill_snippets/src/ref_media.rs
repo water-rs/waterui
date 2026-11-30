@@ -61,10 +61,12 @@ pub fn media_image_prose(encoded: &[u8], env: &mut Environment, max_bytes: usize
     let _fill = Image::new(vec![0u8; 4], 1, 1)
         .resizable()
         .content_mode(ContentMode::Fill);
+    let _decorative = Photo::from_path("photos/bg.jpg").decorative();
 
     Photo::from_path("photos/cover.jpg")
         .resizable()
         .content_mode(ContentMode::Fit)
+        .a11y_label("Album cover")
 }
 
 // ---------------------------------------------------------------------------
@@ -115,6 +117,11 @@ pub fn media_live_prose(media: &Media) -> impl View {
     let _: &Media = media;
     let _chromeless = waterui::video::video("https://waterui.dev/a.mp4");
     let _controls = waterui::video::video_player("https://waterui.dev/a.mp4");
+    let _decorative_live = LivePhoto::new(LivePhotoSource::new(
+        Url::new("https://waterui.dev/still.heic"),
+        Url::new("https://waterui.dev/motion.mov"),
+    ))
+    .decorative();
 
     LivePhoto::new(LivePhotoSource::new(
         Url::new("https://waterui.dev/still.heic"),

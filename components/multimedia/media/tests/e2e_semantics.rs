@@ -7,7 +7,6 @@ use waterui::Binding;
 use waterui::OneOf2;
 use waterui::Signal;
 use waterui::ViewExt as _;
-use waterui::accessibility::AccessibilityRole;
 use waterui::component::label;
 use waterui::component::text;
 use waterui::layout::frame::Frame;
@@ -62,9 +61,7 @@ fn media_video_view() -> impl waterui::View {
 }
 
 fn live_photo_view(source: LivePhotoSource) -> impl waterui::View {
-    LivePhoto::new(source)
-        .a11y_role(AccessibilityRole::Image)
-        .a11y_label("Sample live photo")
+    LivePhoto::new(source).a11y_label("Sample live photo")
 }
 
 fn assert_image_eventually_exists<R: RuntimeDriver>(app: &mut SemanticApp<R>, label: &str) {
@@ -121,7 +118,6 @@ fn photo_exposes_accessibility_image_after_load(ui: UiBuilder) {
                 }
                 other => panic!("unexpected photo event {other:?}"),
             })
-            .a11y_role(AccessibilityRole::Image)
             .a11y_label("Sample photo")
     });
 
@@ -141,9 +137,7 @@ fn photo_exposes_accessibility_image_after_load(ui: UiBuilder) {
 fn media_image_exposes_accessibility_image_after_load(ui: UiBuilder) {
     let sample_path = sample_image_path();
     let mut app = ui.mount(move || {
-        Media::Image(Url::from_file_path_str(sample_path.clone()))
-            .a11y_role(AccessibilityRole::Image)
-            .a11y_label("Media image")
+        Media::Image(Url::from_file_path_str(sample_path.clone())).a11y_label("Media image")
     });
     assert_image_eventually_exists(&mut app, "Media image");
 }
@@ -181,6 +175,27 @@ fn live_photo_exposes_still_image_accessibility_before_activation(ui: UiBuilder)
 }
 
 #[waterui::test()]
+fn decorative_photo_and_live_photo_are_omitted_from_accessibility_tree(ui: UiBuilder) {
+    let sample_path = sample_image_path();
+    let live_source = LivePhotoSource::new(
+        Url::from_file_path_str(sample_path.clone()),
+        sample_video_url(),
+    );
+    let mut app = ui.theme(TestStyle::default()).mount_offscreen(move || {
+        waterui::component::vstack((
+            Photo::from_path(sample_path.clone()).decorative(),
+            LivePhoto::new(live_source.clone()).decorative(),
+        ))
+    });
+
+    app.semantic_mut().settle();
+    app.semantic_mut()
+        .query()
+        .role(Role::IMAGE)
+        .assert_not_exists();
+}
+
+#[waterui::test()]
 fn photo_placeholder_failure_and_status_track_each_source(ui: UiBuilder) {
     let valid_path = sample_image_path();
     let missing_path = format!("{valid_path}.missing");
@@ -196,7 +211,6 @@ fn photo_placeholder_failure_and_status_track_each_source(ui: UiBuilder) {
             .on_failure(|reason: &str| waterui::text!("Load failed: {reason}"))
             .status(&status_for_view)
             .size(120.0, 80.0)
-            .a11y_role(AccessibilityRole::Image)
             .a11y_label("Tracked photo")
     });
 
@@ -271,7 +285,6 @@ fn photo_in_lazy_list_serves_from_environment_cache_without_refetch(ui: UiBuilde
                             .on_failure(|err: &str| waterui::text!("Row 0 error: {err}"))
                             .status(&status_for_view)
                             .size(160.0, 60.0)
-                            .a11y_role(AccessibilityRole::Image)
                             .a11y_label("Row 0 photo"),
                     )
                 } else {

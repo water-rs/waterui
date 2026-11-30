@@ -2,12 +2,13 @@ use core::time::Duration;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use waterui_accessibility::{AccessibilityHidden, AccessibilityRole, default_role};
 use waterui_core::handler::{
     BoxedEventAction, EventHandler, ReportExtraction, boxed_event_handler,
 };
 use waterui_core::{
-    Binding, Computed, Dynamic, Environment, Metadata, SerialDispatch, Signal, SignalExt, View,
-    reactive::signal::IntoComputed,
+    Binding, Computed, Dynamic, Environment, Metadata, OneOf2, SerialDispatch, Signal, SignalExt,
+    View, reactive::signal::IntoComputed,
 };
 use waterui_image::ContentMode;
 use waterui_interaction::gesture::{GestureObserver, LongPressGesture};
@@ -71,6 +72,7 @@ pub struct LivePhoto {
     is_playing: Binding<bool>,
     resizable: bool,
     content_mode: Option<ContentMode>,
+    decorative: bool,
     on_event: Option<BoxedEventAction<LivePhotoEvent>>,
 }
 
@@ -83,6 +85,7 @@ impl core::fmt::Debug for LivePhoto {
             .field("is_playing", &self.is_playing)
             .field("resizable", &self.resizable)
             .field("content_mode", &self.content_mode)
+            .field("decorative", &self.decorative)
             .finish_non_exhaustive()
     }
 }
@@ -105,6 +108,7 @@ impl LivePhoto {
             is_playing: Binding::new(false),
             resizable: false,
             content_mode: None,
+            decorative: false,
             on_event: None,
         }
     }
@@ -141,6 +145,13 @@ impl LivePhoto {
         self.content_mode = Some(mode);
         self
     }
+
+    /// Marks this live photo as purely decorative, omitting it from the accessibility tree.
+    #[must_use]
+    pub const fn decorative(mut self) -> Self {
+        self.decorative = true;
+        self
+    }
 }
 
 impl View for LivePhoto {
@@ -150,6 +161,7 @@ impl View for LivePhoto {
         let is_playing = self.is_playing;
         let resizable = self.resizable;
         let content_mode = self.content_mode;
+        let decorative = self.decorative;
         let motion_source = source.clone();
         let still_source = source.map(|source| source.image).computed();
         let playback_state = is_playing.clone();
@@ -168,7 +180,7 @@ impl View for LivePhoto {
             })
         });
 
-        let mut still = Photo::new(still_source);
+        let mut still = Photo::new(still_source).decorative();
         if resizable {
             still = still.resizable();
         }
@@ -176,7 +188,7 @@ impl View for LivePhoto {
             still = still.content_mode(mode);
         }
 
-        Metadata::new(
+        let composed = Metadata::new(
             overlay(still, motion),
             GestureObserver::without_event(
                 LongPressGesture::new().minimum_duration(activation_duration),
@@ -187,7 +199,12 @@ impl View for LivePhoto {
                     }
                 },
             ),
-        )
+        );
+        if decorative {
+            OneOf2::A(Metadata::new(composed, AccessibilityHidden::new(true)))
+        } else {
+            OneOf2::B(default_role(env, composed, AccessibilityRole::Image))
+        }
     }
 }
 

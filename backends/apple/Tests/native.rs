@@ -20441,6 +20441,14 @@ mod icon_a11y {
                 button_with_icon_announces_only_label();
                 Ok(())
             }),
+            #[cfg(feature = "canvas")]
+            Trial::test(
+                "icon_a11y::photo_publishes_image_role_and_decorative_opt_out",
+                || {
+                    photo_publishes_image_role_and_decorative_opt_out();
+                    Ok(())
+                },
+            ),
         ]
     }
 
@@ -20609,6 +20617,38 @@ mod icon_a11y {
             let elements = visible_ax_elements(view.view());
             assert!(!elements.iter().any(|(_, label)| label.contains(&pua)));
         }
+    }
+
+    #[cfg(feature = "canvas")]
+    fn photo_publishes_image_role_and_decorative_opt_out() {
+        use waterui::media::Photo;
+
+        let named = resolve::render(
+            Photo::new("https://waterui.dev/logo.png").a11y_label("Profile picture of Ana"),
+        );
+        let named_elements = visible_ax_elements(named.view());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            named_elements,
+            vec![(
+                String::from("AXImage"),
+                String::from("Profile picture of Ana"),
+            )],
+            "labelled Photo must expose one AXImage element on macOS"
+        );
+        #[cfg(target_os = "ios")]
+        assert_eq!(
+            named_elements,
+            vec![(true, String::from("Profile picture of Ana"))],
+            "labelled Photo must expose one Image-traited element on iOS"
+        );
+
+        let decorative = resolve::render(Photo::new("https://waterui.dev/logo.png").decorative());
+        let decorative_elements = visible_ax_elements(decorative.view());
+        assert!(
+            decorative_elements.is_empty(),
+            "decorative Photo must expose no accessibility elements, got {decorative_elements:?}"
+        );
     }
 }
 
