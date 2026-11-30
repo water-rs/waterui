@@ -604,6 +604,33 @@ impl Shortcut {
     }
 }
 
+#[cfg(feature = "hotkey")]
+impl From<&Shortcut> for waterkit_hotkey::Hotkey {
+    fn from(shortcut: &Shortcut) -> Self {
+        let mut mods = waterkit_hotkey::Modifiers::empty();
+        if shortcut.modifiers.command() {
+            mods |= waterkit_hotkey::Modifiers::COMMAND;
+        }
+        if shortcut.modifiers.control() {
+            mods |= waterkit_hotkey::Modifiers::CONTROL;
+        }
+        if shortcut.modifiers.option() {
+            mods |= waterkit_hotkey::Modifiers::ALT;
+        }
+        if shortcut.modifiers.shift() {
+            mods |= waterkit_hotkey::Modifiers::SHIFT;
+        }
+        Self::new(shortcut.key.to_key(), mods)
+    }
+}
+
+#[cfg(feature = "hotkey")]
+impl From<Shortcut> for waterkit_hotkey::Hotkey {
+    fn from(shortcut: Shortcut) -> Self {
+        Self::from(&shortcut)
+    }
+}
+
 /// The trailing hint a menu row draws for the shortcut — `⌃⌥⇧⌘` glyphs on
 /// Apple targets, `Ctrl+Alt+Shift+` text elsewhere, where the command
 /// modifier is control, the platform's menu accelerator. The key renders

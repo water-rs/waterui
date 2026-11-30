@@ -39,6 +39,19 @@ use waterui::haptic::{
 #[cfg(feature = "haptics")]
 use waterui::{Feedback, Haptic, Intensity};
 
+#[cfg(feature = "hotkey")]
+use waterui::hotkey::{
+    GlobalHotkey as HotkeyHandle, GlobalShortcut as GlobalShortcutHandle, Hotkey as SystemHotkey,
+    HotkeyCapabilities as SystemHotkeyCapabilities, HotkeyError as SystemHotkeyError,
+    HotkeyEvent as SystemHotkeyEvent, HotkeyKey as SystemHotkeyKey,
+    HotkeyModifiers as SystemHotkeyModifiers, capabilities as hotkey_capabilities,
+};
+#[cfg(feature = "hotkey")]
+use waterui::{
+    GlobalHotkey, GlobalShortcut, Hotkey, HotkeyCapabilities, HotkeyError, HotkeyEvent, HotkeyKey,
+    HotkeyModifiers,
+};
+
 // `.filter(F)` requires `F: Reach + RenderTransfer` (`Reach` covers every
 // `Filter` of a colour or spatial kind) and `.effect(E)` requires
 // `E: Effect + RenderTransfer`; the filter set, the `Filter`, `Reach` and
