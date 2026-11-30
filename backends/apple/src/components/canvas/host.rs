@@ -533,9 +533,6 @@ fn install_input(
             })
         }
     };
-    #[cfg(target_os = "macos")]
-    input.set_caret_provider(caret);
-    #[cfg(target_os = "ios")]
     input.set_text_input_client(Rc::new(crate::gpu_text::GpuSurfaceTextClient::new(
         deliver,
         caret,

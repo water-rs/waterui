@@ -40,9 +40,6 @@ use objc2_ui_kit::{
 
 use super::pointer::{CursorInteraction, PointerCursor};
 use super::surface_view::gesture_phase;
-use super::text_input::{
-    KeyboardType, TextInputClient, TextInputNotifier, next_grapheme, previous_grapheme,
-};
 use crate::callback::guarded;
 use crate::geometry::{EdgeInsets, Rect};
 use crate::input::{
@@ -50,6 +47,9 @@ use crate::input::{
     TouchPhase, click_count, is_paste_shortcut,
 };
 use crate::keys;
+use crate::text_input::{
+    KeyboardType, TextInputClient, TextInputNotifier, next_grapheme, previous_grapheme,
+};
 
 /// Delivers one surface event to the content.
 type EventHandler = Rc<dyn Fn(SurfaceEvent)>;
@@ -1355,7 +1355,7 @@ impl InputView {
 
     /// The keyboard traits the focused editor asks for; the defaults while
     /// there is none.
-    fn traits(&self) -> super::text_input::TextInputTraits {
+    fn traits(&self) -> crate::text_input::TextInputTraits {
         self.client()
             .map_or_default(|client| guarded("InputView traits", || client.traits()))
     }

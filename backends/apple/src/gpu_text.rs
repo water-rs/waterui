@@ -1,10 +1,10 @@
-//! The text-input document of a GPU surface's `InputView` on `UIKit`.
+//! The text-input document of a GPU surface's `InputView`.
 //!
 //! A GPU surface's content takes text as an event stream — committed text,
 //! and a composition's start, updates and commit or cancel — not as a
 //! document. [`GpuSurfaceTextClient`] adapts that stream to the
-//! `UITextInput` document model: the only text it holds is the input
-//! method's marked text, every edit `UIKit` makes becomes the matching
+//! [`TextInputClient`] document model: the only text it holds is the input
+//! method's marked text, every edit the platform makes becomes the matching
 //! content event, and the content's own caret places the candidate UI.
 
 use std::cell::RefCell;
@@ -12,10 +12,13 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use cocoa_ui::Rect;
+#[cfg(target_os = "macos")]
+use cocoa_ui::appkit::input_view::InputView;
 use cocoa_ui::input::SurfaceEvent;
 use cocoa_ui::input::{Code, Key, Modifiers, NamedKey};
+use cocoa_ui::text_input::{TextInputClient, TextInputTraits, next_grapheme, previous_grapheme};
+#[cfg(target_os = "ios")]
 use cocoa_ui::uikit::input_view::InputView;
-use cocoa_ui::uikit::text_input::{TextInputClient, TextInputTraits, previous_grapheme};
 use objc2::rc::Weak;
 
 /// The composition the input method is marking, in UTF-16 units.
@@ -26,7 +29,7 @@ struct Marked {
     selected: Range<usize>,
 }
 
-/// The `UITextInput` document of a GPU surface: its marked text.
+/// The [`TextInputClient`] document of a GPU surface: its marked text.
 pub struct GpuSurfaceTextClient {
     deliver: Rc<dyn Fn(SurfaceEvent)>,
     caret: Box<dyn Fn() -> Option<Rect>>,
@@ -94,8 +97,9 @@ fn byte_offset(text: &str, utf16_offset: usize) -> usize {
 
 impl TextInputClient for GpuSurfaceTextClient {
     fn is_editing(&self) -> bool {
-        // The content reads hardware keys itself.
-        false
+        // An active IME caret (or an in-flight composition) means the surface
+        // is editing text; otherwise hardware keys reach the surface directly.
+        (self.caret)().is_some() || self.marked.borrow().is_some()
     }
 
     fn traits(&self) -> TextInputTraits {
@@ -191,6 +195,53 @@ impl TextInputClient for GpuSurfaceTextClient {
                 return;
             }
             previous_grapheme(self, selected.start)
+        } else {
+            selected
+        };
+        let mut units: Vec<u16> = text.encode_utf16().collect();
+        units.drain(range.clone());
+        if units.is_empty() {
+            self.marked.replace(None);
+            (self.deliver)(SurfaceEvent::CompositionCancel);
+            return;
+        }
+        let text = String::from_utf16_lossy(&units);
+        let caret = byte_offset(&text, range.start);
+        self.marked.replace(Some(Marked {
+            text: text.clone(),
+            selected: range.start..range.start,
+        }));
+        (self.deliver)(SurfaceEvent::CompositionUpdate {
+            text,
+            caret: Some(caret),
+        });
+    }
+
+    fn delete_forward(&self) {
+        let Some(marked) = self
+            .marked
+            .borrow()
+            .as_ref()
+            .map(|marked| (marked.text.clone(), marked.selected.clone()))
+        else {
+            for pressed in [true, false] {
+                (self.deliver)(SurfaceEvent::Key {
+                    pressed,
+                    key: Key::Named(NamedKey::Delete),
+                    code: Code::Delete,
+                    modifiers: Modifiers::empty(),
+                    repeat: false,
+                });
+            }
+            return;
+        };
+        let (text, selected) = marked;
+        let len = text.encode_utf16().count();
+        let range = if selected.is_empty() {
+            if selected.end >= len {
+                return;
+            }
+            next_grapheme(self, selected.end)
         } else {
             selected
         };

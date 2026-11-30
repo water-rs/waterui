@@ -34,8 +34,8 @@ use crate::ActionTarget;
 use crate::action::ControlEvents;
 use crate::callback::guarded;
 use crate::geometry::Size;
+use crate::text_input::{Autocapitalization, Autocorrection, ReturnKey};
 use crate::uikit::key_commands::{KeyCommandRegistry, KeyCommands};
-use crate::uikit::text_input::{Autocapitalization, Autocorrection, ReturnKey};
 
 /// The on-screen keyboard a [`TextField`] requests while editing.
 ///

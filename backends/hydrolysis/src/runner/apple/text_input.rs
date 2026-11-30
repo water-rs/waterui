@@ -17,7 +17,7 @@ use std::rc::Rc;
 
 use cocoa_ui::ContentType as KitContentType;
 use cocoa_ui::geometry::Rect;
-use cocoa_ui::uikit::text_input::{
+use cocoa_ui::text_input::{
     Autocapitalization, Autocorrection, KeyboardType, ReturnKey, TextInputClient,
     TextInputNotifier, TextInputTraits,
 };

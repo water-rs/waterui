@@ -76,7 +76,6 @@ pub mod sheet;
 mod split;
 pub mod surface_view;
 mod tabs;
-pub mod text_input;
 mod tooltip;
 mod trait_change;
 pub mod view_controller;

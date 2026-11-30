@@ -1,11 +1,12 @@
 //! The first responder for a view that takes its own input.
 //!
 //! An [`InputView`] sits on top of the view whose pixels host interactive
-//! content — a GPU surface — claims the pointer and the keyboard, and speaks
-//! `NSTextInputClient` so an input method composes against the content's
-//! caret. The view draws nothing; every event is translated into the
+//! content — a GPU surface, a text editor — claims the pointer and the
+//! keyboard, and speaks `NSTextInputClient` against the content's document, a
+//! [`TextInputClient`]. Pointer, key and scroll input is translated into the
 //! platform-neutral [`SurfaceEvent`] vocabulary and handed to the installed
-//! handler.
+//! handler; text input never is — the view applies it to the client's
+//! document.
 //!
 //! # Safety
 //!
@@ -17,9 +18,10 @@
 
 use std::cell::RefCell;
 use std::fmt;
+use std::ops::Range;
 use std::rc::Rc;
 
-use objc2::rc::Retained;
+use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol};
 use objc2::sel;
 use objc2::{
@@ -38,30 +40,28 @@ use objc2_foundation::{
 use crate::callback::guarded;
 use waterui_contract::contract_violation;
 
-use crate::geometry::Rect;
 use crate::input::{
     GesturePhase, PointerButton, ScrollPhase, ScrollUnit, SurfaceEvent, click_count,
     is_paste_shortcut,
 };
 use crate::keys;
+use crate::text_input::{TextInputClient, TextInputNotifier};
 
 /// Delivers one surface event to the content.
 type EventHandler = Rc<dyn Fn(SurfaceEvent)>;
 
-/// The content's text caret, in logical surface-local points, if it has one.
-type CaretProvider = Rc<dyn Fn() -> Option<Rect>>;
+/// `NSNotFound` in `NSRange`'s unsigned indexing domain.
+const NOT_FOUND: usize = NSNotFound.cast_unsigned();
 
 /// The ivars of an [`InputView`].
 #[derive(Default)]
 pub struct InputViewIvars {
     event_handler: RefCell<Option<EventHandler>>,
-    caret_provider: RefCell<Option<CaretProvider>>,
+    /// The document `NSTextInputClient` edits; `None` is an empty, non-editing
+    /// document.
+    client: RefCell<Option<Rc<dyn TextInputClient>>>,
     tracking_area: RefCell<Option<Retained<NSTrackingArea>>>,
     input_context: RefCell<Option<Retained<NSTextInputContext>>>,
-    /// The pre-edit text the input method is currently composing, if any.
-    marked_text: RefCell<String>,
-    /// The selection the input method last reported, in UTF-16 units.
-    marked_selection: RefCell<NSRange>,
     /// `AppKit` reports composition through `NSTextInputClient` callbacks that
     /// run inside `keyDown:`; the key event itself is only sent when the
     /// input method did not consume it.
@@ -81,8 +81,7 @@ impl fmt::Debug for InputViewIvars {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("InputViewIvars")
             .field("event_handler", &self.event_handler.borrow().is_some())
-            .field("caret_provider", &self.caret_provider.borrow().is_some())
-            .field("marked_text", &self.marked_text)
+            .field("client", &self.client.borrow().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -107,34 +106,67 @@ define_class!(
     unsafe impl NSObjectProtocol for InputView {}
 
     // SAFETY: `NSTextInputClient`'s required methods are implemented with
-    // their declared signatures; the protocol's document model is the
-    // pre-edit buffer alone, which the ivars own.
+    // their declared signatures; the document is the installed client's.
     unsafe impl NSTextInputClient for InputView {
         // SAFETY: `string` is whatever text representation AppKit delivers —
         // a string or an attributed string.
         #[unsafe(method(insertText:replacementRange:))]
         unsafe fn insert_text_replacement_range(&self, string: &AnyObject, replacement_range: NSRange) {
-            let _ = replacement_range;
             guarded("InputView insertText:", || {
+                let Some(client) = self.editing_client() else {
+                    return;
+                };
                 let text = plain_text(string);
-                let was_composing = self.has_marked_text();
-                self.clear_marked_text();
+                let explicit = clamp_ns_range(replacement_range, client.len());
+                let marked = client.marked_range();
                 if text.is_empty() {
-                    if was_composing {
-                        self.emit(SurfaceEvent::CompositionCommit(String::new()));
+                    if let Some(range) = explicit.or(marked) {
+                        if self.ivars().handling_key_down.get() {
+                            self.ivars().key_down_was_consumed.set(true);
+                        }
+                        client.replace(range, "");
                     }
                     return;
                 }
                 if self.ivars().handling_key_down.get() {
                     self.ivars().key_down_was_consumed.set(true);
                 }
-                // Text that ends a composition is that session's commit;
-                // text typed outside one is a plain insertion.
-                self.emit(if was_composing {
-                    SurfaceEvent::CompositionCommit(text)
+                let range = explicit.or(marked).unwrap_or_else(|| client.selection());
+                client.replace(range, &text);
+            });
+        }
+
+        // SAFETY: `doCommandBySelector:` is `NSTextInputClient`'s editing-command
+        // hook; `selector` is whatever selector `NSTextInputContext` dispatches.
+        #[unsafe(method(doCommandBySelector:))]
+        unsafe fn do_command_by_selector(&self, selector: objc2::runtime::Sel) {
+            guarded("InputView doCommandBySelector:", || {
+                let Some(client) = self.editing_client() else {
+                    return;
+                };
+                let handled = if selector == sel!(deleteBackward:) {
+                    client.delete_backward();
+                    true
+                } else if selector == sel!(deleteForward:) {
+                    client.delete_forward();
+                    true
+                } else if selector == sel!(insertNewline:)
+                    || selector == sel!(insertNewlineIgnoringFieldEditor:)
+                    || selector == sel!(insertLineBreak:)
+                {
+                    client.perform_return();
+                    true
+                } else if selector == sel!(cancelOperation:) {
+                    client.marked_range().is_some_and(|marked| {
+                        client.replace(marked, "");
+                        true
+                    })
                 } else {
-                    SurfaceEvent::TextInput(text)
-                });
+                    false
+                };
+                if handled && self.ivars().handling_key_down.get() {
+                    self.ivars().key_down_was_consumed.set(true);
+                }
             });
         }
 
@@ -146,83 +178,120 @@ define_class!(
             selected_range: NSRange,
             replacement_range: NSRange,
         ) {
-            let _ = replacement_range;
             guarded("InputView setMarkedText:", || {
-                let text = plain_text(string);
-                let was_composing = self.has_marked_text();
+                let Some(client) = self.editing_client() else {
+                    return;
+                };
                 if self.ivars().handling_key_down.get() {
                     self.ivars().key_down_was_consumed.set(true);
                 }
+                let text = plain_text(string);
+                let explicit = clamp_ns_range(replacement_range, client.len());
+                let marked = client.marked_range();
                 if text.is_empty() {
                     // AppKit clears the pre-edit with empty marked text; that
                     // abandons the session rather than committing it.
-                    self.clear_marked_text();
-                    if was_composing {
-                        self.emit(SurfaceEvent::CompositionCancel);
+                    if let Some(replacement) = explicit {
+                        if marked.as_ref().is_some_and(|marked| *marked != replacement) {
+                            client.unmark_text();
+                        }
+                        client.replace(replacement, "");
+                    } else if let Some(marked) = marked {
+                        client.replace(marked, "");
                     }
                     return;
                 }
-                if !was_composing {
-                    self.emit(SurfaceEvent::CompositionStart);
+                let utf16_len = text.encode_utf16().count();
+                let selected = if selected_range.location == NOT_FOUND {
+                    utf16_len..utf16_len
+                } else {
+                    let start = selected_range.location.min(utf16_len);
+                    let end = selected_range
+                        .location
+                        .saturating_add(selected_range.length)
+                        .min(utf16_len);
+                    start..end
+                };
+                if let Some(replacement) = explicit
+                    && marked.as_ref() != Some(&replacement)
+                {
+                    if marked.is_some() {
+                        client.unmark_text();
+                    }
+                    client.set_selection(replacement);
                 }
-                self.ivars().marked_text.replace(text.clone());
-                self.ivars().marked_selection.replace(selected_range);
-                self.emit(SurfaceEvent::CompositionUpdate {
-                    caret: composition_caret(&text, selected_range),
-                    text,
-                });
+                client.set_marked_text(&text, selected);
             });
         }
 
-        // SAFETY: plain state read.
+        // SAFETY: plain call.
         #[unsafe(method(unmarkText))]
         fn unmark_text(&self) {
-            guarded("InputView unmark_text", || {
-                if !self.has_marked_text() {
-                    return;
-                }
-                let text = self.ivars().marked_text.borrow().clone();
-                self.clear_marked_text();
-                // AppKit's `unmark_text` confirms the pre-edit as typed.
-                self.emit(SurfaceEvent::CompositionCommit(text));
-            });
+            guarded("InputView unmarkText", || self.unmark_document());
         }
 
         // SAFETY: plain state read.
         #[unsafe(method(selectedRange))]
         fn selected_range(&self) -> NSRange {
-            *self.ivars().marked_selection.borrow()
+            guarded("InputView selectedRange", || {
+                self.editing_client()
+                    .map_or(NSRange::new(NOT_FOUND, 0), |client| {
+                        to_ns_range(client.selection())
+                    })
+            })
         }
 
         // SAFETY: plain state read; the marked range is measured in UTF-16
         // code units as the protocol requires.
         #[unsafe(method(markedRange))]
         fn marked_range(&self) -> NSRange {
-            let text = self.ivars().marked_text.borrow();
-            if text.is_empty() {
-                NSRange::new(NSNotFound.cast_unsigned(), 0)
-            } else {
-                NSRange::new(0, text.chars().map(char::len_utf16).sum::<usize>())
-            }
+            guarded("InputView markedRange", || {
+                self.editing_client()
+                    .and_then(|client| client.marked_range())
+                    .map_or(NSRange::new(NOT_FOUND, 0), to_ns_range)
+            })
         }
 
         // SAFETY: plain state read.
         #[unsafe(method(hasMarkedText))]
         fn has_marked_text_impl(&self) -> bool {
-            self.has_marked_text()
+            guarded("InputView hasMarkedText", || self.has_marked_text())
         }
 
         // SAFETY: `actual_range` is AppKit's out-pointer, valid or null for
-        // this call; the surface owns its document and the vocabulary is
-        // one-way, so the host has no text to hand back.
+        // this call.
         #[unsafe(method_id(attributedSubstringForProposedRange:actualRange:))]
         unsafe fn attributed_substring_for_proposed_range_actual_range(
             &self,
             range: NSRange,
             actual_range: NSRangePointer,
         ) -> Option<Retained<NSAttributedString>> {
-            let _ = (range, actual_range);
-            None
+            guarded("InputView attributedSubstringForProposedRange:", || {
+                let Some(client) = self.editing_client() else {
+                    if !actual_range.is_null() {
+                        // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                        unsafe { *actual_range = NSRange::new(NOT_FOUND, 0) };
+                    }
+                    return None;
+                };
+                let Some(clamped) = clamp_ns_range(range, client.len()).filter(|r| !r.is_empty())
+                else {
+                    if !actual_range.is_null() {
+                        // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                        unsafe { *actual_range = NSRange::new(NOT_FOUND, 0) };
+                    }
+                    return None;
+                };
+                if !actual_range.is_null() {
+                    // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                    unsafe { *actual_range = to_ns_range(clamped.clone()) };
+                }
+                let text = client.text(clamped);
+                Some(NSAttributedString::initWithString(
+                    NSAttributedString::alloc(),
+                    &NSString::from_str(&text),
+                ))
+            })
         }
 
         // SAFETY: returns an array of attributed-string key constants.
@@ -240,8 +309,9 @@ define_class!(
         }
 
         // SAFETY: `actual_range` is AppKit's out-pointer, valid or null for
-        // this call; the caret rect provider answers in surface-local points
-        // with y growing down, which this flips into AppKit's coordinates.
+        // this call; the client answers in this flipped view's own coordinates
+        // (top-left origin, y down), and `convertRect:toView:nil` converts to
+        // window coordinates before `convertRectToScreen:`.
         #[unsafe(method(firstRectForCharacterRange:actualRange:))]
         unsafe fn first_rect_for_character_range_actual_range(
             &self,
@@ -249,33 +319,55 @@ define_class!(
             actual_range: NSRangePointer,
         ) -> NSRect {
             guarded("InputView firstRectForCharacterRange:", || {
+                let Some(client) = self.editing_client() else {
+                    if !actual_range.is_null() {
+                        // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                        unsafe { *actual_range = NSRange::new(NOT_FOUND, 0) };
+                    }
+                    return NSRect::ZERO;
+                };
+                let len = client.len();
+                let clamped = clamp_ns_range(range, len).unwrap_or_else(|| {
+                    let selection = client.selection();
+                    selection.start.min(len)..selection.end.min(len)
+                });
                 if !actual_range.is_null() {
-                    // SAFETY: see above.
-                    unsafe { *actual_range = range };
+                    // SAFETY: caller guarantees `actual_range` is null or valid for writes.
+                    unsafe { *actual_range = to_ns_range(clamped.clone()) };
                 }
                 let Some(window) = self.window() else {
                     return NSRect::ZERO;
                 };
-                let caret = self.caret().unwrap_or_else(|| {
-                    Rect::new(0.0, 0.0, self.bounds().size.width, self.bounds().size.height)
-                });
-                let flipped = NSRect::new(
-                    NSPoint::new(
-                        caret.origin.x,
-                        self.bounds().size.height - caret.origin.y - caret.size.height,
-                    ),
-                    NSSize::new(caret.size.width, caret.size.height),
+                let rect = if clamped.is_empty() {
+                    client.caret_rect(clamped.start)
+                } else {
+                    client.first_rect(clamped)
+                };
+                let local = NSRect::new(
+                    NSPoint::new(rect.origin.x, rect.origin.y),
+                    NSSize::new(rect.size.width, rect.size.height),
                 );
-                window.convertRectToScreen(self.convertRect_toView(flipped, None))
+                window.convertRectToScreen(self.convertRect_toView(local, None))
             })
         }
 
-        // SAFETY: plain query; the surface owns its document, so no index
-        // exists.
+        // SAFETY: `point` is in screen coordinates; converting through the
+        // window into this flipped view yields the client's logical space.
         #[unsafe(method(characterIndexForPoint:))]
         fn character_index_for_point(&self, point: NSPoint) -> NSUInteger {
-            let _ = point;
-            NSNotFound.cast_unsigned()
+            guarded("InputView characterIndexForPoint:", || {
+                let Some(client) = self.editing_client() else {
+                    return NOT_FOUND;
+                };
+                let Some(window) = self.window() else {
+                    return NOT_FOUND;
+                };
+                let window_point = window.convertPointFromScreen(point);
+                let local = self.convertPoint_fromView(window_point, None);
+                client
+                    .closest_offset(kurbo::Point::new(local.x, local.y))
+                    .min(client.len())
+            })
         }
     }
 
@@ -474,17 +566,23 @@ define_class!(
         #[unsafe(method(keyDown:))]
         fn key_down(&self, event: &NSEvent) {
             guarded("InputView keyDown:", || {
-                // The input method sees the key first: a composing keystroke
-                // belongs to the composition session, not to the view as a
-                // key event.
                 // A release that never arrived for the last paste shortcut
                 // (AppKit withholds a key's release while Command is down
                 // in some flows) must not swallow a later, unrelated one.
                 self.ivars().paste_shortcut_key.set(None);
+                // While no editor is focused, every hardware key reaches the
+                // content directly as a `Key` event instead of the text system.
+                if self.editing_client().is_none() {
+                    self.send_key(event, true, keys::surface_code(event));
+                    return;
+                }
+                // The input method sees the key first: a composing keystroke
+                // belongs to the composition session, not to the view as a
+                // key event.
                 self.ivars().handling_key_down.set(true);
                 self.ivars().key_down_was_consumed.set(false);
                 let had_marked_text = self.has_marked_text();
-                if let Some(context) = self.ivars().input_context.borrow().as_ref() {
+                if let Some(context) = self.input_context() {
                     context.handleEvent(event);
                 }
                 self.ivars().handling_key_down.set(false);
@@ -551,20 +649,6 @@ define_class!(
             let action: Option<objc2::runtime::Sel> = unsafe { msg_send![item, action] };
             self.validates(action)
         }
-
-        // SAFETY: `doCommandBySelector:` is an `NSResponder` method the
-        // input context calls; only `cancelOperation:` is handled.
-        #[unsafe(method(doCommandBySelector:))]
-        fn do_command_by_selector(&self, selector: objc2::runtime::Sel) {
-            guarded("InputView doCommandBySelector:", || {
-                if selector != sel!(cancelOperation:) || !self.has_marked_text() {
-                    return;
-                }
-                self.clear_marked_text();
-                self.ivars().key_down_was_consumed.set(true);
-                self.emit(SurfaceEvent::CompositionCancel);
-            });
-        }
     }
 );
 
@@ -585,24 +669,22 @@ fn plain_text(value: &AnyObject) -> String {
     )
 }
 
-/// The caret's byte offset into the pre-edit text.
-///
-/// `AppKit` counts UTF-16 code units and the neutral vocabulary counts bytes,
-/// so the prefix is re-measured rather than scaled.
-fn composition_caret(text: &str, selected_range: NSRange) -> Option<usize> {
-    if selected_range.location == NSNotFound.cast_unsigned() {
+/// Converts a UTF-16 document range into an `NSRange`.
+fn to_ns_range(range: Range<usize>) -> NSRange {
+    let start = range.start.min(range.end);
+    let end = range.start.max(range.end);
+    NSRange::new(start, end - start)
+}
+
+/// Clamps an `NSRange` into `0..=len`, returning `None` when `location` is
+/// `NSNotFound`.
+fn clamp_ns_range(range: NSRange, len: usize) -> Option<Range<usize>> {
+    if range.location == NOT_FOUND {
         return None;
     }
-    let mut utf16 = 0usize;
-    let mut byte = 0usize;
-    for ch in text.chars() {
-        if utf16 >= selected_range.location {
-            return Some(byte);
-        }
-        utf16 += ch.len_utf16();
-        byte += ch.len_utf8();
-    }
-    (utf16 >= selected_range.location).then_some(byte)
+    let start = range.location.min(len);
+    let end = range.location.saturating_add(range.length).min(len);
+    Some(start..end)
 }
 
 /// The text on the general pasteboard, if it holds any.
@@ -687,10 +769,60 @@ impl InputView {
         self.ivars().event_handler.replace(Some(Rc::new(handler)));
     }
 
-    /// Installs `provider` as the source of the content's text caret, in
-    /// logical surface-local points.
-    pub fn set_caret_provider(&self, provider: impl Fn() -> Option<Rect> + 'static) {
-        self.ivars().caret_provider.replace(Some(Rc::new(provider)));
+    /// Installs `client` as the document `NSTextInputClient` edits, replacing
+    /// any previous one.
+    pub fn set_text_input_client(&self, client: Rc<dyn TextInputClient>) {
+        self.ivars().client.replace(Some(client));
+    }
+
+    /// Removes the installed document; the view then reports an empty,
+    /// non-editing one.
+    pub fn clear_text_input_client(&self) {
+        self.ivars().client.replace(None);
+    }
+
+    /// The handle the content announces its own document changes through.
+    #[must_use]
+    pub fn text_input_notifier(&self) -> TextInputNotifier {
+        TextInputNotifier::new(Weak::new(self))
+    }
+
+    /// Tells `AppKit`'s input context that character positions moved.
+    pub(crate) fn invalidate_character_coordinates(&self) {
+        if let Some(context) = self.input_context() {
+            context.invalidateCharacterCoordinates();
+        }
+    }
+
+    /// Discards the input context's marked-text session, unmarks any remaining
+    /// composition on the client, and invalidates character coordinates.
+    pub(crate) fn discard_marked_text(&self) {
+        if let Some(context) = self.input_context() {
+            context.discardMarkedText();
+        }
+        self.unmark_document();
+        self.invalidate_character_coordinates();
+    }
+
+    /// Commits the client's marked text, if any.
+    pub(crate) fn unmark_document(&self) {
+        if let Some(client) = self.client()
+            && client.marked_range().is_some()
+        {
+            client.unmark_text();
+        }
+    }
+
+    fn client(&self) -> Option<Rc<dyn TextInputClient>> {
+        self.ivars().client.borrow().clone()
+    }
+
+    fn editing_client(&self) -> Option<Rc<dyn TextInputClient>> {
+        self.client().filter(|client| client.is_editing())
+    }
+
+    fn input_context(&self) -> Option<Retained<NSTextInputContext>> {
+        self.ivars().input_context.borrow().clone()
     }
 
     fn emit(&self, event: SurfaceEvent) {
@@ -700,23 +832,10 @@ impl InputView {
         }
     }
 
-    fn caret(&self) -> Option<Rect> {
-        self.ivars()
-            .caret_provider
-            .borrow()
-            .as_ref()
-            .and_then(|provider| provider())
-    }
-
     fn has_marked_text(&self) -> bool {
-        !self.ivars().marked_text.borrow().is_empty()
-    }
-
-    fn clear_marked_text(&self) {
-        self.ivars().marked_text.borrow_mut().clear();
-        self.ivars()
-            .marked_selection
-            .replace(NSRange::new(NSNotFound.cast_unsigned(), 0));
+        self.editing_client()
+            .and_then(|client| client.marked_range())
+            .is_some()
     }
 
     /// The event position in logical, surface-local points with y growing
