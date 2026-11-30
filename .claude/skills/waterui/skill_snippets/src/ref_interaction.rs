@@ -354,16 +354,19 @@ pub fn interaction_key_accessors_prose() {
     let _ = button("Search")
         .keyboard_shortcut(Shortcut::new('k').command())
         .action(|| {});
-    let _ = async {
-        let _guard =
-            GlobalShortcut::register(Shortcut::new(ShortcutNamedKey::F12), |_event| {}).await?;
-        let _phys = GlobalShortcut::register(
-            Hotkey::new(Code::Backquote, HotkeyModifiers::CONTROL),
-            |_event| {},
-        )
-        .await?;
-        Ok::<_, HotkeyError>(())
-    };
+}
+
+pub async fn interaction_global_shortcut_prose() -> Result<(), HotkeyError> {
+    use waterui::key::Code;
+
+    let _guard =
+        GlobalShortcut::register(Shortcut::new(ShortcutNamedKey::F12), |_event| {}).await?;
+    let _phys = GlobalShortcut::register(
+        Hotkey::new(Code::Backquote, HotkeyModifiers::CONTROL),
+        |_event| {},
+    )
+    .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

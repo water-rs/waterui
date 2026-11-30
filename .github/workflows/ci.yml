@@ -393,6 +393,13 @@ jobs:
           targets: wasm32-unknown-unknown
           shared-key: cli
           save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+      # Match the Nix glibc runtime of `reachability-linux`, `lint`, and
+      # `android-package` (which downloads `water-cli-linux-x64`) so fallback
+      # `stow` host build-script binaries share the same ELF interpreter.
+      - uses: ./.github/actions/setup-linux-deps
+        with:
+          profile: nasm
+          runtime-fonts: "false"
       - uses: ./.github/actions/install-tool
         with:
           tool: cargo-nextest@0.9.145
