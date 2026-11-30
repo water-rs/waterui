@@ -941,6 +941,7 @@ pub struct WindowCherenkovSurface {
     /// fixed at creation, so a window whose transparency changes needs a
     /// new target.
     transparent: bool,
+    explicit_request: bool,
     /// The channel `WindowTarget` pushes a `DisplayProbe` through per
     /// output configuration; drained on main by [`Self::headroom`].
     probe_rx: mpsc::Receiver<cherenkov_gpu::interop::DisplayProbe>,
@@ -997,6 +998,8 @@ impl WindowCherenkovSurface {
         output: cherenkov_gpu::interop::OutputRequest,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, cherenkov::SurfaceError> {
+        let explicit_request = output.sync != cherenkov_gpu::DisplaySync::Synchronized
+            || output.color_space != cherenkov_gpu::interop::ColorSpaceRequest::Content;
         let mut target = target
             .transparent(output.transparent)
             .color_space(output.color_space)
@@ -1004,10 +1007,17 @@ impl WindowCherenkovSurface {
         let probe_rx = target.output_probe();
         let wake: std::sync::Arc<dyn Fn() + Send + Sync> = std::sync::Arc::new(wake);
         let engine_wake = std::sync::Arc::clone(&wake);
-        let surface = engine.surface(target, move || engine_wake())?;
+        let surface = match engine.surface(target, move || engine_wake()) {
+            Ok(surface) => surface,
+            Err(cherenkov::SurfaceError::UnsupportedTarget(reason)) if explicit_request => {
+                panic!("unsatisfiable window presentation request ({output:?}): {reason}");
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             core: SurfaceCore::new(engine, surface, size),
             transparent: output.transparent,
+            explicit_request,
             probe_rx,
             probe: None,
             last_headroom: cherenkov::Display::default().headroom,
@@ -1067,7 +1077,14 @@ impl WindowCherenkovSurface {
         at: cherenkov::FrameTime,
         scale: f64,
     ) -> Result<cherenkov::Next, cherenkov::RenderError> {
-        let next = self.core.own(self.core.engine.render(at))?;
+        let rendered = self.core.own(self.core.engine.render(at));
+        if self.explicit_request
+            && let Err(cherenkov::RenderError::Render(ref reason)) = rendered
+            && reason.contains("unsupported surface target:")
+        {
+            panic!("unsatisfiable window presentation request: {reason}");
+        }
+        let next = rendered?;
         let (headroom, changed) = self.headroom();
         if changed {
             self.core.display(cherenkov::Display { scale, headroom });
@@ -1131,22 +1148,56 @@ impl DomCherenkovSurface {
         engine: Rc<GpuEngine>,
         root: web_sys::HtmlElement,
         size: (u32, u32),
+        color_space: Option<waterui_backend_core::window::WindowColorSpace>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, cherenkov::SurfaceError> {
-        // The page asks for SDR: an extended-range canvas puts Apple
+        use cherenkov_gpu::interop::{ColorRange, ColorRangeInterval, ColorSpaceRequest};
+        use waterui_backend_core::window::{WindowColorRange, WindowColorSpace};
+
+        // The page defaults to SDR: an extended-range canvas puts Apple
         // displays into EDR mode, which dims every screenshot of the page
         // and draws more power. The Standard..=WideGamut range keeps
         // Display P3's wide gamut where the browser offers it and keeps
-        // every HDR space out (#2445).
-        let target = cherenkov_gpu::interop::web::DomTarget::new(root, size).color_space(
-            cherenkov_gpu::interop::ColorSpaceRequest::Range(
-                cherenkov_gpu::interop::ColorRangeInterval::new(
-                    cherenkov_gpu::interop::ColorRange::Standard,
-                    cherenkov_gpu::interop::ColorRange::WideGamut,
-                ),
-            ),
-        );
-        let surface = engine.surface(target, wake).await?;
+        // every HDR space out (#2445), while explicit Window::color_space
+        // requests clamp or require their requested class (#2446).
+        let request = match color_space {
+            None
+            | Some(WindowColorSpace::Preferred(
+                WindowColorRange::WideGamut | WindowColorRange::HighDynamicRange,
+            )) => ColorSpaceRequest::Range(ColorRangeInterval::new(
+                ColorRange::Standard,
+                ColorRange::WideGamut,
+            )),
+            Some(
+                WindowColorSpace::Preferred(WindowColorRange::Standard)
+                | WindowColorSpace::Required(WindowColorRange::Standard),
+            ) => ColorSpaceRequest::Range(ColorRangeInterval::new(
+                ColorRange::Standard,
+                ColorRange::Standard,
+            )),
+            Some(WindowColorSpace::Required(WindowColorRange::WideGamut)) => {
+                ColorSpaceRequest::Range(ColorRangeInterval::new(
+                    ColorRange::WideGamut,
+                    ColorRange::WideGamut,
+                ))
+            }
+            Some(WindowColorSpace::Required(WindowColorRange::HighDynamicRange)) => {
+                ColorSpaceRequest::Range(ColorRangeInterval::new(
+                    ColorRange::HighDynamicRange,
+                    ColorRange::HighDynamicRange,
+                ))
+            }
+        };
+        let target = cherenkov_gpu::interop::web::DomTarget::new(root, size).color_space(request);
+        let surface = match engine.surface(target, wake).await {
+            Ok(surface) => surface,
+            Err(cherenkov::SurfaceError::UnsupportedTarget(reason)) if color_space.is_some() => {
+                let message = format!("unsatisfiable window color_space {color_space:?}: {reason}");
+                crate::platform::report_fatal_error(&message);
+                panic!("{message}");
+            }
+            Err(error) => return Err(error),
+        };
         Ok(Self {
             core: SurfaceCore::new(engine, surface, size),
         })

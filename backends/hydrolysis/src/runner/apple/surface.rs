@@ -104,6 +104,7 @@ pub(super) struct AppleViewSurface {
     /// target is created transparent or opaque to match, and recreated when
     /// the background switches.
     transparent: bool,
+    presentation: crate::platform::WindowPresentation,
     /// Set when the view crossed displays or changed scale; the next frame
     /// announces it through `cherenkov::Surface::display_moved` exactly once.
     display_moved: Rc<Cell<bool>>,
@@ -127,6 +128,7 @@ impl AppleViewSurface {
         gpu: EngineGpuContext,
         view: AppleViewHandle,
         size: (u32, u32),
+        presentation: crate::platform::WindowPresentation,
         display_moved: Rc<Cell<bool>>,
     ) -> Self {
         Self {
@@ -135,6 +137,7 @@ impl AppleViewSurface {
             view,
             size: (size.0.max(1), size.1.max(1)),
             transparent: false,
+            presentation,
             display_moved,
             engine_window: None,
         }
@@ -196,6 +199,7 @@ impl EnginePresented for AppleViewSurface {
                 window: &self.view,
                 window_slot: &mut self.engine_window,
                 transparent: self.transparent,
+                presentation: self.presentation,
                 display_moved: self.display_moved.replace(false),
             },
         )
