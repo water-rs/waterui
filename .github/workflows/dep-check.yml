@@ -22,13 +22,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      # Reads the shared `cargo-sources` archive owned by the `lint` job in
-      # test.yml; this job saves nothing, so it cannot evict other caches.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+      - uses: ./.github/actions/setup-rust
+        with:
+          stow: "false"
 
       - name: Install cargo-edit
         uses: ./.github/actions/install-tool

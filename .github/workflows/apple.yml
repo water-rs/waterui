@@ -41,14 +41,9 @@ on:
       - .github/workflows/affected.yml
       - .github/affected-rules.toml
       - ".github/scripts/**"
-      - ".github/actions/apple-rust-setup/**"
       - ".github/actions/metal-toolchain/**"
       - ".github/actions/generate-scene-assets/**"
       - ".github/actions/setup-rust/**"
-      - ".github/actions/cargo-sources/**"
-      - ".github/actions/retire-cargo-caches/**"
-      - ".github/actions/prune-cargo-target/**"
-      - ".github/actions/cache-headroom/**"
   pull_request:
     branches: ["**"]
     paths:
@@ -74,31 +69,18 @@ on:
       - .github/workflows/affected.yml
       - .github/affected-rules.toml
       - ".github/scripts/**"
-      - ".github/actions/apple-rust-setup/**"
       - ".github/actions/metal-toolchain/**"
       - ".github/actions/generate-scene-assets/**"
       - ".github/actions/setup-rust/**"
-      - ".github/actions/cargo-sources/**"
-      - ".github/actions/retire-cargo-caches/**"
-      - ".github/actions/prune-cargo-target/**"
-      - ".github/actions/cache-headroom/**"
 
-# A pull request cancels its superseded run. An integration push queues
-# instead: its `rust` job is the cache writer for that ref, and cancelling
-# it between its save and its retirement leaves the superseded generation
-# behind beside the new one (#2338). The group still drops a queued run
-# that a newer push supersedes.
 concurrency:
   group: apple-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  # Same toolchain policy as ci.yml (#328): no compile wrapper and no
-  # incremental artifacts on CI — a fresh runner can never reuse them, so
-  # they only bloat the restored cache — and the per-change gate does not
-  # pay for debuginfo it never reads. Measurement profiles that need them
-  # (release metrics, benches) are set by their own jobs.
-  RUSTC_WRAPPER: ""
+  # Incremental artifacts cannot be reused on a fresh runner, and the
+  # per-change gate does not pay for debuginfo it never reads. Compilation
+  # caching runs through `water-rs/stow@main` inside `setup-rust`.
   CARGO_INCREMENTAL: 0
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
@@ -264,18 +246,10 @@ jobs:
           periphery scan --config .periphery.yml --skip-build
           --index-store-path .build/out/Products/Debug/index/store
 
-  # Integration pushes to `main` run the consolidated cache-writer job so
-  # `cargo-sources` and the single `apple-target` archive stay pruned to every
-  # unit the Apple gate builds. When `apple-target` matches cleanly on `main`,
-  # only the Apple crates in `scope.outputs.packages` are re-checked; on a cache
-  # miss or `workspace` scope, every Apple crate runs so the saved archive is
-  # complete for downstream pull requests.
-  #
-  # Pull requests are cache readers only and split across three parallel macOS
-  # legs (`rust-macos`, `rust-ios`, `rust-cherenkov`), each gated by
-  # `scope.outputs.packages` and restoring `cargo-sources` + `apple-target`.
-  # Within 8 concurrent macOS runners worst-case (against the org's 20-slot
-  # macOS budget), this cuts typical PR critical-path wall clock roughly 3x.
+  # Integration pushes to `main` check the affected Apple crates in a single
+  # job and update the shared `apple` stow local cache; pull requests fan out
+  # across three parallel macOS legs (`rust-macos`, `rust-ios`,
+  # `rust-cherenkov`) gated by `scope.outputs.packages`.
   rust:
     name: rust
     needs: scope
@@ -283,26 +257,21 @@ jobs:
     runs-on: xcode-27
     permissions:
       contents: read
-      # Saves the replacement archives, then retires the superseded
-      # generations of only this job's two cache families
-      # (cargo-sources-macOS-*, apple-target-macOS-ARM64-*) on the job's
-      # own ref.
-      actions: write
     env:
       CARGO_TERM_COLOR: always
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
       - name: Setup Rust & caches
-        id: setup
-        uses: ./.github/actions/apple-rust-setup
+        uses: ./.github/actions/setup-rust
         with:
+          components: clippy, rustfmt
           targets: aarch64-apple-darwin, aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-ios-macabi
+          shared-key: apple
       - name: Resolve Apple scope
         id: apple-scope
         env:
           PACKAGES: ${{ needs.scope.outputs.packages }}
-          TARGET_CACHE_HIT: ${{ steps.setup.outputs.target-cache-hit }}
         run: |
           set -euo pipefail
           has_pkg() {
@@ -312,7 +281,7 @@ jobs:
             esac
           }
           force_all="false"
-          if [ "${PACKAGES}" = "workspace" ] || [ "${TARGET_CACHE_HIT}" != "true" ]; then
+          if [ "${PACKAGES}" = "workspace" ]; then
             force_all="true"
           fi
           apple="false"
@@ -342,13 +311,13 @@ jobs:
       # the suite's support module exist.
       - name: Clippy (macOS)
         if: steps.apple-scope.outputs.apple == 'true'
-        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui -- -D warnings
       - name: Clippy (iOS)
         if: steps.apple-scope.outputs.apple == 'true'
-        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios -- -D warnings
       - name: Clippy (iOS simulator)
         if: steps.apple-scope.outputs.apple == 'true'
-        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios-sim --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios-sim -- -D warnings
       # `cocoa-ui` compiles inside the backend's graph, but a dependency is
       # never linted — its own `-D warnings` legs kept their standalone
       # coverage shape: `--all-targets` on the same three ARM64 targets.
@@ -356,13 +325,13 @@ jobs:
       # `--all-targets` keeps linting it.
       - name: Clippy (cocoa-ui, macOS)
         if: steps.apple-scope.outputs.cocoa == 'true'
-        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test -- -D warnings
       - name: Clippy (cocoa-ui, iOS)
         if: steps.apple-scope.outputs.cocoa == 'true'
-        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios -- -D warnings
       - name: Clippy (cocoa-ui, iOS simulator)
         if: steps.apple-scope.outputs.cocoa == 'true'
-        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios-sim --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios-sim -- -D warnings
       # Mac Catalyst compiles the same two packages' production graphs for
       # `aarch64-apple-ios-macabi`, where UIKit arrives through the macOS
       # SDK's iOSSupport frameworks — a compile error the per-OS legs above
@@ -374,7 +343,7 @@ jobs:
       # floor cherenkov-gpu's build script asserts.
       - name: Clippy (Mac Catalyst)
         if: steps.apple-scope.outputs.apple == 'true' || steps.apple-scope.outputs.cocoa == 'true'
-        run: cargo clippy --timings -pwaterui-apple -p cocoa-ui --all-targets --locked --features swiftui --target aarch64-apple-ios-macabi --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple -p cocoa-ui --all-targets --locked --features swiftui --target aarch64-apple-ios-macabi -- -D warnings
       # The component shapes the Swift `WATERUI_MAP`/`WATERUI_NO_GPU` legs
       # used to cover are Cargo features now (waterui#343 reasoned the same
       # way), so they lint under -D warnings like the production legs —
@@ -382,7 +351,7 @@ jobs:
       # pulls waterui-map + cocoa-ui/map.
       - name: Clippy (map)
         if: steps.apple-scope.outputs.apple == 'true'
-        run: cargo clippy --timings -pwaterui-apple --locked --features map --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --locked --features map -- -D warnings
       # The no-GPU shape is the default component set minus the features
       # that depend on GPU support (`gpu_surface` and what requires it:
       # `applied_filter`, `view_effect`, `picture`, `resolved_gradient`).
@@ -401,7 +370,7 @@ jobs:
             | paste -sd, -)"
           echo "non-GPU feature set: ${features}"
           cargo clippy --timings -pwaterui-apple --locked \
-            --no-default-features --features "${features}" --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+            --no-default-features --features "${features}" -- -D warnings
       # cherenkov-gpu's `cfg(target_vendor = "apple")` surface — the
       # system-compositor planes (`render/planes/apple*`), the IOSurface
       # and CVPixelBuffer import, and the macOS `planes` suite — is
@@ -418,19 +387,19 @@ jobs:
           mode: fonts
       - name: Clippy (cherenkov-gpu, macOS)
         if: steps.apple-scope.outputs.cherenkov_gpu == 'true'
-        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked -- -D warnings
       - name: Clippy (cherenkov-gpu, iOS simulator)
         if: steps.apple-scope.outputs.cherenkov_gpu == 'true'
-        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked --target aarch64-apple-ios-sim --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked --target aarch64-apple-ios-sim -- -D warnings
       # Default-feature passes skip this binary, including its Image I/O tests.
       - name: Clippy (screenshot comparer)
         if: steps.apple-scope.outputs.cherenkov_oracle == 'true'
         timeout-minutes: 2
-        run: cargo clippy --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked -- -D warnings
       - name: Compile screenshot comparer tests
         if: steps.apple-scope.outputs.cherenkov_oracle == 'true'
         timeout-minutes: 2
-        run: cargo test --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --no-run --message-format=json-render-diagnostics >> "${CARGO_MESSAGES}"
+        run: cargo test --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --no-run
       - name: Test screenshot comparer
         if: steps.apple-scope.outputs.cherenkov_oracle == 'true'
         timeout-minutes: 1
@@ -439,71 +408,11 @@ jobs:
       # `cfg(target_vendor = "apple")` and no other leg compiles it for iOS.
       - name: Clippy (apple-planes, iOS)
         if: steps.apple-scope.outputs.apple_planes == 'true'
-        run: cargo clippy --timings -papple-planes --all-targets --locked --target aarch64-apple-ios --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
-      # Published before the target archive is saved, so the reports stay
-      # out of it.
+        run: cargo clippy --timings -papple-planes --all-targets --locked --target aarch64-apple-ios -- -D warnings
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:
           name: apple-rust
-      # The `apple-target` cache holds this directory for the next run; the
-      # number is evidence for the repository's 10 GB budget review, not a
-      # gate.
-      - name: Target size
-        run: '[ -d target ] && du -sh target || echo "no target directory"'
-      - name: Sweep superseded cache generations
-        if: github.ref == 'refs/heads/main'
-        uses: ./.github/actions/retire-cargo-caches
-        with:
-          primary-keys: ${{ steps.setup.outputs.sources-primary-key }}|${{ steps.setup.outputs.target-primary-key }}
-          sweep: "true"
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      # A target restored through the prefix key carries every superseded
-      # lockfile generation's units; the archive keeps only what this
-      # run's cargo steps used.
-      - name: Prune compiled target
-        if: github.ref == 'refs/heads/main' && steps.setup.outputs.target-cache-hit != 'true'
-        uses: ./.github/actions/prune-cargo-target
-        with:
-          messages: ${{ env.CARGO_MESSAGES }}
-      # Cache archives are written on `main`: caches are only visible to the
-      # ref that wrote them (plus the default branch).
-      - name: Save Cargo sources
-        id: save-sources
-        if: github.ref == 'refs/heads/main' && steps.setup.outputs.sources-cache-hit != 'true'
-        uses: ./.github/actions/cargo-sources
-        with:
-          operation: save
-          primary-key: ${{ steps.setup.outputs.sources-primary-key }}
-          limit-bytes: ${{ vars.ACTIONS_CACHE_LIMIT_BYTES }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Compiled target cache headroom
-        id: target-headroom
-        if: github.ref == 'refs/heads/main' && steps.setup.outputs.target-cache-hit != 'true'
-        uses: ./.github/actions/cache-headroom
-        with:
-          path: target
-          key: ${{ steps.setup.outputs.target-primary-key }}
-          limit-bytes: ${{ vars.ACTIONS_CACHE_LIMIT_BYTES }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: Save compiled target cache
-        if: github.ref == 'refs/heads/main' && steps.setup.outputs.target-cache-hit != 'true' && steps.target-headroom.outputs.fits == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: target
-          key: ${{ steps.setup.outputs.target-primary-key }}
-      # Ref-scoped family prefixes only: pull-request caches, other
-      # families, and other refs are never touched. Nothing is retired unless
-      # every primary key exists, so a save that did not land can never leave
-      # pull requests without an archive. A save the headroom check skipped (no
-      # room) keeps the old generations too.
-      - name: Retire superseded cache generations
-        if: github.ref == 'refs/heads/main' && steps.save-sources.outputs.saved != 'false' && steps.target-headroom.outputs.fits != 'false'
-        uses: ./.github/actions/retire-cargo-caches
-        with:
-          families: cargo-sources-${{ runner.os }}-,apple-target-${{ runner.os }}-${{ runner.arch }}-
-          primary-keys: ${{ steps.setup.outputs.sources-primary-key }}|${{ steps.setup.outputs.target-primary-key }}
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       # Host-side tests and the bench compile live in the suite's
       # `host-native` job (apple-e2e.yml) — the main-push gate here is format
       # plus compile/lint only.
@@ -523,20 +432,23 @@ jobs:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/apple-rust-setup
+      - uses: ./.github/actions/setup-rust
         with:
+          components: clippy, rustfmt
           targets: aarch64-apple-darwin
+          shared-key: apple
+          save-if: "false"
       - name: Format
         run: cargo fmt -p waterui-apple -p cocoa-ui -- --check
       - name: Clippy (macOS)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' waterui-apple ')
-        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui -- -D warnings
       - name: Clippy (cocoa-ui, macOS)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cocoa-ui ')
-        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test -- -D warnings
       - name: Clippy (map)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' waterui-apple ')
-        run: cargo clippy --timings -pwaterui-apple --locked --features map --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --locked --features map -- -D warnings
       - name: Clippy (no GPU components)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' waterui-apple ')
         run: |
@@ -547,7 +459,7 @@ jobs:
             | paste -sd, -)"
           echo "non-GPU feature set: ${features}"
           cargo clippy --timings -pwaterui-apple --locked \
-            --no-default-features --features "${features}" --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+            --no-default-features --features "${features}" -- -D warnings
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:
@@ -569,30 +481,33 @@ jobs:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/apple-rust-setup
+      - uses: ./.github/actions/setup-rust
         with:
+          components: clippy, rustfmt
           targets: aarch64-apple-ios, aarch64-apple-ios-sim, aarch64-apple-ios-macabi
+          shared-key: apple
+          save-if: "false"
       - name: Clippy (iOS)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' waterui-apple ')
-        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios -- -D warnings
       - name: Clippy (iOS simulator)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' waterui-apple ')
-        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios-sim --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple --all-targets --locked --features native-test,swiftui --target aarch64-apple-ios-sim -- -D warnings
       - name: Clippy (cocoa-ui, iOS)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cocoa-ui ')
-        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios -- -D warnings
       - name: Clippy (cocoa-ui, iOS simulator)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cocoa-ui ')
-        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios-sim --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcocoa-ui --all-targets --locked --features native-test --target aarch64-apple-ios-sim -- -D warnings
       - name: Clippy (Mac Catalyst)
         if: >-
           needs.scope.outputs.packages == 'workspace' ||
           contains(format(' {0} ', needs.scope.outputs.packages), ' waterui-apple ') ||
           contains(format(' {0} ', needs.scope.outputs.packages), ' cocoa-ui ')
-        run: cargo clippy --timings -pwaterui-apple -p cocoa-ui --all-targets --locked --features swiftui --target aarch64-apple-ios-macabi --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pwaterui-apple -p cocoa-ui --all-targets --locked --features swiftui --target aarch64-apple-ios-macabi -- -D warnings
       - name: Clippy (apple-planes, iOS)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' apple-planes ')
-        run: cargo clippy --timings -papple-planes --all-targets --locked --target aarch64-apple-ios --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -papple-planes --all-targets --locked --target aarch64-apple-ios -- -D warnings
       - uses: ./.github/actions/upload-cargo-timings
         if: always()
         with:
@@ -613,27 +528,30 @@ jobs:
       CARGO_BUILD_TARGET: aarch64-apple-darwin
     steps:
       - uses: actions/checkout@v4
-      - uses: ./.github/actions/apple-rust-setup
+      - uses: ./.github/actions/setup-rust
         with:
+          components: clippy, rustfmt
           targets: aarch64-apple-darwin, aarch64-apple-ios-sim
+          shared-key: apple
+          save-if: "false"
       - name: Generate Cherenkov scene assets
         uses: ./.github/actions/generate-scene-assets
         with:
           mode: fonts
       - name: Clippy (cherenkov-gpu, macOS)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cherenkov-gpu ')
-        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked -- -D warnings
       - name: Clippy (cherenkov-gpu, iOS simulator)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cherenkov-gpu ')
-        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked --target aarch64-apple-ios-sim --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcherenkov-gpu --all-targets --locked --target aarch64-apple-ios-sim -- -D warnings
       - name: Clippy (screenshot comparer)
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cherenkov-oracle ')
         timeout-minutes: 2
-        run: cargo clippy --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --message-format=json-render-diagnostics -- -D warnings >> "${CARGO_MESSAGES}"
+        run: cargo clippy --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked -- -D warnings
       - name: Compile screenshot comparer tests
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cherenkov-oracle ')
         timeout-minutes: 2
-        run: cargo test --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --no-run --message-format=json-render-diagnostics >> "${CARGO_MESSAGES}"
+        run: cargo test --timings -pcherenkov-oracle --bin compare-screenshots --features apple-screenshots --locked --no-run
       - name: Test screenshot comparer
         if: needs.scope.outputs.packages == 'workspace' || contains(format(' {0} ', needs.scope.outputs.packages), ' cherenkov-oracle ')
         timeout-minutes: 1

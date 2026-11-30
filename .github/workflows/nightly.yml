@@ -204,11 +204,7 @@ jobs:
         with:
           components: llvm-tools-preview
           targets: wasm32-unknown-unknown
-          cache: "false"
-      # Reads the shared `cargo-sources` archive owned by this OS's single
-      # writer job; read-only lanes never save, so they cannot evict caches.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          stow: "false"
       - uses: ./.github/actions/setup-linux-deps
         # The instrumented run executes the same GPU-backed snapshot tests as
         # Test / ubuntu-latest, so it needs the same software Vulkan ICD. Without
@@ -268,14 +264,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.target.outputs.sha }}
-      # The single writer of `ci-ubuntu` (see Hygiene above).
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      # Reads the shared `cargo-sources` archive owned by this OS's single
-      # writer job; read-only lanes never save, so they cannot evict caches.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: linux-lint
+          save-if: "false"
       - uses: ./.github/actions/setup-linux-deps
       - uses: ./.github/actions/install-tool
         with:
@@ -331,7 +323,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
+          stow: "false"
 
       # A `--path` install builds in the workspace's `target/`, so the
       # `--timings` report lands in `target/cargo-timings/`; a `target/`
@@ -454,9 +446,7 @@ jobs:
         with:
           # e2e lanes build fully cold — part of what they measure is cold
           # compile time — so this job restores and saves no Actions cache.
-          # The rust-cache it used to carry held ~3.2 GB of the 10 GiB quota
-          # across the three OS keys for one build a day.
-          cache: "false"
+          stow: "false"
 
       # The CLI under test is `cli-build`'s release binary; its cold-install
       # timings land where the legs' own records are collected from.
@@ -1494,11 +1484,8 @@ jobs:
           ref: ${{ needs.target.outputs.sha }}
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      # Restore-only reader of the shared Linux cargo-sources archive
-      # (the lint job writes it); nightly lanes save nothing.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: linux-lint
+          save-if: "false"
       # skia-safe's prebuilt Linux binaries link the system freetype and
       # fontconfig, which the runner does not ship (fontconfig is in the
       # shared list, freetype is this job's extra).
@@ -1569,11 +1556,8 @@ jobs:
           ref: ${{ needs.target.outputs.sha }}
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
-      # Restore-only reader of the shared macOS cargo-sources archive
-      # (apple.yml's rust job writes it); nightly lanes save nothing.
-      - name: Restore Cargo sources
-        uses: ./.github/actions/cargo-sources
+          shared-key: apple
+          save-if: "false"
       - name: Generate Cherenkov scene assets
         uses: ./.github/actions/generate-scene-assets
         with:
@@ -1711,7 +1695,7 @@ jobs:
         run: git switch -C main
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
+          stow: "false"
       # The same native libraries as release.yml: computing the next versions
       # also builds the workspace's metadata against every crate's dependencies.
       - uses: ./.github/actions/setup-linux-deps

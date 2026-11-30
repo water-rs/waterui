@@ -38,7 +38,7 @@ jobs:
       - uses: ./.github/actions/setup-rust
         if: github.event_name == 'workflow_dispatch' || startsWith(github.head_ref, 'release-plz-')
         with:
-          cache: "false"
+          save-if: "false"
       # cargo-semver-checks builds rustdoc for the real crate, so this job needs
       # the same native libraries a normal build does — without them it dies in
       # `khronos-egl`'s build script and reports nothing about the API at all.

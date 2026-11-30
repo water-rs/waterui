@@ -18,12 +18,7 @@ inputs:
       a wgpu device. Useful for standalone binary directories (`target/debug`
       for `CARGO_BIN_EXE_*`) or custom directory lists; for Cargo 1.100+
       test binaries (`<profile>/build/<pkg>/<hash>/out/`), compile with
-      `--no-run` first and pass `profile-dirs` instead. Run this action
-      after any step that restores or cleans the target directory: a
-      `Swatinem/rust-cache` restore that is not a full match deletes every
-      file directly in `target/debug` and every file in `deps` last written
-      over a week ago, which the staged DLL is, since it keeps the
-      package's timestamp.
+      `--no-run` first and pass `profile-dirs` instead.
     required: false
     default: ""
   profile-dirs:

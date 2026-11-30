@@ -36,7 +36,7 @@ jobs:
           fetch-depth: 0
       - uses: ./.github/actions/setup-rust
         with:
-          cache: "false"
+          save-if: "false"
       # `cargo publish` verifies each package by building it with its default
       # features, so the native libraries the workspace links have to be here
       # as they are in the test workflow: without them the Linux-only
@@ -243,6 +243,7 @@ jobs:
 
       - uses: ./.github/actions/setup-rust
         with:
+          stow: ${{ !matrix.container }}
           shared-key: dist-${{ matrix.target }}
           targets: ${{ matrix.target }}
 
