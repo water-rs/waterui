@@ -38,11 +38,12 @@ use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::handler::{BoxedAction, Handler, ReportExtraction, boxed_action};
 use waterui_core::metadata::MetadataKey;
 use waterui_core::{
-    AnyView, Dismiss, Environment, Error, IntoSignal, Metadata, Native, NativeView, OneOf3, Retain,
+    AnyView, Environment, Error, IntoSignal, Metadata, Native, NativeView, OneOf3, Retain,
     SerialDispatch, Str, View, contract_violation, extract::ExtractionState, extract::Extractor,
     extract::State, flatten_signal, handler::ViewBuilder, layout::StretchAxis,
 };
 use waterui_graphics::color::{Color, WorkingColor};
+use waterui_interaction::Dismiss;
 use waterui_text::IntoText;
 use waterui_text::Text;
 

@@ -5,6 +5,7 @@
 extern crate alloc;
 
 pub mod cursor;
+pub mod dismiss;
 pub mod drag_drop;
 pub mod event;
 pub mod focus;
@@ -15,3 +16,5 @@ pub mod haptic;
 pub mod hotkey;
 pub mod interaction;
 pub mod key;
+
+pub use dismiss::Dismiss;

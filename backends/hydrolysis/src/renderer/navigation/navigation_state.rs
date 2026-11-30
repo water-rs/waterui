@@ -135,7 +135,7 @@ pub struct HydroNavigationEntry<E: crate::text::TextEngine> {
     /// own destination declared, and the stack's style is the fallback.
     pub(crate) transition: Option<AnyNavigationTransition>,
     /// Dismiss handle popping this pushed entry.
-    pub(crate) dismiss: Option<waterui_core::Dismiss>,
+    pub(crate) dismiss: Option<waterui_interaction::Dismiss>,
     /// Cached `(base_env.identity(), reserve_bits, extended_env)` so per-frame
     /// page builds/records keep a stable environment identity.
     cached_env: Option<(usize, Option<u64>, Environment)>,
@@ -145,7 +145,7 @@ impl<E: crate::text::TextEngine> HydroNavigationEntry<E> {
     fn new(
         identity: u64,
         mut view: ResolvedNavigationView<HeldChild<E>>,
-        dismiss: Option<waterui_core::Dismiss>,
+        dismiss: Option<waterui_interaction::Dismiss>,
     ) -> Self {
         let state = view.take_state();
         let transition = view.take_transition();

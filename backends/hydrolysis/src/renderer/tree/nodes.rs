@@ -1255,7 +1255,7 @@ pub struct AnchoredOverlayEffect<E: crate::text::TextEngine> {
     /// after any flip, on every placement.
     pub(crate) placed_edge: nami::Binding<waterui_controls::anchored_overlay::AnchorEdge>,
     /// Dismiss handle installed into the overlay content's environment.
-    pub(crate) dismiss: waterui_core::Dismiss,
+    pub(crate) dismiss: waterui_interaction::Dismiss,
     /// Cached `(base_env.identity(), extended_env)` so per-frame overlay
     /// registration keeps a stable environment identity.
     pub(crate) cached_env: RefCell<Option<(usize, Environment)>>,
