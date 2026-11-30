@@ -17722,25 +17722,14 @@ mod transition {
         waterui_apple::dispatch::render(waterui_backend_core::AnyView::new(view), &env, mtm())
     }
 
-    /// A `MeshGradient` mounts the `SceneView` GPU surface leaf the
+    /// A static `ShaderPaintView` mounts the `gpu_surface` leaf the
     /// frozen-frame trials arm.
     #[cfg(feature = "gpu_surface")]
     pub fn gpu_picture() -> impl waterui_backend_core::View {
-        use waterui::graphics::color::{Color, Working, WorkingColor};
-        use waterui::graphics::gradient::MeshGradient;
-        use waterui::reactive::constant;
-        // Four distinct corners, so a review PNG tells the frozen frame
-        // from a blank or cleared one.
-        MeshGradient::new(
-            2,
-            2,
-            constant(vec![
-                Color::new(Working(WorkingColor::new([1.0, 0.0, 0.0, 1.0]))),
-                Color::new(Working(WorkingColor::new([0.0, 1.0, 0.0, 1.0]))),
-                Color::new(Working(WorkingColor::new([0.0, 0.0, 1.0, 1.0]))),
-                Color::new(Working(WorkingColor::new([1.0, 1.0, 0.0, 1.0]))),
-            ]),
-        )
+        waterui::graphics::ShaderPaintView::new(include_str!(
+            "../../../components/visual/graphics/src/gradient/flowing.wgsl"
+        ))
+        .expect("flowing.wgsl validates")
     }
 
     /// A blurred label mounts the `FilteredView` GPU filter chain.

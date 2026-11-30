@@ -284,6 +284,7 @@ pub struct MeshGradient {
     rows: u32,
     points: Vec<Point>,
     colors: Vec<WorkingColor>,
+    smooths_colors: bool,
 }
 
 impl MeshGradient {
@@ -315,6 +316,7 @@ impl MeshGradient {
             rows,
             points,
             colors,
+            smooths_colors: false,
         }
     }
 
@@ -331,7 +333,22 @@ impl MeshGradient {
                 Point::new(1.0, 1.0),
             ],
             colors: vec![WorkingColor::TRANSPARENT; 4],
+            smooths_colors: false,
         }
+    }
+
+    /// Whether colours are eased across each patch (`t * t * (3 - 2t)` on
+    /// both patch coordinates) rather than blended bilinearly.
+    #[must_use]
+    pub const fn smooths_colors(mut self, smooths: bool) -> Self {
+        self.smooths_colors = smooths;
+        self
+    }
+
+    /// Whether colours are eased across each patch.
+    #[must_use]
+    pub const fn get_smooths_colors(&self) -> bool {
+        self.smooths_colors
     }
 
     /// Patches per row.
@@ -366,6 +383,11 @@ impl MeshGradient {
             self.colors.clone(),
         )
         .expect("`MeshGradient::new` validated the grid this lowers")
+        .interpolation(if self.smooths_colors {
+            draw::MeshColorInterpolation::Smoothstep
+        } else {
+            draw::MeshColorInterpolation::Linear
+        })
     }
 }
 
@@ -967,5 +989,29 @@ mod tests {
     fn an_empty_mesh_is_one_transparent_patch() {
         let mesh = MeshGradient::new(0, 3, Vec::new(), Vec::new());
         assert_eq!((mesh.columns(), mesh.rows()), (1, 1));
+    }
+
+    #[test]
+    fn mesh_smooths_colors_lowers_to_interpolation_mode() {
+        let points = vec![
+            Point::new(0.0, 0.0),
+            Point::new(1.0, 0.0),
+            Point::new(0.0, 1.0),
+            Point::new(1.0, 1.0),
+        ];
+        let colors = vec![WorkingColor::WHITE; 4];
+        let linear = MeshGradient::new(1, 1, points.clone(), colors.clone());
+        assert!(!linear.get_smooths_colors());
+        assert_eq!(
+            linear.lower().interpolation_mode(),
+            draw::MeshColorInterpolation::Linear
+        );
+
+        let smooth = MeshGradient::new(1, 1, points, colors).smooths_colors(true);
+        assert!(smooth.get_smooths_colors());
+        assert_eq!(
+            smooth.lower().interpolation_mode(),
+            draw::MeshColorInterpolation::Smoothstep
+        );
     }
 }
