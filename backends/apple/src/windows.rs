@@ -1516,6 +1516,7 @@ mod imp {
     }
 
     fn apply_uikit_presentation(declaration: &RootWindow, headroom: f64, host: &HostView) {
+        use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
         use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
 
         assert_eq!(
@@ -1527,7 +1528,6 @@ mod imp {
         let Some(request) = declaration.color_space else {
             return;
         };
-        use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
         match request {
             WindowColorSpace::Preferred(
                 WindowColorRange::Standard | WindowColorRange::WideGamut,
