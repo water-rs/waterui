@@ -7,8 +7,10 @@ name: Nightly
 # shape lives here: the workspace tests and doctests, every clippy shape,
 # macOS and Windows, the all-features runs, the macOS suites, the examples,
 # the JavaScript suites (the web view bridge's and the TS runtime's),
-# coverage and the `cargo hack
-# --each-feature` sweep. `ci.yml` is the per-change gate. The backend
+# coverage, the `cargo hack
+# --each-feature` sweep, the static-dispatch reachability gate and the
+# dispatch instruction-count measurement (#5314). `ci.yml` is the
+# per-change gate. The backend
 # repositories drive the examples on their platforms in their own nightlies;
 # the in-tree Apple backend is the exception — its packaged-example suite
 # (`apple-e2e.yml`) is invoked here so the certification covers it.
@@ -1463,6 +1465,31 @@ jobs:
           echo "::warning::could not append tonight's metrics to $HISTORY_BRANCH"
           exit 1
 
+  # Static dispatch's dead-code-elimination gate (#4694), moved here from the
+  # per-change gate (#5314): packaging a release application per backend leg
+  # costs several times the fast gate's whole budget, and the certification
+  # carries the same signal a day later. The legs install `cli-build`'s
+  # release CLI of the same revision instead of compiling a second one
+  # (#4048). A regression reds the nightly and blocks certification, so it
+  # is in `promote.needs` and `report.needs`.
+  reachability:
+    name: Reachability
+    needs: [target, cli-build]
+    uses: ./.github/workflows/reachability.yml
+    with:
+      ref: ${{ needs.target.outputs.sha }}
+
+  # Hydrolysis's dispatch instruction counts against the latest certified
+  # nightly tag: a regression trend, informational like the corpus legs —
+  # not in `promote.needs` or `report.needs`, and the job inside is
+  # `continue-on-error`, so its instrumentation never turns the run red.
+  dispatch-ir:
+    name: Dispatch instructions (informational)
+    needs: target
+    uses: ./.github/workflows/dispatch-ir.yml
+    with:
+      ref: ${{ needs.target.outputs.sha }}
+
   # The competitor-engine corpus renders: every generated scene rendered on
   # the Vello and Skia adapters against the oracle's f64 reference. They
   # compare Cherenkov with other projects' engines, so their result does not
@@ -1630,7 +1657,7 @@ jobs:
 
   promote:
     name: Certify nightly
-    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, test-report, apple-e2e, cli-e2e]
+    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, test-report, apple-e2e, cli-e2e, reachability]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1719,7 +1746,7 @@ jobs:
   # failure that nobody was watching at 08:11 UTC is on the board by morning.
   report:
     name: Report failure
-    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, promote, apple-e2e, cli-e2e]
+    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, promote, apple-e2e, cli-e2e, reachability]
     if: failure() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
