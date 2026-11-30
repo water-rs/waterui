@@ -2129,7 +2129,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.2.2",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -8505,7 +8505,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "syn 2.0.119",
@@ -12637,7 +12637,7 @@ dependencies = [
 [[package]]
 name = "waterui-barcode"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/barcode?branch=main#1b0d331e106f15a8641d5c6619577aad3676ac4f"
+source = "git+https://github.com/water-rs/barcode?branch=sync%2Flayout-transforms#bbba61a8dbfe0b5c4658cb896121193ad5ce1762"
 dependencies = [
  "barcoders",
  "fast_qr",
@@ -12646,6 +12646,7 @@ dependencies = [
  "waterui-accessibility",
  "waterui-core",
  "waterui-graphics",
+ "waterui-layout",
 ]
 
 [[package]]
@@ -13365,7 +13366,7 @@ dependencies = [
 [[package]]
 name = "waterui-math"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/math?branch=main#3bf6f29d4ff677e83e04d6f41c941c5dfc47d473"
+source = "git+https://github.com/water-rs/math?branch=sync%2Flayout-transforms#09dd1414a212b617858491d4397d28721228344a"
 dependencies = [
  "kurbo",
  "mathcat",
@@ -13522,7 +13523,7 @@ dependencies = [
 [[package]]
 name = "waterui-svg"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/svg?branch=main#dd2e53c2649a02647911fba235f7ae6589fea46f"
+source = "git+https://github.com/water-rs/svg?branch=sync%2Flayout-transforms#4583d6946d8720ab7dff1360fc90bfa8a95d7d57"
 dependencies = [
  "suiteki",
  "tracing",
