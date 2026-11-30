@@ -24,11 +24,20 @@ pub enum WindowId {
 
 impl WindowId {
     /// The winit window this id names, when it names one.
-    #[cfg(all(hydrolysis_closable_windows, feature = "menu"))]
+    #[cfg(all(hydrolysis_winit, hydrolysis_closable_windows, feature = "menu"))]
     pub(crate) const fn as_winit(self) -> Option<winit::window::WindowId> {
         match self {
             Self::Winit(id) => Some(id),
             Self::Runner(_) | Self::Orphan => None,
+        }
+    }
+
+    /// The runner ordinal this id names, when it names one.
+    #[cfg(all(hydrolysis_appkit, feature = "menu"))]
+    pub(crate) const fn as_runner(self) -> Option<u64> {
+        match self {
+            Self::Runner(id) => Some(id),
+            Self::Orphan => None,
         }
     }
 }

@@ -10,13 +10,9 @@
 // that shape — and the build script warns on it; the generated launcher
 // always enables the resolved painter features.
 
-#[cfg(all(
-    feature = "winit",
-    not(any(feature = "gpu", feature = "cpu")),
-    not(target_os = "android")
-))]
+#[cfg(all(target_os = "windows", feature = "menu", not(feature = "gpu")))]
 compile_error!(
-    "hydrolysis: the `winit` runner requires a painter — enable the `gpu` or `cpu` feature"
+    "hydrolysis: `menu` on Windows requires the `gpu` feature — a headless CPU-only build has no menu bar"
 );
 
 #[cfg(any(
@@ -62,7 +58,7 @@ const fn assert_webview_capability() {
         "hydrolysis host enables `waterui/webview` without a supported web engine \
          feature for this target; enable `webview-cef` or `webview-wpe` (by linking \
          `waterui-browser-cef` or `waterui-browser-wpe`), or target a platform that \
-         bridges `webview-system` (`winit` on macOS, `web` on wasm32, or Android)"
+         bridges `webview-system` (`gpu` on macOS, `web` on wasm32, or Android)"
     );
 }
 

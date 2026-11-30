@@ -112,13 +112,9 @@ waterui-browser-cef = { workspace = true, optional = true }
 [target.'cfg(any(target_vendor = "apple", target_os = "android", target_arch = "wasm32"))'.dependencies]
 waterui-watcher-set = { workspace = true, optional = true }
 
-# The winit runner and its companion crates: desktop only. Android's
-# Activity belongs to the Kotlin host, and winit's `android-activity` can
-# only build once an application picks an activity backend — nothing in
-# this library may — and on iOS the `cocoa-ui` UIKit host owns the
-# application, so the dependency edge does not exist for either target at
-# all. The `winit` feature still exists there and means nothing.
-[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# The winit runner and its companion crates: non-Apple, non-Android, non-wasm
+# desktop hosts while Linux (#3672) and Windows (#3671) still run on winit.
+[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_arch = "wasm32")))'.dependencies]
 winit = { version = "0.30", optional = true }
 ui-events-winit = { workspace = true, optional = true }
 accesskit_winit = { version = "0.34.1", optional = true }
@@ -133,18 +129,10 @@ waterui-assets = { workspace = true, optional = true }
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
 raw-window-handle = { version = "0.6", default-features = false, optional = true }
 
-# The iOS host, under the GPU painter it presents through: `cocoa-ui` owns
-# `UIApplicationMain`, the scene delegate, the input view, the frame clock
-# and the main queue; Hydrolysis implements the window around them.
-# `cocoa-ui` re-exports the objc2 UIKit stack it was built on, so none of
-# those crates is named here. `accesskit_ios` adapts the accessibility tree
-# onto the input view and is the iOS leg of the `accessibility` feature.
+# The iOS-only leg of the Apple host: `accesskit_ios` adapts the accessibility
+# tree onto the input view, `tracing-panic` forwards panics to the unified log,
+# and `objc2-ui-kit` rasterizes runtime SF Symbols.
 [target.'cfg(target_os = "ios")'.dependencies]
-cocoa-ui = { path = "../apple/cocoa-ui", version = "0.1.0", default-features = false, features = ["tracing"], optional = true }
-# The WaterUI menu to native menu projection, shared with the Apple backend: the
-# iPadOS main menu and its `UIKeyCommand`s are built through it (the `menu`
-# feature).
-waterui-apple-menu = { workspace = true, optional = true }
 accesskit_ios = { version = "0.2.2", default-features = false, optional = true }
 # Routes a panic's message and location through `tracing`, so it reaches the
 # unified log on a device whose stderr nothing reads.
@@ -162,13 +150,16 @@ objc2-ui-kit = { version = "0.3", default-features = false, features = [
     "UIImageSymbolConfiguration",
 ], optional = true }
 
-# Shared Apple-platform SF Symbol contract (`hydrolysis::SfSymbol`) and
-# CoreGraphics bitmap rasterization for Cherenkov builds. Linking
+# Shared Apple hosts (`cocoa-ui` AppKit on macOS and UIKit on iOS), shared menu
+# projection (`waterui-apple-menu`), SF Symbol contract (`hydrolysis::SfSymbol`),
+# and CoreGraphics bitmap rasterization for Cherenkov builds. Linking
 # `waterui-backend-core` unconditionally on Apple targets mirrors Android's
 # `AndroidView` re-export so Apple consumers can depend on `hydrolysis` with
 # `default-features = false`.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 waterui-backend-core = { workspace = true, default-features = false }
+cocoa-ui = { path = "../apple/cocoa-ui", version = "0.1.0", default-features = false, features = ["tracing"], optional = true }
+waterui-apple-menu = { workspace = true, optional = true }
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["CFCGTypes"], optional = true }
 objc2-core-graphics = { version = "0.3", default-features = false, features = [
     "CGBitmapContext",
@@ -196,39 +187,43 @@ waterui-video-gpu = { workspace = true, optional = true }
 askama = { version = "0.16", default-features = false, features = ["derive", "std"], optional = true }
 cfg_aliases = "0.2.2"
 
-# Termination signals for the windowed desktop runner. No windowing system
-# delivers SIGINT/SIGTERM/SIGHUP (or the Windows console close events) to winit,
-# so the runner installs its own watcher on every desktop target it builds for:
+# Termination signals for the windowed desktop runners. No windowing system
+# delivers SIGINT/SIGTERM/SIGHUP (or the Windows console close events) to the
+# host event loop, so the desktop hosts install their own watcher:
 # `signal-hook` on Unix — src/runner/termination.rs, gated on
-# `any(hydrolysis_winit, test)`, so the pair is optional under the `winit`
-# feature and repeated as dev-dependencies for the test build — and `ctrlc`
-# for the Windows console control events.
+# `any(hydrolysis_desktop_host, test)`, so the pair is optional under `gpu`
+# and repeated as dev-dependencies for the test build — and `ctrlc` for the
+# Windows console control events.
 [target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"], optional = true }
 libc = { version = "0.2", optional = true }
 
 # The termination child-process suite compiles the module in test builds
-# without the `winit` feature, so the optional pair above is repeated here
-# unconditionally for tests.
+# without `gpu`, so the optional pair above is repeated here unconditionally
+# for tests.
 [target.'cfg(all(unix, not(target_os = "android")))'.dev-dependencies]
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"] }
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 ctrlc = { version = "3.5", features = ["termination"], optional = true }
+# The native app menu-bar surface (`App::menu_bar`) on Windows: builds a Win32
+# HMENU on each window's HWND. See src/platform/native_menu_bar.rs.
+waterkit-menu = { workspace = true, optional = true }
+# Each bar's `events()` stream implements `futures_core::Stream`; the event
+# pump drains it with a noop waker once per event-loop pass.
+futures-core = { version = "0.3", optional = true }
 
-# Explicit ProMotion opt-in on macOS: a CADisplayLink created from the winit
-# window's NSView declares the 120Hz frame-rate demand (see
-# platform/macos_display_link.rs). All of these are already in winit's own
-# dependency graph.
+# macOS-only host support: `accesskit_macos` adapts the accessibility tree onto
+# the `cocoa-ui` input view, `macos_blur_behind` hosts an `NSVisualEffectView`,
+# `sf_symbols` rasterizes SF Symbols, and `webview-system` bridges `WKWebView`.
 [target.'cfg(target_os = "macos")'.dependencies]
+accesskit_macos = { version = "0.27.1", optional = true }
 block2 = { workspace = true, optional = true }
 cookie = { version = "0.18", optional = true }
 futures = { workspace = true, optional = true }
 objc2 = { workspace = true, optional = true }
 objc2-app-kit = { version = "0.3", optional = true, features = [
-    "NSAnimation",
-    "NSAppearance",
     "NSApplication",
     "NSEvent",
     "NSFont",
@@ -240,10 +235,8 @@ objc2-app-kit = { version = "0.3", optional = true, features = [
     "NSView",
     "NSVisualEffectView",
     "NSWindow",
-    "NSWorkspace",
     "objc2-core-foundation",
     "objc2-core-graphics",
-    "objc2-quartz-core",
 ] }
 objc2-foundation = { workspace = true, optional = true, features = [
     "NSArray",
@@ -255,7 +248,6 @@ objc2-foundation = { workspace = true, optional = true, features = [
     "NSGeometry",
     "NSHTTPCookie",
     "NSKeyValueObserving",
-    "NSLocale",
     "NSNotification",
     "NSObject",
     "NSProcessInfo",
@@ -265,14 +257,6 @@ objc2-foundation = { workspace = true, optional = true, features = [
     "NSURLError",
     "NSURLRequest",
     "NSURLResponse",
-] }
-objc2-quartz-core = { version = "0.3", optional = true, features = [
-    "CALayer",
-    "CADisplayLink",
-    "CAFrameRateRange",
-    "CAMetalLayer",
-    "CAShapeLayer",
-    "objc2-core-graphics",
 ] }
 objc2-web-kit = { version = "0.3.2", optional = true, default-features = false, features = [
     "std",
@@ -298,15 +282,6 @@ objc2-web-kit = { version = "0.3.2", optional = true, default-features = false, 
     "WKWebViewConfiguration",
     "WKWebsiteDataStore",
 ] }
-
-# The native app menu-bar surface (`App::menu_bar`): waterkit-menu builds the
-# real NSMenu on NSApp.mainMenu (macOS) and a Win32 HMENU on the window's HWND
-# (Windows). See src/platform/native_menu_bar.rs.
-[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
-waterkit-menu = { workspace = true, optional = true }
-# Each bar's `events()` stream is a `futures::Stream`; the event pump drains
-# it with a noop waker once per event-loop pass.
-futures = { workspace = true, optional = true }
 
 # Window placement (water-rs/waterui#1302): X11 reads the pointer position and
 # `_NET_WORKAREA` over the connection winit already holds — borrowed through
@@ -538,10 +513,16 @@ required-features = ["testing"]
 [[test]]
 name = "real_engine_macos"
 harness = false
-required-features = ["webview-system", "winit"]
+required-features = ["webview-system", "gpu"]
 
 [features]
-menu = ["hydrolysis-style/menu", "waterui-backend-core/menu", "dep:waterui-apple-menu"]
+menu = [
+    "hydrolysis-style/menu",
+    "waterui-backend-core/menu",
+    "dep:waterui-apple-menu",
+    "dep:waterkit-menu",
+    "dep:futures-core",
+]
 calendar = ["hydrolysis-style/calendar", "waterui-backend-core/calendar"]
 color-picker = ["hydrolysis-style/color-picker", "waterui-backend-core/color-picker", "dep:waterui-form"]
 date-picker = ["calendar", "stepper", "menu", "hydrolysis-style/date-picker", "waterui-backend-core/date-picker", "dep:waterui-form"]
@@ -560,7 +541,13 @@ table = ["list", "hydrolysis-style/table", "waterui-backend-core/table"]
 navigation = ["text-field", "hydrolysis-style/navigation", "waterui-backend-core/navigation", "dep:waterui-icon"]
 all-controls = ["menu", "calendar", "color-picker", "date-picker", "file-picker", "multi-date-picker", "picker", "secure-field", "slider", "stepper", "text-field", "toggle", "validation", "list", "link", "table", "navigation"]
 default = ["gpu", "all-controls"]
-accessibility = ["dep:accesskit", "dep:accesskit_ios", "dep:serde_json"]
+accessibility = [
+    "dep:accesskit",
+    "dep:accesskit_ios",
+    "dep:accesskit_macos",
+    "dep:accesskit_winit",
+    "dep:serde_json",
+]
 testing = []
 # Per-frame CPU/GPU stage timing: wgpu timestamp queries around the
 # layer-content and compositor submits plus the CPU stage split the window
@@ -574,20 +561,37 @@ frame-profile = []
 # for hosted content (water-rs/waterui#1812).
 gpu = [
     "dep:android_logger",
+    "dep:async-task",
     "dep:cherenkov",
     "dep:cherenkov-gpu",
+    "dep:ctrlc",
+    "dep:futures-core",
     "dep:half",
+    "dep:libc",
     "dep:lru",
     "dep:ndk-context",
+    "dep:objc2",
     "dep:peniko",
+    "dep:png",
     "dep:serde",
     "dep:serde_json",
+    "dep:signal-hook",
     "dep:tracing-log",
     "dep:tracing-subscriber",
+    "dep:ui-events-winit",
     "dep:unicode-segmentation",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
     "dep:wgpu",
+    "dep:windows",
+    "dep:windows-sys",
+    "dep:winit",
+    "dep:x11-dl",
+    "dep:x11rb",
+    "dep:zbus",
     "dep:pollster",
     "dep:waterkit-clipboard",
+    "dep:waterui-assets",
     "dep:waterui-assets-core",
     "dep:native-executor",
     "dep:waterui-accessibility",
@@ -731,33 +735,6 @@ webview-wpe = [
     "waterui-backend-core/webview",
     "dep:waterui-browser-wpe",
     "waterui-browser-wpe?/webview",
-]
-winit = [
-    "accessibility",
-    "dep:async-task",
-    "dep:winit",
-    "dep:ui-events-winit",
-    "dep:accesskit_winit",
-    "dep:ctrlc",
-    "dep:png",
-    "dep:waterui-assets",
-    "dep:signal-hook",
-    "dep:libc",
-    "dep:objc2",
-    "dep:objc2-app-kit",
-    "dep:objc2-foundation",
-    "dep:objc2-quartz-core",
-    "dep:futures",
-    "menu",
-    "dep:waterkit-menu",
-    "dep:windows",
-    "dep:x11-dl",
-    "dep:x11rb",
-    "dep:wayland-client",
-    "dep:wayland-protocols",
-    "dep:windows-sys",
-    "dep:futures-core",
-    "dep:zbus",
 ]
 # The browser's `<video>` element as the web realization of `Video` and
 # `VideoPlayer`. Only a wasm32 `web` build has it; elsewhere the feature

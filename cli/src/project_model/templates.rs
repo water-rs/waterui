@@ -2610,7 +2610,7 @@ mod tests {
         let manifest = cargo_toml
             .parse::<toml::Table>()
             .expect("hydrolysis Cargo.toml should parse");
-        let native_dependencies = &manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\"), not(target_os = \"ios\")))"]
+        let native_dependencies = &manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"]
             ["dependencies"];
         // The generated crate must not carry `waterui-preview` — the
         // preview runtime module no longer uses the support-app crate.
@@ -2667,7 +2667,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(
             shared_hydrolysis_features,
-            ["winit"],
+            ["accessibility"],
             "the shared native table carries no engine-dependent feature"
         );
         // The generated crate depends on the engine the application chose —
@@ -2747,15 +2747,17 @@ mod tests {
                         .collect()
                 })
         };
-        // Shared native table: `winit` only — the engine pieces moved out.
+        // Shared native table (desktop + iOS): `accessibility` only — the
+        // engine pieces live in per-OS tables and the platform host follows
+        // the target cfg.
         assert_eq!(
-            features_of(
-                "cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\"), not(target_os = \"ios\")))"
-            ),
-            ["winit"],
+            features_of("cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"),
+            ["accessibility"],
         );
-        // iOS runs the cocoa-ui UIKit host: no winit.
-        assert_eq!(features_of("cfg(target_os = \"ios\")"), ["accessibility"]);
+        assert!(
+            target.get("cfg(target_os = \"ios\")").is_none(),
+            "iOS shares the native target table with desktop"
+        );
         // macOS answers CEF: Hydrolysis selects `webview-cef`, and the helper's
         // crate rides the macOS section with `cef-runtime`.
         assert_eq!(features_of("cfg(target_os = \"macos\")"), ["webview-cef"],);
@@ -2847,7 +2849,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["dep:hydrolysis-glass"]
         );
-        let native_glass = &glass_manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\"), not(target_os = \"ios\")))"]
+        let native_glass = &glass_manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"]
             ["dependencies"]["hydrolysis-glass"];
         assert_eq!(native_glass["optional"].as_bool(), Some(true));
         assert_eq!(native_glass["default-features"].as_bool(), Some(false));
@@ -2936,7 +2938,7 @@ mod tests {
             })
             .expect("Cargo.toml exists");
         let manifest = cargo_toml.parse::<toml::Table>().expect("manifest parses");
-        let native_glass = &manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\"), not(target_os = \"ios\")))"]
+        let native_glass = &manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"]
             ["dependencies"]["hydrolysis-glass"];
         assert!(
             native_glass.get("optional").is_none(),
@@ -3285,8 +3287,7 @@ mod tests {
             .expect("hydrolysis Cargo.toml should parse");
 
         for cfg in [
-            "cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\"), not(target_os = \"ios\")))",
-            "cfg(target_os = \"ios\")",
+            "cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))",
             "cfg(target_os = \"android\")",
             "cfg(target_arch = \"wasm32\")",
         ] {
@@ -3310,7 +3311,7 @@ mod tests {
         }
 
         // In-tree crates still resolve by path into the checkout.
-        let native_dependencies = &manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\"), not(target_os = \"ios\")))"]
+        let native_dependencies = &manifest["target"]["cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))"]
             ["dependencies"];
         assert_eq!(
             native_dependencies["waterui-core"]["path"].as_str(),
@@ -6893,13 +6894,7 @@ pub mod hydrolysis {
     ) -> io::Result<BTreeMap<String, GeneratedTargetSection<GeneratedDependencyValue>>> {
         let mut target = BTreeMap::from([
             (
-                "cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\"), not(target_os = \"ios\")))".to_string(),
-                GeneratedTargetSection {
-                    dependencies: native_target_dependencies(ctx, &["winit"])?,
-                },
-            ),
-            (
-                "cfg(target_os = \"ios\")".to_string(),
+                "cfg(all(not(target_arch = \"wasm32\"), not(target_os = \"android\")))".to_string(),
                 GeneratedTargetSection {
                     dependencies: native_target_dependencies(ctx, &["accessibility"])?,
                 },
@@ -7079,8 +7074,8 @@ pub mod hydrolysis {
     }
 
     /// The dependencies of the native (non-Android, non-web) launcher.
-    /// `hydrolysis_features` is the host the OS runs: winit on the desktop,
-    /// the `cocoa_ui` `UIKit` host on iOS.
+    /// The platform host follows the target `cfg`; `hydrolysis_features` carries
+    /// the shared host capabilities (such as `accessibility`).
     fn native_target_dependencies(
         ctx: &TemplateContext,
         hydrolysis_features: &[&str],

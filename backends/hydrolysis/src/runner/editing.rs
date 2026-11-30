@@ -541,11 +541,12 @@ impl EditingSession {
         true
     }
 
-    /// A host's `replaceRange:withText:` (`UITextInput`): replace the UTF-16
-    /// range `start..end` of the mirror with `text`. The edges are ordered and
-    /// clamped into the text, and the selection and composing endpoints map
-    /// through the edit exactly as for the other mutating ops.
-    #[cfg(any(hydrolysis_uikit, test))]
+    /// A host's `replaceRange:withText:` (`UITextInput` / `NSTextInputClient`):
+    /// replace the UTF-16 range `start..end` of the mirror with `text`. The
+    /// edges are ordered and clamped into the text, and the selection and
+    /// composing endpoints map through the edit exactly as for the other
+    /// mutating ops.
+    #[cfg(any(hydrolysis_apple, test))]
     pub fn replace_range(&mut self, editor_id: u64, start: usize, end: usize, text: &str) -> bool {
         if !self.live(editor_id) {
             return false;
@@ -839,7 +840,7 @@ impl EditingSession {
     /// The caret rectangle at the UTF-16 `offset` of the mirror text, in
     /// window logical coordinates — the geometry a platform input method
     /// places its candidate UI against.
-    #[cfg(hydrolysis_uikit)]
+    #[cfg(hydrolysis_apple)]
     pub fn caret_rect_at<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,
@@ -853,7 +854,7 @@ impl EditingSession {
 
     /// The rectangles covering the UTF-16 range `start..end` of the mirror
     /// text, one per line, in window logical coordinates.
-    #[cfg(hydrolysis_uikit)]
+    #[cfg(hydrolysis_apple)]
     pub fn range_rects<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,
@@ -873,7 +874,7 @@ impl EditingSession {
 
     /// The UTF-16 offset of the mirror text nearest the window-logical
     /// point `(x, y)`.
-    #[cfg(hydrolysis_uikit)]
+    #[cfg(hydrolysis_apple)]
     pub fn offset_at_point<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,

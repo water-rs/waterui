@@ -41,7 +41,7 @@ use crate::callback::guarded;
 use waterui_contract::contract_violation;
 
 use crate::input::{
-    GesturePhase, PointerButton, ScrollPhase, ScrollUnit, SurfaceEvent, click_count,
+    GesturePhase, PointerButton, ScrollPhase, ScrollUnit, SurfaceEvent, TouchKind, click_count,
     is_paste_shortcut,
 };
 use crate::keys;
@@ -425,7 +425,7 @@ define_class!(
                     NSTrackingArea::initWithRect_options_owner_userInfo(
                         NSTrackingArea::alloc(),
                         NSRect::ZERO,
-                        NSTrackingAreaOptions::ActiveInKeyWindow
+                        NSTrackingAreaOptions::ActiveAlways
                             | NSTrackingAreaOptions::InVisibleRect
                             | NSTrackingAreaOptions::MouseEnteredAndExited
                             | NSTrackingAreaOptions::MouseMoved,
@@ -445,6 +445,53 @@ define_class!(
         #[unsafe(method(mouseMoved:))]
         fn mouse_moved(&self, event: &NSEvent) {
             self.send_pointer_move(event);
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(mouseExited:))]
+        fn mouse_exited(&self, _event: &NSEvent) {
+            guarded("InputView mouseExited:", || {
+                self.emit(SurfaceEvent::Hover {
+                    position: None,
+                    kind: TouchKind::IndirectPointer,
+                });
+            });
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(magnifyWithEvent:))]
+        fn magnify_with_event(&self, event: &NSEvent) {
+            guarded("InputView magnifyWithEvent:", || {
+                let Some(phase) = gesture_phase(event.phase()) else {
+                    return;
+                };
+                let position = self.local_point(event);
+                self.send_modifiers(event);
+                self.emit(SurfaceEvent::Magnification {
+                    position,
+                    delta: event.magnification(),
+                    phase,
+                });
+            });
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(rotateWithEvent:))]
+        fn rotate_with_event(&self, event: &NSEvent) {
+            guarded("InputView rotateWithEvent:", || {
+                let Some(phase) = gesture_phase(event.phase()) else {
+                    return;
+                };
+                let position = self.local_point(event);
+                self.send_modifiers(event);
+                // `NSEvent.rotation` is in degrees, counter-clockwise positive;
+                // `SurfaceEvent::Rotation` is in radians, clockwise positive.
+                self.emit(SurfaceEvent::Rotation {
+                    position,
+                    delta: -f64::from(event.rotation()).to_radians(),
+                    phase,
+                });
+            });
         }
 
         // SAFETY: see the module safety note.
@@ -708,24 +755,27 @@ fn pasteboard_text() -> Option<String> {
 ///
 /// A phase value that is none of `AppKit`'s documented ones breaks the
 /// contract: it is reported and read as no phase.
-fn scroll_phase(phase: NSEventPhase, momentum: NSEventPhase) -> Option<ScrollPhase> {
-    let gesture = |phase: NSEventPhase| match phase {
+fn gesture_phase(phase: NSEventPhase) -> Option<GesturePhase> {
+    match phase {
         NSEventPhase::Began => Some(GesturePhase::Began),
         NSEventPhase::Changed | NSEventPhase::Stationary => Some(GesturePhase::Changed),
         NSEventPhase::Ended => Some(GesturePhase::Ended),
         NSEventPhase::Cancelled => Some(GesturePhase::Cancelled),
-        NSEventPhase::MayBegin => None,
+        NSEventPhase::MayBegin | NSEventPhase::None => None,
         other => {
             contract_violation!(
-                "AppKit reported an unknown scroll event phase {other:?}; it is ignored"
+                "AppKit reported an unknown gesture event phase {other:?}; it is ignored"
             );
             None
         }
-    };
+    }
+}
+
+fn scroll_phase(phase: NSEventPhase, momentum: NSEventPhase) -> Option<ScrollPhase> {
     if momentum != NSEventPhase::None {
-        gesture(momentum).map(ScrollPhase::Momentum)
+        gesture_phase(momentum).map(ScrollPhase::Momentum)
     } else if phase != NSEventPhase::None {
-        gesture(phase).map(ScrollPhase::Contact)
+        gesture_phase(phase).map(ScrollPhase::Contact)
     } else {
         Some(ScrollPhase::Discrete)
     }
@@ -839,10 +889,11 @@ impl InputView {
     }
 
     /// The event position in logical, surface-local points with y growing
-    /// down.
+    /// down. `InputView` overrides `isFlipped` to `true`, so
+    /// `convertPoint:fromView:nil` already delivers top-left-origin points.
     fn local_point(&self, event: &NSEvent) -> kurbo::Point {
         let point = self.convertPoint_fromView(event.locationInWindow(), None);
-        kurbo::Point::new(point.x, self.bounds().size.height - point.y)
+        kurbo::Point::new(point.x, point.y)
     }
 
     fn send_pointer_move(&self, event: &NSEvent) {

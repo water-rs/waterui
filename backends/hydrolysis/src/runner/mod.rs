@@ -22,7 +22,7 @@ use std::time::Duration;
 use std::{cell::RefCell, rc::Rc};
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -33,7 +33,7 @@ use waterui_backend_core::app::{WindowSink, Windows};
 use waterui_backend_core::window::WindowParts;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -44,7 +44,7 @@ use waterui_core::handler::ViewBuilder;
 use waterui_interaction::key::KeyPress;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -68,9 +68,9 @@ pub mod android_accessibility;
 /// JNI bridge and on host for the Kotlin-agreement test; dead elsewhere.
 #[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
 pub mod android_methods;
-/// The Apple hosts built on `cocoa-ui` views; the `UIKit` host runs iOS and
-/// iPadOS scenes.
-#[cfg(hydrolysis_uikit)]
+/// The Apple hosts built on `cocoa-ui` views: `AppKit` on macOS and `UIKit` on
+/// iOS/iPadOS.
+#[cfg(hydrolysis_apple)]
 mod apple;
 // Bare wasm has no window pump to drive these modules' diagnostics
 // and menu-bar plumbing.
@@ -82,7 +82,7 @@ pub mod android_metrics;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod content_tests;
 #[cfg(any(
-    hydrolysis_winit,
+    hydrolysis_desktop_host,
     all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
 ))]
 mod desktop;
@@ -103,7 +103,7 @@ mod executor;
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 mod headless;
 /// The host UI-thread executor and its wake — compiled where a platform
-/// schedules the frames (Android, UIKit) and, because `eventfd` is
+/// schedules the frames (Android, Apple) and, because `eventfd` is
 /// Linux-only, on a Linux host for the fd tests; dead elsewhere.
 #[cfg(any(hydrolysis_frame_transaction, all(test, target_os = "linux")))]
 pub mod host_executor;
@@ -116,9 +116,9 @@ pub mod placement;
 #[cfg(hydrolysis_cherenkov)]
 mod semantic;
 /// The windowed runner's SIGINT/SIGTERM/SIGHUP contract on Unix — compiled
-/// where the winit runner needs it, and in test builds for its child-process
-/// suite, which runs without the `winit` feature.
-#[cfg(all(unix, not(target_os = "android"), any(hydrolysis_winit, test)))]
+/// where a desktop host needs it, and in test builds for its child-process
+/// suite.
+#[cfg(all(unix, not(target_os = "android"), any(hydrolysis_desktop_host, test)))]
 mod termination;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -158,15 +158,15 @@ use window::RuntimeWindow;
 ))]
 use window::{advance_runtime, handle_input_events};
 // One frame's entry is shared by the winit pump, the headless `run`, the
-// `#[cfg(test)]` suite, and the browser runner; the Android host reaches it
-// through `window::` itself, so it stays out of this re-export.
+// `#[cfg(test)]` suite, and the browser runner; the Android and Apple hosts
+// reach it through `window::` itself, so it stays out of this re-export.
 #[cfg(any(
     hydrolysis_winit,
     all(test, not(target_arch = "wasm32")),
     all(
         not(target_arch = "wasm32"),
         not(target_os = "android"),
-        not(hydrolysis_uikit)
+        not(hydrolysis_apple)
     ),
     all(target_arch = "wasm32", feature = "web")
 ))]
@@ -177,7 +177,7 @@ use window::{FrameReader, render_window_with_capture};
 // `runtime_window_origin` is reached by desktop runners and by headless's
 // accessibility-action path.
 #[cfg(any(
-    hydrolysis_winit,
+    hydrolysis_desktop_host,
     all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov),
     all(
         not(target_arch = "wasm32"),
@@ -189,11 +189,11 @@ use window::{FrameReader, render_window_with_capture};
 use window::runtime_window_origin;
 // Desktop runners pump events and window semantics through these.
 #[cfg(any(
-    hydrolysis_winit,
+    hydrolysis_desktop_host,
     all(test, not(target_arch = "wasm32"), hydrolysis_cherenkov)
 ))]
 use window::handle_input_events_with;
-#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_winit)))]
+#[cfg(any(test, all(not(target_arch = "wasm32"), hydrolysis_desktop_host)))]
 use window::pump_window_semantics;
 // Names the `#[cfg(test)]` suite pulls through `super::`; kept out of the
 // unconditional import so non-test builds report no unused names.
@@ -213,7 +213,7 @@ use window::{acquire_surface_frame, surface_error_requires_reconfigure};
 #[cfg(all(hydrolysis_inspector, hydrolysis_cherenkov))]
 mod inspector;
 
-#[cfg(hydrolysis_winit)]
+#[cfg(hydrolysis_desktop_host)]
 pub use window::window_requires_transparency;
 pub use window::{FrameCounters, FramePhases, FrameProfile};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
@@ -221,7 +221,7 @@ pub use window::{HeadlessHdrSnapshot, HeadlessSnapshot};
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -333,7 +333,7 @@ fn init_main_thread_executors() -> Option<waterui_backend_core::inspector::Inspe
 /// logical pixel looks soft. Defaults to 2.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -444,21 +444,21 @@ fn exit_without_gpu(error: impl core::error::Error + Send + Sync + 'static) -> !
 
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
 use self::headless::HeadlessSurface;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
 use crate::platform::HeadlessColorFormat;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -468,7 +468,7 @@ use waterui_backend_core::{
 };
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -482,7 +482,7 @@ use waterui_controls::theme::ColorScheme;
 // entry point is the `UIKit` host.
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(hydrolysis_winit),
+    not(hydrolysis_desktop_host),
     not(hydrolysis_uikit),
     not(target_os = "android")
 ))]
@@ -685,6 +685,23 @@ pub fn run<W: Windows, M: AppMenuBar>(
     winit_runner::run(app, style, executors);
     #[cfg(not(hydrolysis_inspector))]
     winit_runner::run(app, style);
+}
+
+/// Runs `app` on the macOS `AppKit` host via `cocoa-ui`.
+///
+/// `app` is a factory, not a built value: the tracing subscriber and executors
+/// are installed before it runs, so events the application emits while building
+/// its `App` reach the log (water-rs/waterui#2513).
+///
+/// # Panics
+/// When called off the main thread.
+#[cfg(hydrolysis_appkit)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    env: Environment,
+    style: impl crate::Style,
+) {
+    apple::appkit::run(app, env, style);
 }
 
 /// Runs `app` on the `UIKit` host and never returns: the process lives in

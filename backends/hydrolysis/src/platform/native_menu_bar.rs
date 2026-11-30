@@ -38,29 +38,23 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::pin::Pin;
 use std::rc::Rc;
+use std::task::{Context, Poll, Waker};
 
-use futures::stream::BoxStream;
-use futures::{FutureExt, StreamExt};
+use futures_core::Stream;
 use nami::Computed;
 use nami::Signal as _;
 use nami::watcher::BoxWatcherGuard;
-#[cfg(target_os = "windows")]
 use waterkit_menu::NamedKey;
-#[cfg(target_os = "macos")]
-use waterkit_menu::StandardItem;
 use waterkit_menu::{
     Command, CommandId, Entry, Key, MenuBar, Modifiers, Shortcut as MenuShortcut, Submenu,
 };
-#[cfg(not(target_os = "macos"))]
 use waterui_backend_core::app::Quit;
-#[cfg(target_os = "macos")]
-use waterui_controls::menu::CloseWindowPlacement;
 use waterui_controls::menu::{ResolvedCommand, ResolvedMenuItem, ResolvedNestedMenu, Shortcut};
 use waterui_core::contract_violation;
 use waterui_core::handler::SharedAction;
 use waterui_core::{Environment, State};
-#[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HWND;
 
 use crate::renderer::{WindowId, call_action_discarding_result, close_window_command};
@@ -77,18 +71,17 @@ type Slot = Rc<RefCell<Option<Bar>>>;
 /// state watches. A rebuild swaps the set wholesale.
 struct Dispatch {
     actions: HashMap<CommandId, SharedAction<()>>,
-    events: BoxStream<'static, CommandId>,
+    events: Pin<Box<dyn Stream<Item = CommandId>>>,
     _state_watches: Vec<BoxWatcherGuard>,
 }
 
-/// The installed native menu bar on macOS: the `MenuBar` that owns
-/// `NSApp.mainMenu`, its dispatch pieces, and the rebuild watches over the
-/// resolved menus' item lists.
-#[cfg(target_os = "macos")]
-struct Bar {
-    native: MenuBar,
-    dispatch: Dispatch,
-    _structure_watches: Vec<BoxWatcherGuard>,
+/// Polls one item out of `stream` without blocking or registering a waker.
+fn try_next_event(stream: &mut Pin<Box<dyn Stream<Item = CommandId>>>) -> Option<CommandId> {
+    let mut cx = Context::from_waker(Waker::noop());
+    match stream.as_mut().poll_next(&mut cx) {
+        Poll::Ready(item) => item,
+        Poll::Pending => None,
+    }
 }
 
 /// The installed native menu bars on Windows — one `MenuBar` per attached
@@ -96,14 +89,12 @@ struct Bar {
 /// so every application window owns a bar built from the same resolved
 /// items. The rebuild watches over the resolved menus' item lists are
 /// registered once, for all of them.
-#[cfg(target_os = "windows")]
 struct Bar {
     windows: HashMap<isize, WindowBar>,
     _structure_watches: Vec<BoxWatcherGuard>,
 }
 
 /// One window's `MenuBar` and the guard that keeps it attached.
-#[cfg(target_os = "windows")]
 struct WindowBar {
     /// The attachment guard. It borrows the `MenuBar` behind `bar` — its
     /// drop writes back into that bar — so it is declared first and drops
@@ -198,7 +189,7 @@ impl<'a> Builder<'a> {
     fn into_dispatch(self, bar: &MenuBar) -> Dispatch {
         Dispatch {
             actions: self.actions,
-            events: bar.events().boxed(),
+            events: Box::pin(bar.events()),
             _state_watches: self.state_watches,
         }
     }
@@ -854,7 +845,7 @@ impl NativeMenuBar {
                 .values_mut()
                 .find_map(|window_bar| {
                     let dispatch = &mut window_bar.dispatch;
-                    let id = dispatch.events.next().now_or_never().flatten()?;
+                    let id = try_next_event(&mut dispatch.events)?;
                     Some(
                         dispatch_action(&dispatch.actions, id)
                             .map(|action| (action, window_bar.window)),

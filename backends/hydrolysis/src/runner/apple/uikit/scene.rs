@@ -25,10 +25,11 @@ use waterui_layout::padding::EdgeInsets;
 
 #[cfg(feature = "accessibility")]
 use super::super::accessibility::AccessibilityBridge;
-use super::super::session::{AppleExecutor, AppleSession};
+use super::super::session::AppleSession;
 use super::super::surface::{AppleViewHandle, AppleViewSurface};
 #[cfg(any(feature = "text-field", feature = "secure-field"))]
 use super::super::text_input::{DocumentClient, ImeShared};
+use super::super::{AppleExecutor, framework_scheme};
 use super::Process;
 use super::host::{SceneShared, UiKitHostWindow};
 use crate::platform::{PlatformWindow as _, WindowKeyboardArea, WindowSafeArea};
@@ -52,14 +53,6 @@ pub(super) struct UiKitScene {
     _appearance: ColorSchemeObservation,
     _scale: DisplayScaleObservation,
     controller: Retained<ViewController>,
-}
-
-/// The framework scheme for the one `cocoa-ui` reports.
-pub(super) const fn framework_scheme(scheme: cocoa_ui::ColorScheme) -> ColorScheme {
-    match scheme {
-        cocoa_ui::ColorScheme::Light => ColorScheme::Light,
-        cocoa_ui::ColorScheme::Dark => ColorScheme::Dark,
-    }
 }
 
 impl UiKitScene {
@@ -112,7 +105,7 @@ impl UiKitScene {
         #[cfg(feature = "accessibility")]
         // The adapter subclasses the view, which must happen before the view
         // is first shown.
-        let accessibility = AccessibilityBridge::new(&view, &request_frame);
+        let accessibility = AccessibilityBridge::new(&view, &request_frame, None);
         window.make_key_and_visible();
         window.layout_if_needed();
 

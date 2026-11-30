@@ -64,24 +64,28 @@ fn configure_cfg_aliases() {
         // The UIKit host: iOS runs on `cocoa-ui`'s scene delegate and view,
         // never on winit, and presents through the GPU painter.
         hydrolysis_uikit: { all(target_os = "ios", feature = "gpu") },
+        // The AppKit host: macOS runs on `cocoa-ui`'s application delegate,
+        // windows and input view, never on winit, and presents through the GPU
+        // painter.
+        hydrolysis_appkit: { all(target_os = "macos", feature = "gpu") },
+        // Either Apple host built on `cocoa-ui`.
+        hydrolysis_apple: { any(hydrolysis_uikit, hydrolysis_appkit) },
         // The hosts that drive frames through the shared frame transaction
         // (`runner::window::run_frame_transaction`): the platform schedules
         // each frame itself — Choreographer, `CADisplayLink` — instead of
         // winit's event loop.
-        hydrolysis_frame_transaction: { any(android_platform, hydrolysis_uikit) },
+        hydrolysis_frame_transaction: { any(android_platform, hydrolysis_apple) },
         free_unix: { all(unix, not(apple), not(android_platform), not(target_os = "emscripten")) },
-        // The winit runner exists on every target except Android and iOS:
-        // there the Activity belongs to the Kotlin host, and winit's
-        // `android-activity` can only build once an application selects a
-        // backend — nothing in this library may — and on iOS the UIKit host
-        // owns the application. Every winit-scoped item gates on this alias,
-        // so `--features winit` compiles on both and simply means nothing.
-        // It presents through the GPU painter or, via `softbuffer`, the CPU
-        // painter; `lib.rs` names the missing painter feature when `winit` is
-        // asked for with neither.
+        // The winit runner remains on non-Apple, non-Android, non-wasm desktop
+        // targets under the GPU painter until the Linux (#3672) and Windows
+        // (#3671) hosts replace it. A CPU-only desktop build keeps the
+        // one-shot offscreen `run`.
         hydrolysis_winit: {
-            all(feature = "winit", not(android_platform), not(target_os = "ios"), hydrolysis_cherenkov)
+            all(feature = "gpu", not(android_platform), not(target_vendor = "apple"), not(target_arch = "wasm32"))
         },
+        // Any windowed desktop host (`AppKit` on macOS, winit on Linux/Windows
+        // during migration).
+        hydrolysis_desktop_host: { any(hydrolysis_appkit, hydrolysis_winit) },
         // Where `hydrolysis::run` exists: every target but Android, whose
         // entry point is the Kotlin host, and bare wasm32, which reaches no
         // windowing model until the browser runner is compiled in. The
@@ -98,13 +102,9 @@ fn configure_cfg_aliases() {
             )
         },
         // Where the engine presents a window itself, through a
-        // `cherenkov_gpu::WindowTarget` over a view the host hands it. Today
-        // that is the macOS winit window and every UIKit scene; it is the one
-        // gate the engine window path keys on, so a host that presents the
-        // same way joins by widening this alias.
-        hydrolysis_apple_engine_window: {
-            any(all(hydrolysis_winit, hydrolysis_gpu_painter, target_os = "macos"), hydrolysis_uikit)
-        },
+        // `cherenkov_gpu::WindowTarget` over a view the host hands it: the
+        // `AppKit` and `UIKit` hosts.
+        hydrolysis_apple_engine_window: { hydrolysis_apple },
         // The platform range-editing protocol (`runner::editing`): a host
         // whose input method edits the focused field through UTF-16 ranges,
         // in a build that has a text field to edit. Test builds compile it
@@ -112,31 +112,34 @@ fn configure_cfg_aliases() {
         // gate, beside this alias.
         hydrolysis_range_editing: {
             all(
-                any(android_platform, hydrolysis_uikit),
+                any(android_platform, hydrolysis_apple),
                 any(feature = "text-field", feature = "secure-field")
             )
         },
         hydrolysis_wayland_platform: { all(hydrolysis_winit, free_unix, not(target_os = "redox")) },
-        // The winit desktops, whose windows the application closes itself
-        // (Close Window, ⌘W/Ctrl+W). On iOS and the web the system or the
-        // page owns the window, so the runner offers no close primitive.
+        // Desktop hosts whose windows the application closes itself (Close
+        // Window, ⌘W/Ctrl+W). On iOS and the web the system or the page owns
+        // the window, so the runner offers no close primitive.
         hydrolysis_closable_windows: {
-            all(hydrolysis_winit, any(target_os = "macos", target_os = "windows", free_unix))
+            any(
+                hydrolysis_appkit,
+                all(hydrolysis_winit, any(target_os = "windows", free_unix))
+            )
         },
         // The winit desktops whose host answers the runner's direct queries:
         // the live pointer position, a monitor's work area, and the
-        // activation attributes winit leaves unset. iOS has none of them.
+        // activation attributes winit leaves unset.
         hydrolysis_desktop_queries: {
-            any(target_os = "macos", target_os = "windows", hydrolysis_wayland_platform)
+            any(all(hydrolysis_winit, target_os = "windows"), hydrolysis_wayland_platform)
         },
         // The macOS `WKWebView` bridge needs a real window: it is hosted on a
-        // compositor plane under the winit window's AppKit view, so a headless
-        // build (the renderer `waterui-testing` drives, a `web` build) has
-        // nowhere to put it and compiles none of it. The feature alone is not
-        // enough, which is why this alias exists and the module turns an
-        // unsatisfiable request into a `compile_error!` that says what to enable.
+        // compositor plane under the AppKit window's view, so a headless build
+        // (CPU-only offscreen, or a painter-less build) has nowhere to put it
+        // and compiles none of it. The feature alone is not enough, which is
+        // why this alias exists and the module turns an unsatisfiable request
+        // into a `compile_error!` that says what to enable.
         hydrolysis_macos_system_webview: {
-            all(hydrolysis_winit, target_os = "macos", feature = "webview-system")
+            all(hydrolysis_appkit, feature = "webview-system")
         },
         // The Android `WebView` bridge needs no window of its own: the view is
         // a child of the Kotlin host's platform-view overlay, so the feature

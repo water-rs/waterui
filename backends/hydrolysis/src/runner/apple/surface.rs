@@ -13,9 +13,12 @@ use std::rc::Rc;
 use cherenkov::FrameRate;
 use cocoa_ui::PlatformView;
 use cocoa_ui::Retained;
+#[cfg(target_os = "macos")]
+use wgpu::rwh::AppKitWindowHandle;
+#[cfg(target_os = "ios")]
+use wgpu::rwh::UiKitWindowHandle;
 use wgpu::rwh::{
-    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle,
-    UiKitWindowHandle, WindowHandle,
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawWindowHandle, WindowHandle,
 };
 
 use crate::platform::{
@@ -69,16 +72,26 @@ impl AppleViewHandle {
 
 impl HasWindowHandle for AppleViewHandle {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let handle = UiKitWindowHandle::new(self.view_ptr());
+        #[cfg(target_os = "macos")]
+        let raw = RawWindowHandle::AppKit(AppKitWindowHandle::new(self.view_ptr()));
+        #[cfg(target_os = "ios")]
+        let raw = RawWindowHandle::UiKit(UiKitWindowHandle::new(self.view_ptr()));
         // SAFETY: the pointer names the view this handle retains, which
         // outlives the borrow.
-        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::UiKit(handle)) })
+        Ok(unsafe { WindowHandle::borrow_raw(raw) })
     }
 }
 
 impl HasDisplayHandle for AppleViewHandle {
     fn display_handle(&self) -> Result<DisplayHandle<'_>, HandleError> {
-        Ok(DisplayHandle::uikit())
+        #[cfg(target_os = "macos")]
+        {
+            Ok(DisplayHandle::appkit())
+        }
+        #[cfg(target_os = "ios")]
+        {
+            Ok(DisplayHandle::uikit())
+        }
     }
 }
 
