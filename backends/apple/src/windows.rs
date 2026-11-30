@@ -1515,11 +1515,7 @@ mod imp {
         });
     }
 
-    fn apply_uikit_presentation(
-        declaration: &RootWindow,
-        window: &cocoa_ui::uikit::UIWindow,
-        host: &HostView,
-    ) {
+    fn apply_uikit_presentation(declaration: &RootWindow, headroom: f64, host: &HostView) {
         use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
 
         assert_eq!(
@@ -1532,9 +1528,6 @@ mod imp {
             return;
         };
         use cocoa_ui::dynamic_range::{DynamicRange, apply_to_view};
-        let headroom = window
-            .windowScene()
-            .map_or(1.0, |scene| scene.screen().potentialEDRHeadroom());
         match request {
             WindowColorSpace::Preferred(
                 WindowColorRange::Standard | WindowColorRange::WideGamut,
@@ -1587,7 +1580,11 @@ mod imp {
             }
         });
         let host: Retained<HostView> = Retained::from(pending.controller.host_view());
-        apply_uikit_presentation(declaration, &pending.window, &host);
+        let headroom = pending
+            .window
+            .windowScene()
+            .map_or(1.0, |scene| scene.screen().potentialEDRHeadroom());
+        apply_uikit_presentation(declaration, headroom, &host);
 
         // Background: the framework resolves the reactive background to a
         // colour — the theme background for opaque, the declared colour
