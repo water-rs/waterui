@@ -7,64 +7,25 @@ name: Reachability
 # Fails when the erased dispatch entry (`erased`) or any unused component
 # realization survives dead-code elimination into the shipped artifact, or when
 # the application's own `text` and `button` realizations are missing.
+#
+# Invoked by the Nightly workflow through `workflow_call` (#5314): packaging a
+# release application per leg costs far more than the per-change gate's budget,
+# so certification — not the merge queue — carries the gate. Each leg installs
+# the release CLI the Nightly's `cli-build` already built (#4048's pattern);
+# verifying a fix manually is the local pairing of `water package --release`
+# and `.github/tools/reachability`.
 
 permissions:
   contents: read
 
 on:
-  workflow_dispatch:
-  merge_group:
-  push:
-    branches: [main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - "src/**"
-      - "core/**"
-      - "components/**"
-      - "backends/core/**"
-      - "backends/apple/**"
-      - "backends/hydrolysis/**"
-      - "graphics/**"
-      - "macros/**"
-      - "utils/**"
-      - "cli/**"
-      - "tests/reachability/**"
-      - ".cargo/**"
-      - rust-toolchain.toml
-      - flake.nix
-      - flake.lock
-      - ".github/tools/reachability/**"
-      - .github/workflows/reachability.yml
-      - ".github/actions/**"
-  pull_request:
-    branches: [main]
-    types: [opened, reopened, synchronize]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - "src/**"
-      - "core/**"
-      - "components/**"
-      - "backends/core/**"
-      - "backends/apple/**"
-      - "backends/hydrolysis/**"
-      - "graphics/**"
-      - "macros/**"
-      - "utils/**"
-      - "cli/**"
-      - "tests/reachability/**"
-      - ".cargo/**"
-      - rust-toolchain.toml
-      - flake.nix
-      - flake.lock
-      - ".github/tools/reachability/**"
-      - .github/workflows/reachability.yml
-      - ".github/actions/**"
-
-concurrency:
-  group: reachability-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit or ref to test (defaults to caller HEAD)
+        required: false
+        type: string
+        default: ""
 
 env:
   CARGO_TERM_COLOR: always
@@ -75,12 +36,12 @@ env:
 jobs:
   hydrolysis:
     name: hydrolysis (linux)
-    if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-plz-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
         with:
@@ -89,7 +50,7 @@ jobs:
             .
             .github/tools/reachability
             tests/reachability
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-linux-deps
         with:
           runtime-fonts: "false"
@@ -105,15 +66,23 @@ jobs:
           if [ "${{ steps.reachability-tool.outputs.cache-hit }}" != "true" ]; then
             cargo build --timings --locked --release --manifest-path .github/tools/reachability/Cargo.toml
           fi
-      - name: Build the water CLI
-        run: cargo build --timings --locked --profile ci-check -p waterui-cli --bin water
+      # The release CLI of the same revision, built once by the Nightly's
+      # `cli-build`; upload-artifact drops the executable bit.
+      - name: Install the CLI under test
+        uses: actions/download-artifact@v4
+        with:
+          name: water-cli-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/water-cli
+      - name: Put the CLI on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/water-cli/water"
+          echo "$RUNNER_TEMP/water-cli" >> "$GITHUB_PATH"
       - name: Package minimal release application (Hydrolysis)
         id: package
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           set -euo pipefail
-          export PATH="$GITHUB_WORKSPACE/target/ci-check:$PATH"
           water package --platform linux --backend hydrolysis --path tests/reachability --release --yes 2>&1 | tee package.log
           artifact=$(sed -n 's/.*Packaged at //p' package.log | tail -n 1)
           [ -f "$artifact" ] || { echo "::error::water package reported '$artifact', which is not a file"; exit 1; }
@@ -147,7 +116,6 @@ jobs:
 
   apple:
     name: apple (macos)
-    if: ${{ github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release-plz-') }}
     runs-on: xcode-27
     timeout-minutes: 40
     env:
@@ -155,6 +123,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
       - name: Setup Rust & caches
         uses: ./.github/actions/setup-rust
@@ -165,7 +134,7 @@ jobs:
             .
             .github/tools/reachability
             tests/reachability
-          save-if: ${{ github.ref == 'refs/heads/main' || github.event_name == 'merge_group' }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/metal-toolchain
       - uses: actions/cache@v4
         id: reachability-tool
@@ -179,15 +148,23 @@ jobs:
           if [ "${{ steps.reachability-tool.outputs.cache-hit }}" != "true" ]; then
             cargo build --timings --locked --release --manifest-path .github/tools/reachability/Cargo.toml
           fi
-      - name: Build the water CLI
-        run: cargo build --timings --locked --profile ci-check -p waterui-cli --bin water
+      # The release CLI of the same revision, built once by the Nightly's
+      # `cli-build`; upload-artifact drops the executable bit.
+      - name: Install the CLI under test
+        uses: actions/download-artifact@v4
+        with:
+          name: water-cli-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ runner.temp }}/water-cli
+      - name: Put the CLI on PATH
+        run: |
+          chmod +x "$RUNNER_TEMP/water-cli/water"
+          echo "$RUNNER_TEMP/water-cli" >> "$GITHUB_PATH"
       - name: Package minimal release application (Apple)
         id: package
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
         run: |
           set -euo pipefail
-          export PATH="$GITHUB_WORKSPACE/target/aarch64-apple-darwin/ci-check:$GITHUB_WORKSPACE/target/ci-check:$PATH"
           water package --platform macos --backend apple --path tests/reachability --release --yes 2>&1 | tee package.log
           artifact=$(sed -n 's/.*Packaged at //p' package.log | tail -n 1)
           [ -d "$artifact" ] || [ -f "$artifact" ] || { echo "::error::water package reported '$artifact', which does not exist"; exit 1; }

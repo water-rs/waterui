@@ -1,12 +1,28 @@
 name: Dispatch instructions
 
 # Callgrind instruction counts of Hydrolysis's dispatch workloads
-# (`backends/hydrolysis/benches/dispatch`): each workload on a pull
-# request's merge commit against the main commit it merges into (the merge
-# commit's first parent), or on any pair of revisions by dispatch. The
-# counts are deterministic, so they compare across runs where wall-clock
-# time on a shared runner cannot. It reports and is not a required check.
+# (`backends/hydrolysis/benches/dispatch`). The counts are deterministic, so
+# they compare across runs where wall-clock time on a shared runner cannot.
+#
+# Invoked by the Nightly workflow through `workflow_call` (#5314): the
+# measurement is a regression trend, and a daily comparison against the
+# latest certified `nightly-*` tag carries it at a fraction of the cost of
+# measuring every pull request — two full checkouts under Callgrind per
+# push. It is informational: it neither certifies nor fails the run.
+# `workflow_dispatch` measures any pair of revisions manually.
 on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit or ref to measure (defaults to caller HEAD)
+        required: false
+        type: string
+        default: ""
+      base:
+        description: Baseline revision; empty compares against the latest certified nightly tag
+        required: false
+        type: string
+        default: ""
   workflow_dispatch:
     inputs:
       head:
@@ -18,16 +34,6 @@ on:
         required: false
         default: origin/main
         type: string
-  pull_request:
-    branches: [main]
-    paths:
-      - core/**
-      - backends/core/**
-      - backends/hydrolysis/**
-      - components/**
-      - src/**
-      - Cargo.lock
-      - .github/workflows/dispatch-ir.yml
 
 permissions:
   contents: read
@@ -36,10 +42,11 @@ jobs:
   instructions:
     name: instructions
     runs-on: ubuntu-24.04
-    # A newer push to the same pull request supersedes the running measurement.
-    concurrency:
-      group: dispatch-ir-${{ github.event.pull_request.number || github.run_id }}
-      cancel-in-progress: true
+    # Informational: a measurement infrastructure failure does not red the
+    # Nightly's run. The bench targets themselves compile under the lint
+    # gate's `--all-targets`, so what this absorbs is the valgrind/gungraun
+    # instrumentation layer.
+    continue-on-error: true
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
@@ -51,6 +58,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: ./.github/actions/setup-rust
@@ -78,8 +86,12 @@ jobs:
       - name: Resolve the measurement pair
         id: pair
         env:
-          IR_BASE: ${{ inputs.base || format('{0}^1', github.sha) }}
-          IR_HEAD: ${{ inputs.head || github.sha }}
+          # workflow_dispatch's `base` defaults to origin/main; a Nightly call
+          # leaves it empty and the drift since the last certification is the
+          # trend — the newest `nightly-*` tag (`nightly-<date>-<sha12>` sorts
+          # by date). fetch-depth 0 brings the tags along.
+          IR_BASE: ${{ inputs.base }}
+          IR_HEAD: ${{ inputs.head || inputs.ref || github.sha }}
         run: |
           fetch_rev() {
             if ! git rev-parse --verify --quiet --end-of-options "$1^{commit}" >/dev/null; then
@@ -90,7 +102,15 @@ jobs:
             fi
           }
           head=$(fetch_rev "$IR_HEAD")
-          base=$(git merge-base "$(fetch_rev "$IR_BASE")" "$head")
+          base_input="$IR_BASE"
+          if [ -z "$base_input" ]; then
+            base_input=$(git tag -l 'nightly-*' | sort | tail -1)
+          fi
+          if [ -z "$base_input" ]; then
+            base_input="$head^1"
+          fi
+          echo "Baseline: $base_input"
+          base=$(git merge-base "$(fetch_rev "$base_input")" "$head")
           echo "base=$base" >> "$GITHUB_OUTPUT"
           echo "head=$head" >> "$GITHUB_OUTPUT"
           if git cat-file -e "$base:backends/hydrolysis/benches/dispatch/ir.rs" 2>/dev/null; then
