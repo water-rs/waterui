@@ -36,7 +36,6 @@ use core::time::Duration;
 use std::cell::RefCell;
 use std::time::Instant;
 
-use cherenkov_record::{Draw, Recorder};
 use waterui::component::text;
 use waterui::prelude::{Color, ContextMenu};
 use waterui::shape::RoundedRectangle;
@@ -45,7 +44,6 @@ use waterui_controls::button::button;
 use waterui_controls::menu::CommandExt as _;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::SelfId;
-use waterui_graphics::backend::{NextFrame, RecordingResources, SceneContent};
 use waterui_graphics::gpu::{Context as GpuContext, Frame as GpuFrame};
 use waterui_graphics::{GpuContent, GpuView};
 use waterui_layout::frame::Frame;
@@ -195,93 +193,57 @@ fn nested_clip_blend_opacity_counts() {
     assert_retained_engine_counters(&counters);
 }
 
-/// Scene content that draws one rotated image plus one image-paint fill —
-/// the `image` and `fill(Paint::Image)` ops a `Recording::image` and a
-/// brush-encoded fill carry into the engine. The `Registered` handle stays
-/// alive on the pane: releasing it unregisters the image under a recording
-/// that still names it.
-struct ImagePane {
-    image: Option<waterui_graphics::backend::Registered<cherenkov_record::ImageId>>,
-}
+fn solid_image() -> waterui_graphics::canvas::ImageSource {
+    use waterui_graphics::canvas::{ImageColorSpace, ImageSource, PixelBuffer, PixelFormat};
 
-impl SceneContent for ImagePane {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        use cherenkov_record::{Extend, ImagePattern, Paint, Sampling};
-        use kurbo::Affine;
-
-        if self.image.is_none() {
-            self.image = Some(
-                resources
-                    .image(solid_image())
-                    .expect("image registration failed"),
-            );
-        }
-        let image = resources
-            .name(self.image.as_ref().expect("registered above"))
-            .expect("registered on this target");
-        recorder.transform(
-            Affine::translate((40.0, 40.0)) * Affine::rotate(0.4),
-            |recorder| {
-                recorder.image(
-                    image,
-                    kurbo::Rect::new(0.0, 0.0, 16.0, 16.0),
-                    Sampling::Linear,
-                );
-            },
-        );
-        recorder.transform(
-            Affine::translate((120.0, 60.0)) * Affine::scale(2.0),
-            |recorder| {
-                recorder.fill(
-                    kurbo::BezPath::from_svg("M0,0 L16,0 L16,16 Z").expect("static path parses"),
-                    Paint::Image(ImagePattern {
-                        image,
-                        transform: Affine::IDENTITY,
-                        extend_x: Extend::Pad,
-                        extend_y: Extend::Pad,
-                        sampling: Sampling::Linear,
-                    }),
-                );
-            },
-        );
-        NextFrame::Idle
-    }
-
-    fn set_invalidator(
-        &mut self,
-        _invalidator: Option<waterui_graphics::backend::SceneInvalidator>,
-    ) {
-    }
-
-    fn rebuild_for_engine(&mut self) {
-        self.image = None;
-    }
-}
-
-/// An opaque red image — semitransparent fixtures read back white over the
-/// window's white clear, so the probe must be opaque to be detectable.
-fn solid_image() -> waterui_graphics::backend::ImageData<waterui_graphics::backend::Rgba8> {
     let mut data = vec![0xFFu8; 16 * 16 * 4];
     for px in data.as_chunks_mut::<4>().0 {
         px[1] = 0x00;
         px[2] = 0x00;
     }
-    waterui_graphics::backend::ImageData::new(16, 16, std::sync::Arc::<[u8]>::from(data))
-        .expect("a well-formed Rgba8 image")
-        .premultiplied()
+    let mut buf = PixelBuffer::new(
+        16,
+        16,
+        PixelFormat::Rgba8,
+        std::sync::Arc::<[u8]>::from(data),
+    );
+    buf.color_space = ImageColorSpace::Srgb;
+    buf.premultiplied = true;
+    ImageSource::new(buf).expect("a well-formed Rgba8 image")
 }
 
 #[test]
 fn transformed_image_brushes_count() {
-    let mut runtime = runtime_with(waterui_graphics::backend::SceneView::new(ImagePane {
-        image: None,
-    }));
+    use waterui_core::Angle;
+    use waterui_core::layout::{Affine2, Point as LPoint, Rect as LRect, Size as LSize};
+    use waterui_graphics::canvas::{Canvas, ImagePattern, Paint, Path};
+
+    let image = solid_image();
+    let tri = Path::builder()
+        .move_to(LPoint::new(0.0, 0.0))
+        .line_to(LPoint::new(16.0, 0.0))
+        .line_to(LPoint::new(16.0, 16.0))
+        .close()
+        .build();
+    let canvas = Canvas::new(move |cx| {
+        let img = image.clone();
+        cx.transform(Affine2::translate(40.0, 40.0), move |cx| {
+            let img = img;
+            cx.transform(Affine2::rotate(Angle::radians(0.4)), move |cx| {
+                cx.image(img, LRect::from_size(LSize::new(16.0, 16.0)));
+            });
+        });
+        let img = image.clone();
+        let tri = tri;
+        cx.transform(Affine2::translate(120.0, 60.0), move |cx| {
+            let img = img.clone();
+            let tri = tri;
+            cx.transform(Affine2::scale(2.0, 2.0), move |cx| {
+                cx.fill(tri.clone(), Paint::from(ImagePattern::new(img)));
+            });
+        });
+    });
+    let mut runtime = runtime_with(canvas);
     let mut frames = Frames::new();
     let (counters, snapshot) = frames.render(&mut runtime);
     let m = counters.frame_work();

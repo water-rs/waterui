@@ -51,9 +51,8 @@ gpu = [
     "dep:event-listener",
     "dep:wgpu-external-frame",
 ]
-# Offscreen rendering through `Engine<Raster>`: pictures rasterised for hosts
-# whose image views take bitmaps, shader paints included. With `effects`,
-# filtered views run on the raster too (`AnyEffect::into_cpu`).
+# Offscreen rendering through `Engine<Raster>` (`OffscreenRenderer::cpu`) and
+# Cherenkov CPU shader-paint and filter execution (`AnyEffect::into_cpu`).
 cpu = [
     "cherenkov",
     "cherenkov-record/validate",
@@ -69,8 +68,8 @@ waterui-core.workspace = true
 waterui-frame-rate.workspace = true
 waterui-macros = { workspace = true, features = ["shader"], optional = true }
 nami.workspace = true
-# The render-target-neutral recorder: always on — `draw`, `SceneContent`,
-# `Picture` and the `SceneResources` contract are all spelled in its types.
+# The render-target-neutral recorder: always on — `draw`, `CanvasView`,
+# `Drawing` and the `SceneResources` contract are all spelled in its types.
 cherenkov-record.workspace = true
 # The engine behind `SceneBackend`/`ShaderBackend` impls and the `cherenkov`
 # re-export; a target that is not a Cherenkov backend leaves it out.

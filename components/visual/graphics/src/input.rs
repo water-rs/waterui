@@ -5,9 +5,8 @@
 //! scroll events that reach it, not just the pointer state a frame exposes.
 //!
 //! Self-drawn views receive them through [`Canvas::on_input`](crate::canvas::Canvas::on_input)
-//! (for target-neutral 2D vector and shaped-glyph drawing), `GpuView::on_input`
-//! (with the `gpu` feature, for render-thread GPU content), or a backend
-//! [`SceneContent`](crate::backend::SceneContent).
+//! (for target-neutral 2D vector and shaped-glyph drawing) or `GpuView::on_input`
+//! (with the `gpu` feature, for render-thread GPU content).
 //! Every backend used to invent its own adapter for this, so an engine had to
 //! be ported once per backend. This module is the single vocabulary they all
 //! speak: a backend translates its platform events into
@@ -122,10 +121,8 @@ pub enum ScrollPhase {
 
 /// One input event delivered to a view that asked for input.
 ///
-/// The receiver is [`Canvas::on_input`](crate::canvas::Canvas::on_input), a
-/// `GpuView`'s `on_input` handler, or a
-/// [`SceneContent`](crate::backend::SceneContent) returning `true` from its
-/// `wants_input_events`.
+/// The receiver is [`Canvas::on_input`](crate::canvas::Canvas::on_input) or a
+/// `GpuView`'s `on_input` handler.
 ///
 /// Positions are logical and surface-local (see the [module
 /// docs](self)).

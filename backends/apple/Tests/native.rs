@@ -586,13 +586,6 @@ fn base_trials() -> Vec<Trial> {
                 Ok(())
             },
         ),
-        Trial::test(
-            "picture::a_laid_out_picture_rasterizes_at_its_bounds",
-            || {
-                picture::a_laid_out_picture_rasterizes_at_its_bounds();
-                Ok(())
-            },
-        ),
     ]
 }
 
@@ -2172,116 +2165,6 @@ mod offset {
         // autoresizing mask pin its frame — the pinned frame is the channel
         // the absorption came through.
         assert!(!content.translatesAutoresizingMaskIntoConstraints());
-    }
-}
-
-/// `Native<Picture>` rasterization: the bitmap is sized to the laid-out
-/// bounds times the backing scale, and a relayout re-rasterizes — a picture
-/// stretched past its declared size shows pixels rasterized for that size,
-/// not an upscale of the declared-size bitmap.
-mod picture {
-    use std::cell::Cell;
-    use std::rc::Rc;
-
-    #[cfg(target_os = "macos")]
-    use cocoa_ui::appkit::ImageView;
-    #[cfg(target_os = "ios")]
-    use cocoa_ui::uikit::ImageView;
-    use kurbo::Shape;
-    use waterui::graphics::backend::Picture;
-    use waterui::graphics::backend::draw::Draw;
-    use waterui::graphics::color::WorkingColor;
-    use waterui::reactive::constant;
-    use waterui_core::layout::Size;
-
-    use super::{HostView, PlatformView, mtm};
-
-    /// The pixel dimensions of the bitmap the leaf's image view shows.
-    #[cfg(target_os = "macos")]
-    fn image_pixels(view: &PlatformView) -> (usize, usize) {
-        let view = view
-            .downcast_ref::<ImageView>()
-            .expect("the picture leaf mounts the kit image view");
-        let image = view.image().expect("the picture leaf paints an image");
-        let rep = image
-            .representations()
-            .firstObject()
-            .expect("the raster image carries one rep");
-        (
-            usize::try_from(rep.pixelsWide()).expect("a bitmap has nonnegative pixels"),
-            usize::try_from(rep.pixelsHigh()).expect("a bitmap has nonnegative pixels"),
-        )
-    }
-
-    /// The pixel dimensions of the bitmap the leaf's image view shows.
-    #[cfg(target_os = "ios")]
-    fn image_pixels(view: &PlatformView) -> (usize, usize) {
-        let view = view
-            .downcast_ref::<ImageView>()
-            .expect("the picture leaf mounts the kit image view");
-        let image = view.image().expect("the picture leaf paints an image");
-        // SAFETY: `CGImage` is a plain property read on the main thread.
-        let cg = unsafe { image.CGImage() }.expect("the raster image is a CGImage");
-        (
-            cocoa_ui::objc2_core_graphics::CGImage::width(Some(&cg)),
-            cocoa_ui::objc2_core_graphics::CGImage::height(Some(&cg)),
-        )
-    }
-
-    /// A `Picture` laid out at twice its declared size rasterizes at twice
-    /// the pixel size: the leaf re-rasterizes when its bounds change rather
-    /// than upscaling the bitmap painted for the declared size (#1565).
-    pub fn a_laid_out_picture_rasterizes_at_its_bounds() {
-        let mtm = mtm();
-        let declared = Size::new(100.0, 50.0);
-        let picture = Picture::new(
-            declared,
-            constant(Picture::record(|scene| {
-                scene.fill(
-                    kurbo::Rect::new(0.0, 0.0, 100.0, 50.0).to_path(0.1),
-                    WorkingColor::BLACK,
-                );
-            })),
-        );
-        let leaf = crate::resolve::render(picture);
-
-        let host = HostView::new(mtm, cocoa_ui::Rect::new(0.0, 0.0, 400.0, 300.0));
-        let mounted = leaf.mount(&host);
-        let child = cocoa_ui::view::retain_base(mounted.view());
-        let child_size = Rc::new(Cell::new(declared));
-        host.set_layout_handler({
-            let child_size = Rc::clone(&child_size);
-            move |_host| {
-                let size = child_size.get();
-                cocoa_ui::view::set_frame(
-                    &child,
-                    cocoa_ui::Rect::new(0.0, 0.0, f64::from(size.width), f64::from(size.height)),
-                );
-            }
-        });
-
-        let _window = crate::leaf::attach(mtm, &host);
-        // Two flushes: the parent's pass frames the child, the second runs
-        // the child's own layout hook on its new bounds.
-        host.set_needs_layout();
-        host.layout_if_needed();
-        host.layout_if_needed();
-        let pixels_at_declared = image_pixels(mounted.view());
-        assert!(
-            pixels_at_declared.0 > 0 && pixels_at_declared.1 > 0,
-            "the declared-size bitmap exists"
-        );
-
-        child_size.set(Size::new(declared.width * 2.0, declared.height * 2.0));
-        host.set_needs_layout();
-        host.layout_if_needed();
-        host.layout_if_needed();
-
-        assert_eq!(
-            image_pixels(mounted.view()),
-            (pixels_at_declared.0 * 2, pixels_at_declared.1 * 2),
-            "laid out at twice its declared size, the rasterized bitmap must double"
-        );
     }
 }
 
@@ -4494,8 +4377,8 @@ mod material_reduce_transparency {
 }
 
 /// GPU-surface ownership regression coverage (#1725): a real mounted
-/// `SceneView` — production `build_surface`, `SurfaceState`,
-/// `SceneRenderer`/`SceneEngine` — driven through the capturable
+/// `GpuView` — production `build_surface_parts`, `SurfaceState`,
+/// `GpuContentRenderer` — driven through the capturable
 /// sequence, the publication wait and the readiness contract. Event
 /// orderings the GPU's own timing cannot pin down are delivered by
 /// calling the production settle bodies directly in the order under
@@ -4508,12 +4391,12 @@ mod gpu_surface {
 
     use libtest_mimic::{Failed, Trial};
     use waterui_apple::native_test_support::ErrorLog;
-    use waterui_apple::native_test_support::gpu_surface::MountedSceneSurface;
+    use waterui_apple::native_test_support::gpu_surface::MountedGpuSurface;
 
     use super::mtm;
 
     fn an_owed_first_frame_pauses_when_hidden() -> Result<(), libtest_mimic::Failed> {
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm()))
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm()))
             .map_err(|error| format!("mount: {error}"))?;
         mounted.ensure_attached();
         let _ready = mounted.readiness_probe();
@@ -4584,20 +4467,16 @@ mod gpu_surface {
                 a_failed_child_answers_the_terminal_capture_outcome_once,
             ),
             Trial::test(
-                "gpu_surface::a_failed_batch_settles_its_requester_once",
-                a_failed_batch_settles_its_requester_once,
+                "gpu_surface::a_repeated_failure_on_the_same_generation_settles_once",
+                a_repeated_failure_on_the_same_generation_settles_once,
             ),
             Trial::test(
                 "gpu_surface::subpixel_extents_round_up_and_empty_bounds_detach",
                 subpixel_extents_round_up_and_empty_bounds_detach,
             ),
             Trial::test(
-                "gpu_surface::an_unwritten_production_drops_the_frame_unpresented",
-                an_unwritten_production_drops_the_frame_unpresented,
-            ),
-            Trial::test(
-                "gpu_surface::an_animating_scene_presents_its_frame",
-                an_animating_scene_presents_its_frame,
+                "gpu_surface::an_animating_gpu_surface_presents_its_frame",
+                an_animating_gpu_surface_presents_its_frame,
             ),
             Trial::test(
                 "gpu_surface::a_deferred_external_frame_requests_a_redraw",
@@ -4665,7 +4544,7 @@ mod gpu_surface {
         use waterui_graphics::input::SurfaceInputEvent;
 
         let mtm = mtm();
-        let (mounted, events) = pollster::block_on(MountedSceneSurface::mount_recording_input(mtm))
+        let (mounted, events) = pollster::block_on(MountedGpuSurface::mount_recording_input(mtm))
             .map_err(|error| format!("a mounted input surface: {error}"))?;
         mounted.ensure_fixture_window();
         let scale = mounted
@@ -4725,8 +4604,8 @@ mod gpu_surface {
     /// rejection bound).
     pub fn failed_render_settles_readiness_once() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_fixture_window();
         let probe = mounted.readiness_probe();
         mounted.settle_failure(mounted.current_generation());
@@ -4762,11 +4641,8 @@ mod gpu_surface {
     /// physical-device runs, where the link delivers.
     pub fn external_capture_submission_completes_ok() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
-        mounted
-            .install_scene_renderer()
-            .map_err(|error| format!("the production renderer install: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         assert!(
             mounted.capture_external_once().is_ok(),
             "the live submission answers Ok through the shared validity contract"
@@ -4880,12 +4756,12 @@ mod gpu_surface {
     /// keeps refusing a first frame after it.
     pub fn failure_inside_a_capture_scope_still_balances() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let probe = mounted.readiness_probe();
         mounted.begin_capture(Rc::new(|| {}));
-        mounted.route_failure(mounted.current_generation());
+        mounted.settle_failure(mounted.current_generation());
         assert!(
             mounted.pump_main(5.0, || !mounted.first_paint_participation()),
             "the routed settle lands inside the open scope"
@@ -4912,8 +4788,8 @@ mod gpu_surface {
     pub fn publication_park_inside_a_capture_scope_stays_balanced()
     -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         mounted.park_on(mounted.current_generation());
@@ -4939,8 +4815,8 @@ mod gpu_surface {
     pub fn capture_opening_over_a_parked_wait_stays_balanced() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.park_on(mounted.current_generation());
         mounted.begin_capture(Rc::new(|| {}));
@@ -4966,8 +4842,8 @@ mod gpu_surface {
     /// hold is untouched by the scope's open and close.
     pub fn capture_opening_over_a_failed_hold_balances() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_fixture_window();
         mounted.settle_failure(mounted.current_generation());
         mounted.begin_capture(Rc::new(|| {}));
@@ -4994,8 +4870,8 @@ mod gpu_surface {
     /// the balance assert a live surface answers.
     pub fn a_scope_end_after_teardown_settles_quietly() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         mounted.begin_capture(Rc::new(|| {}));
@@ -5012,8 +4888,8 @@ mod gpu_surface {
     pub fn a_teardown_inside_a_capture_scope_wakes_the_capture() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let wakes = Rc::new(Cell::new(0_u32));
         mounted.begin_capture(Rc::new({
@@ -5037,8 +4913,8 @@ mod gpu_surface {
     pub fn a_failure_inside_a_capture_scope_wakes_the_capture() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let wakes = Rc::new(Cell::new(0_u32));
         mounted.begin_capture(Rc::new({
@@ -5068,8 +4944,8 @@ mod gpu_surface {
     pub fn a_scope_end_beyond_the_orphaned_count_still_panics() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         // One scope was open at teardown; the second late end is owed
@@ -5092,8 +4968,8 @@ mod gpu_surface {
     pub fn a_failed_child_answers_the_terminal_capture_outcome_once()
     -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         mounted.begin_capture(Rc::new(|| {}));
         mounted.settle_failure(mounted.current_generation());
@@ -5124,46 +5000,32 @@ mod gpu_surface {
     /// the requester's sink; it never runs `produce`. The routed settle
     /// is a no-op on the same generation — one failure log, one
     /// readiness resolution, and the `Failed` hold stands.
-    pub fn a_failed_batch_settles_its_requester_once() -> Result<(), libtest_mimic::Failed> {
+    pub fn a_repeated_failure_on_the_same_generation_settles_once()
+    -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let probe = mounted.readiness_probe();
         let (log, errors) = ErrorLog::new("waterui_apple::components::gpu_surface");
         let generation = mounted.current_generation();
-        let drained = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         tracing::subscriber::with_default(log, || {
-            // The requester's own `Err` arm — `produce`'s synchronous settle.
             mounted.settle_failure(generation);
-            // The routed copy the batch delivered back through the
-            // requester's own sink — must land as a no-op. A marker block
-            // queued behind it proves the drain: the main queue is FIFO.
-            mounted.route_failure(generation);
-            {
-                let drained = drained.clone();
-                cocoa_ui::main_queue::enqueue(move |_| {
-                    drained.store(true, std::sync::atomic::Ordering::SeqCst);
-                });
-            }
-            assert!(
-                mounted.pump_main(5.0, || drained.load(std::sync::atomic::Ordering::SeqCst)),
-                "the routed settle drains off the main queue"
-            );
+            mounted.settle_failure(generation);
         });
         assert_eq!(
             errors.load(std::sync::atomic::Ordering::SeqCst),
             1,
-            "the requester of a failed batch logs its settle exactly once"
+            "a repeated failure on the same generation logs once"
         );
         assert_eq!(
             probe.wakes(),
             1,
-            "the requester of a failed batch resolves readiness exactly once"
+            "a repeated failure on the same generation resolves readiness once"
         );
         assert!(
             !mounted.first_paint_participation(),
-            "the failed hold survives the routed copy"
+            "the failed hold survives a repeated settle"
         );
         Ok(())
     }
@@ -5177,8 +5039,8 @@ mod gpu_surface {
     pub fn subpixel_extents_round_up_and_empty_bounds_detach() -> Result<(), libtest_mimic::Failed>
     {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_fixture_window();
         // 0.25 pt truncates to 0 device pixels at 1x, 2x and 3x alike —
         // only ceil-rounding produces a nonzero drawable.
@@ -5236,54 +5098,10 @@ mod gpu_surface {
     /// any queued work — link delivery or redraw — to re-prepare the
     /// scene. The delivery's frame joins the batch already produced at
     /// its timestamp, so it settles within the delivery itself.
-    pub fn an_unwritten_production_drops_the_frame_unpresented() -> Result<(), libtest_mimic::Failed>
-    {
+    pub fn an_animating_gpu_surface_presents_its_frame() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let (producer, surface) = pollster::block_on(MountedSceneSurface::mount_pair(mtm))
-            .map_err(|error| format!("two mounted SceneView surfaces: {error}"))?;
-        producer
-            .install_scene_renderer()
-            .map_err(|error| format!("the producing surface's renderer: {error}"))?;
-        surface.set_view_frame(64.0, 64.0);
-        surface.ensure_attached();
-        assert_eq!(
-            surface.presenter_pixel_format(),
-            Some(surface.capture_pixel_format()),
-            "the presenter's layer carries the surface's declared presentation format"
-        );
-        surface
-            .settle_presentation()
-            .map_err(|error| format!("the attached surface: {error}"))?;
-        let media_time = cocoa_ui::objc2_quartz_core::CACurrentMediaTime();
-        let target_time = surface.map_frame_time(media_time);
-        producer
-            .render_scene_frame_at(target_time)
-            .map_err(|error| format!("the producing surface's frame: {error}"))?;
-        surface.invalidate_scene();
-        let wrote = surface
-            .deliver_settled_frame(media_time)
-            .map_err(|error| format!("the delivered frame: {error}"))?;
-        assert!(!wrote, "the produced frame left the target unwritten");
-        assert!(
-            surface.frame_owed(),
-            "the unwritten frame stays owed for the next production"
-        );
-        Ok(())
-    }
-
-    /// A scene whose `build_scene` always answers `true` —
-    /// self-animating content — still produces the delivered
-    /// timestamp: the batch's `again` only schedules the next frame, so
-    /// the delivered drawable is written and takes the submit path
-    /// instead of dropping unwritten and owed. The drawable checked out
-    /// of the standalone layer can mint no receipt — `render_drawable`'s
-    /// report and the cleared owed flag prove the frame was submitted for
-    /// presentation. Drawables are delivered until one finds the frame
-    /// produced, the run loop turning while it is in flight.
-    pub fn an_animating_scene_presents_its_frame() -> Result<(), libtest_mimic::Failed> {
-        let mtm = mtm();
-        let surface = pollster::block_on(MountedSceneSurface::mount_animating(mtm))
-            .map_err(|error| format!("a mounted animating SceneView surface: {error}"))?;
+        let surface = pollster::block_on(MountedGpuSurface::mount_animating(mtm))
+            .map_err(|error| format!("a mounted animating GpuView surface: {error}"))?;
         surface.set_view_frame(64.0, 64.0);
         surface.ensure_attached();
         let media_time = cocoa_ui::objc2_quartz_core::CACurrentMediaTime();
@@ -5292,7 +5110,7 @@ mod gpu_surface {
             .map_err(|error| format!("the delivered frame: {error}"))?;
         assert!(
             wrote,
-            "the animating scene's delivered frame wrote its target"
+            "the animating GPU surface's delivered frame wrote its target"
         );
         assert!(
             !surface.frame_owed(),
@@ -5306,13 +5124,13 @@ mod gpu_surface {
     /// proposed size instead of panicking.
     pub fn a_gpu_view_mounts_empty_without_a_runtime() {
         use waterui_apple::dispatch;
-        use waterui_apple::native_test_support::gpu_surface::fixture_scene_view;
+        use waterui_apple::native_test_support::gpu_surface::fixture_gpu_view;
         use waterui_backend_core::{AnyView, Environment};
         use waterui_core::layout::{ProposalSize, Size};
 
         let mut env = Environment::new();
         dispatch::install(&mut env);
-        let leaf = dispatch::render(AnyView::new(fixture_scene_view()), &env, mtm());
+        let leaf = dispatch::render(AnyView::new(fixture_gpu_view()), &env, mtm());
         let size = leaf
             .layout()
             .measure(ProposalSize::new(Some(120.0), Some(80.0)))
@@ -5330,55 +5148,30 @@ mod gpu_surface {
         );
     }
 
-    /// `ViewRenderer::render_to_rgba` over a GPU child on a sealed-failure
-    /// generation resolves `Err(RenderError::Gpu(_))` — the Arc'd
-    /// `HostedLayerError` stays in `source()` — instead of hanging or
-    /// panicking: the central capture's terminal `Failed` arm answers
-    /// the typed outcome for a surface that can never produce a frame
-    /// on the failed context generation.
     pub fn view_render_answers_gpu_failure_over_a_failed_child() -> Result<(), libtest_mimic::Failed>
     {
         use waterui_apple::dispatch;
-        use waterui_apple::native_test_support::gpu_surface::{fixture_env, fixture_scene_view};
+        use waterui_apple::native_test_support::gpu_surface::{
+            fixture_env, fixture_failed_gpu_view,
+        };
         use waterui_apple::native_test_support::view_renderer::{
-            AppleBackend, GpuRuntime, HostedLayerError, scene_engine,
+            AppleBackend, GpuRuntime, HostedLayerError,
         };
         use waterui_backend_core::NativeBackend as _;
         use waterui_capture::view_renderer::{RenderError, RenderRequest, ViewRenderer as _};
-        use waterui_graphics::backend::cherenkov::SurfaceError;
 
-        let (runtime, mut env) = pollster::block_on(async {
+        let mut env = pollster::block_on(async {
             let runtime = GpuRuntime::new().await.map_err(|error| error.to_string())?;
-            let env = fixture_env(runtime.clone());
-            Ok::<_, String>((runtime, env))
+            Ok::<_, String>(fixture_env(runtime))
         })
         .map_err(|error| format!("the fixture environment: {error}"))?;
         dispatch::install(&mut env);
 
-        // Seal the shared generation the rendered leaf's `SceneView`
-        // mounts on — the same typed carrier a real surface rejection
-        // produces.
-        let generation = pollster::block_on(
-            scene_engine(&env)
-                .ok_or("the fixture environment installs the scene engine")?
-                .generation(&runtime, &runtime.context()),
-        )
-        .map_err(|error| format!("the shared engine generation: {error}"))?;
-        let max = runtime.context().device().limits().max_texture_dimension_2d;
-        generation.seal_failure_for_test(HostedLayerError::Surface(SurfaceError::TooLarge {
-            width: u32::MAX,
-            height: u32::MAX,
-            max,
-        }));
-
         let renderer = AppleBackend::new(super::mtm()).offscreen(&env);
-        // `block_on_main`, not `pollster`: the capture's completions
-        // land on `DispatchQueue::main()`, which only a turning run
-        // loop services.
         let Err(RenderError::Gpu(cause)) = waterui_apple::native_test_support::block_on_main(
             30.0,
             renderer.render_to_rgba(
-                fixture_scene_view(),
+                fixture_failed_gpu_view(),
                 &env,
                 RenderRequest::new(
                     waterui_core::layout::Size::new(64.0, 64.0),
@@ -5390,8 +5183,6 @@ mod gpu_surface {
                 "a capture over the failed GPU child resolves Err(RenderError::Gpu)".into(),
             );
         };
-        // The Arc'd `HostedLayerError` must stay reachable down the
-        // `source()` chain through the `GpuSurfaceFailed` wrapper.
         let mut link: &dyn std::error::Error = &*cause;
         let reachable = loop {
             if let Some(HostedLayerError::Surface(..)) = link.downcast_ref::<HostedLayerError>() {
@@ -5409,14 +5200,9 @@ mod gpu_surface {
         Ok(())
     }
 
-    /// A windowless `ViewRenderer::render_to_rgba` over a healthy `SceneView`
-    /// resolves `Ok` with real pixels: the offscreen capture window
-    /// declares `DynamicRange::Standard` for the hosted subtree (the
-    /// render target is RGBA8), so the leaf's GPU surface resolves a
-    /// concrete range instead of panicking on the missing display.
     pub fn view_render_succeeds_over_a_healthy_gpu_child() -> Result<(), libtest_mimic::Failed> {
         use waterui_apple::dispatch;
-        use waterui_apple::native_test_support::gpu_surface::{fixture_env, fixture_scene_view};
+        use waterui_apple::native_test_support::gpu_surface::{fixture_env, fixture_gpu_view};
         use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
         use waterui_backend_core::NativeBackend as _;
         use waterui_capture::view_renderer::{RenderRequest, ViewRenderer as _};
@@ -5433,7 +5219,7 @@ mod gpu_surface {
         let result = waterui_apple::native_test_support::block_on_main(
             30.0,
             renderer.render_to_rgba(
-                fixture_scene_view(),
+                fixture_gpu_view(),
                 &env,
                 RenderRequest::new(
                     waterui_core::layout::Size::new(64.0, 64.0),
@@ -5917,8 +5703,8 @@ mod gpu_surface {
     /// unrelated invalidation.
     pub fn a_deferred_external_frame_requests_a_redraw() -> Result<(), libtest_mimic::Failed> {
         let mtm = mtm();
-        let mounted = pollster::block_on(MountedSceneSurface::mount(mtm))
-            .map_err(|error| format!("a mounted SceneView surface: {error}"))?;
+        let mounted = pollster::block_on(MountedGpuSurface::mount(mtm))
+            .map_err(|error| format!("a mounted GpuView surface: {error}"))?;
         mounted.ensure_attached();
         let redraws = Rc::new(std::cell::Cell::new(0_u32));
         mounted.begin_capture({
@@ -5943,7 +5729,7 @@ mod gpu_surface {
 
 /// Filtered-view settlement over a failed GPU-surface child: a real
 /// filtered leaf mounted through the production `build_filtered_parts`
-/// over a real `SceneView` child — the same `FilteredState`, capturable
+/// over a real `GpuView` child — the same `FilteredState`, capturable
 /// registration and link wiring a mount installs. After the child
 /// settles a typed failure, the carrier its own capturable answers a
 /// parent capture with — `CaptureError::Failed` — is fed through the
@@ -6387,7 +6173,7 @@ mod filtered {
     /// read through the real `begin_capture` → `render_capture_frame` →
     /// `end_capture` scope.
     fn failed_child_carrier(
-        child: &waterui_apple::native_test_support::gpu_surface::MountedSceneSurface,
+        child: &waterui_apple::native_test_support::gpu_surface::MountedGpuSurface,
     ) -> Arc<dyn std::error::Error + Send + Sync> {
         child.begin_capture(Rc::new(|| {}));
         let outcome = child.render_capture_frame(64, 64);

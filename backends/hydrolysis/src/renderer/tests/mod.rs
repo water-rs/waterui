@@ -1509,12 +1509,9 @@ fn container_label_without_role_names_the_container_only() {
 fn a_naming_scope_keeps_the_elements_own_bounds_when_the_parent_stretched_it() {
     let env = test_environment();
     let mut renderer = test_renderer();
-    let recording = waterui_graphics::backend::Picture::record(|_scene| {});
-    let picture = waterui_graphics::backend::Picture::new(
-        waterui_core::layout::Size::new(24.0, 24.0),
-        nami::constant(recording),
-    );
-    let view = waterui_layout::frame::Frame::new(picture)
+    let canvas = waterui_graphics::canvas::Canvas::new(|_cx| {})
+        .intrinsic_size(waterui_core::layout::Size::new(24.0, 24.0));
+    let view = waterui_layout::frame::Frame::new(canvas)
         .width(8.0)
         .height(8.0)
         .a11y_role(AccessibilityRole::Image)

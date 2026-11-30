@@ -33,10 +33,12 @@ pub mod target;
 pub use cell::{Dirty, NodeCell, NodeCore};
 pub use layers::{CommitReports, Mount, MountStats, SceneFrames};
 pub use placement::{HitClasses, HitGate, Placement, PlacementClock, ScopeDelta};
-#[cfg(any(hydrolysis_scene_view, hydrolysis_gpu))]
+#[cfg(hydrolysis_canvas)]
+pub use program::CanvasSource;
+#[cfg(any(hydrolysis_recorded_leaf, hydrolysis_gpu))]
 pub use program::ProducerContent;
-#[cfg(hydrolysis_scene_view)]
-pub use program::SceneContentSource;
+#[cfg(hydrolysis_shader_paint)]
+pub use program::ShaderPaintSource;
 pub use program::{
     LiveClip, LiveContentEffect, LiveOpacity, LiveTransform, MaterialRequest, ProgramBuilder,
     ScopeKey, ScopeLive, ScopeProps,

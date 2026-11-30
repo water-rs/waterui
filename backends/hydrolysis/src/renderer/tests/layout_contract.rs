@@ -5,7 +5,6 @@ use std::rc::Rc;
 use waterui::{AnyView, Color, Environment, View, ViewExt};
 #[cfg(hydrolysis_gpu)]
 use waterui_graphics::backend::FilteredView;
-use waterui_graphics::backend::NextFrame;
 #[cfg(hydrolysis_gpu)]
 use waterui_graphics::backend::filtrate::{
     Effect, EffectContext, EffectInput, EffectOutput, EffectRenderResult, EffectSetupResult,
@@ -398,30 +397,6 @@ fn retained_subview_relayouts_when_a_widget_leaf_label_invalidates() {
     }
 }
 
-/// Scene content whose natural width is driven by a cell — the drift a
-/// retained sub-view must notice (water-rs/waterui#1957).
-struct Drifting {
-    natural: Rc<Cell<f32>>,
-}
-
-impl waterui_graphics::backend::SceneContent for Drifting {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut cherenkov_record::Recorder,
-        _resources: &mut waterui_graphics::backend::RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        NextFrame::Idle
-    }
-
-    fn intrinsic_size(&self) -> Option<Size> {
-        Some(Size::new(self.natural.get(), 50.0))
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
 /// A two-child row that places each child at the size it measures under an
 /// open proposal and records every placement — the scene's own frame is the
 /// observable a stale box would freeze.
@@ -478,9 +453,9 @@ impl Layout for RecordingRow {
     }
 }
 
-/// `[scene | color]` — the row's first frame is the scene's laid-out box.
+/// `[canvas | color]` — the row's first frame is the canvas's laid-out box.
 struct DriftingRow {
-    scene: waterui_graphics::backend::SceneView,
+    scene: waterui_graphics::canvas::Canvas,
     trace: Trace,
 }
 
@@ -493,26 +468,25 @@ impl View for DriftingRow {
     }
 }
 
-/// A `SceneView` leaf's measured box comes from `intrinsic_size()` — a value,
-/// not a consumable mark — so a natural-size change after mount (a reloaded
-/// image's viewBox) leaves no flag behind. The leaf's `take_layout_dirty` arm
-/// must re-probe the last proposal and report the drift, or the enclosing
-/// retained sub-view keeps the scene at its first box forever
-/// (water-rs/waterui#1957).
+/// A `Canvas` leaf's measured box comes from `intrinsic_size()` — a signal
+/// value, not a consumable mark — so a natural-size change after mount (a
+/// reloaded image's viewBox) leaves no flag behind. The leaf's
+/// `take_layout_dirty` arm must re-probe the last proposal and report the
+/// drift, or the enclosing retained sub-view keeps the canvas at its first box
+/// forever (water-rs/waterui#1957).
 #[test]
 fn retained_subview_relayouts_when_a_scene_leaves_natural_size_moves() {
     use crate::renderer::{RenderContext, tree::RetainedSubview};
     use kurbo::{Affine, Rect as SceneRect};
-    use waterui_graphics::backend::SceneView;
+    use waterui_core::Binding;
+    use waterui_graphics::canvas::Canvas;
 
     let env = test_environment();
     let mut renderer = test_renderer();
-    let natural = Rc::new(Cell::new(100.0f32));
+    let natural = Binding::new(Some(Size::new(100.0, 50.0)));
     let trace = Rc::new(RefCell::new(Vec::new()));
     let mut retained = RetainedSubview::new(AnyView::new(DriftingRow {
-        scene: SceneView::new(Drifting {
-            natural: Rc::clone(&natural),
-        }),
+        scene: Canvas::new(|_cx| {}).intrinsic_size(natural.clone()),
         trace: Rc::clone(&trace),
     }));
     let rect = SceneRect::new(0.0, 0.0, 800.0, 600.0);
@@ -535,7 +509,7 @@ fn retained_subview_relayouts_when_a_scene_leaves_natural_size_moves() {
         100.0,
         "the scene mounts at its natural width"
     );
-    natural.set(200.0);
+    natural.set(Some(Size::new(200.0, 50.0)));
     assert!(
         retained.take_layout_dirty(),
         "a changed natural size must surface as layout drift through the leaf"

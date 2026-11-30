@@ -177,7 +177,7 @@ pub enum RenderNode<E: crate::text::TextEngine> {
     Offset(Box<OffsetNode<E>>),
     /// Holds a retained guard (e.g. a signal-watcher subscription) alive for its
     /// subtree's lifetime; layout-transparent. Recursing through it (instead of
-    /// capturing) lets reactive/effect descendants like `SceneView` reach their
+    /// capturing) lets reactive/effect descendants like `CanvasView` reach their
     /// dedicated nodes.
     Retain(Box<RetainNode<E>>),
     /// A scoped-environment wrapper: carries the environment a subtree was built
@@ -202,11 +202,12 @@ pub enum RenderNode<E: crate::text::TextEngine> {
     /// total count. Re-resolves the window each flush from the enclosing scroll's
     /// pushed viewport, so scrolling reveals new rows without re-dispatch.
     LazyStack(Box<LazyStackNode<E>>),
-    /// A self-drawn scene (`Canvas`/SVG/chart): owns its `SceneContent` directly
-    /// rather than through a frame-ordered effect slot, so a `Dynamic` swap to a
-    /// different scene renders the new content instead of the previous scene's.
-    #[cfg(hydrolysis_scene_view)]
-    SceneView(Box<SceneViewNode<E>>),
+    /// A self-drawn `Canvas` leaf owning its concrete [`CanvasRuntime`].
+    #[cfg(hydrolysis_canvas)]
+    Canvas(Box<CanvasNode<E>>),
+    /// A `ShaderPaintView` leaf owning its concrete [`ShaderPaintRuntime`].
+    #[cfg(hydrolysis_shader_paint)]
+    ShaderPaint(Box<ShaderPaintNode<E>>),
     /// An embedded `GpuView` leaf owning its `GpuContentRuntime`
     /// directly (no cursor-bound slot), composited through an `Rc`-carrying layer.
     #[cfg(hydrolysis_gpu)]
@@ -270,8 +271,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Scroll(node) => &node.core,
             Self::Collection(node) => &node.core,
             Self::LazyStack(node) => &node.core,
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(node) => &node.core,
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => &node.core,
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => &node.core,
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => &node.core,
             #[cfg(hydrolysis_gpu)]
@@ -313,8 +316,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         let own = self.core();
         match self {
             Self::Color(_) | Self::Text(_) | Self::Widget(_) => {}
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(_) => {}
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(_) => {}
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(_) => {}
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(_) | Self::ExternalFrame(_) => {}
             Self::Container(node) => {
@@ -418,8 +423,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             Self::Text(node) => Some(node.accessibility_identity.clone()),
             Self::Container(node) => Some(node.accessibility_identity.clone()),
             Self::Scroll(node) => Some(node.accessibility_identity.clone()),
-            #[cfg(hydrolysis_scene_view)]
-            Self::SceneView(node) => Some(node.accessibility_identity.clone()),
+            #[cfg(hydrolysis_canvas)]
+            Self::Canvas(node) => Some(node.accessibility_identity.clone()),
+            #[cfg(hydrolysis_shader_paint)]
+            Self::ShaderPaint(node) => Some(node.accessibility_identity.clone()),
             #[cfg(hydrolysis_gpu)]
             Self::GpuContent(node) => Some(node.accessibility_identity.clone()),
             #[cfg(hydrolysis_gpu)]

@@ -11,7 +11,6 @@
 use accesskit::{
     Action, ActionData, ActionRequest, Node, NodeId, Role, Toggled, TreeId, TreeUpdate,
 };
-use cherenkov_record::Recorder;
 use nami::Binding;
 use nami::Signal as _;
 use nami::collection::StateList;
@@ -35,8 +34,6 @@ use waterui_form::picker::date::DatePicker;
 use waterui_form::picker::{PickerStyle, picker};
 use waterui_form::secure::secure;
 use waterui_graphics::Color;
-use waterui_graphics::backend::{NextFrame, RecordingResources, SceneContent, SceneView};
-#[cfg(hydrolysis_gpu)]
 use waterui_graphics::gpu::{Context as GpuContext, Frame as GpuFrame};
 #[cfg(hydrolysis_gpu)]
 use waterui_graphics::{GpuContent, GpuView};
@@ -1966,37 +1963,18 @@ fn segmented_picker_hidden_label_still_names_the_group() {
     );
 }
 
-/// A scene that names itself — the label the semantic tree has to offer its
-/// `Image` node, since a scene reaches the tree as anonymous fills.
-struct Chart;
-
-impl SceneContent for Chart {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        NextFrame::Idle
-    }
-
-    fn accessibility_label(&self) -> Option<String> {
-        Some("weekly chart".to_string())
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
 #[test]
-fn scene_view_emits_an_image_leaf_with_its_content_label() {
+fn canvas_emits_an_image_leaf_with_its_offered_label() {
     let mut runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
-        AnyView::new(SceneView::new(Chart))
+        AnyView::new(
+            waterui_graphics::canvas::Canvas::new(|_cx| {})
+                .offered_label(waterui_core::Str::from("weekly chart")),
+        )
     }));
 
     let update = pumped(&mut runtime);
     let (_, image_node) =
-        find_only(&update, Role::Image).expect("the scene view must emit an Image leaf");
+        find_only(&update, Role::Image).expect("the canvas must emit an Image leaf");
     assert_eq!(image_node.label(), Some("weekly chart"));
 }
 

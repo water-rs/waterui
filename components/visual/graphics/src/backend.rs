@@ -1,15 +1,15 @@
 //! The contract a backend implements to realize this crate's leaves.
 //!
 //! Nothing here is for application code. A backend — Apple, Hydrolysis, or
-//! one in its own repository — realizes the scene, picture and filter leaves
-//! as native views, registers the resources their recordings name with its
-//! render target, and records or runs them through the engine. This module
-//! holds every type that work names, together with the engine vocabulary the
-//! contract's signatures are spelled in, so a backend links the same copies
-//! the framework records with.
+//! one in its own repository — realizes the canvas, shader-paint, GPU and
+//! filter leaves as native views, registers the resources their recordings
+//! name with its render target, and records or runs them through the engine.
+//! This module holds every type that work names, together with the engine
+//! vocabulary the contract's signatures are spelled in, so a backend links
+//! the same copies the framework records with.
 
-/// The recorder vocabulary [`SceneContent`] records into and [`Picture`]
-/// holds: `Recorder`, `Draw`, `Content`, `Paint`, the shapes, the colour
+/// The recorder vocabulary [`CanvasView`] and [`ShaderPaintScene`] record
+/// into: `Recorder`, `Draw`, `Content`, `Paint`, the shapes, the colour
 /// types, the resource ids and the `kurbo` geometry.
 pub use cherenkov_record as draw;
 
@@ -34,7 +34,11 @@ pub use cherenkov_cpu;
 #[cfg(feature = "effects")]
 pub use filtrate;
 
-pub use crate::scene::picture::{Picture, PictureRecording, PictureSource};
+pub use crate::canvas::view::{CanvasSession, CanvasView};
+pub use crate::scene::host::{
+    NextFrame, SceneFrame, SceneInvalidator, SceneUpdate, canvas_stretch_axis,
+    invalidate_on_change, resolve_canvas_proposal,
+};
 #[cfg(feature = "cherenkov")]
 pub use crate::scene::resources::SceneCaps;
 pub use crate::scene::resources::{
@@ -43,19 +47,12 @@ pub use crate::scene::resources::{
 };
 #[cfg(feature = "text")]
 pub use crate::scene::resources::{RegisteredText, TextBackend, TextRegistration, TextRequest};
-pub use crate::scene::scene_view::{
-    NextFrame, SceneContent, SceneFrame, SceneInvalidator, SceneUpdate, SceneView,
-    invalidate_on_change, resolve_scene_proposal, scene_stretch_axis,
-};
 pub use crate::scene::source::{
     FontSource, Format, ImageColorSpace, ImageData, ImageFormat, ResourceError, Rgba8, Rgba16F,
     ShaderLanguage, ShaderSource,
 };
-
-/// CPU rasterisation of a [`Picture`], for hosts whose image views take
-/// bitmaps.
-#[cfg(feature = "cpu")]
-pub use crate::scene::raster;
+#[cfg(any(feature = "gpu", feature = "cpu"))]
+pub use crate::shader_paint::{ShaderPaintScene, ShaderPaintSession};
 
 #[cfg(all(feature = "cpu", feature = "effects"))]
 pub use crate::effects::filter_view::CpuEffectError;

@@ -1727,9 +1727,9 @@ mod render {
         use cocoa_ui::MainThreadMarker;
         use nami::binding;
         use waterui_core::View as _;
-        use waterui_graphics::backend::SceneResources;
-        use waterui_graphics::backend::{SceneFrame, SceneUpdate};
-        use waterui_graphics::canvas::CanvasView;
+        use waterui_graphics::backend::{
+            CanvasSession, CanvasView, SceneFrame, SceneResources, SceneUpdate,
+        };
 
         use super::super::text::CoreText;
 
@@ -1750,11 +1750,15 @@ mod render {
         let resources = SceneResources::new(Rc::new(Backend::new(Rc::clone(&registry), u64::MAX)));
         resources.set_text(Rc::new(CoreText::new(mtm, Rc::clone(&registry))));
         let (width, height) = (360_u16, 300_u16);
-        let mut names = resources.recording();
+        let mut session = CanvasSession::new();
+        let initial_frame = SceneFrame {
+            width: f32::from(width),
+            height: f32::from(height),
+            time: waterui_graphics::backend::draw::Instant::now(),
+        };
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
-            let _ = view.build_scene(recorder, &mut names, f32::from(width), f32::from(height));
+            let _ = view.record(&mut session, recorder, &resources, initial_frame);
         });
-        let _held = names.finish();
         let fixture = Fixture::new(Rc::clone(&registry));
         let ctx = fixture.at(px(SCALE));
         let mut tree = Tree::new(&first_list(&mut content), ctx);
@@ -1770,7 +1774,8 @@ mod render {
 
         label.set(String::from("Updated 更新 更新済み 업데이트"));
         let now = waterui_graphics::backend::draw::Instant::now();
-        let update = view.update_scene(
+        let update = view.prepare(
+            &mut session,
             &resources,
             SceneFrame {
                 width: f32::from(width),
@@ -1866,14 +1871,14 @@ mod render {
     }
 
     /// The `CanvasView` a canvas-composed view mounts as.
-    fn canvas_view(view: impl waterui_core::View) -> waterui_graphics::canvas::CanvasView {
+    fn canvas_view(view: impl waterui_core::View) -> waterui_graphics::backend::CanvasView {
         use waterui_core::{AnyView, Environment, View as _};
         let env = Environment::new();
         let canvas = AnyView::new(view.body(&env))
             .downcast::<waterui_graphics::canvas::Canvas>()
             .unwrap_or_else(|_| panic!("the view composes to a canvas"));
         AnyView::new(canvas.body(&env))
-            .downcast::<waterui_graphics::canvas::CanvasView>()
+            .downcast::<waterui_graphics::backend::CanvasView>()
             .map_or_else(|_| panic!("a canvas mounts as a canvas view"), |view| *view)
     }
 
@@ -1942,15 +1947,19 @@ mod render {
         });
         let env = Environment::new();
         let mut scene = *waterui_core::AnyView::new(canvas.body(&env))
-            .downcast::<waterui_graphics::canvas::CanvasView>()
+            .downcast::<waterui_graphics::backend::CanvasView>()
             .unwrap_or_else(|_| panic!("a canvas mounts as a canvas view"));
+        let mut session = waterui_graphics::backend::CanvasSession::new();
         let registry = Rc::new(Registry::default());
         let resources = SceneResources::new(Rc::new(Backend::new(Rc::clone(&registry), u64::MAX)));
-        let mut names = resources.recording();
+        let frame = waterui_graphics::backend::SceneFrame {
+            width: 360.0,
+            height: 240.0,
+            time: waterui_graphics::backend::draw::Instant::now(),
+        };
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
-            let _ = scene.build_scene(recorder, &mut names, 360.0, 240.0);
+            let _ = scene.record(&mut session, recorder, &resources, frame);
         });
-        let _held = names.finish();
         let fixture = Fixture::new(registry);
         let tree = Tree::new(&first_list(&mut content), fixture.at(1.0));
         tree.settle();
@@ -2005,11 +2014,15 @@ mod render {
                 let mut x = MARGIN + (2.0f32.mul_add(-MARGIN, sheet_width) - row) / 2.0;
                 for step in steps {
                     let mut scene = canvas_view(morph(Color::srgb_hex("#3B82F6")).progress(step));
-                    let mut names = resources.recording();
+                    let mut session = waterui_graphics::backend::CanvasSession::new();
+                    let frame = waterui_graphics::backend::SceneFrame {
+                        width,
+                        height,
+                        time: waterui_graphics::backend::draw::Instant::now(),
+                    };
                     let mut content = Content::record(&LayoutSize::new(), |recorder| {
-                        scene.build_scene(recorder, &mut names, width, height);
+                        let _ = scene.record(&mut session, recorder, &resources, frame);
                     });
-                    let _held = names.finish();
                     let tree = Tree::new(&first_list(&mut content), ctx);
                     tree.settle();
                     tree.root().setAnchorPoint(CGPoint::ZERO);
@@ -2057,18 +2070,27 @@ mod render {
         let mut scene = canvas_view(AnimatedMeshGradient::new(
             AnimatedMeshGradientConfig::aqua_bloom().speed(1.0),
         ));
+        let mut session = waterui_graphics::backend::CanvasSession::new();
         let registry = Rc::new(Registry::default());
         let resources = SceneResources::new(Rc::new(Backend::new(Rc::clone(&registry), u64::MAX)));
-        let mut names = resources.recording();
+        let start = Instant::now();
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
-            let next = scene.build_scene(recorder, &mut names, WIDTH_PT, HEIGHT_PT);
+            let next = scene.record(
+                &mut session,
+                recorder,
+                &resources,
+                SceneFrame {
+                    width: WIDTH_PT,
+                    height: HEIGHT_PT,
+                    time: start,
+                },
+            );
             assert_eq!(
                 next,
                 NextFrame::Perpetual,
                 "a gradient bound to the clock asks for every frame, with no end"
             );
         });
-        let _held = names.finish();
         let fixture = Fixture::new(registry);
         let ctx = fixture.at(1.0);
         let mut tree = Tree::new(&first_list(&mut content), ctx);
@@ -2081,9 +2103,9 @@ mod render {
             1,
         );
 
-        let start = Instant::now();
         for time in [start, start + Duration::from_secs(10)] {
-            let update = scene.update_scene(
+            let update = scene.prepare(
+                &mut session,
                 &resources,
                 SceneFrame {
                     width: WIDTH_PT,

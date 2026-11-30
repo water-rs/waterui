@@ -9,19 +9,16 @@
 
 mod support;
 
-use hydrolysis::draw::{Draw, Paint, WorkingColor};
-use kurbo::{Rect, Shape as _};
 use support::{mount_rendered, node_bounds_with_role, nodes};
 use waterui::Str;
 use waterui::ViewExt as _;
 use waterui::accessibility::AccessibilityRole;
 use waterui::component::text;
-use waterui::graphics::color::Color;
-use waterui::layout::{Size, UnitPoint};
-use waterui::reactive::constant;
+use waterui::graphics::canvas::Canvas;
+use waterui::graphics::color::{Color, WorkingColor};
+use waterui::layout::{Rect, Size, UnitPoint};
 use waterui::shape::{Circle, ShapeExt as _};
 use waterui_core::Environment;
-use waterui_graphics::backend::Picture;
 use waterui_graphics::{FlowingGradient, Gradient, ShaderPaintView};
 
 fn linear_gradient_view() -> impl waterui::View {
@@ -52,14 +49,14 @@ fn shader_surface_view() -> impl waterui::View {
 
 /// A drawing that names itself, the way an SVG with a `<title>` does.
 fn labeled_picture_view() -> impl waterui::View {
-    let recording = Picture::record(|recorder| {
-        recorder.fill(
-            Rect::new(0.0, 0.0, 24.0, 24.0).to_path(0.1),
-            Paint::Solid(WorkingColor::new([0.0, 0.0, 0.0, 1.0])),
+    Canvas::new(|cx| {
+        cx.fill(
+            Rect::from_size(Size::new(24.0, 24.0)),
+            WorkingColor::new([0.0, 0.0, 0.0, 1.0]),
         );
-    });
-    Picture::new(Size::new(24.0, 24.0), constant(recording))
-        .offered_label(Str::from("Warning sign"))
+    })
+    .intrinsic_size(Size::new(24.0, 24.0))
+    .offered_label(Str::from("Warning sign"))
 }
 
 /// The same drawing, named by the application instead.

@@ -847,27 +847,13 @@ native_backend! {
         shader_paint: waterui_graphics::ShaderPaintView,
         #[cfg(waterui_feature = "canvas")]
         /// A canvas.
-        canvas: waterui_graphics::canvas::CanvasView,
+        canvas: waterui_graphics::backend::CanvasView,
         #[cfg(waterui_feature = "gpu")]
         /// GPU content.
         gpu: waterui_graphics::backend::GpuContentLeaf,
         #[cfg(waterui_feature = "gpu")]
         /// Frames from an external source.
         external_frame: waterui_graphics::gpu::external::ExternalFrameView,
-        #[cfg(any(
-            waterui_feature = "gpu",
-            waterui_feature = "cpu",
-            waterui_feature = "canvas"
-        ))]
-        /// A retained scene.
-        scene: waterui_graphics::backend::SceneView,
-        #[cfg(any(
-            waterui_feature = "gpu",
-            waterui_feature = "cpu",
-            waterui_feature = "canvas"
-        ))]
-        /// A recorded picture.
-        picture: waterui_graphics::backend::Picture,
         #[cfg(waterui_feature = "video")]
         /// A video without controls.
         video: waterui_video::video::NativeVideoConfig,
@@ -2394,47 +2380,13 @@ mod tests {
         );
     }
 
-    #[cfg(any(
-        waterui_feature = "gpu",
-        waterui_feature = "cpu",
-        waterui_feature = "canvas"
-    ))]
+    #[cfg(waterui_feature = "canvas")]
     #[test]
-    fn scene_and_picture_reach_native_backend_on_static_and_erased_paths() {
-        use waterui_core::Computed;
-        use waterui_core::layout::Size;
-        use waterui_graphics::backend::{
-            NextFrame, Picture, RecordingResources, SceneContent, SceneView, draw::Recorder,
-        };
+    fn canvas_reaches_native_backend_on_static_and_erased_paths() {
+        use waterui_graphics::canvas::Canvas;
 
-        struct ProbeScene;
-
-        impl SceneContent for ProbeScene {
-            fn build_scene(
-                &mut self,
-                _recorder: &mut Recorder,
-                _resources: &mut RecordingResources<'_>,
-                _width: f32,
-                _height: f32,
-            ) -> NextFrame {
-                NextFrame::Idle
-            }
-
-            fn rebuild_for_engine(&mut self) {}
-        }
-
-        assert_eq!(reached(SceneView::new(ProbeScene)), ["scene"]);
-        assert_eq!(reached(AnyView::new(SceneView::new(ProbeScene))), ["scene"]);
-
-        let recording = Computed::constant(Picture::record(|_| {}));
-        assert_eq!(
-            reached(Picture::new(Size::new(16.0, 16.0), recording.clone())),
-            ["picture"]
-        );
-        assert_eq!(
-            reached(AnyView::new(Picture::new(Size::new(16.0, 16.0), recording))),
-            ["picture"]
-        );
+        assert_eq!(reached(Canvas::new(|_| {})), ["canvas"]);
+        assert_eq!(reached(AnyView::new(Canvas::new(|_| {}))), ["canvas"]);
     }
 
     #[cfg(not(waterui_feature = "capture"))]

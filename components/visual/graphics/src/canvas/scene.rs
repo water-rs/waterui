@@ -4,10 +4,10 @@
 //! registration and engine-generation recovery.
 
 use alloc::rc::{Rc, Weak};
-use alloc::string::{String, ToString as _};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
+use core::fmt;
 use std::collections::HashMap;
 
 #[cfg(feature = "text")]
@@ -34,10 +34,10 @@ use crate::canvas::text::TextPlacement;
 use crate::draw::{
     self, Draw as _, FontId, ImageId, Instant, Recorder, ResourceError, ShapeData, kurbo,
 };
+use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
 #[cfg(feature = "text")]
 use crate::scene::resources::RegisteredText;
 use crate::scene::resources::{HeldResources, RecordingResources, SceneResources};
-use crate::scene_view::{NextFrame, SceneContent, SceneFrame, SceneInvalidator, SceneUpdate};
 
 /// A change's metadata as the recorder reads it: an app animation the
 /// change was made under becomes the engine animation that animates the
@@ -505,22 +505,37 @@ fn replay(recording: &Recording, recorder: &mut Recorder, cx: &mut Replay<'_, '_
     }
 }
 
-/// Asks the host for another pass whenever `signal` changes.
-fn invalidating<T: 'static>(signal: &Computed<T>, shared: &Rc<Shared>) -> BoxWatcherGuard {
-    let shared = Rc::downgrade(shared);
-    signal.watch(move |_| {
-        if let Some(shared) = shared.upgrade() {
-            shared.invalidate();
-        }
-    })
+/// Engine-generation state for a mounted [`CanvasView`](super::CanvasView).
+///
+/// Bound to the [`SceneResources`] instance it last recorded against; dropping
+/// it or binding it to a replacement [`SceneResources`] resets cached drawings
+/// and region handles while preserving the canvas's mounted signals, clocks,
+/// and invalidator.
+#[derive(Default)]
+pub struct CanvasSession {
+    drawings: RefCell<HashMap<usize, Cached>>,
+    target: Option<usize>,
+}
+
+impl fmt::Debug for CanvasSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CanvasSession").finish_non_exhaustive()
+    }
+}
+
+impl CanvasSession {
+    /// Creates an uninstalled session ready for its first target.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
 }
 
 /// A mounted canvas: its retained recording, installed as one region per
-/// part, and the drawings recorded for the target it is drawn by.
+/// part, and its semantic attributes and input hooks.
 pub struct CanvasScene {
     shared: Rc<Shared>,
     root: Rc<Part>,
-    drawings: RefCell<HashMap<usize, Cached>>,
     /// The first presented frame's instant: what [`Cx::time`] counts from.
     mounted: Option<Instant>,
     intrinsic: Computed<Option<Size>>,
@@ -530,7 +545,6 @@ pub struct CanvasScene {
     input: Option<super::CanvasInputHandler>,
     #[cfg(feature = "input")]
     caret: Option<super::CanvasCaretQuery>,
-    _attribute_guards: [BoxWatcherGuard; 3],
     /// Holds the canvas's [`CanvasSize`] until the canvas unmounts.
     _size_claim: Claim,
 }
@@ -555,17 +569,9 @@ impl CanvasScene {
         let mut cx = Cx::new(Rc::clone(&shared));
         body(&mut cx);
         let root = Part::new(cx.finish());
-        // Layout and accessibility read these on the host's next pass,
-        // which an invalidation schedules.
-        let attribute_guards = [
-            invalidating(&intrinsic, &shared),
-            invalidating(&label, &shared),
-            invalidating(&value, &shared),
-        ];
         Self {
             shared,
             root,
-            drawings: RefCell::new(HashMap::new()),
             mounted: None,
             intrinsic,
             label,
@@ -574,59 +580,59 @@ impl CanvasScene {
             input,
             #[cfg(feature = "input")]
             caret,
-            _attribute_guards: attribute_guards,
             _size_claim: size_claim,
         }
     }
 
     /// Follows the box, and the frame clock while something observes it.
-    fn follow(&mut self, width: f32, height: f32, time: Option<Instant>) {
-        if let Some(time) = time {
-            let mounted = *self.mounted.get_or_insert(time);
-            self.shared
-                .advance_clocks(time.saturating_duration_since(mounted));
-        }
-        let size = Size::new(width, height);
+    fn follow(&mut self, frame: SceneFrame) {
+        let mounted = *self.mounted.get_or_insert(frame.time);
+        self.shared
+            .advance_clocks(frame.time.saturating_duration_since(mounted));
+        let size = Size::new(frame.width, frame.height);
         if self.shared.size.snapshot() != size {
             self.shared.size.set(&Context::from(size));
         }
     }
 
-    fn session<'s>(&'s self, resources: &'s SceneResources) -> Session<'s> {
-        // A drawing nothing holds any more cannot be drawn again.
-        self.drawings
-            .borrow_mut()
-            .retain(|_, cached| cached.drawing.is_alive());
+    fn bind_session<'s>(
+        &'s self,
+        state: &'s mut CanvasSession,
+        resources: &'s SceneResources,
+    ) -> Session<'s> {
+        let id = resources.table_id();
+        if state.target == Some(id) {
+            // A drawing nothing holds any more cannot be drawn again.
+            state
+                .drawings
+                .borrow_mut()
+                .retain(|_, cached| cached.drawing.is_alive());
+        } else {
+            state.drawings.borrow_mut().clear();
+            drop(self.root.handle.borrow_mut().take());
+            state.target = Some(id);
+        }
         Session {
             resources,
             shared: Rc::downgrade(&self.shared),
-            drawings: &self.drawings,
+            drawings: &state.drawings,
             statuses: RefCell::new(Vec::new()),
         }
     }
-}
 
-impl SceneContent for CanvasScene {
-    fn build_scene(
+    pub(crate) fn prepare(
         &mut self,
-        recorder: &mut Recorder,
-        resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> NextFrame {
-        self.follow(width, height, None);
-        // A fresh recording installs every part anew.
-        drop(self.shared.take_stale());
-        let session = self.session(resources.scene_resources());
-        self.root.install(recorder, &mut |part, recorder| {
-            session.record(part, recorder);
-        });
-        session.publish_statuses();
-        self.shared.frame_request()
-    }
-
-    fn update_scene(&mut self, resources: &SceneResources, frame: SceneFrame) -> SceneUpdate {
-        self.follow(frame.width, frame.height, Some(frame.time));
+        state: &mut CanvasSession,
+        resources: &SceneResources,
+        frame: SceneFrame,
+    ) -> SceneUpdate {
+        self.follow(frame);
+        if state.target != Some(resources.table_id()) {
+            state.drawings.borrow_mut().clear();
+            drop(self.root.handle.borrow_mut().take());
+            state.target = None;
+            return SceneUpdate::Record;
+        }
         let installed = self
             .root
             .handle
@@ -636,7 +642,7 @@ impl SceneContent for CanvasScene {
         if !installed {
             return SceneUpdate::Record;
         }
-        let session = self.session(resources);
+        let session = self.bind_session(state, resources);
         // Each stale region records again in the order it changed; one
         // inside a region recorded again since is already current.
         for stale in self.shared.take_stale() {
@@ -660,44 +666,54 @@ impl SceneContent for CanvasScene {
         }
     }
 
-    fn rebuild_for_engine(&mut self) {
-        // Recorded drawings name the replaced engine's registrations, and
-        // the installed recording is the replaced engine's; the next record
-        // installs everything again on the new one.
-        self.drawings.borrow_mut().clear();
-        drop(self.root.handle.borrow_mut().take());
+    pub(crate) fn record(
+        &mut self,
+        state: &mut CanvasSession,
+        recorder: &mut Recorder,
+        resources: &SceneResources,
+        frame: SceneFrame,
+    ) -> NextFrame {
+        self.follow(frame);
+        // A fresh recording installs every part anew.
+        drop(self.shared.take_stale());
+        let session = self.bind_session(state, resources);
+        self.root.install(recorder, &mut |part, recorder| {
+            session.record(part, recorder);
+        });
+        session.publish_statuses();
+        self.shared.frame_request()
     }
 
-    fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
+    pub(crate) fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
         self.shared.set_invalidator(invalidator);
     }
 
-    fn intrinsic_size(&self) -> Option<Size> {
-        self.intrinsic.snapshot()
+    pub(crate) const fn intrinsic_size(&self) -> &Computed<Option<Size>> {
+        &self.intrinsic
     }
 
-    fn accessibility_label(&self) -> Option<String> {
-        self.label.snapshot().map(|label| label.to_string())
+    pub(crate) const fn label(&self) -> &Computed<Option<Str>> {
+        &self.label
     }
 
-    fn accessibility_value(&self) -> Option<String> {
-        self.value.snapshot().map(|value| value.to_string())
+    pub(crate) const fn value(&self) -> &Computed<Option<Str>> {
+        &self.value
     }
 
     #[cfg(feature = "input")]
-    fn wants_input_events(&self) -> bool {
+    pub(crate) const fn wants_input_events(&self) -> bool {
         self.input.is_some()
     }
 
     #[cfg(feature = "input")]
-    fn input(&mut self, event: &crate::input::SurfaceInputEvent) {
+    pub(crate) fn input(&self, event: &crate::input::SurfaceInputEvent) {
         if let Some(handler) = &self.input {
             handler(event);
         }
     }
 
     #[cfg(feature = "input")]
-    fn ime_caret(&self) -> Option<crate::draw::kurbo::Rect> {
+    pub(crate) fn ime_caret(&self) -> Option<crate::draw::kurbo::Rect> {
         self.caret
             .as_ref()
             .and_then(|query| query())

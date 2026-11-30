@@ -6,23 +6,17 @@
 //! swapchain destructor and aborted the process. Validation now happens at
 //! the first owned point on each ingest path: `check_well_formed_image`
 //! refuses the peniko payloads `Recording::image` lowers, and
-//! `cherenkov::ImageData::new` — whose `Err` names the expected and actual
-//! byte counts and the format — guards the `SceneResources::image`
-//! registration a `SceneContent::build_scene` drives.
+//! `ImageSource::new` (via `cherenkov::ImageData::new`) refuses malformed
+//! buffers before a `Canvas` can register them.
 
 use std::cell::RefCell;
 use std::sync::Arc;
 
-use cherenkov_record::Recorder;
-use cherenkov_record::{Draw, ImagePattern, Paint, Sampling};
-use kurbo::Rect;
 use peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
 use waterui::{AnyView, View};
 use waterui_core::handler::AnyViewBuilder;
-use waterui_graphics::backend::Rgba8;
-use waterui_graphics::backend::{
-    NextFrame, RecordingResources, SceneContent, SceneInvalidator, SceneView,
-};
+use waterui_core::layout::{Rect, Size};
+use waterui_graphics::canvas::{Canvas, ImageSource, PixelBuffer, PixelFormat};
 
 use super::{MinimalTestTheme, test_environment};
 use crate::HeadlessRuntime;
@@ -82,120 +76,33 @@ fn runtime_with(view: impl View) -> HeadlessRuntime {
     )
 }
 
-/// Scene content that records a single image op into the scene it is handed —
-/// the real `build_scene` ingest boundary from the issue.
-struct ImagePane {
-    draw: fn(&mut Recorder, &mut RecordingResources<'_>, &mut ImageHandle),
-    /// The live registration the recordings name. `Registered` is RAII — the
-    /// engine unregisters the image when the last handle drops, so a pane that
-    /// registers keeps the handle for the pane's life.
-    image: ImageHandle,
-}
-
-/// A retained `Registered` image handle, `None` until the pane registers.
-type ImageHandle = Option<waterui_graphics::backend::Registered<cherenkov_record::ImageId>>;
-
-impl SceneContent for ImagePane {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        (self.draw)(recorder, resources, &mut self.image);
-        NextFrame::Idle
-    }
-
-    fn set_invalidator(&mut self, _invalidator: Option<SceneInvalidator>) {}
-
-    fn rebuild_for_engine(&mut self) {
-        self.image = None;
-    }
-}
-
-/// The bytes the issue's malformed case ships — the 100-byte grayscale plane
-/// a 10x10 `Rgba8` upload needs 400 of.
-fn malformed_blob() -> Arc<[u8]> {
-    Arc::from(vec![0u8; 100])
-}
-
-/// The issue's verbatim failure: an image upload of a grayscale buffer
-/// labelled `Rgba8`, through the retained tree's scene flush.
 #[test]
-#[should_panic(expected = "10x10 Rgba8 needs 400 bytes, got 100")]
-fn scene_view_rejects_malformed_image_at_image_upload() {
-    let mut runtime = runtime_with(SceneView::new(ImagePane {
-        draw: |recorder, resources, _| {
-            let image = resources
-                .image(
-                    waterui_graphics::backend::ImageData::<Rgba8>::new(10, 10, malformed_blob())
-                        .expect("hydrolysis scene ingest must name malformed Rgba8 data"),
-                )
-                .expect("hydrolysis scene ingest: image registration failed");
-            let image = resources.name(&image).expect("registered on this target");
-            recorder.image(image, Rect::new(0.0, 0.0, 10.0, 10.0), Sampling::Linear);
-        },
-        image: None,
-    }));
-    let _ = runtime.pump(false);
+fn canvas_image_source_rejects_malformed_rgba8_buffer() {
+    let err = ImageSource::new(PixelBuffer::new(
+        10,
+        10,
+        PixelFormat::Rgba8,
+        Arc::<[u8]>::from(vec![0u8; 100]),
+    ))
+    .expect_err("a malformed Rgba8 buffer is refused at ImageSource construction");
+    assert!(
+        err.to_string()
+            .contains("10x10 Rgba8 needs 400 bytes, got 100"),
+        "{err}"
+    );
 }
 
-/// The same malformed buffer carried inside an `ImagePattern` fill: the
-/// ingest check must see through the paint, not just the `image` entrypoint.
 #[test]
-#[should_panic(expected = "10x10 Rgba8 needs 400 bytes, got 100")]
-fn scene_view_rejects_malformed_image_inside_a_fill_paint() {
-    let mut runtime = runtime_with(SceneView::new(ImagePane {
-        draw: |recorder, resources, _| {
-            let image = resources
-                .image(
-                    waterui_graphics::backend::ImageData::<Rgba8>::new(10, 10, malformed_blob())
-                        .expect("hydrolysis scene ingest must name malformed Rgba8 data"),
-                )
-                .expect("hydrolysis scene ingest: image registration failed");
-            recorder.fill(
-                Rect::new(0.0, 0.0, 10.0, 10.0),
-                Paint::Image(ImagePattern {
-                    image: resources.name(&image).expect("registered on this target"),
-                    transform: kurbo::Affine::IDENTITY,
-                    extend_x: cherenkov_record::Extend::Pad,
-                    extend_y: cherenkov_record::Extend::Pad,
-                    sampling: Sampling::Linear,
-                }),
-            );
-        },
-        image: None,
-    }));
-    let _ = runtime.pump(false);
-}
-
-/// A correctly sized image records into the scene without complaint — the
-/// check only fires on malformed input.
-#[test]
-fn scene_view_accepts_a_well_formed_image() {
-    let mut runtime = runtime_with(SceneView::new(ImagePane {
-        draw: |recorder, resources, image| {
-            if image.is_none() {
-                *image = Some(
-                    resources
-                        .image(
-                            waterui_graphics::backend::ImageData::<Rgba8>::new(
-                                10,
-                                10,
-                                Arc::<[u8]>::from(vec![0u8; 400]),
-                            )
-                            .expect("a well-formed Rgba8 image is accepted"),
-                        )
-                        .expect("hydrolysis scene ingest: image registration failed"),
-                );
-            }
-            let id = resources
-                .name(image.as_ref().expect("the pane registered its image"))
-                .expect("registered on this target");
-            recorder.image(id, Rect::new(0.0, 0.0, 10.0, 10.0), Sampling::Linear);
-        },
-        image: None,
+fn canvas_accepts_a_well_formed_image() {
+    let image = ImageSource::new(PixelBuffer::new(
+        10,
+        10,
+        PixelFormat::Rgba8,
+        Arc::<[u8]>::from(vec![0u8; 400]),
+    ))
+    .expect("a well-formed Rgba8 image is accepted");
+    let mut runtime = runtime_with(Canvas::new(move |cx| {
+        cx.image(image, Rect::from_size(Size::new(10.0, 10.0)));
     }));
     let _ = runtime.pump(false);
 }

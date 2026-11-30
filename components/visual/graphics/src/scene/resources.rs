@@ -3,8 +3,9 @@
 //! A host builds one [`SceneResources`] over the render target it already
 //! selected — the `SceneBackend` its `cherenkov` engine fills, or another
 //! target's own registry — and keeps it for as long as that target lives.
-//! Each recording of scene content borrows it as [`RecordingResources`],
-//! which is what [`SceneContent::build_scene`] receives.
+//! Each recording of a scene leaf borrows it as [`RecordingResources`],
+//! which is what [`CanvasView::record`] and [`ShaderPaintScene::record`]
+//! receive.
 //!
 //! # Who holds a registration
 //!
@@ -39,7 +40,8 @@
 //! silent miss; a source in a language the target does not draw is a
 //! [`ResourceError::Shader`] naming the language it got.
 //!
-//! [`SceneContent::build_scene`]: crate::backend::SceneContent::build_scene
+//! [`CanvasView::record`]: crate::backend::CanvasView::record
+//! [`ShaderPaintScene::record`]: crate::backend::ShaderPaintScene::record
 //! [`SceneResources`]: crate::backend::SceneResources
 //! [`RecordingResources`]: crate::backend::RecordingResources
 //! [`RecordingResources::name`]: crate::backend::RecordingResources::name
@@ -825,10 +827,11 @@ impl fmt::Debug for HeldResources {
 /// ```
 ///
 /// A host begins one with [`SceneResources::recording`] for each recording it
-/// makes, hands it to every [`SceneContent::build_scene`] that records into
-/// that recording, and takes the set with [`finish`](Self::finish).
+/// makes, hands it to [`CanvasView::record`] or [`ShaderPaintScene::record`],
+/// and takes the set with [`finish`](Self::finish).
 ///
-/// [`SceneContent::build_scene`]: crate::backend::SceneContent::build_scene
+/// [`CanvasView::record`]: crate::backend::CanvasView::record
+/// [`ShaderPaintScene::record`]: crate::backend::ShaderPaintScene::record
 pub struct RecordingResources<'a> {
     resources: &'a SceneResources,
     held: HashMap<usize, Rc<dyn HeldEntry>>,
@@ -836,6 +839,7 @@ pub struct RecordingResources<'a> {
 
 impl RecordingResources<'_> {
     /// The engine-scoped table this recording borrows.
+    #[cfg(any(test, feature = "gpu", feature = "cpu"))]
     pub(crate) const fn scene_resources(&self) -> &SceneResources {
         self.resources
     }
@@ -865,8 +869,7 @@ impl RecordingResources<'_> {
     }
 
     /// Holds every registration in `held` for this recording too — for a
-    /// recording that draws another one, such as a picture recorded with
-    /// [`Picture::record_with`](crate::backend::Picture::record_with).
+    /// recording that embeds a pre-lowered [`Drawing`](crate::canvas::Drawing).
     ///
     /// A `held` that belongs to another target's [`SceneResources`] is a
     /// contract violation: its ids mean nothing on this target, so the call
@@ -1051,11 +1054,11 @@ impl Table {
 /// Constructed once from the host's already-selected target — the
 /// `SceneBackend` its registry fills, with its `ShaderBackend` when the
 /// target draws shader paints — and lent, as [`RecordingResources`], to
-/// every [`SceneContent::build_scene`] on that target; see the module
-/// documentation for the ownership contract. The table holds the registry
-/// strongly and its registrations weakly: it never keeps a resource alive,
-/// so it can live as long as the target does without pinning anything that
-/// is no longer drawn.
+/// every [`CanvasView::record`] or [`ShaderPaintScene::record`] on that
+/// target; see the module documentation for the ownership contract. The table
+/// holds the registry strongly and its registrations weakly: it never keeps a
+/// resource alive, so it can live as long as the target does without pinning
+/// anything that is no longer drawn.
 ///
 /// Deduplication is exact. Each live registration keeps the bytes it was made
 /// from — the `Arc` the request handed over, not a copy; owned shader text is
@@ -1081,12 +1084,16 @@ impl Table {
 /// [`ResourceError::OverBudget`], before anything is queued, never as a
 /// failed render.
 ///
-/// [`SceneContent::build_scene`]: crate::backend::SceneContent::build_scene
+/// [`CanvasView::record`]: crate::backend::CanvasView::record
+/// [`ShaderPaintScene::record`]: crate::backend::ShaderPaintScene::record
 pub struct SceneResources {
     table: Rc<Table>,
 }
 
 impl SceneResources {
+    pub(crate) fn table_id(&self) -> usize {
+        Rc::as_ptr(&self.table) as usize
+    }
     /// Resource registration over `backend`, the registry of the host's
     /// already-selected render target — fonts and image uploads, no shader
     /// paints: a shader source reports [`ResourceError::Unsupported`] at
@@ -1418,7 +1425,8 @@ pub mod tests {
     use super::{
         Content, HeldResources, RecordingResources, Registered, SceneResources, SourceBytes,
     };
-    use crate::scene_view::{NextFrame, SceneContent, SceneFrame, SceneUpdate};
+    use crate::backend::{CanvasSession, CanvasView};
+    use crate::host::{SceneFrame, SceneUpdate};
 
     fn null_engine() -> (Rc<Engine<Null>>, Receiver<Event>) {
         let (events, probe) = channel();
@@ -1540,16 +1548,14 @@ pub mod tests {
                 image: None,
             }
         }
-    }
 
-    impl SceneContent for LateImage {
-        fn build_scene(
+        fn record(
             &mut self,
             recorder: &mut Recorder,
             resources: &mut RecordingResources<'_>,
             width: f32,
             height: f32,
-        ) -> NextFrame {
+        ) {
             self.frame += 1;
             let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
             recorder.fill(bounds, WorkingColor::BLACK);
@@ -1567,11 +1573,6 @@ pub mod tests {
             } else {
                 self.image = None;
             }
-            NextFrame::Idle
-        }
-
-        fn rebuild_for_engine(&mut self) {
-            self.image = None;
         }
     }
 
@@ -1584,9 +1585,7 @@ pub mod tests {
     }
 
     /// Every image id `commands` draws, counting the ones inside recorded
-    /// pictures: drawing a `PictureRecording` emits one `Command::Picture`
-    /// whose shared list carries the images, so a flat scan reports nothing
-    /// for exactly the content these tests mount.
+    /// pictures.
     fn drawn_images(commands: &[Command], drawn: &mut Vec<ImageId>) {
         for command in commands {
             match command {
@@ -1599,7 +1598,7 @@ pub mod tests {
         }
     }
 
-    /// What one frame did: whether the content kept its installed recording,
+    /// What one frame did: whether the leaf kept its installed recording,
     /// the image ids a new recording draws (none when it was kept), and the
     /// render-thread events from updating or recording it through rendering
     /// it.
@@ -1609,8 +1608,8 @@ pub mod tests {
         pub events: Vec<Event>,
     }
 
-    /// A host mounting one content on a `Null` engine's surface root, holding
-    /// the installed recording's resources the way a real host does.
+    /// A host mounting content on a `Null` engine's surface root, holding the
+    /// installed recording's resources the way a real host does.
     pub struct Mount {
         engine: Rc<Engine<Null>>,
         probe: Receiver<Event>,
@@ -1635,11 +1634,14 @@ pub mod tests {
             }
         }
 
-        /// Records `content` without installing the recording.
-        pub fn record(&self, content: &mut dyn SceneContent) -> Recorded {
+        /// Records `f` without installing the recording.
+        pub fn record_with(
+            &self,
+            f: impl FnOnce(&mut Recorder, &mut RecordingResources<'_>, f32, f32),
+        ) -> Recorded {
             let mut resources = self.resources.recording();
             let mut recorded = self.surface.record(|recorder| {
-                content.build_scene(recorder, &mut resources, 8.0, 8.0);
+                f(recorder, &mut resources, 8.0, 8.0);
             });
             let mut drawn = Vec::new();
             drawn_images(recorded.snapshot().commands(), &mut drawn);
@@ -1670,19 +1672,35 @@ pub mod tests {
             self.probe.try_iter().collect()
         }
 
-        /// One host frame, as a host keeping recordings installed presents
-        /// it: the content follows the frame, and is recorded and installed
-        /// only when it keeps no recording it can update; then render.
-        pub fn frame(&self, content: &mut dyn SceneContent) -> FrameReport {
+        /// Records and installs `f`, then renders one frame.
+        pub fn frame_with(
+            &self,
+            f: impl FnOnce(&mut Recorder, &mut RecordingResources<'_>, f32, f32),
+        ) -> FrameReport {
             let time = FrameTime::now();
-            let update = content.update_scene(
-                &self.resources,
-                SceneFrame {
-                    width: 8.0,
-                    height: 8.0,
-                    time: time.instant(),
-                },
-            );
+            let recorded = self.record_with(f);
+            let drawn = recorded.drawn.clone();
+            self.install(recorded);
+            FrameReport {
+                retained: false,
+                drawn,
+                events: self.render_at(time),
+            }
+        }
+
+        /// Presents one host frame of `view` with `session`.
+        pub fn frame_canvas(
+            &self,
+            view: &mut CanvasView,
+            session: &mut CanvasSession,
+        ) -> FrameReport {
+            let time = FrameTime::now();
+            let frame = SceneFrame {
+                width: 8.0,
+                height: 8.0,
+                time: time.instant(),
+            };
+            let update = view.prepare(session, &self.resources, frame);
             if let SceneUpdate::Retained { .. } = update {
                 return FrameReport {
                     retained: true,
@@ -1690,7 +1708,9 @@ pub mod tests {
                     events: self.render_at(time),
                 };
             }
-            let recorded = self.record(content);
+            let recorded = self.record_with(|recorder, resources, _, _| {
+                view.record(session, recorder, resources.scene_resources(), frame);
+            });
             let drawn = recorded.drawn.clone();
             self.install(recorded);
             FrameReport {
@@ -1748,7 +1768,7 @@ pub mod tests {
         let mut content = LateImage::new();
 
         for _ in 0..2 {
-            let report = mount.frame(&mut content);
+            let report = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
             assert_eq!(report.drawn, Vec::<ImageId>::new());
             assert!(
                 added_images(&report.events).is_empty(),
@@ -1756,7 +1776,7 @@ pub mod tests {
             );
         }
 
-        let third = mount.frame(&mut content);
+        let third = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         let registered = added_images(&third.events);
         assert_eq!(
             registered.len(),
@@ -1777,7 +1797,7 @@ pub mod tests {
         assert_eq!(Some(&shared), content.image.as_ref());
         drop(shared);
 
-        let fourth = mount.frame(&mut content);
+        let fourth = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(fourth.drawn, [id], "a held image keeps drawing");
         assert!(
             added_images(&fourth.events).is_empty(),
@@ -1788,7 +1808,7 @@ pub mod tests {
             "dropping a shared clone must not release a registration the content still holds"
         );
 
-        let fifth = mount.frame(&mut content);
+        let fifth = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(fifth.drawn, Vec::<ImageId>::new());
         assert!(content.image.is_none());
         assert_released_then_replaced(&fifth, id);
@@ -1824,9 +1844,9 @@ pub mod tests {
         let mount = Mount::new();
         let mut content = LateImage::drawing_until(5);
         for _ in 0..3 {
-            mount.frame(&mut content);
+            mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         }
-        let fourth = mount.frame(&mut content);
+        let fourth = mount.frame_with(|rec, res, w, h| content.record(rec, res, w, h));
         let [id] = fourth.drawn[..] else {
             panic!("the fourth frame draws the image: {:?}", fourth.drawn);
         };
@@ -1835,7 +1855,7 @@ pub mod tests {
         // registration the installed fourth recording holds. The host
         // discards it: dropping its share must not release what the
         // installed recording draws.
-        let fifth = mount.record(&mut content);
+        let fifth = mount.record_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(fifth.drawn, [id]);
         assert!(
             !fifth.held.entries.is_empty(),
@@ -1849,7 +1869,7 @@ pub mod tests {
 
         // The sixth recording lets the image go, and the host renders before
         // installing it: the fourth recording is still the one drawn.
-        let sixth = mount.record(&mut content);
+        let sixth = mount.record_with(|rec, res, w, h| content.record(rec, res, w, h));
         assert_eq!(sixth.drawn, Vec::<ImageId>::new());
         assert!(content.image.is_none());
         let rendered = mount.render();

@@ -16,7 +16,6 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use cherenkov_record::Recorder;
 use nami::Signal as _;
 use waterui::ViewExt as _;
 use waterui::component::text;
@@ -25,9 +24,7 @@ use waterui_core::AnyView;
 use waterui_core::Binding;
 use waterui_core::View;
 use waterui_core::handler::AnyViewBuilder;
-use waterui_graphics::backend::{
-    NextFrame, RecordingResources, SceneContent, SceneInvalidator, SceneView,
-};
+use waterui_graphics::canvas::Canvas;
 use waterui_graphics::gpu::{
     Context as GpuContext, ExternalFrameSource, ExternalFrameView, Frame as GpuFrame, FrameOutput,
 };
@@ -661,61 +658,33 @@ fn a_view_that_does_not_want_input_receives_none() {
 /// Scene content that handles its own input, recording what reaches it and
 /// redrawing through its invalidator on every key, the way a terminal redraws
 /// the grid a keystroke changed.
-struct SceneProbe {
-    log: ProbeLog,
-    builds: Rc<RefCell<usize>>,
-    invalidator: Option<SceneInvalidator>,
-}
+fn scene_probe(log: ProbeLog, builds: Rc<RefCell<usize>>) -> Canvas {
+    use waterui_core::layout::{Point as LPoint, Rect as LRect, Size as LSize};
 
-impl SceneContent for SceneProbe {
-    fn build_scene(
-        &mut self,
-        _recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        _width: f32,
-        _height: f32,
-    ) -> NextFrame {
-        *self.builds.borrow_mut() += 1;
-        NextFrame::Idle
-    }
-
-    fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
-        self.invalidator = invalidator;
-    }
-
-    fn rebuild_for_engine(&mut self) {
-        self.invalidator = None;
-    }
-
-    fn wants_input_events(&self) -> bool {
-        true
-    }
-
-    fn input(&mut self, event: &SurfaceInputEvent) {
-        self.log.0.borrow_mut().push(event.clone());
-        if matches!(event, SurfaceInputEvent::Key { .. }) {
-            let invalidator = self
-                .invalidator
-                .as_ref()
-                .expect("a mounted scene holds its invalidator");
-            invalidator();
+    let tick = Binding::new(0_u64);
+    Canvas::new({
+        let tick = tick.clone();
+        move |cx| {
+            let builds = Rc::clone(&builds);
+            cx.scope(tick, move |_cx, _| {
+                *builds.borrow_mut() += 1;
+            });
         }
-    }
-
-    fn ime_caret(&self) -> Option<kurbo::Rect> {
-        Some(kurbo::Rect::new(10.0, 20.0, 12.0, 38.0))
-    }
+    })
+    .on_input(move |event| {
+        log.0.borrow_mut().push(event.clone());
+        if matches!(event, SurfaceInputEvent::Key { .. }) {
+            tick.set(tick.snapshot() + 1);
+        }
+    })
+    .on_ime_caret(|| Some(LRect::new(LPoint::new(10.0, 20.0), LSize::new(2.0, 18.0))))
 }
 
 #[test]
 fn scene_content_that_wants_input_is_routed_like_a_surface() {
     let log = ProbeLog::default();
     let builds = Rc::new(RefCell::new(0));
-    let mut runtime = runtime_with(SceneView::new(SceneProbe {
-        log: log.clone(),
-        builds: Rc::clone(&builds),
-        invalidator: None,
-    }));
+    let mut runtime = runtime_with(scene_probe(log.clone(), Rc::clone(&builds)));
     let start = Instant::now();
     settled(&mut runtime, start);
     assert_eq!(
@@ -1368,12 +1337,7 @@ fn context_menu_claims_the_secondary_button_over_an_input_surface() {
 
     let log = ProbeLog::default();
     let mut runtime = runtime_with(
-        SceneView::new(SceneProbe {
-            log: log.clone(),
-            builds: Rc::new(RefCell::new(0)),
-            invalidator: None,
-        })
-        .context_menu(vec!["Copy".action(|| {})]),
+        scene_probe(log.clone(), Rc::new(RefCell::new(0))).context_menu(vec!["Copy".action(|| {})]),
     );
     let start = Instant::now();
     settled(&mut runtime, start);
@@ -1417,14 +1381,8 @@ fn an_empty_context_menu_mounts_no_popup_and_keeps_the_secondary_press() {
     use accesskit::Role;
 
     let log = ProbeLog::default();
-    let mut runtime = runtime_with(
-        SceneView::new(SceneProbe {
-            log: log.clone(),
-            builds: Rc::new(RefCell::new(0)),
-            invalidator: None,
-        })
-        .context_menu(()),
-    );
+    let mut runtime =
+        runtime_with(scene_probe(log.clone(), Rc::new(RefCell::new(0))).context_menu(()));
     let start = Instant::now();
     settled(&mut runtime, start);
     let _ = log.drain();
@@ -1468,11 +1426,7 @@ fn an_empty_context_menu_mounts_no_popup_and_keeps_the_secondary_press() {
 #[test]
 fn secondary_button_reaches_an_input_surface_without_a_context_menu() {
     let log = ProbeLog::default();
-    let mut runtime = runtime_with(SceneView::new(SceneProbe {
-        log: log.clone(),
-        builds: Rc::new(RefCell::new(0)),
-        invalidator: None,
-    }));
+    let mut runtime = runtime_with(scene_probe(log.clone(), Rc::new(RefCell::new(0))));
     let start = Instant::now();
     settled(&mut runtime, start);
     let _ = log.drain();

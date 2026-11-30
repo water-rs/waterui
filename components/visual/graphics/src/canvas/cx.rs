@@ -28,7 +28,7 @@ use crate::canvas::resource::{GlyphRun, ImageSource};
 use crate::canvas::text::TextPlacement;
 use crate::color::{Color, WorkingColor};
 use crate::draw::{Recorder, Region, ShapeData};
-use crate::scene_view::{NextFrame, SceneInvalidator};
+use crate::host::{NextFrame, SceneInvalidator};
 
 /// What every context of one mounted canvas shares.
 pub struct Shared {

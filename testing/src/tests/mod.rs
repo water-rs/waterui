@@ -25,9 +25,7 @@ use waterui::accessibility::AccessibilityGeometry;
 use waterui::app::App;
 use waterui::component::list::List;
 use waterui::component::{text, vstack};
-use waterui::graphics::WorkingColor;
-use waterui::graphics::backend::draw::{self, Draw as _, Recorder};
-use waterui::graphics::backend::{NextFrame, RecordingResources, SceneContent, SceneView};
+use waterui::graphics::backend::CanvasView;
 use waterui::graphics::canvas::Canvas;
 use waterui::graphics::color::Srgb;
 use waterui::layout::scroll::{Axis, ScrollView};
@@ -966,53 +964,14 @@ fn canvas_and_text_expose_accessibility_nodes_semantically() {
         .assert_exists();
 }
 
-/// A `SceneView` marked to merge exposes its accessibility node on the
-/// semantic pipeline: the role and label are view-tree metadata, the scene's
-/// pixels are the rendered pipeline's concern.
 #[test]
-fn scene_view_exposes_accessibility_node_semantically() {
-    let mut app = ui().viewport(96, 72).mount(|| {
-        SceneView::new(TestSceneContent(Rc::new(Cell::new(false))))
-            .a11y_role(waterui::accessibility::AccessibilityRole::Image)
-            .a11y_label("Scene layer")
-    });
-    app.query()
-        .role(Role::IMAGE)
-        .label("Scene layer")
-        .assert_exists();
-}
-
-struct TestSceneContent(Rc<Cell<bool>>);
-
-impl SceneContent for TestSceneContent {
-    fn build_scene(
-        &mut self,
-        recorder: &mut Recorder,
-        _resources: &mut RecordingResources<'_>,
-        width: f32,
-        height: f32,
-    ) -> NextFrame {
-        self.0.set(true);
-        let rect = kurbo::Rect::from_origin_size(
-            (8.0, 8.0),
-            (f64::from(width.min(40.0)), f64::from(height.min(24.0))),
-        );
-        let red = draw::Color::<draw::Srgb>::new([1.0, 0.0, 0.0, 1.0]);
-        recorder.fill(rect, WorkingColor::from(red));
-        NextFrame::Idle
-    }
-
-    fn rebuild_for_engine(&mut self) {}
-}
-
-#[test]
-fn scene_view_body_resolves_to_native() {
+fn canvas_body_resolves_to_native_canvas_view() {
     let env = waterui_core::Environment::new();
-    let body = SceneView::new(TestSceneContent(Rc::new(Cell::new(false)))).body(&env);
+    let body = Canvas::new(|_| {}).body(&env).body(&env);
     let any = AnyView::new(body);
     assert!(
-        any.is::<Native<SceneView>>(),
-        "expected SceneView body to resolve directly to Native<SceneView>"
+        any.is::<Native<CanvasView>>(),
+        "expected Canvas body to resolve to Native<CanvasView>"
     );
 }
 

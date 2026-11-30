@@ -134,10 +134,10 @@ pub type RasterEngine = cherenkov::Engine<cherenkov_cpu::Raster>;
 /// The engine state of one GPU device generation: the `Rc<GpuEngine>`, the
 /// ONE `Rc<SceneResources>` registration table every window and capture
 /// mount on the generation's device shares, and how the device takes the
-/// engine's shaders. Retained `SceneContent` associates its engine-bound
-/// state with this table's identity, so the pair is created together and
-/// expires together — the generation that replaces a lost device opens a
-/// fresh pair.
+/// engine's shaders. Retained `CanvasSession` and `ShaderPaintSession` associate
+/// their engine-bound state with this table's identity, so the pair is created
+/// together and expires together — the generation that replaces a lost device
+/// opens a fresh pair.
 #[cfg(hydrolysis_gpu_painter)]
 pub struct SharedEngineState {
     pub engine: Rc<GpuEngine>,

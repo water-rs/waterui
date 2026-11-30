@@ -37,9 +37,7 @@ use image::{ExtendedColorType, ImageEncoder as _};
 use waterui_core::contract_violation;
 
 use crate::canvas::{Drawing, lower_drawing};
-use crate::scene::picture::PictureRecording;
 use crate::scene::resources::{HeldResources, SceneCaps, SceneResources};
-use crate::scene::scene_view::SceneContent;
 
 /// A non-empty pixel size for an offscreen target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -230,14 +228,6 @@ fn p3_to_srgb(p3: [f32; 3]) -> [f32; 3] {
     filtrate_core::space::transform(&filtrate_core::space::P3_TO_SRGB, p3)
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "a texture side is far below f32's exact integer range"
-)]
-fn pixels_to_points(pixels: u32, scale: f32) -> f32 {
-    pixels as f32 / scale
-}
-
 /// The transform that scales `drawing`'s points to fill `size` pixels.
 #[expect(
     clippy::cast_precision_loss,
@@ -339,176 +329,6 @@ impl<B: SceneCaps + Uploads<Rgba8> + Uploads<Rgba16F>> OffscreenRenderer<B> {
             resources: B::resources(engine.clone()),
             engine,
         })
-    }
-
-    /// The engine's resource registration, for drawings that name fonts,
-    /// images or shader paints: handles minted anywhere else are not this
-    /// engine's.
-    #[must_use]
-    pub const fn resources(&self) -> &SceneResources {
-        &self.resources
-    }
-
-    /// Records `content` laid out at `size / scale` points, renders one frame
-    /// at `size` pixels and reads it back.
-    ///
-    /// The content records against this engine's [`SceneResources`], so what
-    /// it registers while drawing is this engine's; it keeps those handles
-    /// across renders the way it would on a window. The recording holds what
-    /// it names until the frame has been read back.
-    ///
-    /// # Errors
-    /// [`OffscreenError`] when the surface cannot be created, the frame does
-    /// not render, or the target cannot be read back.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn render(
-        &self,
-        content: &mut dyn SceneContent,
-        size: OffscreenSize,
-        scale: f32,
-    ) -> Result<OffscreenImage, OffscreenError> {
-        let width = pixels_to_points(size.width(), scale);
-        let height = pixels_to_points(size.height(), scale);
-        let surface = self.engine.surface(
-            Offscreen::new((size.width(), size.height()), OffscreenFormat::LinearF16),
-            || {},
-        )?;
-        let mut resources = self.resources.recording();
-        let recorded = surface.record(|recorder: &mut Recorder| {
-            recorder.transform(Affine::scale(f64::from(scale)), |recorder| {
-                content.build_scene(recorder, &mut resources, width, height);
-            });
-        });
-        let held = resources.finish();
-        self.show(&surface, recorded, held)
-    }
-
-    /// Records `content` laid out at `size / scale` points, renders one frame
-    /// at `size` pixels and reads it back.
-    ///
-    /// The content records against this engine's [`SceneResources`], so what
-    /// it registers while drawing is this engine's; it keeps those handles
-    /// across renders the way it would on a window. The recording holds what
-    /// it names until the frame has been read back.
-    ///
-    /// # Errors
-    /// [`OffscreenError`] when the surface cannot be created, the frame does
-    /// not render, or the target cannot be read back.
-    #[cfg(target_arch = "wasm32")]
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(
-            clippy::future_not_send,
-            reason = "holds the engine's Rc-based wasm32 backend handles across an await, so the future is !Send; every future on wasm32 runs on the browser's single-threaded executor"
-        )
-    )]
-    pub async fn render(
-        &self,
-        content: &mut dyn SceneContent,
-        size: OffscreenSize,
-        scale: f32,
-    ) -> Result<OffscreenImage, OffscreenError> {
-        let width = pixels_to_points(size.width(), scale);
-        let height = pixels_to_points(size.height(), scale);
-        let surface = self
-            .engine
-            .surface(
-                Offscreen::new((size.width(), size.height()), OffscreenFormat::LinearF16),
-                || {},
-            )
-            .await?;
-        let mut resources = self.resources.recording();
-        let recorded = surface.record(|recorder: &mut Recorder| {
-            recorder.transform(Affine::scale(f64::from(scale)), |recorder| {
-                content.build_scene(recorder, &mut resources, width, height);
-            });
-        });
-        let held = resources.finish();
-        self.show(&surface, recorded, held).await
-    }
-
-    /// Renders a recorded `picture` under `transform` into `size` pixels and
-    /// reads it back.
-    ///
-    /// The renderer makes the drawing its own first:
-    /// [`rebuild_for_engine`](PictureRecording::rebuild_for_engine) replays
-    /// the recording's semantic [`PictureSource`](crate::backend::PictureSource)
-    /// against this engine's [`SceneResources`], so a recording made on
-    /// another engine draws here — even after that engine is gone — and a
-    /// recording that names no resource keeps its exact recorded snapshot.
-    /// The frame holds the rebuilt recording's registrations until the
-    /// pixels are read; `picture` itself is unchanged and still belongs to
-    /// the engine that recorded it.
-    ///
-    /// # Errors
-    /// [`OffscreenError`] when the surface cannot be created, the frame does
-    /// not render, or the target cannot be read back.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn render_picture(
-        &self,
-        picture: &PictureRecording,
-        size: OffscreenSize,
-        transform: Affine,
-    ) -> Result<OffscreenImage, OffscreenError> {
-        let surface = self.engine.surface(
-            Offscreen::new((size.width(), size.height()), OffscreenFormat::LinearF16),
-            || {},
-        )?;
-        let picture = picture.rebuild_for_engine(&self.resources);
-        let mut resources = self.resources.recording();
-        resources.hold(picture.held());
-        let recorded = surface.record(|recorder: &mut Recorder| {
-            recorder.picture(picture.picture(), transform);
-        });
-        let held = resources.finish();
-        self.show(&surface, recorded, held)
-    }
-
-    /// Renders a recorded `picture` under `transform` into `size` pixels and
-    /// reads it back.
-    ///
-    /// The renderer makes the drawing its own first:
-    /// [`rebuild_for_engine`](PictureRecording::rebuild_for_engine) replays
-    /// the recording's semantic [`PictureSource`](crate::backend::PictureSource)
-    /// against this engine's [`SceneResources`], so a recording made on
-    /// another engine draws here — even after that engine is gone — and a
-    /// recording that names no resource keeps its exact recorded snapshot.
-    /// The frame holds the rebuilt recording's registrations until the
-    /// pixels are read; `picture` itself is unchanged and still belongs to
-    /// the engine that recorded it.
-    ///
-    /// # Errors
-    /// [`OffscreenError`] when the surface cannot be created, the frame does
-    /// not render, or the target cannot be read back.
-    #[cfg(target_arch = "wasm32")]
-    #[cfg_attr(
-        target_arch = "wasm32",
-        expect(
-            clippy::future_not_send,
-            reason = "holds the engine's Rc-based wasm32 backend handles across an await, so the future is !Send; every future on wasm32 runs on the browser's single-threaded executor"
-        )
-    )]
-    pub async fn render_picture(
-        &self,
-        picture: &PictureRecording,
-        size: OffscreenSize,
-        transform: Affine,
-    ) -> Result<OffscreenImage, OffscreenError> {
-        let surface = self
-            .engine
-            .surface(
-                Offscreen::new((size.width(), size.height()), OffscreenFormat::LinearF16),
-                || {},
-            )
-            .await?;
-        let picture = picture.rebuild_for_engine(&self.resources);
-        let mut resources = self.resources.recording();
-        resources.hold(picture.held());
-        let recorded = surface.record(|recorder: &mut Recorder| {
-            recorder.picture(picture.picture(), transform);
-        });
-        let held = resources.finish();
-        self.show(&surface, recorded, held).await
     }
 
     /// Renders `drawing` into `size` pixels and reads it back.
@@ -671,40 +491,14 @@ mod tests {
     mod cpu {
         use alloc::sync::Arc;
 
-        use crate::draw::kurbo::{Affine, Rect};
-        use crate::draw::{Draw, Sampling, StaticRecorder, WorkingColor};
-        use crate::scene::source::{ImageColorSpace, ImageData, Rgba8};
         use cherenkov_cpu::Raster;
+        use waterui_core::layout::{Rect, Size};
 
-        use crate::backend::{Picture, PictureSource, RecordingResources};
+        use crate::canvas::{
+            Drawing, ImageColorSpace, ImageSource, PixelBuffer, PixelFormat, Sampling,
+        };
+        use crate::color::WorkingColor;
         use crate::offscreen::{OffscreenImage, OffscreenRenderer, OffscreenSize};
-
-        /// A 2×1 image: left texel red, right texel blue.
-        struct TwoPixels {
-            bytes: Arc<[u8]>,
-        }
-
-        impl PictureSource for TwoPixels {
-            fn record(
-                &self,
-                recorder: &mut StaticRecorder,
-                resources: &mut RecordingResources<'_>,
-            ) {
-                let image = resources
-                    .image(
-                        ImageData::<Rgba8>::new(2, 1, Arc::clone(&self.bytes))
-                            .expect("image source")
-                            .color_space(ImageColorSpace::Srgb)
-                            .premultiplied(),
-                    )
-                    .expect("image registration");
-                recorder.image(
-                    resources.name(&image).expect("registered on this target"),
-                    Rect::new(0.0, 0.0, 8.0, 8.0),
-                    Sampling::Nearest,
-                );
-            }
-        }
 
         fn red_left_blue_right(image: &OffscreenImage) {
             let left = image.pixel(2, 4);
@@ -714,48 +508,48 @@ mod tests {
         }
 
         #[test]
-        fn a_picture_recorded_on_another_engine_renders_here() {
-            let source = OffscreenRenderer::<Raster>::cpu().expect("source engine failed to start");
-            let recording = Picture::record_with(
-                source.resources(),
-                TwoPixels {
-                    bytes: Arc::from([255, 0, 0, 255, 0, 0, 255, 255]),
-                },
-            );
-            let renderer = OffscreenRenderer::<Raster>::cpu().expect("engine failed to start");
+        fn a_drawing_renders_across_multiple_independent_engines() {
+            let bytes = Arc::<[u8]>::from([255, 0, 0, 255, 0, 0, 255, 255]);
+            let mut buffer = PixelBuffer::new(2, 1, PixelFormat::Rgba8, bytes);
+            buffer.color_space = ImageColorSpace::Srgb;
+            buffer.premultiplied = true;
+            let image = ImageSource::new(buffer).expect("2x1 image source");
+            let drawing = Drawing::record(Size::new(8.0, 8.0), move |cx| {
+                cx.image_sampled(
+                    &image,
+                    Rect::from_size(Size::new(8.0, 8.0)),
+                    Sampling::Nearest,
+                );
+            });
+
+            let first = OffscreenRenderer::<Raster>::cpu().expect("first engine failed to start");
+            let second = OffscreenRenderer::<Raster>::cpu().expect("second engine failed to start");
             let size = OffscreenSize::try_from_pixels(8, 8).expect("non-zero");
             red_left_blue_right(
-                &renderer
-                    .render_picture(&recording, size, Affine::IDENTITY)
-                    .expect("a foreign-engine recording must render on this engine"),
+                &first
+                    .render_drawing(&drawing, size)
+                    .expect("first engine renders drawing"),
             );
-
-            // Rendering here did not take the recording from its own engine.
+            drop(first);
             red_left_blue_right(
-                &source
-                    .render_picture(&recording, size, Affine::IDENTITY)
-                    .expect("the recording's own engine must still draw it"),
-            );
-
-            // The source engine is gone; the recording's semantic source
-            // still replays onto this engine.
-            drop(source);
-            red_left_blue_right(
-                &renderer
-                    .render_picture(&recording, size, Affine::IDENTITY)
-                    .expect("a recording outlives the engine that recorded it"),
+                &second
+                    .render_drawing(&drawing, size)
+                    .expect("drawing outlives the first engine that rendered it"),
             );
         }
 
         #[test]
-        fn a_resource_free_picture_keeps_its_exact_snapshot() {
-            let recording = Picture::record(|scene| {
-                scene.fill(Rect::new(0.0, 0.0, 4.0, 8.0), WorkingColor::BLACK);
+        fn a_resource_free_drawing_renders_its_geometry() {
+            let drawing = Drawing::record(Size::new(8.0, 8.0), |cx| {
+                cx.fill(
+                    Rect::from_size(Size::new(4.0, 8.0)),
+                    WorkingColor::new([0.0, 0.0, 0.0, 1.0]),
+                );
             });
             let renderer = OffscreenRenderer::<Raster>::cpu().expect("engine failed to start");
             let size = OffscreenSize::try_from_pixels(8, 8).expect("non-zero");
             let image = renderer
-                .render_picture(&recording, size, Affine::IDENTITY)
+                .render_drawing(&drawing, size)
                 .expect("rasterise failed");
             assert_eq!(image.pixel(2, 4), [0, 0, 0, 255]);
             assert_eq!(image.pixel(6, 4), [0, 0, 0, 0]);

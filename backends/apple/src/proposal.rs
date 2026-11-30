@@ -243,20 +243,6 @@ pub fn response(view: &PlatformView) -> Rect {
         .expect("a leaf commits its geometry before laying out its content")
 }
 
-/// Where `view` draws its intrinsic content: its committed response
-/// rectangle, or its bounds before its first placement committed one.
-#[cfg(all(
-    feature = "picture",
-    any(
-        waterui_feature = "gpu",
-        waterui_feature = "cpu",
-        waterui_feature = "canvas"
-    )
-))]
-pub fn content_rect(view: &PlatformView) -> Rect {
-    slot_of(view).content_rect(view)
-}
-
 /// An allocation-local `region` of `view`'s committed geometry `placed`,
 /// in the view's own coordinates.
 pub fn in_view(view: &PlatformView, placed: &PlacedGeometry, region: LayoutRect) -> Rect {

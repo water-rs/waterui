@@ -65,7 +65,7 @@ mod resource;
 mod scene;
 mod size;
 mod text;
-mod view;
+pub(crate) mod view;
 
 use alloc::boxed::Box;
 #[cfg(feature = "input")]
@@ -86,8 +86,6 @@ use crate::input::SurfaceInputEvent;
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub(crate) use scene::lower_drawing;
 
-pub(crate) use geometry::positive_extent;
-
 pub use cx::Cx;
 pub use drawing::{Drawing, DrawingCx};
 pub use geometry::{Circle, Ellipse, FillRule, Line, Path, PathBuilder, RoundedRect, Shape};
@@ -106,7 +104,7 @@ pub use resource::{
 
 pub use size::CanvasSize;
 pub use text::TextPlacement;
-pub use view::CanvasView;
+use view::CanvasView;
 
 #[cfg(feature = "input")]
 pub(crate) type CanvasInputHandler = Rc<dyn Fn(&SurfaceInputEvent)>;

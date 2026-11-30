@@ -282,14 +282,20 @@ fn facade_features() {
     ];
 
     println!("cargo::rustc-check-cfg=cfg(waterui_feature, values(any()))");
-    println!("cargo::rustc-check-cfg=cfg(hydrolysis_scene_view)");
+    println!("cargo::rustc-check-cfg=cfg(hydrolysis_canvas)");
+    println!("cargo::rustc-check-cfg=cfg(hydrolysis_shader_paint)");
+    println!("cargo::rustc-check-cfg=cfg(hydrolysis_recorded_leaf)");
     let features = std::env::var("DEP_WATERUI_FEATURES")
         .expect("`waterui-core`'s build script exports DEP_WATERUI_FEATURES");
-    let mut has_scene_view = false;
+    let mut has_canvas = false;
+    let mut has_shader_paint = false;
     for feature in features.split(',').filter(|feature| !feature.is_empty()) {
         println!("cargo::rustc-cfg=waterui_feature=\"{feature}\"");
-        if matches!(feature, "canvas" | "gpu" | "cpu") {
-            has_scene_view = true;
+        if feature == "canvas" {
+            has_canvas = true;
+        }
+        if matches!(feature, "gpu" | "cpu") {
+            has_shader_paint = true;
         }
         if let Some((_, own)) = REALIZED_BY.iter().find(|(name, _)| *name == feature) {
             let enabled = std::env::var_os(format!(
@@ -303,7 +309,13 @@ fn facade_features() {
             );
         }
     }
-    if has_scene_view {
-        println!("cargo::rustc-cfg=hydrolysis_scene_view");
+    if has_canvas {
+        println!("cargo::rustc-cfg=hydrolysis_canvas");
+    }
+    if has_shader_paint {
+        println!("cargo::rustc-cfg=hydrolysis_shader_paint");
+    }
+    if has_canvas || has_shader_paint {
+        println!("cargo::rustc-cfg=hydrolysis_recorded_leaf");
     }
 }

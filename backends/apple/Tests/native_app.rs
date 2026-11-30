@@ -2627,18 +2627,15 @@ mod list_spacing {
 #[cfg(target_os = "ios")]
 mod capture_regions {
     use cocoa_ui::objc2_ui_kit::UIEdgeInsets;
-    use cocoa_ui::uikit::ImageView;
+    use cocoa_ui::uikit::HostView;
     use cocoa_ui::{Rect, view};
-    use kurbo::Shape;
-    use waterui::graphics::backend::Picture;
-    use waterui::graphics::backend::draw::Draw;
+    use waterui::graphics::canvas::Canvas;
     use waterui::graphics::color::WorkingColor;
     use waterui::layout::frame::Frame;
-    use waterui::reactive::constant;
     use waterui_apple::native_test_support::{render, with_capture_rehost};
-    use waterui_core::layout::Size;
+    use waterui_core::layout::{Point as LPoint, Rect as LRect, Size};
 
-    use super::{find, mtm};
+    use super::mtm;
 
     pub fn trials() -> Vec<libtest_mimic::Trial> {
         vec![libtest_mimic::Trial::test(
@@ -2652,17 +2649,15 @@ mod capture_regions {
 
     fn a_rehosted_fixed_container_places_its_child_at_full_size() {
         let mtm = mtm();
-        let picture = Picture::new(
-            Size::new(24.0, 24.0),
-            constant(Picture::record(|scene| {
-                scene.fill(
-                    kurbo::Rect::new(0.0, 0.0, 24.0, 24.0).to_path(0.1),
-                    WorkingColor::BLACK,
-                );
-            })),
-        );
+        let canvas = Canvas::new(|cx| {
+            cx.fill(
+                LRect::new(LPoint::ZERO, Size::new(24.0, 24.0)),
+                WorkingColor::BLACK,
+            );
+        })
+        .intrinsic_size(Size::new(24.0, 24.0));
         let leaf = render(
-            Frame::new(picture)
+            Frame::new(canvas)
                 .ideal_width(24.0)
                 .ideal_height(24.0)
                 .max_width(24.0)
@@ -2686,12 +2681,15 @@ mod capture_regions {
                 (host.safeAreaInsets().top - device_band.top).abs() < 0.01,
                 "precondition: the device band reaches the rehosted host"
             );
-            let image =
-                find::<ImageView>(&host).expect("the picture leaf mounts the kit image view");
-            let frame = view::frame(&image);
+            let subviews = unsafe { host.subviews() };
+            let child = subviews
+                .firstObject()
+                .and_then(|v| v.downcast::<HostView>().ok())
+                .expect("the canvas leaf mounts its child HostView");
+            let frame = view::frame(&child);
             assert!(
                 (frame.size.width - 24.0).abs() < 0.01 && (frame.size.height - 24.0).abs() < 0.01,
-                "the rehosted picture's image view is {:?}, not the 24x24 its container proposed",
+                "the rehosted canvas view is {:?}, not the 24x24 its container proposed",
                 frame.size
             );
             assert_eq!(

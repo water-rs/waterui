@@ -8,7 +8,7 @@ use waterui_core::layout::{Affine2, Point, Rect, Size};
 
 use super::names::Names;
 use super::paint::affine;
-use super::scene::CanvasScene;
+use super::view::{CanvasSession, CanvasView};
 use super::{
     Canvas, CanvasSize, Circle, Drawing, ImagePattern, ImageSource, ImageStatus, Layer,
     LinearGradient, Paint, PixelBuffer, PixelFormat, Sampling, StrokeStyle,
@@ -16,46 +16,70 @@ use super::{
 use crate::Angle;
 use crate::color::WorkingColor;
 use crate::draw::{self, Content, ContentChange, LayoutSize, Operand};
+use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
+use crate::scene::resources::SceneResources;
 use crate::scene::resources::tests::{Mount, null_resources, removed_images};
-use crate::scene_view::{NextFrame, SceneContent, SceneFrame, SceneInvalidator, SceneUpdate};
 
-fn mount(canvas: Canvas) -> CanvasScene {
-    CanvasScene::mount(canvas, &Environment::new())
+struct MountedCanvas {
+    view: CanvasView,
+    session: CanvasSession,
+    resources: SceneResources,
+}
+
+fn mount(canvas: Canvas) -> MountedCanvas {
+    let (resources, _events) = null_resources();
+    MountedCanvas {
+        view: CanvasView::mount(canvas, &Environment::new()),
+        session: CanvasSession::new(),
+        resources,
+    }
 }
 
 /// Counts the host passes the canvas asks for.
-fn counting_invalidator(scene: &mut CanvasScene) -> Rc<Cell<u32>> {
+fn counting_invalidator(scene: &MountedCanvas) -> Rc<Cell<u32>> {
     let count = Rc::new(Cell::new(0));
     let invalidator: SceneInvalidator = {
         let count = Rc::clone(&count);
         Rc::new(move || count.set(count.get() + 1))
     };
-    scene.set_invalidator(Some(invalidator));
+    scene.view.set_invalidator(Some(invalidator));
     count
 }
 
-/// One recording of `scene` against a `Null` engine's table.
-fn record(scene: &mut CanvasScene) -> Content {
-    let (resources, _events) = null_resources();
-    let mut names = resources.recording();
-    let content = Content::record(&LayoutSize::new(), |recorder| {
-        scene.build_scene(recorder, &mut names, 100.0, 50.0);
-    });
-    drop(names.finish());
-    content
+/// One recording of `scene` against its `Null` engine's table.
+fn record(scene: &mut MountedCanvas) -> Content {
+    record_sized(scene, 100.0, 50.0, crate::draw::Instant::now())
+}
+
+fn record_sized(
+    scene: &mut MountedCanvas,
+    width: f32,
+    height: f32,
+    time: crate::draw::Instant,
+) -> Content {
+    let frame = SceneFrame {
+        width,
+        height,
+        time,
+    };
+    Content::record(&LayoutSize::new(), |recorder| {
+        scene
+            .view
+            .record(&mut scene.session, recorder, &scene.resources, frame);
+    })
 }
 
 /// One frame of a host that keeps `scene`'s recording installed.
-fn update(scene: &mut CanvasScene) -> SceneUpdate {
+fn update(scene: &mut MountedCanvas) -> SceneUpdate {
     update_at(scene, crate::draw::Instant::now())
 }
 
 /// One frame presented at `time` by a host that keeps `scene`'s recording
 /// installed.
-fn update_at(scene: &mut CanvasScene, time: crate::draw::Instant) -> SceneUpdate {
-    let (resources, _events) = null_resources();
-    scene.update_scene(
-        &resources,
+fn update_at(scene: &mut MountedCanvas, time: crate::draw::Instant) -> SceneUpdate {
+    scene.view.prepare(
+        &mut scene.session,
+        &scene.resources,
         SceneFrame {
             width: 100.0,
             height: 50.0,
@@ -103,7 +127,7 @@ fn a_signal_operand_updates_in_place_without_recording_again() {
             cx.fill(radius.map(|r| Circle::new(Point::new(5.0, 5.0), r)), red());
         }
     }));
-    let invalidations = counting_invalidator(&mut scene);
+    let invalidations = counting_invalidator(&scene);
     let mut content = record(&mut scene);
     let Some(ContentChange::Replace(_)) = content.take_change() else {
         panic!("the first commit sends the whole list");
@@ -198,7 +222,7 @@ fn a_scope_records_again_alone() {
             });
         }
     }));
-    let invalidations = counting_invalidator(&mut scene);
+    let invalidations = counting_invalidator(&scene);
     let mut content = record(&mut scene);
     assert_eq!(content.len(), 3);
     let _ = content.take_change();
@@ -267,7 +291,7 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
             );
         }
     }));
-    let invalidations = counting_invalidator(&mut scene);
+    let invalidations = counting_invalidator(&scene);
     let mut content = record(&mut scene);
     assert_eq!(content.len(), 2);
     assert_eq!(item_runs.get(), 2);
@@ -365,18 +389,20 @@ fn a_drawing_is_send_and_replays_on_a_new_engine() {
     .join()
     .expect("recording off the main thread");
     let mut scene = mount(Canvas::from(drawing));
-    assert_eq!(scene.intrinsic_size(), Some(Size::new(4.0, 4.0)));
+    assert_eq!(
+        scene.view.intrinsic_size().snapshot(),
+        Some(Size::new(4.0, 4.0))
+    );
     assert_eq!(image.status().snapshot(), ImageStatus::Pending);
 
     let first = Mount::new();
-    let report = first.frame(&mut scene);
+    let report = first.frame_canvas(&mut scene.view, &mut scene.session);
     assert_eq!(report.drawn.len(), 1, "the drawing draws its image");
     assert_eq!(image.status().snapshot(), ImageStatus::Ready);
 
-    // A replacement engine: the canvas registers again on its own.
+    // A replacement engine: the session binds to the new target and registers again on its own.
     let second = Mount::new();
-    scene.rebuild_for_engine();
-    let report = second.frame(&mut scene);
+    let report = second.frame_canvas(&mut scene.view, &mut scene.session);
     assert_eq!(report.drawn.len(), 1, "the new engine draws the image too");
     assert!(
         report
@@ -406,16 +432,16 @@ fn an_image_is_held_while_drawn_and_released_after() {
         }
     }));
     let host = Mount::new();
-    let first = host.frame(&mut scene);
+    let first = host.frame_canvas(&mut scene.view, &mut scene.session);
     assert!(!first.retained, "the first frame installs the canvas");
     assert_eq!(removed_images(&first.events), Vec::new());
     // Presented again: the installed recording stays, nothing released.
-    let again = host.frame(&mut scene);
+    let again = host.frame_canvas(&mut scene.view, &mut scene.session);
     assert!(again.retained);
     assert_eq!(removed_images(&again.events), Vec::new());
 
     shown.set(false);
-    let after = host.frame(&mut scene);
+    let after = host.frame_canvas(&mut scene.view, &mut scene.session);
     assert!(
         after.retained,
         "the scope's region is recorded again in place"
@@ -433,11 +459,16 @@ fn time_advances_only_while_observed() {
     let mut idle = mount(Canvas::new(|cx| {
         cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red());
     }));
-    let (resources, _events) = null_resources();
-    let mut names = resources.recording();
+    let frame = SceneFrame {
+        width: 1.0,
+        height: 1.0,
+        time: crate::draw::Instant::now(),
+    };
     let mut animating = NextFrame::Perpetual;
     let _ = Content::record(&LayoutSize::new(), |recorder| {
-        animating = idle.build_scene(recorder, &mut names, 1.0, 1.0);
+        animating = idle
+            .view
+            .record(&mut idle.session, recorder, &idle.resources, frame);
     });
     assert_eq!(
         animating,
@@ -453,14 +484,15 @@ fn time_advances_only_while_observed() {
         );
     }));
     let _ = Content::record(&LayoutSize::new(), |recorder| {
-        animating = clocked.build_scene(recorder, &mut names, 1.0, 1.0);
+        animating = clocked
+            .view
+            .record(&mut clocked.session, recorder, &clocked.resources, frame);
     });
     assert_eq!(
         animating,
         NextFrame::Perpetual,
         "a canvas bound to time asks for every next frame, with no end"
     );
-    drop(names.finish());
 }
 
 #[test]
@@ -475,7 +507,7 @@ fn time_is_the_presented_frames_clock() {
     let start = crate::draw::Instant::now();
     // The first frame mounts the clock at its own instant, then records.
     assert_eq!(update_at(&mut scene, start), SceneUpdate::Record);
-    let mut content = record(&mut scene);
+    let mut content = record_sized(&mut scene, 100.0, 50.0, start);
     let _ = content.take_change();
 
     assert_eq!(
@@ -510,7 +542,7 @@ fn time_until_holds_at_its_end_and_stops_asking_for_frames() {
     }));
     let start = crate::draw::Instant::now();
     assert_eq!(update_at(&mut scene, start), SceneUpdate::Record);
-    let mut content = record(&mut scene);
+    let mut content = record_sized(&mut scene, 100.0, 50.0, start);
     let _ = content.take_change();
 
     assert_eq!(
@@ -568,8 +600,8 @@ mod text {
     use crate::backend::{Handle, ResourceHandle, TextBackend, TextRegistration, TextRequest};
     use crate::canvas::TextPlacement;
     use crate::draw::{Content, LayoutSize, ResourceError, TextLayoutId};
+    use crate::host::{NextFrame, SceneFrame, SceneUpdate};
     use crate::scene::resources::tests::null_resources;
-    use crate::scene_view::{NextFrame, SceneContent as _, SceneFrame, SceneUpdate};
 
     /// A registration naming a layout the test made up.
     struct Layout(TextLayoutId);
@@ -620,15 +652,20 @@ mod text {
             let placement = placement.clone();
             move |cx| cx.text(text("hello"), placement)
         }));
-        let invalidations = counting_invalidator(&mut scene);
+        let invalidations = counting_invalidator(&scene);
         let (resources, _events) = null_resources();
         let fake = Rc::new(Fake::default());
         resources.set_text(Rc::clone(&fake));
-        let mut names = resources.recording();
+        let frame = SceneFrame {
+            width: 100.0,
+            height: 50.0,
+            time: crate::draw::Instant::now(),
+        };
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
-            scene.build_scene(recorder, &mut names, 100.0, 50.0);
+            scene
+                .view
+                .record(&mut scene.session, recorder, &resources, frame);
         });
-        let held = names.finish();
         let _ = content.take_change();
 
         placement
@@ -643,7 +680,6 @@ mod text {
         assert_eq!((moved.translation().x, moved.translation().y), (50.0, 8.0));
         assert_eq!(fake.asked.borrow().len(), 1, "one layout, never redone");
         assert_eq!(invalidations.get(), 0);
-        drop(held);
     }
 
     #[test]
@@ -654,34 +690,32 @@ mod text {
             let (words, placement) = (words.clone(), placement.clone());
             move |cx| cx.text(words, placement)
         }));
-        let invalidations = counting_invalidator(&mut scene);
+        let invalidations = counting_invalidator(&scene);
         let (resources, _events) = null_resources();
         let fake = Rc::new(Fake::default());
-        resources.set_text(Rc::clone(&fake));
-        let mut names = resources.recording();
-        let _content = Content::record(&LayoutSize::new(), |recorder| {
-            scene.build_scene(recorder, &mut names, 100.0, 50.0);
-        });
-        let _held = names.finish();
         let frame = || SceneFrame {
             width: 100.0,
             height: 50.0,
             time: crate::draw::Instant::now(),
         };
-        // The first frame mounts the canvas's clock; the recording stays.
-        let _ = scene.update_scene(&resources, frame());
+        resources.set_text(Rc::clone(&fake));
+        let _content = Content::record(&LayoutSize::new(), |recorder| {
+            scene
+                .view
+                .record(&mut scene.session, recorder, &resources, frame());
+        });
 
         placement.set(TextPlacement::at(Point::new(0.0, 0.0)).width(24.0));
         assert_eq!(invalidations.get(), 1, "a new width asks for a pass");
         assert_eq!(
-            scene.update_scene(&resources, frame()),
+            scene.view.prepare(&mut scene.session, &resources, frame()),
             SceneUpdate::Retained {
                 next: NextFrame::Idle
             }
         );
         words.set(text("two"));
         assert_eq!(invalidations.get(), 2, "a new text asks for a pass");
-        let _ = scene.update_scene(&resources, frame());
+        let _ = scene.view.prepare(&mut scene.session, &resources, frame());
 
         let asked = fake.asked.borrow();
         let seen: Vec<_> = asked
@@ -700,9 +734,15 @@ mod text {
             cx.text(text("hello"), TextPlacement::at(Point::new(0.0, 0.0)));
         }));
         let (resources, _events) = null_resources();
-        let mut names = resources.recording();
+        let frame = SceneFrame {
+            width: 100.0,
+            height: 50.0,
+            time: crate::draw::Instant::now(),
+        };
         let content = Content::record(&LayoutSize::new(), |recorder| {
-            scene.build_scene(recorder, &mut names, 100.0, 50.0);
+            scene
+                .view
+                .record(&mut scene.session, recorder, &resources, frame);
         });
         assert_eq!(content.len(), 0);
     }
@@ -735,12 +775,7 @@ fn canvas_size_follows_a_resize() {
     let _ = record(&mut scene);
     assert_eq!(seen.get(), Size::new(100.0, 50.0));
 
-    let (resources, _events) = null_resources();
-    let mut names = resources.recording();
-    let _ = Content::record(&LayoutSize::new(), |recorder| {
-        scene.build_scene(recorder, &mut names, 200.0, 80.0);
-    });
-    drop(names.finish());
+    let _ = record_sized(&mut scene, 200.0, 80.0, crate::draw::Instant::now());
     assert_eq!(size.snapshot(), Size::new(200.0, 80.0));
     assert_eq!(seen.get(), Size::new(200.0, 80.0));
 }
@@ -839,7 +874,7 @@ fn a_transformed_image_pattern_is_still_registered() {
             );
         }
     }));
-    let report = Mount::new().frame(&mut scene);
+    let report = Mount::new().frame_canvas(&mut scene.view, &mut scene.session);
     assert!(
         report
             .events
@@ -885,8 +920,8 @@ fn image_source_decodes_png_bytes_and_rejects_corrupt_input() {
 #[test]
 fn canvas_without_input_handler_declines_input_events_and_caret() {
     let scene = mount(Canvas::new(|_cx| {}));
-    assert!(!scene.wants_input_events());
-    assert_eq!(scene.ime_caret(), None);
+    assert!(!scene.view.wants_input_events());
+    assert_eq!(scene.view.ime_caret(), None);
 }
 
 #[cfg(feature = "input")]
@@ -930,17 +965,17 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
         }),
     );
 
-    assert!(scene.wants_input_events());
+    assert!(scene.view.wants_input_events());
     assert_eq!(
-        scene.ime_caret(),
+        scene.view.ime_caret(),
         Some(draw::kurbo::Rect::new(12.0, 6.0, 14.0, 24.0))
     );
 
     let mut content = record(&mut scene);
     let _ = content.take_change();
-    let invalidations = counting_invalidator(&mut scene);
+    let invalidations = counting_invalidator(&scene);
 
-    scene.input(&SurfaceInputEvent::Key {
+    scene.view.input(&SurfaceInputEvent::Key {
         pressed: true,
         key: Key::Named(NamedKey::Enter),
         code: Code::Enter,
@@ -960,7 +995,7 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
         Some(ContentChange::Edit(_))
     ));
     assert_eq!(
-        scene.ime_caret(),
+        scene.view.ime_caret(),
         Some(draw::kurbo::Rect::new(28.0, 6.0, 30.0, 24.0))
     );
 }

@@ -27,7 +27,7 @@ pub mod shader_paint;
 // with and the scene module's submodules. They are public only through
 // [`backend`].
 use cherenkov_record as draw;
-use scene::{scene_view, source};
+use scene::{host, source};
 
 #[cfg(feature = "effects")]
 pub use effects::filter_view;

@@ -28,12 +28,6 @@ use waterui_core::metadata::MetadataKey;
 use waterui_core::{NativeView, View};
 #[cfg(waterui_feature = "gpu")]
 use waterui_graphics::backend::GpuContentLeaf;
-#[cfg(any(
-    waterui_feature = "gpu",
-    waterui_feature = "cpu",
-    waterui_feature = "canvas"
-))]
-use waterui_graphics::backend::Picture;
 
 #[allow(clippy::wildcard_imports)]
 use super::*;
@@ -318,16 +312,6 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         }
     }
 
-    #[cfg(any(
-        waterui_feature = "gpu",
-        waterui_feature = "cpu",
-        waterui_feature = "canvas"
-    ))]
-    fn picture(&mut self, native: Picture, env: &Environment, (): ()) -> RenderNode<E> {
-        mark_reached!("picture");
-        self.scene(native.into_scene_view(), env, ())
-    }
-
     // Video is the page's `<video>` element on the web and the GPU player
     // (`video-gpu`) elsewhere; a build with neither draws no video.
     #[cfg(waterui_feature = "video")]
@@ -541,7 +525,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         }
         // A non-virtualizable layout (AbsoluteLayout/ZStack overlay): a
         // retained reactive collection that reconciles membership by id
-        // (recursing into each item, so inner SceneView/Dynamic reach
+        // (recursing into each item, so inner CanvasView/Dynamic reach
         // their dedicated nodes).
         RenderNode::build_collection(
             layout,
@@ -1351,32 +1335,15 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         }))
     }
 
-    #[cfg(any(
-        waterui_feature = "gpu",
-        waterui_feature = "cpu",
-        waterui_feature = "canvas"
-    ))]
-    fn scene(
-        &mut self,
-        native: waterui_graphics::backend::SceneView,
-        _env: &Environment,
-        (): (),
-    ) -> RenderNode<E> {
-        mark_reached!("scene");
-        let renderer = &mut *self.renderer;
-        RenderNode::build_scene_view_node(native.into_content(), renderer)
-    }
-
-    // A canvas mounts through the same scene node as any scene content.
     #[cfg(waterui_feature = "canvas")]
     fn canvas(
         &mut self,
-        native: waterui_graphics::canvas::CanvasView,
+        native: waterui_graphics::backend::CanvasView,
         _env: &Environment,
         (): (),
     ) -> RenderNode<E> {
         mark_reached!("canvas");
-        RenderNode::build_scene_view_node(Box::new(native), self.renderer)
+        RenderNode::build_canvas_node(native, self.renderer)
     }
 
     #[cfg(any(waterui_feature = "gpu", waterui_feature = "cpu"))]
@@ -1387,7 +1354,10 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         (): (),
     ) -> RenderNode<E> {
         mark_reached!("shader_paint");
-        RenderNode::build_scene_view_node(Box::new(native.into_scene_content()), self.renderer)
+        RenderNode::build_shader_paint_node(
+            waterui_graphics::backend::ShaderPaintScene::new(native),
+            self.renderer,
+        )
     }
 
     #[cfg(waterui_feature = "effects")]

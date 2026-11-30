@@ -19,6 +19,7 @@ use cocoa_ui::mesh::MeshPass;
 use cocoa_ui::objc2::rc::Retained;
 use cocoa_ui::{MainThreadMarker, PlatformView};
 use kurbo::Size as KurboSize;
+use nami::Signal;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, StretchAxis, SubView, ViewDimensions,
 };
@@ -26,10 +27,9 @@ use waterui_graphics::backend::draw::{
     Content, ContentChange, Instant, LayoutSize, LiveOwner, SampleFlag,
 };
 use waterui_graphics::backend::{
-    HeldResources, NextFrame, SceneFrame, SceneInvalidator, SceneResources, SceneUpdate,
-    resolve_scene_proposal, scene_stretch_axis,
+    CanvasSession, CanvasView, NextFrame, SceneFrame, SceneInvalidator, SceneResources,
+    SceneUpdate, canvas_stretch_axis, resolve_canvas_proposal,
 };
-use waterui_graphics::canvas::CanvasView;
 use waterui_graphics::input::SurfaceInputEvent;
 
 use super::layers::{Ctx, Wake};
@@ -69,13 +69,12 @@ pub struct Host {
     mtm: MainThreadMarker,
     view: Retained<HostView>,
     scene: Rc<RefCell<CanvasView>>,
+    session: RefCell<CanvasSession>,
     wants_input_events: bool,
     delivered_resize: DeliveredResize,
     registry: Rc<Registry>,
     resources: SceneResources,
     layout: LayoutSize,
-    /// The registrations the installed recording names.
-    held: RefCell<HeldResources>,
     content: RefCell<Option<Content>>,
     tree: RefCell<Option<Tree>>,
     /// The device scale the tree was built for.
@@ -162,7 +161,7 @@ impl Host {
             )]
             let scale_f32 = scale as f32;
             if self.delivered_resize.record(logical, scale_f32) {
-                self.scene.borrow_mut().input(&SurfaceInputEvent::Resize {
+                self.scene.borrow().input(&SurfaceInputEvent::Resize {
                     size: logical,
                     scale: scale_f32,
                 });
@@ -170,22 +169,24 @@ impl Host {
         }
         self.layout.set(&LayoutSize::change(logical, None));
         let now = Instant::now();
+        let scene_frame = SceneFrame {
+            width,
+            height,
+            time: now,
+        };
         let installed = self.content.borrow().is_some();
         let update = if installed {
-            self.scene.borrow_mut().update_scene(
+            self.scene.borrow_mut().prepare(
+                &mut self.session.borrow_mut(),
                 &self.resources,
-                SceneFrame {
-                    width,
-                    height,
-                    time: now,
-                },
+                scene_frame,
             )
         } else {
             SceneUpdate::Record
         };
         let next = match update {
             SceneUpdate::Retained { next } => next,
-            SceneUpdate::Record => self.record(width, height),
+            SceneUpdate::Record => self.record(scene_frame),
         };
         if scale.to_bits() != self.scale.get().to_bits() {
             self.scale.set(scale);
@@ -210,28 +211,26 @@ impl Host {
             animating
         };
         self.drive(next.wants_frame() || animating || self.sample.get());
-        self.publish_attributes();
     }
 
     /// Records the content afresh; the frames it asks for next.
-    fn record(&self, width: f32, height: f32) -> NextFrame {
-        let mut names = self.resources.recording();
+    fn record(&self, frame: SceneFrame) -> NextFrame {
         let mut next = NextFrame::Idle;
         let mut content = Content::record(&self.layout, |recorder| {
-            next = self
-                .scene
-                .borrow_mut()
-                .build_scene(recorder, &mut names, width, height);
+            next = self.scene.borrow_mut().record(
+                &mut self.session.borrow_mut(),
+                recorder,
+                &self.resources,
+                frame,
+            );
         });
         let owner: Weak<dyn LiveOwner> = self.me.clone();
         content.attach(owner, &self.sample);
-        let previous = self.held.replace(names.finish());
         *self.content.borrow_mut() = Some(content);
         // The first change of a fresh content carries the whole list.
         if let Some(old) = self.tree.borrow_mut().take() {
             old.root().removeFromSuperlayer();
         }
-        drop(previous);
         next
     }
 
@@ -279,20 +278,6 @@ impl Host {
             self.clock.stop();
         }
     }
-
-    /// Tells layout and accessibility what the content now says.
-    fn publish_attributes(&self) {
-        let scene = self.scene.borrow();
-        let current = scene.intrinsic_size();
-        if current != self.published.replace(current) {
-            crate::invalidation::invalidate_layout_hierarchy(&self.view);
-        }
-        cocoa_ui::view::set_accessibility_content(
-            &self.view,
-            scene.accessibility_label().as_deref(),
-            scene.accessibility_value().as_deref(),
-        );
-    }
 }
 
 /// The layout face: a canvas takes its intrinsic size, else what it is
@@ -317,7 +302,10 @@ impl SubView for CanvasSubView {
     }
 
     fn measure(&self, proposal: ProposalSize) -> ViewDimensions {
-        let resolved = resolve_scene_proposal(self.host.scene.borrow().intrinsic_size(), proposal);
+        let resolved = resolve_canvas_proposal(
+            self.host.scene.borrow().intrinsic_size().snapshot(),
+            proposal,
+        );
         ViewDimensions::new(waterui_core::layout::Size::new(
             resolved.width.unwrap_or(0.0),
             resolved.height.unwrap_or(0.0),
@@ -325,7 +313,7 @@ impl SubView for CanvasSubView {
     }
 
     fn stretch_axis(&self) -> StretchAxis {
-        scene_stretch_axis(self.host.scene.borrow().intrinsic_size())
+        canvas_stretch_axis(self.host.scene.borrow().intrinsic_size().snapshot())
     }
 
     fn priority(&self) -> i32 {
@@ -342,6 +330,9 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
     let registry = Rc::new(Registry::default());
     let backend = Rc::new(Backend::new(Rc::clone(&registry), IMAGE_BUDGET_BYTES));
     let wants_input_events = view.wants_input_events();
+    let intrinsic_signal = view.intrinsic_size().clone();
+    let label_signal = view.label().clone();
+    let value_signal = view.value().clone();
     let scene = Rc::new(RefCell::new(view));
     let host = Rc::new_cyclic(|weak: &Weak<Host>| {
         let tick = weak.clone();
@@ -349,8 +340,9 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             mtm,
             me: weak.clone(),
             view: host_view.clone(),
-            published: Cell::new(scene.borrow().intrinsic_size()),
+            published: Cell::new(intrinsic_signal.snapshot()),
             scene: Rc::clone(&scene),
+            session: RefCell::new(CanvasSession::new()),
             wants_input_events,
             delivered_resize: DeliveredResize::default(),
             registry: Rc::clone(&registry),
@@ -360,7 +352,6 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
                 resources
             },
             layout: LayoutSize::new(),
-            held: RefCell::new(HeldResources::empty()),
             content: RefCell::new(None),
             tree: RefCell::new(None),
             scale: Cell::new(1.0),
@@ -393,7 +384,7 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             }
         })
     };
-    scene.borrow_mut().set_invalidator(Some(invalidator));
+    scene.borrow().set_invalidator(Some(invalidator));
 
     let input = install_input(&host_view, &host, mtm);
     install_host_handlers(&host_view, &host, input.as_deref());
@@ -404,9 +395,53 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             host: Rc::clone(&host),
         },
     );
+    bind_canvas_signals(
+        &mut leaf,
+        &host,
+        &intrinsic_signal,
+        &label_signal,
+        &value_signal,
+    );
     leaf.keep(host_view);
     leaf.keep(Unmount { host, input });
     leaf
+}
+
+fn bind_canvas_signals(
+    leaf: &mut NativeLeaf,
+    host: &Rc<Host>,
+    intrinsic_signal: &nami::Computed<Option<waterui_core::layout::Size>>,
+    label_signal: &nami::Computed<Option<waterui_core::Str>>,
+    value_signal: &nami::Computed<Option<waterui_core::Str>>,
+) {
+    {
+        let weak = Rc::downgrade(host);
+        leaf.watch(intrinsic_signal, move |ctx| {
+            let next = ctx.into_value();
+            if let Some(host) = weak.upgrade()
+                && next != host.published.replace(next)
+            {
+                crate::invalidation::invalidate_layout_hierarchy(&host.view);
+            }
+        });
+    }
+    let sync_a11y = {
+        let weak = Rc::downgrade(host);
+        let label = label_signal.clone();
+        let value = value_signal.clone();
+        Rc::new(move || {
+            if let Some(host) = weak.upgrade() {
+                let l = label.snapshot();
+                let v = value.snapshot();
+                cocoa_ui::view::set_accessibility_content(&host.view, l.as_deref(), v.as_deref());
+            }
+        })
+    };
+    {
+        let sync = Rc::clone(&sync_a11y);
+        leaf.bind(label_signal, move |_| sync());
+    }
+    leaf.watch(value_signal, move |_| sync_a11y());
 }
 
 fn install_host_handlers(view: &HostView, host: &Rc<Host>, input: Option<&PlatformView>) {
@@ -476,7 +511,7 @@ fn install_input(
             return;
         };
         for event in translator.translate(&event) {
-            host.scene.borrow_mut().input(&event);
+            host.scene.borrow().input(&event);
         }
     });
     input.set_event_handler({
@@ -520,7 +555,7 @@ struct Unmount {
 impl Drop for Unmount {
     fn drop(&mut self) {
         self.host.clock.stop();
-        self.host.scene.borrow_mut().set_invalidator(None);
+        self.host.scene.borrow().set_invalidator(None);
         if let Some(input) = &self.input {
             cocoa_ui::view::remove_from_superview(input);
         }

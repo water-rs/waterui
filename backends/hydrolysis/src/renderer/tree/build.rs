@@ -533,32 +533,91 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         Self::LazyStack(node)
     }
 
-    /// Build a self-drawn scene node owning its `SceneContent` (no effect slot).
-    #[cfg(hydrolysis_scene_view)]
+    /// Build a concrete `CanvasView` node owning its [`CanvasRuntime`].
+    #[cfg(hydrolysis_canvas)]
     #[expect(
         clippy::needless_pass_by_ref_mut,
         reason = "the mutable borrow is required by the shared signature even though this implementation does not mutate it"
     )]
-    fn build_scene_view_node(
-        mut content: Box<dyn waterui_graphics::backend::SceneContent>,
+    fn build_canvas_node(
+        view: waterui_graphics::backend::CanvasView,
         renderer: &mut SemanticCore<E>,
     ) -> Self {
         let core = renderer.new_core();
+        let watch_paint = |signal: &nami::Computed<Option<waterui_core::Str>>| {
+            let cell = Rc::downgrade(&core.cell);
+            signal.watch(move |_| {
+                if let Some(cell) = cell.upgrade() {
+                    cell.mark(Dirty::PAINT);
+                }
+            })
+        };
+        let intrinsic_watch = {
+            let cell = Rc::downgrade(&core.cell);
+            view.intrinsic_size().watch(move |_| {
+                if let Some(cell) = cell.upgrade() {
+                    cell.mark_layout();
+                }
+            })
+        };
+        let watchers = [
+            intrinsic_watch,
+            watch_paint(view.label()),
+            watch_paint(view.value()),
+        ];
         let cell = Rc::downgrade(&core.cell);
-        let invalidator: waterui_graphics::backend::SceneInvalidator = Rc::new(move || {
+        view.set_invalidator(Some(Rc::new(move || {
             if let Some(cell) = cell.upgrade() {
                 cell.mark(Dirty::PAINT);
             }
-        });
-        content.set_invalidator(Some(Rc::clone(&invalidator)));
-        Self::SceneView(Box::new(SceneViewNode {
+        })));
+        Self::Canvas(Box::new(CanvasNode {
             accessibility_identity: Rc::new(()),
             core,
-            content: Rc::new(RefCell::new(content)),
-            invalidator,
-            association: Rc::new(RefCell::new(None)),
-            resize: Rc::new(RefCell::new(crate::renderer::ResizeTracker::new())),
+            runtime: Rc::new(RefCell::new(CanvasRuntime {
+                view,
+                session: waterui_graphics::backend::CanvasSession::new(),
+                resize: crate::renderer::ResizeTracker::new(),
+                _watchers: watchers,
+            })),
             measured: Cell::new(None),
+        }))
+    }
+
+    /// Build a concrete `ShaderPaintScene` node owning its [`ShaderPaintRuntime`].
+    #[cfg(hydrolysis_shader_paint)]
+    #[expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "the mutable borrow is required by the shared signature even though this implementation does not mutate it"
+    )]
+    fn build_shader_paint_node(
+        mut scene: waterui_graphics::backend::ShaderPaintScene,
+        renderer: &mut SemanticCore<E>,
+    ) -> Self {
+        let core = renderer.new_core();
+        let watch_paint = |signal: &nami::Computed<Option<waterui_core::Str>>| {
+            let cell = Rc::downgrade(&core.cell);
+            signal.watch(move |_| {
+                if let Some(cell) = cell.upgrade() {
+                    cell.mark(Dirty::PAINT);
+                }
+            })
+        };
+        let watchers = [watch_paint(scene.label()), watch_paint(scene.value())];
+        let cell = Rc::downgrade(&core.cell);
+        scene.set_invalidator(Some(Rc::new(move || {
+            if let Some(cell) = cell.upgrade() {
+                cell.mark(Dirty::PAINT);
+            }
+        })));
+        Self::ShaderPaint(Box::new(ShaderPaintNode {
+            accessibility_identity: Rc::new(()),
+            core,
+            runtime: Rc::new(RefCell::new(ShaderPaintRuntime {
+                scene,
+                session: waterui_graphics::backend::ShaderPaintSession::new(),
+                _watchers: watchers,
+            })),
         }))
     }
 
