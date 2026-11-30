@@ -2,6 +2,7 @@
 //! the real main thread.
 
 use std::cell::{Cell, RefCell};
+use std::ops::Range;
 use std::rc::Rc;
 
 use cocoa_ui::appkit::input_view::InputView;
@@ -9,9 +10,14 @@ use cocoa_ui::appkit::{HostView, Label, TextField, Window, WindowLevel, WindowSt
 use cocoa_ui::input::{PointerButton, SurfaceEvent};
 use cocoa_ui::objc2::rc::Retained;
 use cocoa_ui::objc2::runtime::Bool;
-use cocoa_ui::objc2::{msg_send, sel};
-use cocoa_ui::objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType, NSMenuItem, NSView};
-use cocoa_ui::objc2_foundation::{NSArray, NSNotFound, NSPoint, NSRange, NSRect, NSString};
+use cocoa_ui::objc2::{AllocAnyThread, msg_send, sel};
+use cocoa_ui::objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSMenuItem, NSTextInputClient, NSView,
+};
+use cocoa_ui::objc2_foundation::{
+    NSArray, NSAttributedString, NSNotFound, NSPoint, NSRange, NSRect, NSString,
+};
+use cocoa_ui::text_input::{TextInputClient, TextInputTraits};
 use cocoa_ui::{Point, Rect, Size};
 use libtest_mimic::Trial;
 
@@ -67,6 +73,38 @@ pub fn trials() -> Vec<Trial> {
         case!(
             "appkit::input_view",
             valid_attributes_for_marked_text_returns_attribute_names
+        ),
+        case!(
+            "appkit::input_view",
+            marked_text_composes_against_the_client_document
+        ),
+        case!(
+            "appkit::input_view",
+            insert_text_replaces_replacement_range_marked_range_or_selection
+        ),
+        case!(
+            "appkit::input_view",
+            do_command_by_selector_maps_to_client_editing_commands
+        ),
+        case!(
+            "appkit::input_view",
+            key_down_routes_through_text_input_context_only_while_editing
+        ),
+        case!(
+            "appkit::input_view",
+            attributed_substring_for_proposed_range_reads_and_clamps_document
+        ),
+        case!(
+            "appkit::input_view",
+            first_rect_and_character_index_convert_between_view_and_screen
+        ),
+        case!(
+            "appkit::input_view",
+            text_input_notifier_resets_and_invalidates_cleanly
+        ),
+        case!(
+            "appkit::input_view",
+            an_input_view_without_a_client_is_an_empty_document
         ),
         case!(
             "appkit::input_view",
@@ -240,6 +278,7 @@ fn the_text_input_client_selectors_register_under_appkits_names() {
     let view = InputView::new(mtm);
     for selector in [
         sel!(insertText:replacementRange:),
+        sel!(doCommandBySelector:),
         sel!(setMarkedText:selectedRange:replacementRange:),
         sel!(unmarkText),
         sel!(selectedRange),
@@ -289,6 +328,584 @@ fn valid_attributes_for_marked_text_returns_attribute_names() {
         // SAFETY: `validAttributesForMarkedText` is the view's own getter.
         unsafe { msg_send![&*view, validAttributesForMarkedText] };
     assert!(attributes.count() >= 3);
+}
+
+/// A document in UTF-16 units, the model a [`TextInputClient`] edits.
+#[derive(Debug)]
+struct TestClient {
+    text: RefCell<Vec<u16>>,
+    selection: RefCell<Range<usize>>,
+    marked: RefCell<Option<Range<usize>>>,
+    editing: Cell<bool>,
+    returns: Cell<u32>,
+    last_closest_point: Cell<Option<kurbo::Point>>,
+}
+
+impl TestClient {
+    fn new(text: &str) -> Rc<Self> {
+        let text: Vec<u16> = text.encode_utf16().collect();
+        let end = text.len();
+        Rc::new(Self {
+            text: RefCell::new(text),
+            selection: RefCell::new(end..end),
+            marked: RefCell::new(None),
+            editing: Cell::new(true),
+            returns: Cell::new(0),
+            last_closest_point: Cell::new(None),
+        })
+    }
+
+    fn document(&self) -> String {
+        String::from_utf16(&self.text.borrow()).expect("the document is valid UTF-16")
+    }
+
+    fn select(&self, range: Range<usize>) {
+        self.selection.replace(range);
+    }
+}
+
+/// A count of UTF-16 units as the 10-point-wide cells [`TestClient`] lays its
+/// geometry out in.
+fn cells(units: usize) -> f64 {
+    f64::from(u32::try_from(units).expect("test documents are small")) * 10.0
+}
+
+impl TextInputClient for TestClient {
+    fn is_editing(&self) -> bool {
+        self.editing.get()
+    }
+
+    fn traits(&self) -> TextInputTraits {
+        TextInputTraits::default()
+    }
+
+    fn len(&self) -> usize {
+        self.text.borrow().len()
+    }
+
+    fn text(&self, range: Range<usize>) -> String {
+        String::from_utf16_lossy(&self.text.borrow()[range])
+    }
+
+    fn selection(&self) -> Range<usize> {
+        self.selection.borrow().clone()
+    }
+
+    fn set_selection(&self, range: Range<usize>) {
+        self.selection.replace(range);
+    }
+
+    fn marked_range(&self) -> Option<Range<usize>> {
+        self.marked.borrow().clone()
+    }
+
+    fn set_marked_text(&self, text: &str, selected: Range<usize>) {
+        let range = self.marked_range().unwrap_or_else(|| self.selection());
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let start = range.start;
+        let end = start + units.len();
+        self.text.borrow_mut().splice(range, units);
+        self.marked.replace(Some(start..end));
+        self.selection
+            .replace(start + selected.start..start + selected.end);
+    }
+
+    fn unmark_text(&self) {
+        self.marked.replace(None);
+    }
+
+    fn replace(&self, range: Range<usize>, text: &str) {
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let end = range.start + units.len();
+        self.text.borrow_mut().splice(range, units);
+        self.marked.replace(None);
+        self.selection.replace(end..end);
+    }
+
+    fn first_rect(&self, range: Range<usize>) -> Rect {
+        Rect::new(cells(range.start), 10.0, 10.0, 20.0)
+    }
+
+    fn caret_rect(&self, offset: usize) -> Rect {
+        Rect::new(cells(offset), 10.0, 1.0, 20.0)
+    }
+
+    fn selection_rects(&self, range: Range<usize>) -> Vec<Rect> {
+        vec![Rect::new(
+            cells(range.start),
+            10.0,
+            cells(range.end - range.start),
+            20.0,
+        )]
+    }
+
+    fn closest_offset(&self, point: kurbo::Point) -> usize {
+        self.last_closest_point.set(Some(point));
+        (0..=self.len())
+            .min_by(|a, b| {
+                (cells(*a) - point.x)
+                    .abs()
+                    .total_cmp(&(cells(*b) - point.x).abs())
+            })
+            .expect("the range is never empty")
+    }
+
+    fn perform_return(&self) {
+        self.returns.set(self.returns.get() + 1);
+    }
+}
+
+/// An `InputView` over a [`TestClient`] holding `text`, caret at the end.
+fn view_over(text: &str) -> (Retained<InputView>, Rc<TestClient>) {
+    let view = InputView::new(marker());
+    let client = TestClient::new(text);
+    view.set_text_input_client(client.clone());
+    (view, client)
+}
+
+/// `NSNotFound` in `NSRange`'s indexing domain.
+const NOT_FOUND: usize = NSNotFound.cast_unsigned();
+
+/// An input method composes in place: `setMarkedText:selectedRange:replacementRange:`
+/// marks and selects inside the client's document, `markedRange` and `selectedRange`
+/// report UTF-16 offsets (a surrogate pair counts two), an empty mark abandons the
+/// composition, `unmarkText` commits it, and an explicit replacement range replaces
+/// that span.
+fn marked_text_composes_against_the_client_document() {
+    let (view, client) = view_over("ab");
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+
+    let mark = NSString::from_str("ni\u{1F600}");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&mark, NSRange::new(2, 0), no_replace);
+    }
+    assert_eq!(client.document(), "abni\u{1F600}");
+    assert!(view.hasMarkedText());
+    assert_eq!(view.markedRange(), NSRange::new(2, 4));
+    assert_eq!(view.selectedRange(), NSRange::new(4, 0));
+
+    // A second update replaces the mark, not the document before it, with CJK text.
+    let cjk = NSString::from_str("中日本한");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&cjk, NSRange::new(2, 1), no_replace);
+    }
+    assert_eq!(client.document(), "ab中日本한");
+    assert_eq!(view.markedRange(), NSRange::new(2, 4));
+    assert_eq!(view.selectedRange(), NSRange::new(4, 1));
+
+    view.unmarkText();
+    assert_eq!(
+        client.document(),
+        "ab中日本한",
+        "unmarking commits the text"
+    );
+    assert!(!view.hasMarkedText());
+    assert_eq!(view.markedRange(), NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.selectedRange(), NSRange::new(4, 1));
+
+    // An empty mark abandons a composition.
+    client.select(6..6);
+    let temp = NSString::from_str("x");
+    let empty = NSString::from_str("");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&temp, NSRange::new(1, 0), no_replace);
+        assert_eq!(client.document(), "ab中日本한x");
+        view.setMarkedText_selectedRange_replacementRange(&empty, NSRange::new(0, 0), no_replace);
+    }
+    assert_eq!(client.document(), "ab中日本한");
+    assert!(!view.hasMarkedText());
+
+    // An explicit replacement range targets that span (e.g. accent picker).
+    let accent = NSString::from_str("é");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(
+            &accent,
+            NSRange::new(1, 0),
+            NSRange::new(1, 1),
+        );
+    }
+    assert_eq!(client.document(), "aé中日本한");
+    assert_eq!(view.markedRange(), NSRange::new(1, 1));
+    assert_eq!(view.selectedRange(), NSRange::new(2, 0));
+}
+
+/// `insertText:replacementRange:` replaces an explicit replacement range when
+/// valid, else the marked range, else the selection, and accepts both
+/// `NSString` and `NSAttributedString`.
+fn insert_text_replaces_replacement_range_marked_range_or_selection() {
+    let (view, client) = view_over("hello world");
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+
+    client.select(0..5);
+    let bye = NSString::from_str("bye");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe { view.insertText_replacementRange(&bye, no_replace) };
+    assert_eq!(client.document(), "bye world");
+    assert_eq!(view.selectedRange(), NSRange::new(3, 0));
+
+    let mark = NSString::from_str("wo");
+    let attributed =
+        NSAttributedString::initWithString(NSAttributedString::alloc(), &NSString::from_str("W"));
+    // SAFETY: `NSString` and `NSAttributedString` are valid text arguments.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(&mark, NSRange::new(2, 0), no_replace);
+        assert_eq!(client.document(), "byewo world");
+        view.insertText_replacementRange(&attributed, no_replace);
+    }
+    assert_eq!(
+        client.document(),
+        "byeW world",
+        "the committed text replaced the mark, not the selection"
+    );
+    assert!(!view.hasMarkedText());
+
+    // Explicit replacement range replaces the specified slice directly.
+    let accent = NSString::from_str("é");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe { view.insertText_replacementRange(&accent, NSRange::new(2, 1)) };
+    assert_eq!(client.document(), "byéW world");
+    assert_eq!(view.selectedRange(), NSRange::new(3, 0));
+}
+
+/// `doCommandBySelector:` maps `AppKit`'s editing selectors onto the client's
+/// commands: backward/forward grapheme deletion, return, and cancelling an
+/// active composition, while unhandled commands do not mutate the document.
+fn do_command_by_selector_maps_to_client_editing_commands() {
+    let (view, client) = view_over("a\u{1F600}");
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+
+    // SAFETY: standard `NSStandardKeyBindingResponding` selectors.
+    unsafe {
+        view.doCommandBySelector(sel!(deleteBackward:));
+        assert_eq!(client.document(), "a", "a surrogate pair deletes whole");
+        assert_eq!(view.selectedRange(), NSRange::new(1, 0));
+
+        client.replace(1..1, "e\u{301}");
+        view.doCommandBySelector(sel!(deleteBackward:));
+        assert_eq!(client.document(), "a", "a combining sequence deletes whole");
+
+        client.replace(1..1, "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}");
+        view.doCommandBySelector(sel!(deleteBackward:));
+        assert_eq!(client.document(), "a", "a ZWJ sequence deletes whole");
+
+        client.replace(1..1, "b\u{1F600}c");
+        client.select(1..1);
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(client.document(), "a\u{1F600}c");
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(
+            client.document(),
+            "ac",
+            "forward delete removes surrogate pair whole"
+        );
+
+        client.select(0..2);
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(client.document(), "", "forward delete removes selection");
+
+        // Deleting at boundaries is a no-op.
+        view.doCommandBySelector(sel!(deleteBackward:));
+        view.doCommandBySelector(sel!(deleteForward:));
+        assert_eq!(client.document(), "");
+
+        // Return selectors invoke `perform_return`.
+        view.doCommandBySelector(sel!(insertNewline:));
+        view.doCommandBySelector(sel!(insertLineBreak:));
+        view.doCommandBySelector(sel!(insertNewlineIgnoringFieldEditor:));
+        assert_eq!(client.returns.get(), 3);
+
+        // `cancelOperation:` cancels marked text when composing and leaves an
+        // unmarked document untouched.
+        client.replace(0..0, "hi");
+        let mark = NSString::from_str("中日本한");
+        view.setMarkedText_selectedRange_replacementRange(&mark, NSRange::new(4, 0), no_replace);
+        assert_eq!(client.document(), "hi中日本한");
+        view.doCommandBySelector(sel!(cancelOperation:));
+        assert_eq!(client.document(), "hi");
+        assert!(!view.hasMarkedText());
+        view.doCommandBySelector(sel!(cancelOperation:));
+        assert_eq!(client.document(), "hi");
+    }
+}
+
+/// `keyDown:` sends events through `NSTextInputContext` only while the client
+/// is editing; outside editing every key reaches the event handler directly,
+/// and while editing only commands not handled by the client fall through.
+fn key_down_routes_through_text_input_context_only_while_editing() {
+    let (view, client) = view_over("hi");
+    let events = recording(&view);
+    let key = |characters: &str, code: u16| {
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            NSEventType::KeyDown,
+            NSPoint::ZERO,
+            NSEventModifierFlags::empty(),
+            0.0,
+            0,
+            None,
+            &NSString::from_str(characters),
+            &NSString::from_str(characters),
+            false,
+            code,
+        )
+        .expect("a key event constructs")
+    };
+    let key_count = || {
+        take(&events, |event| match event {
+            SurfaceEvent::Key { pressed: true, .. } => Some(()),
+            _ => None,
+        })
+        .len()
+    };
+
+    // Not editing: typing 'a' (keyCode 0) goes straight to the event handler.
+    client.editing.set(false);
+    view.keyDown(&key("a", 0));
+    assert_eq!(client.document(), "hi");
+    assert_eq!(key_count(), 1);
+
+    // Editing: typing 'a' goes through `NSTextInputContext` -> `insertText:`.
+    client.editing.set(true);
+    view.keyDown(&key("a", 0));
+    assert_eq!(client.document(), "hia");
+    assert_eq!(key_count(), 0);
+
+    // Editing: Backspace (DEL, keyCode 51) -> `deleteBackward:` -> consumed.
+    view.keyDown(&key("\u{7F}", 51));
+    assert_eq!(client.document(), "hi");
+    assert_eq!(key_count(), 0);
+
+    // Editing without mark: Escape (keyCode 53) falls through as a `Key` event.
+    view.keyDown(&key("\u{1B}", 53));
+    assert_eq!(client.document(), "hi");
+    assert_eq!(key_count(), 1);
+
+    // Editing with mark: Escape cancels the composition and is consumed.
+    let mark = NSString::from_str("中日本한");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(
+            &mark,
+            NSRange::new(4, 0),
+            NSRange::new(NOT_FOUND, 0),
+        );
+    }
+    view.keyDown(&key("\u{1B}", 53));
+    assert_eq!(client.document(), "hi");
+    assert!(!view.hasMarkedText());
+    assert_eq!(key_count(), 0);
+}
+
+/// `attributedSubstringForProposedRange:actualRange:` reads UTF-16 substrings
+/// from the client, clamps to document bounds, writes `actualRange`, and
+/// answers `None` for empty, out-of-bounds or non-editing queries.
+fn attributed_substring_for_proposed_range_reads_and_clamps_document() {
+    let (view, client) = view_over("a\u{1F600}中日本한");
+    // UTF-16 units: 'a'(1) + '😀'(2) + '中'(1) + '日'(1) + '本'(1) + '한'(1) = 7.
+    assert_eq!(client.len(), 7);
+
+    let mut actual = NSRange::new(0, 0);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let sub = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(1, 3), &raw mut actual)
+    }
+    .expect("in-bounds range returns substring");
+    assert_eq!(sub.string().to_string(), "\u{1F600}中");
+    assert_eq!(actual, NSRange::new(1, 3));
+
+    // Extending past the end clamps to the document end.
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let clamped = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(4, 50), &raw mut actual)
+    }
+    .expect("partially in-bounds range clamps");
+    assert_eq!(clamped.string().to_string(), "日本한");
+    assert_eq!(actual, NSRange::new(4, 3));
+
+    // Null `actualRange` pointer is permitted.
+    // SAFETY: null `actualRange` is explicitly allowed by `NSTextInputClient`.
+    let with_null = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(
+            NSRange::new(0, 1),
+            std::ptr::null_mut(),
+        )
+    }
+    .expect("null actualRange still returns substring");
+    assert_eq!(with_null.string().to_string(), "a");
+
+    // Empty, out-of-bounds, and `NSNotFound` ranges return `None`.
+    for invalid in [
+        NSRange::new(2, 0),
+        NSRange::new(7, 2),
+        NSRange::new(99, 1),
+        NSRange::new(NOT_FOUND, 0),
+    ] {
+        // SAFETY: `actual` is a valid stack `NSRange` pointer.
+        let none = unsafe {
+            view.attributedSubstringForProposedRange_actualRange(invalid, &raw mut actual)
+        };
+        assert!(none.is_none(), "range {invalid:?} must return None");
+        assert_eq!(actual, NSRange::new(NOT_FOUND, 0));
+    }
+
+    // While not editing, no text is reported.
+    client.editing.set(false);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let hidden = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(0, 3), &raw mut actual)
+    };
+    assert!(hidden.is_none());
+}
+
+/// `firstRectForCharacterRange:actualRange:` converts the client's top-left
+/// logical rect into screen coordinates without double-flipping, and
+/// `characterIndexForPoint:` performs the exact inverse screen -> view lookup.
+fn first_rect_and_character_index_convert_between_view_and_screen() {
+    let mtm = marker();
+    let (view, client) = view_over("hello");
+    let window = Window::new(
+        mtm,
+        Rect::new(100.0, 200.0, 400.0, 300.0),
+        WindowStyle::empty(),
+    );
+    let content: &NSView = &view;
+    window.native().setContentView(Some(content));
+    view.setFrame(NSRect::new(
+        NSPoint::ZERO,
+        cocoa_ui::objc2_foundation::NSSize::new(400.0, 300.0),
+    ));
+
+    // A non-empty range at UTF-16 offset 3: client reports logical
+    // `(x=30, y=10, w=10, h=20)` in the flipped 400x300 view.
+    let mut actual = NSRange::new(0, 0);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let screen_rect = unsafe {
+        view.firstRectForCharacterRange_actualRange(NSRange::new(3, 10), &raw mut actual)
+    };
+    assert_eq!(actual, NSRange::new(3, 2), "range clamps to document end");
+    let content_screen = window
+        .native()
+        .contentRectForFrameRect(window.native().frame());
+    let expected_x = content_screen.origin.x + 30.0;
+    let expected_y = content_screen.origin.y + (300.0 - 10.0 - 20.0);
+    assert!(
+        (screen_rect.origin.x - expected_x).abs() < 0.5
+            && (screen_rect.origin.y - expected_y).abs() < 0.5
+            && (screen_rect.size.width - 10.0).abs() < 0.5
+            && (screen_rect.size.height - 20.0).abs() < 0.5,
+        "expected screen rect ({expected_x}, {expected_y}, 10, 20), got {screen_rect:?}"
+    );
+
+    // An empty range queries `caret_rect` (width 1.0 instead of 10.0).
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let caret_screen =
+        unsafe { view.firstRectForCharacterRange_actualRange(NSRange::new(2, 0), &raw mut actual) };
+    assert_eq!(actual, NSRange::new(2, 0));
+    assert!((caret_screen.size.width - 1.0).abs() < 0.5);
+    assert!((caret_screen.origin.x - (content_screen.origin.x + 20.0)).abs() < 0.5);
+
+    // Round-trip: passing the center of `screen_rect` back into
+    // `characterIndexForPoint:` recovers logical `(x≈35, y≈20)` and offset 3.
+    let probe = NSPoint::new(
+        screen_rect.origin.x + 1.0,
+        f64::mul_add(screen_rect.size.height, 0.5, screen_rect.origin.y),
+    );
+    let index = view.characterIndexForPoint(probe);
+    assert_eq!(index, 3);
+    let local = client
+        .last_closest_point
+        .get()
+        .expect("characterIndexForPoint queried closest_offset");
+    assert!(
+        (local.x - 31.0).abs() < 0.5 && (local.y - 20.0).abs() < 0.5,
+        "expected view-local (31, 20), got {local:?}"
+    );
+
+    // While not editing, geometry queries return zero / `NSNotFound`.
+    client.editing.set(false);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let empty_rect =
+        unsafe { view.firstRectForCharacterRange_actualRange(NSRange::new(0, 1), &raw mut actual) };
+    assert_eq!(empty_rect, NSRect::ZERO);
+    assert_eq!(actual, NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.characterIndexForPoint(probe), NOT_FOUND);
+
+    window.close();
+}
+
+/// `TextInputNotifier` drives `NSTextInputContext`'s coordinate invalidation
+/// and marked-text discard, unmarking any live composition on `reset()`, and
+/// turns into a no-op once the view is dropped.
+fn text_input_notifier_resets_and_invalidates_cleanly() {
+    let (view, client) = view_over("ab");
+    let notifier = view.text_input_notifier();
+    let mark = NSString::from_str("中日本한");
+    // SAFETY: `NSString` is a valid `NSTextInputClient` text argument.
+    unsafe {
+        view.setMarkedText_selectedRange_replacementRange(
+            &mark,
+            NSRange::new(4, 0),
+            NSRange::new(NOT_FOUND, 0),
+        );
+    }
+    assert!(view.hasMarkedText());
+
+    notifier.will_change_text();
+    notifier.did_change_text();
+    notifier.will_change_selection();
+    notifier.did_change_selection();
+    assert!(
+        view.hasMarkedText(),
+        "coordinate invalidation preserves an active mark"
+    );
+
+    notifier.reset();
+    assert!(
+        !view.hasMarkedText(),
+        "reset discards the context's mark and unmarks the document"
+    );
+    assert_eq!(client.marked_range(), None);
+    assert_eq!(client.document(), "ab中日本한");
+
+    // Once the view is released every notifier call is a no-op.
+    drop(view);
+    notifier.will_change_text();
+    notifier.did_change_text();
+    notifier.will_change_selection();
+    notifier.did_change_selection();
+    notifier.reset();
+}
+
+/// Without a client the view is an empty, non-editing document that ignores
+/// text edits and reports `NSNotFound` for ranges and hit-testing.
+fn an_input_view_without_a_client_is_an_empty_document() {
+    let view = InputView::new(marker());
+    let no_replace = NSRange::new(NOT_FOUND, 0);
+    let text = NSString::from_str("ignored");
+
+    // SAFETY: `NSString` and standard selectors are valid protocol arguments.
+    unsafe {
+        view.insertText_replacementRange(&text, no_replace);
+        view.setMarkedText_selectedRange_replacementRange(&text, NSRange::new(0, 0), no_replace);
+        view.doCommandBySelector(sel!(deleteBackward:));
+        view.doCommandBySelector(sel!(insertNewline:));
+    }
+    view.unmarkText();
+
+    assert!(!view.hasMarkedText());
+    assert_eq!(view.markedRange(), NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.selectedRange(), NSRange::new(NOT_FOUND, 0));
+    let mut actual = NSRange::new(0, 0);
+    // SAFETY: `actual` is a valid stack `NSRange` pointer.
+    let sub = unsafe {
+        view.attributedSubstringForProposedRange_actualRange(NSRange::new(0, 1), &raw mut actual)
+    };
+    assert!(sub.is_none());
+    assert_eq!(actual, NSRange::new(NOT_FOUND, 0));
+    assert_eq!(view.characterIndexForPoint(NSPoint::ZERO), NOT_FOUND);
 }
 
 /// Records every event an input view hands its handler.

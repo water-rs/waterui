@@ -33,8 +33,8 @@ mod platform {
 #[cfg(target_os = "ios")]
 mod platform {
     pub(super) use cocoa_ui::objc2_ui_kit::{NSTextAlignment, UIColor};
+    pub(super) use cocoa_ui::text_input::ReturnKey;
     pub(super) use cocoa_ui::uikit::colors;
-    pub(super) use cocoa_ui::uikit::text_input::ReturnKey;
 }
 
 /// The platform color a [`StyledPush`]'s default foreground draws in.

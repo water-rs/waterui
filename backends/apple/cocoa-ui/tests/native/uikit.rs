@@ -16,10 +16,10 @@ use cocoa_ui::objc2_ui_kit::{
     UIGestureRecognizerState, UIKeyInput, UIPanGestureRecognizer, UITextInput, UITextRange,
     UITouch, UITouchType, UIView, UIWindow,
 };
-use cocoa_ui::uikit::input_view::{InputView, TextRange};
-use cocoa_ui::uikit::text_input::{
+use cocoa_ui::text_input::{
     Autocapitalization, Autocorrection, KeyboardType, ReturnKey, TextInputClient, TextInputTraits,
 };
+use cocoa_ui::uikit::input_view::{InputView, TextRange};
 use cocoa_ui::uikit::{HostView, Label};
 use cocoa_ui::{PlatformView, Rect};
 use libtest_mimic::Trial;

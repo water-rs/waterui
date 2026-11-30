@@ -1,34 +1,40 @@
 //! The document an [`InputView`] edits.
 //!
-//! `UITextInput` is a protocol over a *document*: the text, a selection, an
-//! optional marked (pre-edit) range, and the geometry of all three. The
-//! content behind an [`InputView`] — a self-drawn text editor — owns that
-//! document; it implements [`TextInputClient`] and the view answers every
-//! `UITextInput` query and applies every edit against it. All offsets and
-//! ranges are UTF-16 code units, `NSString`'s domain, so a range `UIKit` hands
-//! back is a range of the client's document with no conversion.
+//! `NSTextInputClient` on `AppKit` and `UITextInput` on `UIKit` are both
+//! protocols over a *document*: the text, a selection, an optional marked
+//! (pre-edit) range, and the geometry of all three. The content behind an
+//! [`InputView`] — a self-drawn text editor — owns that document; it
+//! implements [`TextInputClient`] and the view answers every protocol query
+//! and applies every edit against it. All offsets and ranges are UTF-16 code
+//! units, `NSString`'s domain, so a range the platform hands back is a range
+//! of the client's document with no conversion.
 //!
-//! Edits `UIKit` makes (`insertText:`, `deleteBackward`, `setMarkedText:…`)
-//! reach the client through its methods and need no notification. Changes
-//! the *content* makes on its own — a remote edit, a programmatic selection,
-//! a different field gaining focus — are announced through the
-//! [`TextInputNotifier`], so the input method's context never drifts from the
-//! document.
+//! Edits the platform makes (`insertText:…`, `deleteBackward`,
+//! `setMarkedText:…`, `doCommandBySelector:`) reach the client through its
+//! methods and need no notification. Changes the *content* makes on its own —
+//! a remote edit, a programmatic selection, a different field gaining focus —
+//! are announced through the [`TextInputNotifier`], so the input method's
+//! context never drifts from the document.
 
 use std::fmt;
 use std::ops::Range;
 
 use objc2::rc::Weak;
+#[cfg(target_os = "ios")]
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::NSString;
+#[cfg(target_os = "ios")]
 use objc2_ui_kit::{
     UIReturnKeyType, UITextAutocapitalizationType, UITextAutocorrectionType, UITextInput,
     UITextInputDelegate,
 };
 
-use super::input_view::InputView;
 use crate::ContentType;
+#[cfg(target_os = "macos")]
+use crate::appkit::input_view::InputView;
 use crate::geometry::Rect;
+#[cfg(target_os = "ios")]
+use crate::uikit::input_view::InputView;
 
 /// The keyboard layout a field asks for (`UIKeyboardType`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -90,6 +96,7 @@ pub enum ReturnKey {
     Continue,
 }
 
+#[cfg(target_os = "ios")]
 impl ReturnKey {
     /// The `UIReturnKeyType` this key maps onto.
     #[must_use]
@@ -125,6 +132,7 @@ pub enum Autocapitalization {
     AllCharacters,
 }
 
+#[cfg(target_os = "ios")]
 impl Autocapitalization {
     /// The `UITextAutocapitalizationType` this mode maps onto.
     #[must_use]
@@ -150,6 +158,7 @@ pub enum Autocorrection {
     Enabled,
 }
 
+#[cfg(target_os = "ios")]
 impl Autocorrection {
     /// The `UITextAutocorrectionType` this setting maps onto.
     #[must_use]
@@ -162,7 +171,7 @@ impl Autocorrection {
     }
 }
 
-/// The `UITextInputTraits` a document asks the keyboard for.
+/// The keyboard and editing hints a document asks for (`UITextInputTraits`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TextInputTraits {
     /// The keyboard layout.
@@ -179,7 +188,8 @@ pub struct TextInputTraits {
     pub content_type: Option<ContentType>,
 }
 
-/// The document behind an [`InputView`], as `UITextInput` sees it.
+/// The document behind an [`InputView`], as `NSTextInputClient` and
+/// `UITextInput` see it.
 ///
 /// Every method runs on the main thread. Offsets and ranges count UTF-16
 /// code units from the document's start; a range handed to a method is
@@ -245,10 +255,10 @@ pub trait TextInputClient {
     /// The editor's return-key action.
     fn perform_return(&self);
 
-    /// The software keyboard's delete key: removes the selection, else the
-    /// grapheme cluster before the caret, and does nothing at the document
-    /// start. Content that is not a document overrides it with what its own
-    /// delete means.
+    /// Backward deletion (`deleteBackward:` / `deleteBackward`): removes the
+    /// selection, else the grapheme cluster before the caret, and does nothing
+    /// at the document start. Content that is not a document overrides it with
+    /// what its own delete means.
     fn delete_backward(&self) {
         let selection = self.selection();
         let range = if selection.is_empty() {
@@ -261,13 +271,31 @@ pub trait TextInputClient {
         };
         self.replace(range, "");
     }
+
+    /// Forward deletion (`deleteForward:`): removes the selection, else the
+    /// grapheme cluster after the caret, and does nothing at the document end.
+    /// Content that is not a document overrides it with what its own forward
+    /// delete means.
+    fn delete_forward(&self) {
+        let selection = self.selection();
+        let range = if selection.is_empty() {
+            if selection.end >= self.len() {
+                return;
+            }
+            next_grapheme(self, selection.end)
+        } else {
+            selection
+        };
+        self.replace(range, "");
+    }
 }
 
-/// Announces changes the content makes to its document to the input
-/// method, through the view's `inputDelegate`.
+/// Announces changes the content makes to its document to the platform's
+/// input method — `NSTextInputContext` on `AppKit`, `UITextInputDelegate` on
+/// `UIKit`.
 ///
 /// A change is bracketed: `will_change_*` before the document moves,
-/// `did_change_*` after. UIKit-initiated edits are never announced. The
+/// `did_change_*` after. Platform-initiated edits are never announced. The
 /// notifier holds the view weakly; once the view is gone every call is a
 /// no-op. Main thread only.
 #[derive(Clone)]
@@ -290,6 +318,7 @@ impl TextInputNotifier {
 
     /// Runs `notify` against the view's input delegate and the view as the
     /// `UITextInput` the delegate is told about.
+    #[cfg(target_os = "ios")]
     fn with_delegate(
         &self,
         notify: impl FnOnce(&ProtocolObject<dyn UITextInputDelegate>, &ProtocolObject<dyn UITextInput>),
@@ -304,37 +333,76 @@ impl TextInputNotifier {
     }
 
     /// The document's text is about to change.
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "non-const on iOS where it notifies UITextInputDelegate"
+        )
+    )]
     pub fn will_change_text(&self) {
+        #[cfg(target_os = "ios")]
         self.with_delegate(|delegate, input| delegate.textWillChange(Some(input)));
+        #[cfg(target_os = "macos")]
+        let _ = self;
     }
 
     /// The document's text changed.
     pub fn did_change_text(&self) {
+        #[cfg(target_os = "ios")]
         self.with_delegate(|delegate, input| delegate.textDidChange(Some(input)));
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.view.load() {
+            view.invalidate_character_coordinates();
+        }
     }
 
     /// The selection is about to change.
+    #[cfg_attr(
+        target_os = "macos",
+        expect(
+            clippy::missing_const_for_fn,
+            reason = "non-const on iOS where it notifies UITextInputDelegate"
+        )
+    )]
     pub fn will_change_selection(&self) {
+        #[cfg(target_os = "ios")]
         self.with_delegate(|delegate, input| delegate.selectionWillChange(Some(input)));
+        #[cfg(target_os = "macos")]
+        let _ = self;
     }
 
     /// The selection changed.
     pub fn did_change_selection(&self) {
+        #[cfg(target_os = "ios")]
         self.with_delegate(|delegate, input| delegate.selectionDidChange(Some(input)));
+        #[cfg(target_os = "macos")]
+        if let Some(view) = self.view.load() {
+            view.invalidate_character_coordinates();
+        }
     }
 
     /// The document's identity changed — a different editor took focus, so
-    /// nothing the input method knows applies any more. The keyboard
-    /// reloads against the client's traits, and a composition left over from
-    /// the previous document is committed away.
+    /// nothing the input method knows applies any more. On `AppKit`, the
+    /// input context discards its marked text and invalidates character
+    /// coordinates; on `UIKit`, the keyboard reloads against the client's
+    /// traits, and a composition left over from the previous document is
+    /// committed away.
     pub fn reset(&self) {
         let Some(view) = self.view.load() else {
             return;
         };
-        self.will_change_text();
-        view.unmark_document();
-        self.did_change_text();
-        view.reloadInputViews();
+        #[cfg(target_os = "ios")]
+        {
+            self.will_change_text();
+            view.unmark_document();
+            self.did_change_text();
+            view.reloadInputViews();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            view.discard_marked_text();
+        }
     }
 }
 
@@ -345,9 +413,9 @@ const GRAPHEME_WINDOW: usize = 64;
 
 /// The grapheme cluster ending at `offset` (`offset > 0`), in UTF-16 units.
 ///
-/// `NSString`'s composed-character-sequence rules are `UIKit`'s own notion
-/// of "one character" for deletion and cursor movement, so a surrogate pair,
-/// a base with combining marks and an emoji ZWJ sequence each delete whole.
+/// `NSString`'s composed-character-sequence rules are Apple's own notion of
+/// "one character" for deletion and cursor movement, so a surrogate pair, a
+/// base with combining marks and an emoji ZWJ sequence each delete whole.
 pub fn previous_grapheme<C: TextInputClient + ?Sized>(client: &C, offset: usize) -> Range<usize> {
     let window_start = offset.saturating_sub(GRAPHEME_WINDOW);
     let text = NSString::from_str(&client.text(window_start..offset));

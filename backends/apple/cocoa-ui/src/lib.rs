@@ -112,6 +112,7 @@ pub mod slider;
 pub mod system_font;
 pub mod teardown;
 pub mod text;
+pub mod text_input;
 #[cfg(target_os = "ios")]
 pub mod uikit;
 pub mod view;

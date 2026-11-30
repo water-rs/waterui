@@ -67,8 +67,8 @@ mod platform {
 
 #[cfg(target_os = "ios")]
 mod platform {
+    pub(super) use cocoa_ui::text_input::{Autocapitalization, Autocorrection};
     pub(super) use cocoa_ui::uikit::text_field::Keyboard;
-    pub(super) use cocoa_ui::uikit::text_input::{Autocapitalization, Autocorrection};
     pub(super) use cocoa_ui::uikit::{HostView, TextField};
 }
 
@@ -773,35 +773,35 @@ mod tests {
         let labels = [
             (
                 waterui_controls::input::SubmitLabel::Return,
-                cocoa_ui::uikit::text_input::ReturnKey::Default,
+                cocoa_ui::text_input::ReturnKey::Default,
             ),
             (
                 waterui_controls::input::SubmitLabel::Done,
-                cocoa_ui::uikit::text_input::ReturnKey::Done,
+                cocoa_ui::text_input::ReturnKey::Done,
             ),
             (
                 waterui_controls::input::SubmitLabel::Go,
-                cocoa_ui::uikit::text_input::ReturnKey::Go,
+                cocoa_ui::text_input::ReturnKey::Go,
             ),
             (
                 waterui_controls::input::SubmitLabel::Next,
-                cocoa_ui::uikit::text_input::ReturnKey::Next,
+                cocoa_ui::text_input::ReturnKey::Next,
             ),
             (
                 waterui_controls::input::SubmitLabel::Search,
-                cocoa_ui::uikit::text_input::ReturnKey::Search,
+                cocoa_ui::text_input::ReturnKey::Search,
             ),
             (
                 waterui_controls::input::SubmitLabel::Send,
-                cocoa_ui::uikit::text_input::ReturnKey::Send,
+                cocoa_ui::text_input::ReturnKey::Send,
             ),
             (
                 waterui_controls::input::SubmitLabel::Join,
-                cocoa_ui::uikit::text_input::ReturnKey::Join,
+                cocoa_ui::text_input::ReturnKey::Join,
             ),
             (
                 waterui_controls::input::SubmitLabel::Continue,
-                cocoa_ui::uikit::text_input::ReturnKey::Continue,
+                cocoa_ui::text_input::ReturnKey::Continue,
             ),
         ];
         for (source, expected) in labels {
