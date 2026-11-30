@@ -240,6 +240,7 @@ pub fn interaction_cursor_variants_prose() {
     let _ = CursorStyle::Move;
     let _ = CursorStyle::Wait;
     let _ = CursorStyle::Copy;
+    let _ = CursorStyle::Hidden;
 }
 
 // ---------------------------------------------------------------------------

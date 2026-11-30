@@ -6535,6 +6535,10 @@ mod winit_impl {
                     });
                 }
                 WindowEvent::CursorLeft { .. } => {
+                    if self.current_cursor_style == CursorStyle::Hidden {
+                        self.current_cursor_style = CursorStyle::Arrow;
+                        self.window.set_cursor_visible(true);
+                    }
                     self.pending_events.push(InputEvent::PointerCancel {
                         id: 0,
                         kind: PointerKind::Mouse,
@@ -7263,9 +7267,17 @@ mod winit_impl {
             if self.current_cursor_style == style {
                 return;
             }
+            let was_hidden = self.current_cursor_style == CursorStyle::Hidden;
             self.current_cursor_style = style;
-            self.window
-                .set_cursor(WinitCursor::Icon(map_cursor_style(style)));
+            if style == CursorStyle::Hidden {
+                self.window.set_cursor_visible(false);
+            } else {
+                if was_hidden {
+                    self.window.set_cursor_visible(true);
+                }
+                self.window
+                    .set_cursor(WinitCursor::Icon(map_cursor_style(style)));
+            }
         }
     }
 
