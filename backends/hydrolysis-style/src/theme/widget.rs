@@ -504,6 +504,15 @@ pub trait WidgetTheme {
         None
     }
 
+    /// The look of a desktop client-side titlebar.
+    ///
+    /// Hosts use this only where the platform refuses server-side
+    /// decorations. The default follows the shared surface and foreground
+    /// tokens, so existing style packages remain source-compatible.
+    fn titlebar(&self, _spec: &super::TitlebarSpec, _env: &Environment) -> super::TitlebarLook {
+        super::TitlebarLook::default()
+    }
+
     /// The look of a button: a `Button`, an icon-only button and a menu
     /// trigger.
     ///

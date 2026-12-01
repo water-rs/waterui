@@ -90,7 +90,7 @@ fn no_preference_error_name(name: &str) -> bool {
 }
 
 /// The XDG desktop portal client behind [`SystemAppearance`].
-#[cfg(all(hydrolysis_winit, target_os = "linux"))]
+#[cfg(all(hydrolysis_linux, target_os = "linux"))]
 mod portal {
     use core::future::poll_fn;
     use core::pin::pin;
@@ -432,7 +432,7 @@ mod portal {
     }
 }
 
-#[cfg(all(hydrolysis_winit, target_os = "linux"))]
+#[cfg(all(hydrolysis_linux, target_os = "linux"))]
 pub use portal::SystemAppearance;
 
 #[cfg(test)]

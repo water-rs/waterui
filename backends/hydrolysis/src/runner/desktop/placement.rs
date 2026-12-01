@@ -88,7 +88,7 @@ pub fn resolve_selector(
 }
 
 /// Whether `frame` contains `point` — the far edges are exclusive.
-fn frame_contains((x, y, width, height): FrameSpec, (px, py): (f64, f64)) -> bool {
+pub fn frame_contains((x, y, width, height): FrameSpec, (px, py): (f64, f64)) -> bool {
     px >= x && px < x + width && py >= y && py < y + height
 }
 
