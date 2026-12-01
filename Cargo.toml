@@ -798,13 +798,13 @@ wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame",
 
 # Split component repositories, the waterkit family and suiteki follow their
 # `main` branch; `Cargo.lock` records the exact commit.
-waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "sync/layout-transforms" }
+waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "main" }
 waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
 waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
 waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "main" }
 waterui-particle = { git = "https://github.com/water-rs/particle", branch = "main" }
 waterui-image = { git = "https://github.com/water-rs/image", branch = "main" }
-waterui-svg = { git = "https://github.com/water-rs/svg", branch = "sync/layout-transforms" }
+waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
 waterkit-build = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-camera = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-clipboard = { git = "https://github.com/water-rs/waterkit", branch = "main" }
@@ -825,7 +825,7 @@ waterkit-video-core = { git = "https://github.com/water-rs/waterkit", branch = "
 waterkit-video-processing = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-video-player = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterui-math = { git = "https://github.com/water-rs/math", branch = "sync/layout-transforms" }
+waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
 # suiteki 0.1.1 on crates.io implements nami-core 0.3's `Signal`; suiteki's
 # `dev` implements 0.5's (water-rs/suiteki#29). Drop once a release carries
 # it.
