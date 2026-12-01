@@ -82,7 +82,8 @@ use nami::{Signal, signal::IntoComputed, watcher::Metadata};
 use waterui_animation::Angle;
 use waterui_animation::animation::ChangeAnimation;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
-use waterui_core::{AnyView, Environment, IntoSignalF32, Native, View};
+use waterui_core::{AnyView, Environment, Native, View};
+use waterui_signal::IntoSignalF32;
 
 #[cfg(feature = "gpu")]
 mod gpu;

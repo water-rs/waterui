@@ -65,6 +65,10 @@ name = "waterui-watcher-set"
 version_group = "waterui"
 
 [[package]]
+name = "waterui-signal"
+version_group = "waterui"
+
+[[package]]
 name = "waterui-meta"
 version_group = "waterui"
 

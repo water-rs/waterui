@@ -36,7 +36,8 @@ use nami::watcher::{Context as WatchContext, WatcherGuard};
 use nami::{Computed, Signal, SignalExt};
 use waterui_core::layout::StretchAxis;
 use waterui_core::reactive::signal::IntoComputed;
-use waterui_core::{Environment, IntoSignalF32, Native, NativeView, Str, View, contract_violation};
+use waterui_core::{Environment, Native, NativeView, Str, View, contract_violation};
+use waterui_signal::IntoSignalF32;
 
 use crate::draw::{Draw as _, Paint, Recorder, ShaderId, ShaderPaint, kurbo::Rect};
 #[cfg(feature = "gpu")]

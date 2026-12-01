@@ -37,9 +37,10 @@ use nami::{Computed, Signal, SignalExt, impl_constant, signal::IntoSignal};
 
 pub use waterui_animation::Angle;
 use waterui_core::{
-    Environment, IntoSignalF32, View, contract_violation, flatten_signal,
+    Environment, View, contract_violation,
     resolve::{self, AnyResolvable, Resolvable},
 };
+use waterui_signal::{IntoSignalF32, flatten_signal};
 
 /// A color value that can be resolved in different color spaces.
 ///

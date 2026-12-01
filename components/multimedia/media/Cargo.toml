@@ -14,6 +14,7 @@ categories = ["gui", "multimedia"]
 [dependencies]
 waterui-accessibility.workspace = true
 waterui-core.workspace = true
+waterui-watcher-set.workspace = true
 waterui-interaction.workspace = true
 waterui-capture.workspace = true
 waterui-macros.workspace = true

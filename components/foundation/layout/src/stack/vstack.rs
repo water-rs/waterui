@@ -3,9 +3,10 @@
 use alloc::{vec, vec::Vec};
 use nami::{Computed, Signal, SignalExt, collection::Collection};
 use waterui_core::{
-    Environment, IntoSignalF32, View, env::with, layout::LayoutInvalidationCallback,
-    view::ViewSequence, views::ForEach,
+    Environment, View, env::with, layout::LayoutInvalidationCallback, view::ViewSequence,
+    views::ForEach,
 };
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     HorizontalAlignment, Layout, LayoutError, LazyContainer, PlacedSubview, PlacementInput, Point,

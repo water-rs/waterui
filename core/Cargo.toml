@@ -22,6 +22,7 @@ nami.workspace = true
 waterui-contract.workspace = true
 waterui-macros.workspace = true
 waterui-meta.workspace = true
+waterui-watcher-set.workspace = true
 
 [dependencies.anyhow]
 version = "1.0"
@@ -31,9 +32,6 @@ default-features = false
 version = "2.0.20"
 default-features = false
 
-[dependencies.num-traits]
-version = "0.2"
-default-features = false
 
 
 [features]

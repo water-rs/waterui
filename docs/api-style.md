@@ -196,7 +196,7 @@ workaround for this constraint.
 For all reactive modifier inputs, prefer the generic `impl IntoSignal<T>`
 bound. The one exception is **`f32`-typed inputs**, which use the
 monomorphic `IntoSignalF32` trait (defined in
-[`waterui-core::computed_f32`](../core/src/computed_f32.rs)).
+[`waterui-signal::IntoSignalF32`](../utils/signal/src/computed_f32.rs)).
 
 Why: numeric literals default to `f64` in Rust, so a generic
 `impl IntoSignal<f32>` would force callers to write `.opacity(0.5_f32)`

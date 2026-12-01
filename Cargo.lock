@@ -4609,6 +4609,7 @@ dependencies = [
  "waterui-map-gpu",
  "waterui-navigation",
  "waterui-shape",
+ "waterui-signal",
  "waterui-structural-transition",
  "waterui-text",
  "waterui-url",
@@ -4645,7 +4646,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=sync%2Fwaterui-animation#21a70549fa5bf7c7d70850b93798191eb74e0358"
+source = "git+https://github.com/water-rs/hydrolysis-m3?branch=sync%2Fwaterui-animation#526a663b503757a4693f7cb2f674dddedf5257c7"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
@@ -4662,6 +4663,7 @@ dependencies = [
  "waterui-layout",
  "waterui-navigation",
  "waterui-shape",
+ "waterui-signal",
  "waterui-text",
 ]
 
@@ -12702,9 +12704,11 @@ dependencies = [
  "waterui-navigation",
  "waterui-resources",
  "waterui-shape",
+ "waterui-signal",
  "waterui-structural-transition",
  "waterui-text",
  "waterui-video",
+ "waterui-watcher-set",
  "waterui-webview",
  "web-time",
 ]
@@ -12712,7 +12716,7 @@ dependencies = [
 [[package]]
 name = "waterui-barcode"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/barcode?branch=main#a7cc36f2392cc6f7129d1f5b1400a619529568a4"
+source = "git+https://github.com/water-rs/barcode?branch=sync%2Fwaterui-signal#086f4151b4a48f8ac613a116ccf31a4f7b1a3b5d"
 dependencies = [
  "barcoders",
  "fast_qr",
@@ -12722,12 +12726,13 @@ dependencies = [
  "waterui-core",
  "waterui-graphics",
  "waterui-layout",
+ "waterui-signal",
 ]
 
 [[package]]
 name = "waterui-browser-cef"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=main#2e87bcd8eb9d6fbde80d5685d073e5cca38193ec"
+source = "git+https://github.com/water-rs/browsers?branch=sync%2Fwaterui-signal#46ad4b184749c5718f0e32e5182a75069410f317"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -12768,7 +12773,7 @@ dependencies = [
 [[package]]
 name = "waterui-browser-wpe"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=main#2e87bcd8eb9d6fbde80d5685d073e5cca38193ec"
+source = "git+https://github.com/water-rs/browsers?branch=sync%2Fwaterui-signal#46ad4b184749c5718f0e32e5182a75069410f317"
 dependencies = [
  "cookie",
  "executor-core",
@@ -12806,7 +12811,7 @@ dependencies = [
 [[package]]
 name = "waterui-chart"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/chart?branch=sync%2Fwaterui-animation#9b48c4836a301789ecf4b5e53b75fbd99d329576"
+source = "git+https://github.com/water-rs/chart?branch=sync%2Fwaterui-animation#06003a5cbe85ba418768361250064d7f37b524ce"
 dependencies = [
  "bytemuck",
  "nami",
@@ -12818,6 +12823,7 @@ dependencies = [
  "waterui-interaction",
  "waterui-layout",
  "waterui-shape",
+ "waterui-signal",
  "waterui-text",
 ]
 
@@ -12956,6 +12962,7 @@ dependencies = [
  "pastey 0.2.3",
  "waterui-animation",
  "waterui-core",
+ "waterui-signal",
 ]
 
 [[package]]
@@ -12988,6 +12995,7 @@ dependencies = [
  "waterui-locale",
  "waterui-macros",
  "waterui-shape",
+ "waterui-signal",
  "waterui-testing",
  "waterui-text",
  "waterui-url",
@@ -12999,13 +13007,13 @@ version = "0.5.1"
 dependencies = [
  "anyhow",
  "nami",
- "num-traits",
  "smallvec",
  "suiteki",
  "thiserror 2.0.21",
  "waterui-contract",
  "waterui-macros",
  "waterui-meta",
+ "waterui-watcher-set",
 ]
 
 [[package]]
@@ -13101,6 +13109,7 @@ dependencies = [
  "waterui-frame-rate",
  "waterui-layout",
  "waterui-macros",
+ "waterui-signal",
  "waterui-testing",
  "waterui-text",
  "wgpu",
@@ -13115,6 +13124,7 @@ dependencies = [
  "waterui-accessibility",
  "waterui-core",
  "waterui-layout",
+ "waterui-signal",
  "waterui-svg",
  "waterui-testing",
  "waterui-text",
@@ -13172,7 +13182,7 @@ dependencies = [
 [[package]]
 name = "waterui-image"
 version = "0.5.0"
-source = "git+https://github.com/water-rs/image?branch=main#e6894e5062a5a9c74b665af4142254bfb91a3cde"
+source = "git+https://github.com/water-rs/image?branch=sync%2Fwaterui-signal#31796b43336bbceb52bc4117efaa72c51bd84014"
 dependencies = [
  "half",
  "image",
@@ -13183,6 +13193,7 @@ dependencies = [
  "waterui-core",
  "waterui-graphics",
  "waterui-layout",
+ "waterui-signal",
 ]
 
 [[package]]
@@ -13249,6 +13260,7 @@ dependencies = [
  "waterui-core",
  "waterui-macros",
  "waterui-url",
+ "waterui-watcher-set",
 ]
 
 [[package]]
@@ -13287,6 +13299,7 @@ dependencies = [
  "waterui-navigation",
  "waterui-particle",
  "waterui-shape",
+ "waterui-signal",
  "waterui-structural-transition",
  "waterui-svg",
  "waterui-text",
@@ -13308,6 +13321,7 @@ dependencies = [
  "waterui-animation",
  "waterui-contract",
  "waterui-core",
+ "waterui-signal",
  "waterui-testing",
 ]
 
@@ -13374,6 +13388,7 @@ dependencies = [
  "waterkit-location",
  "waterui-core",
  "waterui-locale",
+ "waterui-signal",
  "waterui-text",
 ]
 
@@ -13442,6 +13457,7 @@ dependencies = [
  "waterui-math",
  "waterui-media",
  "waterui-text",
+ "waterui-watcher-set",
 ]
 
 [[package]]
@@ -13525,6 +13541,7 @@ dependencies = [
  "waterui-text",
  "waterui-url",
  "waterui-video",
+ "waterui-watcher-set",
  "zenwave",
 ]
 
@@ -13546,16 +13563,18 @@ dependencies = [
  "waterui-graphics",
  "waterui-icons-lucide",
  "waterui-interaction",
+ "waterui-signal",
  "waterui-structural-transition",
  "waterui-testing",
  "waterui-text",
  "waterui-url",
+ "waterui-watcher-set",
 ]
 
 [[package]]
 name = "waterui-particle"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/particle?branch=main#e8aa6f835567143310e392f4dd77023231f8b9ff"
+source = "git+https://github.com/water-rs/particle?branch=sync%2Fwaterui-signal#9e2e8809f8c889bbd9e1a843f3fabc99d6c29f12"
 dependencies = [
  "bytemuck",
  "encase",
@@ -13565,6 +13584,7 @@ dependencies = [
  "shaderloom",
  "waterui-core",
  "waterui-graphics",
+ "waterui-signal",
 ]
 
 [[package]]
@@ -13594,6 +13614,15 @@ dependencies = [
  "waterui-core",
  "waterui-graphics",
  "waterui-layout",
+ "waterui-signal",
+]
+
+[[package]]
+name = "waterui-signal"
+version = "0.5.1"
+dependencies = [
+ "nami",
+ "num-traits",
 ]
 
 [[package]]
@@ -13664,6 +13693,7 @@ dependencies = [
  "waterui-core",
  "waterui-locale",
  "waterui-macros",
+ "waterui-signal",
  "waterui-testing",
  "waterui-text",
 ]
@@ -13701,6 +13731,7 @@ dependencies = [
  "waterui-media",
  "waterui-navigation",
  "waterui-shape",
+ "waterui-signal",
  "waterui-testing",
  "waterui-text",
  "waterui-ts-engine",
@@ -13781,6 +13812,7 @@ dependencies = [
  "waterui-core",
  "waterui-layout",
  "waterui-url",
+ "waterui-watcher-set",
 ]
 
 [[package]]

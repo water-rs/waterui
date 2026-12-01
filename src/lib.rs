@@ -121,7 +121,7 @@ pub mod prelude {
     pub use super::key::{Key, KeyHandling, KeyPress, Modifiers, NamedKey};
     pub use super::reactive::signal::{IntoComputed, IntoSignal};
     pub use super::shape::{Capsule, Circle, Rectangle, RoundedRectangle, ShapeExt};
-    pub use waterui_core::IntoSignalF32;
+    pub use waterui_signal::IntoSignalF32;
 
     pub use super::text::{IntoText, TextConfig, TextSelectable, font, highlight, styled};
 

@@ -3,9 +3,10 @@
 use alloc::{collections::BTreeSet, vec, vec::Vec};
 use nami::{Computed, Signal, SignalExt};
 use waterui_core::{
-    IntoSignalF32, View,
+    View,
     layout::{LayoutInvalidationCallback, StretchAxis},
 };
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     Layout, LayoutError, PlacedSubview, PlacementInput, Point, ProposalSize, Rect, Size, SubView,

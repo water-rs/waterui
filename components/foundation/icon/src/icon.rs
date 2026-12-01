@@ -4,11 +4,12 @@ use waterui_accessibility::{
     AccessibilityChildren, AccessibilityHidden, AccessibilityLabel, AccessibilityRole, default_role,
 };
 use waterui_core::plugin::Plugin;
-use waterui_core::{Computed, Environment, IntoSignalF32, Metadata, OneOf2, SignalExt as _, View};
+use waterui_core::{Computed, Environment, Metadata, OneOf2, SignalExt as _, View};
 #[cfg(feature = "svg")]
 use waterui_core::{OneOf3, Str};
 #[cfg(feature = "svg")]
 use waterui_layout::frame::Frame;
+use waterui_signal::IntoSignalF32;
 #[cfg(feature = "svg")]
 use waterui_svg::Svg;
 

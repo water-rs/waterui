@@ -906,7 +906,8 @@ impl<T: sealed::Resolve + Clone + 'static> IntoPaint for T {}
 
 pub mod sealed {
     use nami::{Computed, SignalExt as _};
-    use waterui_core::{Environment, flatten_signal};
+    use waterui_core::Environment;
+    use waterui_signal::flatten_signal;
 
     use super::{
         Color, ConicGradient, ImagePattern, LinearGradient, MeshGradient, Paint, RadialGradient,

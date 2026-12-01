@@ -38,14 +38,16 @@ use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::handler::{BoxedAction, Handler, ReportExtraction, boxed_action};
 use waterui_core::metadata::MetadataKey;
 use waterui_core::{
-    AnyView, Environment, Error, IntoSignal, Metadata, Native, NativeView, OneOf3, Retain,
-    SerialDispatch, Str, View, contract_violation, extract::ExtractionState, extract::Extractor,
-    extract::State, flatten_signal, handler::ViewBuilder, layout::StretchAxis,
+    AnyView, Environment, Error, IntoSignal, Metadata, Native, NativeView, OneOf3, Retain, Str,
+    View, contract_violation, extract::ExtractionState, extract::Extractor, extract::State,
+    handler::ViewBuilder, layout::StretchAxis,
 };
 use waterui_graphics::color::{Color, WorkingColor};
 use waterui_interaction::Dismiss;
+use waterui_signal::flatten_signal;
 use waterui_text::IntoText;
 use waterui_text::Text;
+use waterui_watcher_set::SerialDispatch;
 
 pub use path::{ErasedNavigationRoute, NavigationPath, NavigationPathReplacement};
 pub use router::NavigationRouter;

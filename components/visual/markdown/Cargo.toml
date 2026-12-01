@@ -36,6 +36,7 @@ waterui-animation.workspace = true
 waterui-color.workspace = true
 waterui-controls.workspace = true
 waterui-core.workspace = true
+waterui-watcher-set.workspace = true
 waterui-layout.workspace = true
 waterui-math = { workspace = true, optional = true }
 waterui-media = { workspace = true, optional = true }

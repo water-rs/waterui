@@ -15,6 +15,7 @@ categories = ["gui", "graphics"]
 hydrolysis-style.workspace = true
 waterui-animation.workspace = true
 waterui-core.workspace = true
+waterui-signal.workspace = true
 waterui-frame-rate.workspace = true
 waterui-interaction.workspace = true
 waterui-structural-transition = { workspace = true, optional = true }
