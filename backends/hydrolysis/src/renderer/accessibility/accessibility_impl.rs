@@ -1398,6 +1398,29 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         self.custom_actions.insert(node_id, targets);
     }
 
+    /// Whether `container` is a pure naming wrapper that can dissolve into
+    /// `child_id`. A container carrying semantic state of its own is a distinct
+    /// element, and a visible container must never dissolve into a hidden child
+    /// (which would inherit `hidden` and hide the container itself).
+    fn can_collapse_container_into_child(
+        &self,
+        container: &AccessibilityNode,
+        child_id: AccessibilityNodeId,
+    ) -> bool {
+        let stateful = container.is_expanded().is_some()
+            || container.is_selected().is_some()
+            || container.toggled().is_some()
+            || container.is_disabled()
+            || container.is_busy()
+            || container.invalid().is_some()
+            || container.is_modal();
+        let child_hides_visible_container = !container.is_hidden()
+            && self
+                .node(child_id)
+                .is_some_and(AccessibilityNode::is_hidden);
+        !stateful && !child_hides_visible_container
+    }
+
     /// Collapses a synthesized naming container around exactly one semantic
     /// node into that node.
     ///
@@ -1432,17 +1455,7 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
         let [child_id] = *container.children() else {
             return None;
         };
-        // A container carrying semantic state of its own is a distinct
-        // element, not a naming wrapper: dissolving it into the child would
-        // drop the state and overwrite the child's own label and role.
-        if container.is_expanded().is_some()
-            || container.is_selected().is_some()
-            || container.toggled().is_some()
-            || container.is_disabled()
-            || container.is_busy()
-            || container.invalid().is_some()
-            || container.is_modal()
-        {
+        if !self.can_collapse_container_into_child(container, child_id) {
             return None;
         }
         let label = container.label().map(str::to_owned);
@@ -3162,12 +3175,23 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             if scope.combines_descendants {
                 self.combine_accessibility_descendants(container_id);
             }
-            // A container that consumed descendant text or combined its
-            // descendants is a composite — it holds its own name — so it must
-            // not dissolve into a surviving control child: the close button
-            // would answer as the tab.
+            let has_suppressed_leaf = self
+                .accessibility
+                .suppressed_leaf_parents
+                .remove(&container_id);
+            let claims_suppressed_image = has_suppressed_leaf
+                && self
+                    .accessibility
+                    .node(container_id)
+                    .is_some_and(|node| node.role() == AccessibilityNodeRole::Image);
+            // A container that consumed descendant text, combined its
+            // descendants, or claimed `Image` over a suppressed graphics leaf
+            // is a composite — it holds its own identity — so it must not
+            // dissolve into a surviving child (overwriting a close button,
+            // overlay badge, or background label).
             if !consumed_text
                 && !scope.combines_descendants
+                && !claims_suppressed_image
                 && let Some(child_id) = self
                     .accessibility
                     .collapse_single_child_container(container_id)
@@ -3184,10 +3208,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             // `collapse_single_child_container` keeps the child's role when the
             // container names nothing but `Group`, a suppressed graphics leaf
             // (always `Image`-roled) lends its role too.
-            if self
-                .accessibility
-                .suppressed_leaf_parents
-                .remove(&container_id)
+            if has_suppressed_leaf
                 && self
                     .accessibility
                     .nodes
@@ -3337,11 +3358,13 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
 
     /// Notes that a decorative graphics leaf sat under the innermost container
     /// node. When every child under a naming container is decorative, the
-    /// container's synthesized node is itself the picture and lends its role.
+    /// container's synthesized node is itself the picture and lends its role;
+    /// when an `Image`-roled container also holds a semantic child, the leaf
+    /// keeps the container from collapsing into that child.
     ///
-    /// A no-op on the semantic walk (no `ctx` to tell a placed leaf from an
-    /// empty one), inside a suppressed subtree, and above every container
-    /// node — a leaf outside all of them has nothing to lend a role to.
+    /// A no-op inside a suppressed subtree, for zero-extent rendered bounds,
+    /// and above every container node — a leaf outside all of them has nothing
+    /// to lend a role to.
     #[cfg(feature = "accessibility")]
     pub(crate) fn note_suppressed_graphics_leaf(
         &mut self,
