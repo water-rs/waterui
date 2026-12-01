@@ -8,7 +8,7 @@
 //! control's [`Motion`](crate::theme::Motion) for an interaction change, the
 //! operand's [`ValueMotion`](crate::theme::ValueMotion) for a value change
 //! (read through the change's
-//! [`ChangeAnimation`](waterui_core::animation::ChangeAnimation)), none for
+//! [`ChangeAnimation`](waterui_animation::animation::ChangeAnimation)), none for
 //! a drag that tracks the finger. The engine animates the recorded commands
 //! in place, so a toggle, hover, press or drag records nothing, walks no
 //! tree and runs no layout pass.
@@ -23,7 +23,7 @@ use kurbo::{Point, Rect, Vec2};
 #[cfg(feature = "toggle")]
 use nami::Binding;
 use nami::Signal;
-use waterui_core::animation::{Animation, ChangeAnimation};
+use waterui_animation::animation::{Animation, ChangeAnimation};
 use waterui_interaction::interaction::InteractionState;
 
 #[cfg(feature = "toggle")]

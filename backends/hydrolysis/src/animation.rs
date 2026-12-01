@@ -18,7 +18,7 @@ use std::rc::Rc;
 use waterui_frame_rate::{FrameRate, combine_all};
 
 use crate::renderer::mount::motion::MotionStatus;
-use waterui_core::animation::{Animation, AnimationTrack};
+use waterui_animation::animation::{Animation, AnimationTrack};
 use waterui_core::contract_violation;
 
 use crate::time::Instant;
@@ -432,7 +432,7 @@ mod tests {
     use core::time::Duration;
     use std::time::Instant;
 
-    use waterui_core::animation::Animation;
+    use waterui_animation::animation::Animation;
     use waterui_frame_rate::FrameRate;
 
     use super::{AnimationController, AnimationKey};

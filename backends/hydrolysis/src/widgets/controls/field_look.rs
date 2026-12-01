@@ -27,9 +27,9 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 #[cfg(any(feature = "text-field", feature = "secure-field"))]
-use waterui_controls::label::ControlLabel;
+use waterui_animation::animation::{Animation, ChangeAnimation};
 #[cfg(any(feature = "text-field", feature = "secure-field"))]
-use waterui_core::animation::{Animation, ChangeAnimation};
+use waterui_controls::label::ControlLabel;
 #[cfg(any(feature = "text-field", feature = "secure-field"))]
 use waterui_graphics::color::Color;
 #[cfg(any(feature = "text-field", feature = "secure-field"))]

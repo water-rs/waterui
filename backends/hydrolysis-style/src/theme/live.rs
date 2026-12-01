@@ -8,7 +8,7 @@ use std::rc::Rc;
 use cherenkov_record::{AnimationStart, KeyframeAnimation, Live};
 use nami::Signal;
 use nami::watcher::{Context, Metadata, WatcherManager, WatcherManagerGuard};
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_graphics::animation::engine_animation;
 
 /// A value a recording reads live.

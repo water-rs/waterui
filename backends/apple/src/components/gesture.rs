@@ -39,13 +39,14 @@ use cocoa_ui::objc2::MainThreadOnly as _;
 #[cfg(target_os = "macos")]
 use cocoa_ui::objc2_app_kit::{NSApplication, NSEventType};
 use cocoa_ui::view;
+use waterui_animation::Angle;
+use waterui_core::Metadata;
 use waterui_core::extract::State;
 use waterui_core::handler::ReportExtraction as _;
 use waterui_core::layout::{
     LayoutError, Point, ProposalSize, Rect as LayoutRect, ResolvedExtent, StretchAxis, SubView,
     ViewDimensions,
 };
-use waterui_core::{Angle, Metadata};
 use waterui_interaction::gesture::{
     DragEvent, Gesture, GestureObserver, GesturePhase, LongPressEvent, MagnificationEvent,
     PointerButton, RotationEvent, TapEvent,

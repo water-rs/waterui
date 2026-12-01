@@ -6,11 +6,10 @@ use core::cell::RefCell;
 use core::fmt;
 
 use nami::{Binding, Computed, SignalExt};
+use waterui_animation::animation::Animation;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::id::{Id, Mapping};
-use waterui_core::{
-    AnyView, Environment, Metadata, Native, NativeView, View, animation::Animation,
-};
+use waterui_core::{AnyView, Environment, Metadata, Native, NativeView, View};
 
 use crate::{Point, Size, StretchAxis};
 
@@ -841,7 +840,8 @@ mod tests {
     use crate::{Point, Size, StretchAxis};
     use core::time::Duration;
     use nami::Signal;
-    use waterui_core::{Environment, View, animation::Animation};
+    use waterui_animation::animation::Animation;
+    use waterui_core::{Environment, View};
 
     #[test]
     fn repeated_target_requests_advance_generation() {

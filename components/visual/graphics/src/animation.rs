@@ -1,5 +1,5 @@
-use waterui_core::animation::{Animation, Repeat};
-use waterui_core::easing::Timing;
+use waterui_animation::animation::{Animation, Repeat};
+use waterui_animation::easing::Timing;
 
 use crate::draw::{self, Curve};
 
@@ -42,7 +42,7 @@ pub fn engine_animation(animation: &Animation) -> draw::Animation {
 mod tests {
     use core::time::Duration;
 
-    use waterui_core::animation::AnimationTrack;
+    use waterui_animation::animation::AnimationTrack;
 
     use super::*;
     use crate::draw::{self, Instant};

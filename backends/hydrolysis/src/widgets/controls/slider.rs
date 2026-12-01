@@ -1060,9 +1060,9 @@ mod tests {
     };
     use core::time::Duration;
     use kurbo::{Point, Rect, Size};
+    use waterui_animation::animation::Animation;
     use waterui_controls::ControlSize;
     use waterui_core::Environment;
-    use waterui_core::animation::Animation;
     use waterui_core::layout::{LayoutDirection, Size as LayoutSize};
 
     fn test_slider_look() -> SliderLook {

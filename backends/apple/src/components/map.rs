@@ -25,8 +25,8 @@ use cocoa_ui::map::{
 use nami::Signal;
 use nami::watcher::Metadata;
 use objc2::rc::Retained;
+use waterui_animation::animation::ChangeAnimation;
 use waterui_core::Str;
-use waterui_core::animation::ChangeAnimation;
 use waterui_core::id::Id;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,

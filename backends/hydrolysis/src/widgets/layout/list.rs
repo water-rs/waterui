@@ -31,13 +31,13 @@ use accesskit::{
 };
 #[cfg(feature = "accessibility")]
 use waterui_accessibility::{AccessibilityHidden, AccessibilityStateSignal};
+use waterui_animation::animation::Animation;
 use waterui_backend_core::scroll::{ScrollPositionReport, animated_row_scroll_approach};
 use waterui_controls::list::{
     ListConfig, ListRowDeletable, ListRowInsets, ListRowTags, ListScrollController, ListSection,
     ListSectionSpan, ListSelection, ListStyle, ListTagId,
 };
 use waterui_core::Environment;
-use waterui_core::animation::Animation;
 use waterui_core::contract_violation;
 use waterui_core::extract::State;
 use waterui_core::handler::{BoxedAction, boxed_action};

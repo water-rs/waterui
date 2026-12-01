@@ -329,10 +329,14 @@ pub mod extract {
 }
 
 #[doc(inline)]
-pub use waterui_core::{
-    Angle, AnyView, Error, OneOf2, OneOf3, OneOf4, OneOf5, OneOf6, OneOf7, OneOf8, Str, animation,
-    contract_violation,
+pub use waterui_animation::{
+    Angle, Animatable, AnimationExt, AnimationTrack, animation,
     easing::{self, EasingCurve, Interpolatable},
+};
+#[doc(inline)]
+pub use waterui_core::{
+    AnyView, Error, OneOf2, OneOf3, OneOf4, OneOf5, OneOf6, OneOf7, OneOf8, Str,
+    contract_violation,
     env::{self, Environment},
     extract::{Extractor, State},
     handler::{self, Handler, HandlerOnce},
@@ -368,8 +372,6 @@ pub use nami as reactive;
 pub use nami::SignalExt;
 #[doc(inline)]
 pub use reactive::{Binding, Computed, Project, Signal, binding, signal};
-#[doc(inline)]
-pub use waterui_core::AnimationExt;
 
 pub use waterui_core::plugin::Plugin;
 /// Graphics primitives including GPU rendering surface.

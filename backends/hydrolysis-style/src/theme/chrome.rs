@@ -26,7 +26,7 @@ use cherenkov_record::{
     ShapeData, WorkingColor,
 };
 use kurbo::{Affine, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Size, Vec2};
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::plugin::Plugin;
 use waterui_core::reactive::signal::IntoSignal;
 use waterui_graphics::color::Color;

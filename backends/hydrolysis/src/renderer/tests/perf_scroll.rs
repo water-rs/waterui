@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::handler::AnyViewBuilder;
 use waterui_core::id::{Identifiable, SelfId};
 use waterui_core::layout::Point;

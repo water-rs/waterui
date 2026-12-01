@@ -21,6 +21,7 @@ suiteki.workspace = true
 tracing = { workspace = true, optional = true }
 waterkit-haptic = { workspace = true, optional = true }
 waterkit-hotkey = { workspace = true, optional = true }
+waterui-animation.workspace = true
 waterui-core = { workspace = true, default-features = false }
 waterui-macros.workspace = true
 waterui-url.workspace = true

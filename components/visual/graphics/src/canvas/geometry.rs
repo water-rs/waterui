@@ -10,8 +10,9 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use nami::impl_constant;
+use waterui_animation::Angle;
+use waterui_core::contract_violation;
 use waterui_core::layout::{Point, Rect, Size};
-use waterui_core::{Angle, contract_violation};
 
 use crate::draw::kurbo::{self, PathEl, Shape as _};
 use crate::draw::{FillRule as RecordFillRule, ShapeData};

@@ -32,9 +32,9 @@ use kurbo::{Point, Rect, Size, Vec2};
 use nami::Signal;
 use nami::signal::IntoComputed;
 use nami::watcher::Context;
+use waterui_animation::animation::{Animation, ChangeAnimation};
 use waterui_controls::ControlSize;
 use waterui_controls::button::ButtonStyle;
-use waterui_core::animation::{Animation, ChangeAnimation};
 use waterui_core::layout::LayoutDirection;
 use waterui_core::{Environment, contract_violation};
 use waterui_graphics::animation::engine_animation;
@@ -83,7 +83,7 @@ impl Transition {
 ///
 /// A value change states how it asks to animate as a [`ChangeAnimation`]:
 /// with an animation, with none named, or with animation disabled
-/// ([`NoAnimation`](waterui_core::animation::NoAnimation)). Every variant
+/// ([`NoAnimation`](waterui_animation::animation::NoAnimation)). Every variant
 /// documents what it does in each case.
 #[derive(Debug, Clone, PartialEq)]
 #[expect(
@@ -869,7 +869,7 @@ mod realized {
     use std::any::Any;
     use std::rc::Rc;
 
-    use waterui_core::animation::{Animation, ChangeAnimation};
+    use waterui_animation::animation::{Animation, ChangeAnimation};
 
     use super::{Inputs, Motion};
 
@@ -2140,7 +2140,7 @@ mod tests {
 
     use approx::assert_relative_eq;
     use cherenkov_record::Repeat;
-    use waterui_core::animation::Animation;
+    use waterui_animation::animation::Animation;
 
     use super::{smoothstep, windowed_keyframes_raw};
 

@@ -1,7 +1,7 @@
 //! The timing math every `WaterUI` animation evaluates through: the cubic
 //! Bézier timing curve and the physical spring.
 //!
-//! `waterui-core` and the Cherenkov engine (`cherenkov-record`) both sample
+//! `waterui-animation` and the Cherenkov engine (`cherenkov-record`) both sample
 //! curves and springs here, and neither depends on the other, so an
 //! animation reaches the same value at the same elapsed time whichever side
 //! evaluates it. Every quantity is an `f64` and time is in seconds.
@@ -74,6 +74,7 @@ const CRITICAL_BAND: f64 = 1e-9;
 /// time only when `x1` and `x2` lie in `[0, 1]`; [`is_valid`](Self::is_valid)
 /// states that contract.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct CubicBezier {
     /// The first control point's time coordinate, in `[0, 1]`.
     pub x1: f64,
@@ -205,6 +206,7 @@ fn derivative(u: f64, p1: f64, p2: f64) -> f64 {
 /// [`damping_coefficient`](Self::damping_coefficient) give them back for
 /// platform animators that take those.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Spring {
     /// The undamped period, in seconds: `2π / ω₀`.
     pub response: f64,
@@ -438,6 +440,7 @@ fn regime(ratio: f64) -> Regime {
 /// How a track moves from where it was to its target: along a timing curve
 /// over a fixed duration, or by a spring.
 #[derive(Clone, Copy, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[expect(
     clippy::exhaustive_enums,
     reason = "every evaluator realizes each kind of motion; a new kind must fail their build instead of falling into a wildcard arm"

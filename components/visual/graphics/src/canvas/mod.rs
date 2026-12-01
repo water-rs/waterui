@@ -73,7 +73,7 @@ use alloc::rc::Rc;
 use core::fmt;
 
 use nami::{Computed, SignalExt as _};
-pub use waterui_core::Angle;
+pub use waterui_animation::Angle;
 #[cfg(feature = "input")]
 use waterui_core::layout::Rect;
 use waterui_core::layout::Size;

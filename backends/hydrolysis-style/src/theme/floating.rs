@@ -8,7 +8,8 @@ use core::time::Duration;
 use cherenkov_record::{Paint, Shadow, WorkingColor};
 use kurbo::Vec2;
 use nami::Signal as _;
-use waterui_core::{Environment, animation::Animation, plugin::Plugin};
+use waterui_animation::animation::Animation;
+use waterui_core::{Environment, plugin::Plugin};
 use waterui_graphics::color::{
     Color, ColorScheme, current_color_scheme,
     token::{Accent, Foreground, Surface as SurfaceToken},

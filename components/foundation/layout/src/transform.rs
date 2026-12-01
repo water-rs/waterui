@@ -1,6 +1,6 @@
 //! Two-dimensional displacement vectors and affine transforms.
 
-use waterui_core::Angle;
+use waterui_animation::Angle;
 #[cfg(doc)]
 use waterui_core::layout::Point;
 
@@ -164,7 +164,7 @@ nami::impl_constant!(Vec2, Affine2);
 #[cfg(test)]
 mod tests {
     use nami::Signal as _;
-    use waterui_core::Angle;
+    use waterui_animation::Angle;
 
     use super::{Affine2, Vec2};
 

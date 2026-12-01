@@ -11,6 +11,7 @@ keywords = ["shape", "graphics", "waterui", "lyon", "hdr"]
 categories = ["gui"]
 
 [dependencies]
+waterui-animation.workspace = true
 waterui-core.workspace = true
 waterui-graphics = { workspace = true, default-features = false }
 waterui-layout.workspace = true

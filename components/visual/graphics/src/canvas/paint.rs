@@ -9,8 +9,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use nami::impl_constant;
+use waterui_animation::Angle;
+use waterui_core::contract_violation;
 use waterui_core::layout::Point;
-use waterui_core::{Angle, contract_violation};
 use waterui_layout::{Affine2, Vec2};
 
 use crate::canvas::names::Names;

@@ -25,7 +25,7 @@ extern crate alloc;
 use core::marker::PhantomData;
 
 use nami::{Computed, SignalExt};
-pub use waterui_core::Angle;
+pub use waterui_animation::Angle;
 use waterui_core::{Environment, IntoSignalF32, View, metadata::MetadataKey};
 pub use waterui_graphics::{ColorPaint, DirectPaint, GradientPaint, IntoPaint, Paint};
 

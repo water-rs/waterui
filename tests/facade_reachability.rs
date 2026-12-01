@@ -30,8 +30,10 @@ use waterui::resolve::{AnyResolvable, Resolvable};
 use waterui::event::Event;
 use waterui::metadata::{Metadata, MetadataKey, Retain};
 
-// Implementing `Animatable` for a custom data shape.
+// Animation primitives, curves, and angles.
+use waterui::animation::{Animation, ChangeAnimation, FrameRate, FrameRateVote, NoAnimation};
 use waterui::easing::{EasingCurve, Interpolatable};
+use waterui::{Angle, Animatable, AnimationExt, AnimationTrack};
 
 // Declarative sensory feedback and imperative haptic triggers.
 #[cfg(feature = "haptics")]

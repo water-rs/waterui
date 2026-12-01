@@ -293,7 +293,7 @@ mod tests {
 
     use super::Angle;
     use crate::easing::Interpolatable;
-    use crate::reactive::signal::IntoComputed;
+    use nami::signal::IntoComputed;
 
     #[test]
     fn unit_constructors_and_constants() {

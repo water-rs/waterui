@@ -26,8 +26,8 @@ use cherenkov_record::{
 };
 use kurbo::{Affine, Point, Rect, RoundedRectRadii, Vec2};
 use nami::{Computed, Signal};
+use waterui_animation::animation::{Animation, ChangeAnimation};
 use waterui_core::Environment;
-use waterui_core::animation::{Animation, ChangeAnimation};
 use waterui_interaction::interaction::InteractionState;
 
 use crate::renderer::interaction_layers::MAX_PRESS_WAVES;

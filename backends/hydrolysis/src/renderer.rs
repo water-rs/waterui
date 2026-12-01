@@ -164,6 +164,7 @@ use waterui_accessibility::{
     AccessibilityLabel, AccessibilityLiveRegion, AccessibilityRole, AccessibilityState,
     AccessibilityStateSignal, AccessibilityValue, LiveRegion,
 };
+use waterui_animation::animation::Animation;
 #[cfg(feature = "navigation")]
 use waterui_backend_core::navigation::tab::{TabStyle, TabsLayout};
 #[cfg(feature = "navigation")]
@@ -204,7 +205,6 @@ use waterui_controls::text_field::TextFieldConfig;
 use waterui_controls::toggle::ToggleConfig;
 #[cfg(any(feature = "menu", hydrolysis_video_plane, test))]
 use waterui_core::AnyView;
-use waterui_core::animation::Animation;
 use waterui_core::dynamic::DynamicInitialContent;
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 use waterui_core::extract::State;

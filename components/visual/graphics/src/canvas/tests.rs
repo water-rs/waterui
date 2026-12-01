@@ -151,7 +151,7 @@ fn an_app_animation_animates_the_operand() {
     let mut scene = mount(Canvas::new({
         let x = x.clone();
         move |cx| {
-            let animated = x.with(waterui_core::animation::Animation::linear(
+            let animated = x.with(waterui_animation::animation::Animation::linear(
                 core::time::Duration::from_millis(200),
             ));
             cx.transform(animated.map(|x| Affine2::translate(x, 0.0)), |cx| {

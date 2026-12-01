@@ -1,9 +1,8 @@
-//! Refresh-rate vote types shared across core, the Cherenkov engine, and backends.
+//! Refresh-rate vote types shared across `WaterUI`, the Cherenkov engine, and backends.
 
 use nami::{Computed, signal::IntoComputed};
+use waterui_core::metadata::MetadataKey;
 pub use waterui_frame_rate::FrameRate;
-
-use crate::metadata::MetadataKey;
 
 /// Metadata key carrying a view subtree's explicit [`FrameRate`] vote while
 /// mounted and visible.

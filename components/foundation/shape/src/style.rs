@@ -4,7 +4,8 @@ use nami::{
     Computed, SignalExt,
     signal::{IntoComputed, IntoSignal},
 };
-use waterui_core::{Angle, IntoSignalF32, metadata::MetadataKey};
+use waterui_animation::Angle;
+use waterui_core::{IntoSignalF32, metadata::MetadataKey};
 use waterui_graphics::color::Color;
 
 use crate::{ClipShape, Shape};
@@ -391,7 +392,8 @@ impl Offset {
 #[cfg(test)]
 mod tests {
     use nami::{Computed, Signal};
-    use waterui_core::{Angle, Environment};
+    use waterui_animation::Angle;
+    use waterui_core::Environment;
     use waterui_graphics::color::token::Foreground;
     use waterui_graphics::color::{Color, Srgb, install_color_signal};
 

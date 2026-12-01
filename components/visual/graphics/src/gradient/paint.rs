@@ -17,10 +17,11 @@ use crate::draw::kurbo::{Affine, Point};
 use crate::draw::{ColorStop, LinearGradient, Paint, RadialGradient, SweepGradient, WorkingColor};
 use nami::watcher::{BoxWatcherGuard, Context, WatcherGuard};
 use nami::{Computed, Signal, SignalExt};
+use waterui_animation::Angle;
 use waterui_color::Color;
 use waterui_core::layout::{StretchAxis, UnitPoint};
 use waterui_core::reactive::signal::IntoComputed;
-use waterui_core::{Angle, Environment, View, contract_violation, flatten_signal};
+use waterui_core::{Environment, View, contract_violation, flatten_signal};
 
 /// The family of a [`Gradient`], for backends that map it onto a platform type.
 #[repr(u32)]

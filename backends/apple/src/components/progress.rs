@@ -25,10 +25,10 @@ use cocoa_ui::Retained;
 use cocoa_ui::{PlatformView, Rect};
 use nami::watcher::Metadata;
 use nami::{Signal, SignalExt};
+use waterui_animation::animation::ChangeAnimation;
 use waterui_backend_core::Environment;
 use waterui_controls::progress::{ProgressConfig, ProgressStyle};
 use waterui_controls::theme::color::{AccentContainer, Border, Tertiary, TertiaryContainer};
-use waterui_core::animation::ChangeAnimation;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
     ViewDimensions,
@@ -648,7 +648,7 @@ fn install_tint(
 
 #[cfg(test)]
 mod tests {
-    use waterui_core::animation::{Animation, NoAnimation};
+    use waterui_animation::animation::{Animation, NoAnimation};
 
     use super::*;
 

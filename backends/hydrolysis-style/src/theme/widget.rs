@@ -4,8 +4,8 @@
 use cherenkov_record::{BlendSpace, MaterialRegistry};
 use core::time::Duration;
 use nami::signal::IntoComputed;
+use waterui_animation::animation::Animation;
 use waterui_controls::card::CardStyle;
-use waterui_core::animation::Animation;
 use waterui_core::handler::SharedAction;
 use waterui_core::plugin::Plugin;
 use waterui_core::{Binding, Computed, Environment, Signal};

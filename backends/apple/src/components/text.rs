@@ -744,7 +744,7 @@ pub fn realize_str(text: Str, ctx: &RenderContext<'_>) -> NativeLeaf {
 mod tests {
     use core::time::Duration;
 
-    use waterui_core::animation::Animation;
+    use waterui_animation::animation::Animation;
 
     use super::*;
 

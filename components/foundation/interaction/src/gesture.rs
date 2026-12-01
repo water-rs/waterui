@@ -51,7 +51,7 @@
 use alloc::boxed::Box;
 use core::{fmt, num::NonZeroU32, time::Duration};
 
-pub use waterui_core::Angle;
+pub use waterui_animation::Angle;
 use waterui_core::{
     Environment,
     extract::State,

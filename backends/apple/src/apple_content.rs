@@ -698,7 +698,7 @@ mod tests {
             focused: waterui_interaction::focus::Focused,
             secure: waterui_controls::secure::Secure,
             dynamic_range: waterui_controls::secure::DynamicRangeMetadata,
-            frame_rate: waterui_core::animation::FrameRateVote,
+            frame_rate: waterui_animation::animation::FrameRateVote,
             #[cfg(waterui_feature = "dialog")]
             dialog: waterui_controls::dialog::Dialog,
             #[cfg(waterui_feature = "navigation")]

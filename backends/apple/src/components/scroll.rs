@@ -23,8 +23,8 @@ use core::cell::{Cell, RefCell};
 
 use cocoa_ui::{MainThreadMarker, Retained};
 use nami::{Binding, Signal};
+use waterui_animation::animation::Animation;
 use waterui_backend_core::Environment;
-use waterui_core::animation::Animation;
 use waterui_core::layout::{
     LayoutError, Point, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView,
     ViewDimensions,

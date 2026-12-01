@@ -1,0 +1,33 @@
+[package]
+name = "waterui-animation"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "../../../README.md"
+repository.workspace = true
+description = "Animation, easing, frame-rate voting, and angle primitives for WaterUI"
+keywords = ["animation", "easing", "angle", "ui", "waterui"]
+categories = ["gui", "no-std"]
+
+[dependencies]
+nami.workspace = true
+smallvec.workspace = true
+waterui-contract.workspace = true
+waterui-core = { workspace = true, default-features = false }
+waterui-easing.workspace = true
+waterui-frame-rate = { workspace = true, features = ["nami"] }
+
+[dependencies.serde]
+version = "1.0"
+optional = true
+default-features = false
+features = ["derive"]
+
+[features]
+default = []
+serde = ["dep:serde", "waterui-easing/serde"]
+
+[lints]
+workspace = true

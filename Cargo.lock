@@ -4562,6 +4562,7 @@ dependencies = [
  "waterkit-menu",
  "waterui",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-apple-menu",
  "waterui-assets",
  "waterui-assets-core",
@@ -4646,6 +4647,7 @@ dependencies = [
  "cherenkov-record",
  "kurbo",
  "nami",
+ "waterui-animation",
  "waterui-controls",
  "waterui-core",
  "waterui-graphics",
@@ -12459,6 +12461,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "waterui-animation"
+version = "0.5.1"
+dependencies = [
+ "nami",
+ "serde",
+ "smallvec",
+ "waterui-contract",
+ "waterui-core",
+ "waterui-easing",
+ "waterui-frame-rate",
+]
+
+[[package]]
 name = "waterui-apple"
 version = "0.1.0"
 dependencies = [
@@ -12502,6 +12517,7 @@ dependencies = [
  "waterkit-build",
  "waterui",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-apple-menu",
  "waterui-backend-core",
  "waterui-browser-cef",
@@ -12611,6 +12627,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-capture",
  "waterui-controls",
  "waterui-core",
@@ -12878,6 +12895,7 @@ dependencies = [
  "filtrate-core",
  "nami",
  "pastey 0.2.3",
+ "waterui-animation",
  "waterui-core",
 ]
 
@@ -12923,13 +12941,10 @@ dependencies = [
  "anyhow",
  "nami",
  "num-traits",
- "serde",
  "smallvec",
  "suiteki",
  "thiserror 2.0.21",
  "waterui-contract",
- "waterui-easing",
- "waterui-frame-rate",
  "waterui-macros",
  "waterui-meta",
 ]
@@ -13021,6 +13036,7 @@ dependencies = [
  "tracing",
  "ttf-parser",
  "waterui",
+ "waterui-animation",
  "waterui-color",
  "waterui-core",
  "waterui-frame-rate",
@@ -13170,6 +13186,7 @@ dependencies = [
  "tracing",
  "waterkit-haptic",
  "waterkit-hotkey",
+ "waterui-animation",
  "waterui-core",
  "waterui-macros",
  "waterui-url",
@@ -13186,6 +13203,7 @@ dependencies = [
  "tracing",
  "waterui",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-assets",
  "waterui-assets-macros",
  "waterui-assets-planner",
@@ -13228,6 +13246,7 @@ dependencies = [
  "num-traits",
  "smallvec",
  "waterui",
+ "waterui-animation",
  "waterui-contract",
  "waterui-core",
  "waterui-testing",
@@ -13355,6 +13374,7 @@ dependencies = [
  "tree-sitter-md",
  "waterkit-deeplink",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-color",
  "waterui-controls",
  "waterui-core",
@@ -13510,6 +13530,7 @@ name = "waterui-shape"
 version = "0.5.1"
 dependencies = [
  "nami",
+ "waterui-animation",
  "waterui-core",
  "waterui-graphics",
  "waterui-layout",
@@ -13519,6 +13540,7 @@ dependencies = [
 name = "waterui-structural-transition"
 version = "0.5.1"
 dependencies = [
+ "waterui-animation",
  "waterui-core",
 ]
 
@@ -13695,6 +13717,7 @@ dependencies = [
  "nami",
  "thiserror 2.0.21",
  "uuid",
+ "waterui-animation",
  "waterui-core",
  "waterui-layout",
  "waterui-url",

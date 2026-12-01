@@ -19,10 +19,11 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use num_traits::ToPrimitive;
+use waterui_animation::Angle;
+use waterui_core::Environment;
 use waterui_core::extract::State;
 use waterui_core::handler::{BoxedAction, ReportExtraction};
 use waterui_core::layout::Point;
-use waterui_core::{Angle, Environment};
 use waterui_interaction::gesture::{
     DragEvent, Gesture, GesturePhase, LongPressEvent, MagnificationEvent, PointerButton,
     PointerButtons, RotationEvent, TapEvent,

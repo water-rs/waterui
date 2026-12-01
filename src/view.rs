@@ -19,10 +19,11 @@ use nami::{
     Binding, Computed, Signal, SignalExt as _,
     signal::{IntoComputed, IntoSignal},
 };
+use waterui_animation::Angle;
 use waterui_core::IntoSignalF32;
 pub use waterui_core::view::*;
 use waterui_core::{
-    Angle, Environment, Metadata, Retain,
+    Environment, Metadata, Retain,
     env::{Installed, With},
     extract::State,
     handler::{EventHandler, Handler, HandlerOnce},
@@ -2200,7 +2201,7 @@ mod tests {
     #[test]
     fn rotation_gesture_event_binds_directly_without_conversion() {
         use nami::Signal as _;
-        use waterui_core::Angle;
+        use waterui_animation::Angle;
         use waterui_core::layout::Point;
         use waterui_interaction::gesture::{GesturePhase, RotationEvent, RotationGesture};
 
@@ -2243,7 +2244,8 @@ mod tests {
         use core::cell::Cell;
 
         use nami::SignalExt as _;
-        use waterui_core::{AnimationExt as _, Environment, Native};
+        use waterui_animation::AnimationExt as _;
+        use waterui_core::{Environment, Native};
         use waterui_layout::{
             LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView,
             TopLeading, ViewDimensions, container::FixedContainer,

@@ -11,6 +11,7 @@ keywords = ["color", "oklch", "ui", "waterui"]
 categories = ["gui"]
 
 [dependencies]
+waterui-animation.workspace = true
 waterui-core.workspace = true
 nami.workspace = true
 # The working colour (`WorkingColor`) and the space markers the authoring

@@ -14,8 +14,6 @@
 //! settles — so it is an [`Animation`](crate::animation::Animation), never an
 //! easing curve.
 
-use core::time::Duration;
-
 use smallvec::SmallVec;
 pub use waterui_easing::{CubicBezier, Playback, Repeat, SETTLE_TOLERANCE, Spring, Timing};
 
@@ -84,7 +82,7 @@ impl EasingCurve {
         if bezier_is_valid(self.x1, self.y1, self.x2, self.y2) {
             self
         } else {
-            crate::contract_violation!("invalid easing curve parameters: {self:?}");
+            waterui_contract::contract_violation!("invalid easing curve parameters: {self:?}");
             Self::default()
         }
     }
@@ -110,20 +108,20 @@ impl Default for EasingCurve {
 }
 
 /// The shared evaluator's curve for `f32` control points.
-pub(super) fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> CubicBezier {
+pub(crate) fn cubic_bezier(x1: f32, y1: f32, x2: f32, y2: f32) -> CubicBezier {
     CubicBezier::new(f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2))
 }
 
 /// Whether bezier control points are finite with `x1` and `x2` in `[0, 1]`:
 /// [`CubicBezier::is_valid`] for `f32` control points; the casts widen
 /// exactly, and `f64::from` is not callable in a const fn.
-pub(super) const fn bezier_is_valid(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
+pub(crate) const fn bezier_is_valid(x1: f32, y1: f32, x2: f32, y2: f32) -> bool {
     CubicBezier::new(x1 as f64, y1 as f64, x2 as f64, y2 as f64).is_valid()
 }
 
 /// The lanes a value moves through: inline for values of up to eight
 /// scalars.
-pub(super) type Lanes = SmallVec<[f64; 8]>;
+pub(crate) type Lanes = SmallVec<[f64; 8]>;
 
 /// A value decomposed into scalar `f64` lanes, so an animation can move it
 /// lane by lane through the shared evaluator.
@@ -157,7 +155,7 @@ pub trait Interpolatable: Clone {
 }
 
 /// `value`'s lanes.
-pub(super) fn lanes_of<T: Interpolatable>(value: &T) -> Lanes {
+pub(crate) fn lanes_of<T: Interpolatable>(value: &T) -> Lanes {
     let mut lanes = Lanes::from_elem(0.0, T::LANES);
     value.write_lanes(&mut lanes);
     lanes
@@ -266,19 +264,6 @@ impl<T: Interpolatable, const N: usize> Interpolatable for [T; N] {
             T::from_lanes(&lanes[index * T::LANES..(index + 1) * T::LANES])
         })
     }
-}
-
-/// Animation segment with duration and easing curve.
-///
-/// Used to build multi-segment animations where different parts of the
-/// animation can have different easing curves.
-#[derive(Debug, Clone, PartialEq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct AnimationSegment {
-    /// Duration of this segment.
-    pub duration: Duration,
-    /// Easing curve for this segment.
-    pub curve: EasingCurve,
 }
 
 #[cfg(test)]

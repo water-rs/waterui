@@ -12,10 +12,10 @@
 
 use nami::Signal;
 use nami::watcher::Metadata;
+#[cfg(target_os = "macos")]
+use waterui_animation::animation::ChangeAnimation;
 use waterui_controls::ControlSize;
 use waterui_controls::toggle::{ToggleConfig, ToggleStyle};
-#[cfg(target_os = "macos")]
-use waterui_core::animation::ChangeAnimation;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
@@ -298,7 +298,7 @@ pub fn realize_toggle_config(config: ToggleConfig<Held>, ctx: &RenderContext<'_>
 mod tests {
     use core::time::Duration;
 
-    use waterui_core::animation::{Animation, NoAnimation};
+    use waterui_animation::animation::{Animation, NoAnimation};
 
     use super::*;
 

@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
 use nami::{Binding, Signal as _};
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::contract_violation;
 use waterui_core::layout::{Point, Size};
 use waterui_layout::scroll::{Axis, ScrollPosition};

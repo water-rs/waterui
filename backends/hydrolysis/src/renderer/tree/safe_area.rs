@@ -26,7 +26,7 @@ use core::cell::Cell;
 use core::ops::Range;
 
 #[cfg(any(feature = "text-field", feature = "secure-field"))]
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::contract_violation;
 use waterui_core::layout::{LayoutDirection, Rect, Size};
 use waterui_layout::padding::EdgeInsets;

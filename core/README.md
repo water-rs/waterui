@@ -328,12 +328,6 @@ AnalyticsPlugin {
 - `ForEach<C, F, V>` - Transform data collections into views
 - `ViewsExt` - Extension methods for view collections
 
-### Animation
-- `Animation` - Declarative animation specifications
-- `AnimationExt` - Extension trait for reactive values
-- `.animated()` - Apply the system-default animation
-- `.with(animation)` - Apply a specific animation (from `SignalExt`)
-
 ## Features
 
 ### Default Features

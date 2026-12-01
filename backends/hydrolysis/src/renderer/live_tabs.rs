@@ -17,8 +17,8 @@ use std::rc::{Rc, Weak};
 
 use kurbo::{Point, Rect, Vec2};
 use nami::{Binding, Computed, Signal, SignalExt as _};
+use waterui_animation::animation::{Animation, ChangeAnimation};
 use waterui_core::Environment;
-use waterui_core::animation::{Animation, ChangeAnimation};
 use waterui_core::id::Id;
 use waterui_interaction::interaction::InteractionState;
 

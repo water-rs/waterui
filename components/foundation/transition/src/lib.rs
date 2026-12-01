@@ -13,8 +13,8 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use core::{fmt, time::Duration};
 
-pub use waterui_core::Angle;
-use waterui_core::animation::Animation;
+pub use waterui_animation::Angle;
+use waterui_animation::animation::Animation;
 use waterui_core::backend::{Backend, ChildSlot, ErasedPayload};
 use waterui_core::extract::Extractor;
 use waterui_core::layout::{
