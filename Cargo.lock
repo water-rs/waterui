@@ -2072,7 +2072,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.1.14",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -2807,7 +2807,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -3205,7 +3205,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -4547,7 +4547,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=sync%2Fwaterui-animation#526a663b503757a4693f7cb2f674dddedf5257c7"
+source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#9bbda1d9506e87befd7bae34395b001038e50b4f"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
@@ -6786,7 +6786,7 @@ version = "0.50.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7957b9740744892f114936ab4a57b3f487491bbeafaf8083688b16841a4240e5"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -7775,7 +7775,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -8381,7 +8381,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "syn 2.0.119",
@@ -8510,7 +8510,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9211,7 +9211,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9270,7 +9270,7 @@ dependencies = [
  "security-framework",
  "security-framework-sys",
  "webpki-root-certs",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -9443,7 +9443,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5b55fb86dfd3a2f5f76ea78310a88f96c4ea21a3031f8d212443d56123fd0521"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10537,7 +10537,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10546,7 +10546,7 @@ version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d8c27177b12a6399ffc08b98f76f7c9a1f4fe9fc967c784c5a071fa8d93cf7e1"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -10565,7 +10565,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "230a1b821ccbd75b185820a1f1ff7b14d21da1e442e22c0863ea5f08771a8874"
 dependencies = [
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -12437,7 +12437,7 @@ dependencies = [
 [[package]]
 name = "waterui-barcode"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/barcode?branch=sync%2Fwaterui-signal#086f4151b4a48f8ac613a116ccf31a4f7b1a3b5d"
+source = "git+https://github.com/water-rs/barcode?branch=main#fb2452f28db6eadc985253c958e6a8c7aaac4c36"
 dependencies = [
  "barcoders",
  "fast_qr",
@@ -12453,7 +12453,7 @@ dependencies = [
 [[package]]
 name = "waterui-browser-cef"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=sync%2Fwaterui-signal#46ad4b184749c5718f0e32e5182a75069410f317"
+source = "git+https://github.com/water-rs/browsers?branch=main#0304631f801b577673c054d70edf609642b43e16"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -12494,7 +12494,7 @@ dependencies = [
 [[package]]
 name = "waterui-browser-wpe"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=sync%2Fwaterui-signal#46ad4b184749c5718f0e32e5182a75069410f317"
+source = "git+https://github.com/water-rs/browsers?branch=main#0304631f801b577673c054d70edf609642b43e16"
 dependencies = [
  "cookie",
  "executor-core",
@@ -12532,7 +12532,7 @@ dependencies = [
 [[package]]
 name = "waterui-chart"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/chart?branch=sync%2Fwaterui-animation#06003a5cbe85ba418768361250064d7f37b524ce"
+source = "git+https://github.com/water-rs/chart?branch=main#41da86069fe0ac9a72aa572b8cf8bf30d98e81c6"
 dependencies = [
  "bytemuck",
  "nami",
@@ -12903,7 +12903,7 @@ dependencies = [
 [[package]]
 name = "waterui-image"
 version = "0.5.0"
-source = "git+https://github.com/water-rs/image?branch=sync%2Fwaterui-signal#31796b43336bbceb52bc4117efaa72c51bd84014"
+source = "git+https://github.com/water-rs/image?branch=main#1e5f579240911048b8290ea35e494df5f65d328a"
 dependencies = [
  "half",
  "image",
@@ -13116,7 +13116,7 @@ dependencies = [
 [[package]]
 name = "waterui-map-gpu"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/map-gpu?branch=sync%2Fwaterui-animation#2e1ab2a4e1e03d807ee41a08d68c1925d46151b2"
+source = "git+https://github.com/water-rs/map-gpu?branch=main#778d19094e5fd4687efffbe7b33f0b45897df499"
 dependencies = [
  "arc-swap",
  "blocking",
@@ -13295,7 +13295,7 @@ dependencies = [
 [[package]]
 name = "waterui-particle"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/particle?branch=sync%2Fwaterui-signal#9e2e8809f8c889bbd9e1a843f3fabc99d6c29f12"
+source = "git+https://github.com/water-rs/particle?branch=main#6e04fafa5334adf96e57eab7852fb03e79a49b55"
 dependencies = [
  "bytemuck",
  "encase",
@@ -13539,7 +13539,7 @@ dependencies = [
 [[package]]
 name = "waterui-video-gpu"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/video-gpu?branch=sync%2Fwaterui-animation#7c4406cb1ed0495235e1faccfc022c0a1d5178d3"
+source = "git+https://github.com/water-rs/video-gpu?branch=main#3d6fa0bb9f43d2f60838d53e5bcace1b7be48395"
 dependencies = [
  "async-channel",
  "executor-core",
@@ -14110,7 +14110,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
