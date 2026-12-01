@@ -16,9 +16,10 @@ use waterui_controls::disclosure::DisclosureConfig;
 use waterui_controls::slot::SlotBuilder;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView,
-    ViewDimensions, layout_direction,
+    ViewDimensions,
 };
 use waterui_interaction::interaction::Disabled;
+use waterui_layout::layout_direction;
 
 use crate::contract::{Held, Mounted, NativeLeaf, RenderContext, Renderer};
 use crate::measure_memo::invalidate;

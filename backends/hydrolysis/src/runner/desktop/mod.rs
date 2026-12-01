@@ -380,21 +380,19 @@ pub struct DesktopState<Id, W: PaintedWindow> {
 }
 
 /// Inputs to [`DesktopState::assemble`].
-pub struct DesktopAssembly<M, A, T> {
+pub struct DesktopAssembly<M, T> {
     pub env: Environment,
+    #[cfg(feature = "accessibility")]
+    pub accessibility_active: Rc<Cell<bool>>,
     pub windows: RootWindows<ParleyEngine>,
     #[cfg(feature = "menu")]
     pub menu_bar: M,
     #[cfg(not(feature = "menu"))]
     pub _menu_bar: std::marker::PhantomData<M>,
-    pub appearance: A,
-    pub reduce_motion: ReduceMotion,
     pub last_window: LastWindowPolicy,
     pub termination: Termination,
     pub termination_host: T,
     pub phase: Phase,
-    #[cfg(hydrolysis_inspector)]
-    pub inspector: Option<waterui_backend_core::inspector::InspectorRuntime>,
     pub signals: DesktopSignals,
 }
 
@@ -472,34 +470,37 @@ fn connect_window_openers(
     }
 }
 
-struct InstalledEnvironment {
-    fonts: FontCollection,
+/// Host environment assembled before invoking the application factory.
+pub struct PreparedDesktopEnvironment {
+    pub env: Environment,
     #[cfg(feature = "accessibility")]
-    accessibility_active: Rc<Cell<bool>>,
+    pub accessibility_active: Rc<Cell<bool>>,
 }
 
-fn install_desktop_environment<A: IntoComputed<ColorScheme>>(
-    env: &mut Environment,
+/// Assembles platform signals, host services, framework baseline derivations,
+/// `style`'s tokens, and `caller_env` overlays BEFORE invoking `app(env)`.
+pub fn prepare_desktop_environment<A: IntoComputed<ColorScheme>>(
+    caller_env: &Environment,
     style: &impl crate::Style,
     appearance: A,
     reduce_motion: ReduceMotion,
     #[cfg(hydrolysis_inspector)] inspector: Option<
         waterui_backend_core::inspector::InspectorRuntime,
     >,
-) -> InstalledEnvironment {
-    waterui_backend_core::install_application_resources(env);
+) -> PreparedDesktopEnvironment {
+    let mut host_env = Environment::new();
     #[cfg(hydrolysis_inspector)]
-    waterui_backend_core::inspector::install(env, inspector);
+    waterui_backend_core::inspector::install(&mut host_env, inspector);
     #[cfg(any(test, hydrolysis_platform_services))]
-    super::install_platform_services(env);
+    super::install_platform_services(&mut host_env);
     #[cfg(feature = "menu")]
-    env.insert(HydrolysisTextContextMenuMode::Overlay);
+    host_env.insert(HydrolysisTextContextMenuMode::Overlay);
 
     // Every window of the app resolves menu chords through the shared
     // registry: a compositor that hands a popup window keyboard focus routes
     // the menu's chords to that window's dispatch, which must resolve them
     // while the menu is open (water-rs/hydrolysis#247).
-    let _ = env.get_or_insert_with::<crate::renderer::WindowIdentities, _>(
+    let _ = host_env.get_or_insert_with::<crate::renderer::WindowIdentities, _>(
         crate::renderer::WindowIdentities::default,
     );
     #[cfg(feature = "accessibility")]
@@ -507,21 +508,21 @@ fn install_desktop_environment<A: IntoComputed<ColorScheme>>(
     #[cfg(feature = "accessibility")]
     let _ = {
         let active = Rc::clone(&accessibility_active);
-        super::install_accessibility_announcer(env, false, Some(Rc::new(move || active.get())))
+        super::install_accessibility_announcer(
+            &mut host_env,
+            false,
+            Some(Rc::new(move || active.get())),
+        )
     };
-    let _ = env
+    let _ = host_env
         .get_or_insert_with::<MenuShortcutRegistry<ParleyEngine>, _>(MenuShortcutRegistry::default);
+    host_env.insert(reduce_motion);
 
-    env.insert(reduce_motion);
-    crate::theme::install_theme_tokens(env, Some(style), appearance);
-    // The application's fonts, discovered once. Every window's renderer is
-    // seeded from this collection, and a self-drawn component that typesets
-    // text itself reads it out of the environment instead of enumerating the
-    // system's fonts for itself.
-    let fonts = crate::text::fonts::native_collection(env);
-    fonts.clone().install(env);
-    InstalledEnvironment {
-        fonts,
+    let mut env =
+        crate::theme::assemble_app_environment(host_env, caller_env, Some(style), appearance);
+    waterui_backend_core::install_application_resources(&mut env);
+    PreparedDesktopEnvironment {
+        env,
         #[cfg(feature = "accessibility")]
         accessibility_active,
     }
@@ -532,34 +533,31 @@ where
     Id: Copy + Eq + Hash + fmt::Debug,
     W: PaintedWindow,
 {
-    /// Assembles the application environment, registers window channels,
-    /// installs termination (`Quit`), `WindowCloser`, and the menu bar in the
-    /// required order, and arms declared-window state watches before the event
-    /// loop starts.
-    pub fn assemble<M, A, T>(
-        assembly: DesktopAssembly<M, A, T>,
+    /// Completes desktop state assembly from `parts.env` returned by `app(env)`,
+    /// registers window channels, installs termination (`Quit`), `WindowCloser`,
+    /// and the menu bar in the required order, and arms declared-window state
+    /// watches before the event loop starts.
+    pub fn assemble<M, T>(
+        assembly: DesktopAssembly<M, T>,
         style: impl crate::Style,
     ) -> AssembledDesktop<Id, W>
     where
         M: AppMenuBar,
-        A: IntoComputed<ColorScheme>,
         T: TerminationHost + 'static,
     {
         let DesktopAssembly {
             mut env,
+            #[cfg(feature = "accessibility")]
+            accessibility_active,
             windows: RootWindows { initial, channels },
             #[cfg(feature = "menu")]
             menu_bar,
             #[cfg(not(feature = "menu"))]
                 _menu_bar: _,
-            appearance,
-            reduce_motion,
             last_window,
             termination,
             termination_host,
             phase,
-            #[cfg(hydrolysis_inspector)]
-            inspector,
             signals,
         } = assembly;
 
@@ -570,18 +568,13 @@ where
             popup_window_manager,
         } = connect_window_openers(channels, &signals.pending_window);
 
-        let InstalledEnvironment {
-            fonts,
-            #[cfg(feature = "accessibility")]
-            accessibility_active,
-        } = install_desktop_environment(
-            &mut env,
-            &style,
-            appearance,
-            reduce_motion,
-            #[cfg(hydrolysis_inspector)]
-            inspector,
-        );
+        waterui_backend_core::install_application_resources(&mut env);
+        // The application's fonts, discovered once. Every window's renderer is
+        // seeded from this collection, and a self-drawn component that typesets
+        // text itself reads it out of the environment instead of enumerating the
+        // system's fonts for itself.
+        let fonts = crate::text::fonts::native_collection(&env);
+        fonts.clone().install(&mut env);
         let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
 
         // The termination machine installs `Quit` into the composition-root

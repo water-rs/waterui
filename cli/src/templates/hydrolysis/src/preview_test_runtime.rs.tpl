@@ -19,7 +19,7 @@ pub(crate) fn run() {
     });
     match config.mode() {
         PreviewRunMode::Semantic { video } => {
-            let mut env = preview_test::app_environment();
+            let mut env = preview_test::app_environment(color_scheme);
             if let Some(scheme) = color_scheme {
                 waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
             }

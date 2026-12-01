@@ -36,9 +36,10 @@ use waterui_backend_core::window::{
     WindowParts, WindowState, WindowStyle as WuiStyle,
 };
 use waterui_core::Environment;
-use waterui_core::layout::{Rect, Size, layout_direction};
+use waterui_core::layout::{Rect, Size};
 use waterui_frame_rate::FrameRate;
 use waterui_interaction::cursor::CursorStyle;
+use waterui_layout::layout_direction;
 use waterui_layout::padding::EdgeInsets;
 
 #[cfg(feature = "accessibility")]

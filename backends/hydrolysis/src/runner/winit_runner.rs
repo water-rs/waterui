@@ -56,16 +56,13 @@ use windows_sys::core::BOOL;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, ElementState, TouchPhase, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, DeviceEvents, EventLoop};
-#[cfg(target_os = "macos")]
-use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
 use winit::window::{Window as NativeWindow, WindowId};
 
-#[cfg(target_os = "macos")]
-use super::desktop::should_activate_at_launch;
 #[cfg(hydrolysis_wayland_platform)]
 use super::desktop::window_desktop_identity;
 use super::desktop::{
     AssembledDesktop, DeclaredWindowId, DesktopAssembly, DesktopHost, DesktopSignals, DesktopState,
+    prepare_desktop_environment,
 };
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 use super::window::runtime_window_origin;
@@ -566,34 +563,14 @@ impl LocalExecutor for WinitMainThreadExecutor {
     reason = "startup wires the event loop, the first windows and the executor in one ordered sequence; splitting it would obscure the setup order"
 )]
 pub fn run<W: Windows, M: AppMenuBar>(
-    app: App<W, M>,
+    app: impl FnOnce(Environment) -> App<W, M>,
+    caller_env: &Environment,
     style: impl crate::Style,
     #[cfg(hydrolysis_inspector)] inspector: Option<
         waterui_backend_core::inspector::InspectorRuntime,
     >,
 ) {
-    let AppParts {
-        windows,
-        #[cfg(feature = "menu")]
-        menu_bar,
-        #[cfg(not(feature = "menu"))]
-            menu_bar: _,
-        env,
-        last_window,
-        termination,
-        phase,
-    } = app.into_parts();
-    let windows = RootWindows::<ParleyEngine>::collect(windows, &env);
-    let mut event_loop_builder = EventLoop::<RunnerEvent>::with_user_event();
-    #[cfg(target_os = "macos")]
-    {
-        let activate_at_launch = should_activate_at_launch(&windows.initial);
-        event_loop_builder
-            .with_activation_policy(ActivationPolicy::Regular)
-            .with_default_menu(false)
-            .with_activate_ignoring_other_apps(activate_at_launch);
-    }
-    let event_loop = match event_loop_builder.build() {
+    let event_loop = match EventLoop::<RunnerEvent>::with_user_event().build() {
         Ok(event_loop) => event_loop,
         Err(error) => {
             tracing::error!(
@@ -643,8 +620,29 @@ pub fn run<W: Windows, M: AppMenuBar>(
     );
     #[cfg(target_os = "linux")]
     let linux_locale = LinuxSystemLocale::observe(&local_executor);
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     let (appearance, reduce_motion) = (ColorScheme::Light, ReduceMotion::default());
+
+    let prepared = prepare_desktop_environment(
+        caller_env,
+        &style,
+        appearance,
+        reduce_motion,
+        #[cfg(hydrolysis_inspector)]
+        inspector,
+    );
+    let AppParts {
+        windows,
+        #[cfg(feature = "menu")]
+        menu_bar,
+        #[cfg(not(feature = "menu"))]
+            menu_bar: _,
+        env,
+        last_window,
+        termination,
+        phase,
+    } = app(prepared.env).into_parts();
+    let windows = RootWindows::<ParleyEngine>::collect(windows, &env);
 
     #[cfg(target_os = "windows")]
     let session_end = Rc::new(SessionEnd::default());
@@ -686,19 +684,17 @@ pub fn run<W: Windows, M: AppMenuBar>(
     } = DesktopState::assemble(
         DesktopAssembly {
             env,
+            #[cfg(feature = "accessibility")]
+            accessibility_active: prepared.accessibility_active,
             windows,
             #[cfg(feature = "menu")]
             menu_bar,
             #[cfg(not(feature = "menu"))]
             _menu_bar: std::marker::PhantomData,
-            appearance,
-            reduce_motion,
             last_window,
             termination,
             termination_host,
             phase,
-            #[cfg(hydrolysis_inspector)]
-            inspector,
             signals,
         },
         style,

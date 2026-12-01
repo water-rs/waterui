@@ -165,8 +165,8 @@ use waterui_controls::theme::{ColorSettings, FontSettings, Theme};
 use waterui_controls::toggle::ToggleStyle;
 use waterui_core::{Environment, plugin::Plugin};
 use waterui_graphics::color::{
-    ColorDerivation, ColorScheme, Srgb, WorkingColor, install_color_derivation,
-    installed_color_scheme, token,
+    ColorDerivation, ColorScheme, Srgb, SystemColorScheme, WorkingColor, install_color_derivation,
+    install_color_scheme, installed_color_scheme, token,
 };
 
 /// The framework's baseline palette for one colour scheme, as encoded sRGB.
@@ -310,48 +310,84 @@ pub fn sync_color_scheme(scheme: &nami::Binding<ColorScheme>, resolved: ColorSch
     }
 }
 
-/// Assembles the runtime environment's theme tokens in precedence order:
-/// framework defaults < `Style::install_tokens` < the application's own
-/// environment (water-rs/hydrolysis#203).
+/// Installs the platform's ambient [`SystemColorScheme`], the initial active
+/// [`ColorScheme`], the framework baseline colour derivations, scrim, default
+/// font scale, and default `ToggleStyle` into `env`.
 ///
-/// `appearance` is the host platform's light or dark appearance, a signal
-/// the host keeps current — the system appearance on macOS — or a fixed
-/// scheme where the host has none. The installed colour scheme is the
-/// application's own when it installed one and `appearance` otherwise, and
-/// the framework default colours are derivations from that scheme, so a
-/// plain view is drawn in the right scheme, an appearance change updates the
-/// bound tokens in place, never rebuilding the tree, and a scheme installed
-/// on a subtree re-derives the tokens of that subtree.
-///
-/// The style installs into an environment that already carries the
-/// application's entries layered over the framework defaults, so a style
-/// that reads the environment while installing — e.g. Material3's dynamic
-/// colours binding `installed_color_scheme` — sees the application's
-/// installed values. The application's entries are then layered back on top,
-/// so a `Theme` it installed is never replaced.
+/// Hosts that assemble the environment before invoking an external factory
+/// (such as Android's `register_app`) install this baseline layer before the
+/// style's `install_tokens` runs.
 #[doc(hidden)]
-pub fn install_theme_tokens(
-    env: &mut Environment,
-    style: Option<&dyn crate::Style>,
-    appearance: impl IntoComputed<ColorScheme>,
-) {
-    let scheme = installed_color_scheme(env).unwrap_or_else(|| appearance.into_computed());
-    let mut defaults = Environment::new();
+pub fn install_baseline_tokens(env: &mut Environment, appearance: impl IntoComputed<ColorScheme>) {
+    let appearance = appearance.into_computed();
+    env.insert(SystemColorScheme::new(appearance.clone()));
+    install_baseline_with_scheme(env, appearance);
+}
+
+fn install_baseline_with_scheme(env: &mut Environment, scheme: nami::Computed<ColorScheme>) {
     Theme::new()
         .color_scheme(scheme)
         // Scrim: black at 32% over the content beneath a modal layer, the
         // same in both schemes.
         .colors(ColorSettings::new().scrim(Srgb::BLACK.resolve().with_alpha(0.32)))
         .fonts(FontSettings::default_scale())
-        .install(&mut defaults);
-    install_default_colors(&mut defaults);
+        .install(env);
+    install_default_colors(env);
     #[cfg(waterui_feature = "toggle")]
-    ToggleStyle::install_default(ToggleStyle::Switch, &mut defaults);
-    let mut styled = env.layered_on(&defaults);
+    ToggleStyle::install_default(ToggleStyle::Switch, env);
+}
+
+/// Assembles the runtime environment in causal top-down precedence order
+/// before invoking the application factory:
+///
+/// 1. `host_env` (platform signals and host services)
+/// 2. [`SystemColorScheme`] = `appearance` + framework baseline derivations
+///    (`ColorScheme`, 18 [`ColorDerivation`] slots, `Scrim`,
+///    [`FontSettings::default_scale`], `ToggleStyle::Switch`)
+/// 3. [`Style::install_tokens`](crate::Style::install_tokens) (when `style` is `Some`)
+/// 4. `caller_env` overlays (re-deriving colour slots via
+///    [`install_color_scheme`] when `caller_env` carried its own scheme)
+///
+/// `Theme::color_scheme(...)` and static styles never overwrite
+/// [`SystemColorScheme`], so the live host appearance remains observable even
+/// after the style or application overrides the active color scheme.
+#[doc(hidden)]
+pub fn assemble_app_environment(
+    mut host_env: Environment,
+    caller_env: &Environment,
+    style: Option<&dyn crate::Style>,
+    appearance: impl IntoComputed<ColorScheme>,
+) -> Environment {
+    let appearance = appearance.into_computed();
+    let caller_scheme = installed_color_scheme(caller_env);
+    host_env.insert(SystemColorScheme::new(appearance.clone()));
+    let initial_scheme = caller_scheme.clone().unwrap_or(appearance);
+    install_baseline_with_scheme(&mut host_env, initial_scheme);
     if let Some(style) = style {
-        style.install_tokens(&mut styled);
+        style.install_tokens(&mut host_env);
     }
-    *env = env.layered_on(&styled);
+    let mut assembled = caller_env.layered_on(&host_env);
+    if let Some(scheme) = caller_scheme {
+        install_color_scheme(&mut assembled, scheme);
+    }
+    assembled
+}
+
+/// Assembles the runtime environment's theme tokens in precedence order:
+/// framework defaults < `Style::install_tokens` < caller `env` overlays
+/// (water-rs/hydrolysis#203).
+///
+/// View-only runtimes (`HeadlessRuntime::new*`, `SemanticRuntime::new*`) and
+/// test helpers call this directly; app runners call
+/// [`assemble_app_environment`] before invoking `app(env)` and use `parts.env`
+/// directly afterwards.
+#[doc(hidden)]
+pub fn install_theme_tokens(
+    env: &mut Environment,
+    style: Option<&dyn crate::Style>,
+    appearance: impl IntoComputed<ColorScheme>,
+) {
+    *env = assemble_app_environment(Environment::new(), env, style, appearance);
 }
 
 /// Installs the framework default tokens underneath whatever `env` already

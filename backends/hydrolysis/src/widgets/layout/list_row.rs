@@ -14,7 +14,8 @@ use waterui_controls::theme::ForegroundOverride;
 use waterui_core::Environment;
 use waterui_core::contract_violation;
 use waterui_core::env::Installed;
-use waterui_core::layout::{LayoutDirection, ProposalSize, Size, ViewDimensions, layout_direction};
+use waterui_core::layout::{LayoutDirection, ProposalSize, Size, ViewDimensions};
+use waterui_layout::layout_direction;
 
 use crate::num_cast::f64_as_f32;
 use crate::renderer::{HeldChild, HydroState, RetainedSubview, SemanticCore, WidgetRenderContext};

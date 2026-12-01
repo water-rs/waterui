@@ -30,6 +30,7 @@ use crate::renderer::HydrolysisWindowOrigin;
 use crate::runner::desktop::placement;
 use crate::runner::desktop::{
     AssembledDesktop, DeclaredWindowId, DesktopAssembly, DesktopHost, DesktopSignals, DesktopState,
+    prepare_desktop_environment,
 };
 use crate::runner::host_executor::{EventFdWake, HostMainThreadExecutor, HostWake as _};
 use crate::runner::termination::TerminationSignals;
@@ -826,7 +827,7 @@ fn drain_eventfd(fd: std::os::fd::RawFd) {
 )]
 pub fn run<W: Windows, M: AppMenuBar>(
     app: impl FnOnce(Environment) -> App<W, M>,
-    env: Environment,
+    env: &Environment,
     style: impl crate::Style,
 ) {
     crate::runner::init_tracing();
@@ -857,7 +858,15 @@ pub fn run<W: Windows, M: AppMenuBar>(
     let locale = LinuxSystemLocale::observe(&executor);
     waterui_locale::start_system_locale_listener();
 
-    let app = app(env);
+    let prepared = prepare_desktop_environment(
+        env,
+        &style,
+        appearance.scheme(),
+        waterui_structural_transition::ReduceMotion::new(appearance.reduce_motion()),
+        #[cfg(hydrolysis_inspector)]
+        inspector,
+    );
+    let app = app(prepared.env);
     let AppParts {
         windows,
         #[cfg(feature = "menu")]
@@ -914,21 +923,17 @@ pub fn run<W: Windows, M: AppMenuBar>(
     } = DesktopState::assemble(
         DesktopAssembly {
             env,
+            #[cfg(feature = "accessibility")]
+            accessibility_active: prepared.accessibility_active,
             windows,
             #[cfg(feature = "menu")]
             menu_bar,
             #[cfg(not(feature = "menu"))]
             _menu_bar: std::marker::PhantomData,
-            appearance: appearance.scheme(),
-            reduce_motion: waterui_structural_transition::ReduceMotion::new(
-                appearance.reduce_motion(),
-            ),
             last_window,
             termination,
             termination_host,
             phase,
-            #[cfg(hydrolysis_inspector)]
-            inspector,
             signals,
         },
         style,

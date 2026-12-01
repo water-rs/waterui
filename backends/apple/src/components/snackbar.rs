@@ -37,12 +37,13 @@ use waterui_core::animation::Animation;
 use waterui_core::env::Installed;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, ProposalSize, Rect, ResolvedExtent, StretchAxis, SubView,
-    ViewDimensions, layout_direction,
+    ViewDimensions,
 };
 use waterui_core::{Metadata, OneOf2, View};
 use waterui_graphics::color::Color;
 use waterui_layout::background::BackgroundView;
 use waterui_layout::frame::Frame;
+use waterui_layout::layout_direction;
 use waterui_layout::padding::{EdgeInsets, Padding};
 use waterui_layout::stack::hstack;
 use waterui_shape::border::Border as BorderStyle;

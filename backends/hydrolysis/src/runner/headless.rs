@@ -636,6 +636,26 @@ fn default_window<B: ViewBuilder>(content: B) -> Window<WindowContent<B>> {
     Window::new("", content)
 }
 
+/// Host runtime state prepared by [`HeadlessRuntime::prepare_app_env`] before
+/// invoking an application factory, consumed by
+/// [`HeadlessRuntime::new_with_prepared_window_on_painter_and_format`].
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)]
+pub struct PreparedHeadlessState {
+    #[cfg(feature = "accessibility")]
+    announcement_channel: crate::renderer::accessibility::AccessibilityAnnouncementChannel,
+    #[cfg(feature = "accessibility")]
+    assistive_tech_active: Rc<Cell<bool>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::fmt::Debug for PreparedHeadlessState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedHeadlessState")
+            .finish_non_exhaustive()
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 impl HeadlessRuntime {
     /// Creates a headless runtime with `env` and the root view builder.
@@ -721,6 +741,7 @@ impl HeadlessRuntime {
             style,
             family_resolution,
             color_format,
+            None,
         )
     }
 
@@ -809,6 +830,7 @@ impl HeadlessRuntime {
             style,
             family_resolution,
             color_format,
+            None,
         )
     }
 
@@ -909,6 +931,7 @@ impl HeadlessRuntime {
             style,
             FontFamilyResolution::Strict,
             color_format,
+            None,
         )
     }
 
@@ -941,6 +964,7 @@ impl HeadlessRuntime {
             style,
             FontFamilyResolution::Strict,
             HeadlessColorFormat::SdrSrgb,
+            None,
         )
     }
 
@@ -992,6 +1016,102 @@ impl HeadlessRuntime {
         (channel, assistive_tech_active)
     }
 
+    /// Prepares a headless host environment before invoking an application
+    /// factory (`app(env)`): installs host services, accessibility announcer,
+    /// window registries, `ReduceMotion`, `SystemColorScheme`, framework
+    /// baseline derivations, `style.install_tokens`, caller `env` overlays,
+    /// and application resources.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn prepare_app_env(
+        caller_env: &Environment,
+        style: &impl Style,
+    ) -> (Environment, PreparedHeadlessState) {
+        let appearance = waterui_controls::theme::installed_system_color_scheme(caller_env)
+            .unwrap_or_else(|| {
+                nami::Computed::constant(waterui_controls::theme::ColorScheme::Light)
+            });
+        let mut host_env = Environment::new();
+        #[cfg(any(test, hydrolysis_platform_services))]
+        install_platform_services(&mut host_env);
+        #[cfg(feature = "accessibility")]
+        let (announcement_channel, assistive_tech_active) =
+            Self::install_accessibility(&mut host_env);
+        install_window_registries::<crate::text::ParleyEngine>(&mut host_env);
+        #[cfg(feature = "menu")]
+        host_env.insert(HydrolysisTextContextMenuMode::Overlay);
+        host_env.insert(ReduceMotion::default());
+        let mut env =
+            crate::theme::assemble_app_environment(host_env, caller_env, Some(style), appearance);
+        waterui_backend_core::install_application_resources(&mut env);
+        (
+            env,
+            PreparedHeadlessState {
+                #[cfg(feature = "accessibility")]
+                announcement_channel,
+                #[cfg(feature = "accessibility")]
+                assistive_tech_active,
+            },
+        )
+    }
+
+    fn install_view_only_env(env: &mut Environment, style: &impl Style) -> PreparedHeadlessState {
+        #[cfg(any(test, hydrolysis_platform_services))]
+        install_platform_services(env);
+        #[cfg(feature = "accessibility")]
+        let (announcement_channel, assistive_tech_active) = Self::install_accessibility(env);
+        install_window_registries::<crate::text::ParleyEngine>(env);
+        #[cfg(feature = "menu")]
+        env.insert(HydrolysisTextContextMenuMode::Overlay);
+        // A headless host has no platform appearance: the scheme is Light
+        // unless the caller or application installs its own.
+        let _ = env.get_or_insert_with::<ReduceMotion, _>(Default::default);
+        let appearance = waterui_controls::theme::installed_system_color_scheme(env)
+            .unwrap_or_else(|| {
+                nami::Computed::constant(waterui_controls::theme::ColorScheme::Light)
+            });
+        crate::theme::install_theme_tokens(env, Some(style), appearance);
+        PreparedHeadlessState {
+            #[cfg(feature = "accessibility")]
+            announcement_channel,
+            #[cfg(feature = "accessibility")]
+            assistive_tech_active,
+        }
+    }
+
+    /// Mounts an application window using the `parts.env` returned by `app(env)`
+    /// after [`Self::prepare_app_env`], without re-running `install_theme_tokens`.
+    #[doc(hidden)]
+    #[must_use]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor forwarding painter, prepared env/state, window, style, font, and capture format"
+    )]
+    pub fn new_with_prepared_window_on_painter_and_format<C: ViewBuilder, T: WindowToolbar>(
+        painter: impl Into<OffscreenPainter>,
+        env: Environment,
+        prepared: PreparedHeadlessState,
+        window: Window<C, T>,
+        width: u32,
+        height: u32,
+        style: impl Style,
+        family_resolution: FontFamilyResolution,
+        color_format: HeadlessColorFormat,
+    ) -> Self {
+        let window = root_window(window, &env);
+        Self::on_painter(
+            painter.into(),
+            env,
+            window,
+            width,
+            height,
+            style,
+            family_resolution,
+            color_format,
+            Some(prepared),
+        )
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "internal constructor forwarding the runtime's window, painter, style, font, and capture format configuration"
@@ -1005,6 +1125,7 @@ impl HeadlessRuntime {
         style: impl crate::Style,
         family_resolution: FontFamilyResolution,
         color_format: HeadlessColorFormat,
+        prepared: Option<PreparedHeadlessState>,
     ) -> Self {
         #[cfg(hydrolysis_inspector)]
         let inspector = init_main_thread_executors();
@@ -1021,21 +1142,14 @@ impl HeadlessRuntime {
         #[cfg(hydrolysis_inspector)]
         waterui_backend_core::inspector::install(&mut env, inspector);
         let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
-        #[cfg(any(test, hydrolysis_platform_services))]
-        install_platform_services(&mut env);
+        let prepared = prepared.unwrap_or_else(|| Self::install_view_only_env(&mut env, &style));
         #[cfg(feature = "accessibility")]
-        let (announcement_channel, assistive_tech_active) = Self::install_accessibility(&mut env);
-        install_window_registries::<crate::text::ParleyEngine>(&mut env);
-        #[cfg(feature = "menu")]
-        env.insert(HydrolysisTextContextMenuMode::Overlay);
-        // A headless host has no platform appearance: the scheme is Light
-        // unless the application installs its own.
-        let _ = env.get_or_insert_with::<ReduceMotion, _>(Default::default);
-        crate::theme::install_theme_tokens(
-            &mut env,
-            Some(&style),
-            waterui_controls::theme::ColorScheme::Light,
+        let (announcement_channel, assistive_tech_active) = (
+            prepared.announcement_channel,
+            prepared.assistive_tech_active,
         );
+        #[cfg(not(feature = "accessibility"))]
+        let _ = prepared;
         let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
         let fonts = crate::text::fonts::native_collection(&env);
         fonts.clone().install(&mut env);
@@ -2463,6 +2577,7 @@ mod hdr_capture_tests {
             MinimalTestTheme::default(),
             FontFamilyResolution::Strict,
             HeadlessColorFormat::HdrLinearDisplayP3,
+            None,
         );
         let hdr = runtime
             .pump_snapshot()

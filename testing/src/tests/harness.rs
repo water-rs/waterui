@@ -140,12 +140,11 @@ fn default_theme_renders_hydrolysis_widgets() {
 fn mount_app_hosts_main_window_with_app_environment() {
     use waterui::window::Window;
 
-    let app = App::new(Environment::new()).window(Window::new("", || text("Mounted app").body()));
     let mut app = ui()
         .theme(Material3::defaults())
         .viewport(200, 100)
         .scale_factor(2.0)
-        .mount_app(app);
+        .mount_app(|env| App::new(env).window(Window::new("", || text("Mounted app").body())));
     app.query().label("Mounted app").assert_exists();
     let snapshot = app.snapshot();
     assert_eq!(snapshot.width(), 400);
@@ -175,11 +174,10 @@ fn max_width_derived_from_the_mounted_window_frame_wraps_text() {
         Frame::new(text(LONG).body()).max_width(cap.clone())
     })
     .frame(&frame);
-    let app = App::new(Environment::new()).window(window);
     let mut app = ui()
         .theme(Material3::defaults())
         .viewport(320, 900)
-        .mount_app(app);
+        .mount_app(move |env| App::new(env).window(window));
 
     let bounds = app.query().label(LONG).single().bounds();
     assert!(
@@ -210,11 +208,10 @@ fn mount_app_drives_the_app_window_frame_from_the_viewport() {
         text("app content").a11y_geometry(AccessibilityGeometry::Allocation)
     })
     .frame(&frame);
-    let app = App::new(Environment::new()).window(window);
     let mut app = ui()
         .theme(Material3::defaults())
         .viewport(320, 240)
-        .mount_app(app);
+        .mount_app(move |env| App::new(env).window(window));
     assert_eq!(
         frame.snapshot(),
         Rect::new(Point::zero(), Size::new(320.0, 240.0)),
@@ -238,11 +235,144 @@ fn mount_app_installs_window_handle_as_handler_state_and_honors_default_size() {
     .default_size(Size::new(640.0, 480.0))
     .closable(false);
 
-    let app = App::new(Environment::new()).window(window);
-    let mut mounted = mount_app(app, Material3::defaults());
+    let mut mounted = mount_app(
+        move |env| App::new(env).window(window),
+        Material3::defaults(),
+    );
     assert_eq!(mounted.viewport(), (640, 480));
     mounted.query().role(Role::BUTTON).label("Maximize").tap();
     assert_eq!(state.snapshot(), WindowState::Maximized);
+}
+
+/// `mount_app` assembles host signals (`SystemColorScheme`, `ColorScheme`,
+/// `ReduceMotion`), baseline tokens, `FontSettings`, and `style.install_tokens`
+/// BEFORE calling `app(env)`. Overriding `Theme::color_scheme(Dark)` inside
+/// `app(env)` re-derives tokens without clobbering `system_color_scheme`, which
+/// keeps tracking live host appearance changes.
+#[test]
+fn mount_app_causal_env_assembly_supports_ambient_reads_and_override() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use waterui::ReduceMotion;
+    use waterui::text::font::Body;
+    use waterui::theme::color::{Background, Foreground};
+    use waterui::theme::{
+        ColorScheme, SystemColorScheme, Theme, current_color_scheme, system_color_scheme,
+    };
+    use waterui::window::Window;
+    use waterui_core::resolve::Resolvable;
+
+    let host_appearance = waterui::binding(ColorScheme::Light);
+    let captured_system = Rc::new(RefCell::new(None));
+    let captured_active = Rc::new(RefCell::new(None));
+    let captured_system_in_app = Rc::clone(&captured_system);
+    let captured_active_in_app = Rc::clone(&captured_active);
+
+    let mut mounted = ui()
+        .with(SystemColorScheme::new(host_appearance.clone()))
+        .theme(Material3::defaults())
+        .viewport(200, 100)
+        .mount_app(move |mut env| {
+            // (a) Read ambient tokens, fonts, and signals directly inside `app(env)` before `App::new`.
+            assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Light);
+            assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Light);
+            let light_background = Background.resolve(&env).snapshot();
+            let light_foreground = Foreground.resolve(&env).snapshot();
+            assert!(Body.resolve(&env).snapshot().size() > 0.0);
+            assert!(!ReduceMotion::is_reduced(&env));
+
+            // (b) Override `Theme::color_scheme(Dark)` inside `app(env)`.
+            env.install(Theme::new().color_scheme(ColorScheme::Dark));
+            let dark_background = Background.resolve(&env).snapshot();
+            let dark_foreground = Foreground.resolve(&env).snapshot();
+            assert_ne!(
+                light_background.components.map(f32::to_bits),
+                dark_background.components.map(f32::to_bits),
+                "`Background` must re-derive when `app(env)` installs `ColorScheme::Dark`"
+            );
+            assert_ne!(
+                light_foreground.components.map(f32::to_bits),
+                dark_foreground.components.map(f32::to_bits),
+                "`Foreground` must re-derive when `app(env)` installs `ColorScheme::Dark`"
+            );
+            *captured_system_in_app.borrow_mut() = Some(system_color_scheme(&env));
+            *captured_active_in_app.borrow_mut() = Some(current_color_scheme(&env));
+            App::new(env).window(Window::new("", || text("Dark override").body()))
+        });
+
+    mounted.query().label("Dark override").assert_exists();
+    let system = captured_system
+        .borrow()
+        .clone()
+        .expect("captured system scheme");
+    let active = captured_active
+        .borrow()
+        .clone()
+        .expect("captured active scheme");
+    assert_eq!(system.snapshot(), ColorScheme::Light);
+    assert_eq!(active.snapshot(), ColorScheme::Dark);
+
+    host_appearance.set(ColorScheme::Dark);
+    assert_eq!(system.snapshot(), ColorScheme::Dark);
+    assert_eq!(active.snapshot(), ColorScheme::Dark);
+
+    host_appearance.set(ColorScheme::Light);
+    assert_eq!(system.snapshot(), ColorScheme::Light);
+    assert_eq!(active.snapshot(), ColorScheme::Dark);
+}
+
+/// An `app(env)` mounted via `mount_app` without a `ColorScheme` override tracks
+/// live host OS appearance flips in place across `current_color_scheme`,
+/// `system_color_scheme`, and resolved theme colors.
+#[test]
+fn mount_app_without_override_tracks_live_host_appearance() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use waterui::SignalExt as _;
+    use waterui::theme::color::Background;
+    use waterui::theme::{
+        ColorScheme, SystemColorScheme, current_color_scheme, system_color_scheme,
+    };
+    use waterui::window::Window;
+    use waterui_core::resolve::Resolvable;
+
+    let host_appearance = waterui::binding(ColorScheme::Light);
+    let captured = Rc::new(RefCell::new(None));
+    let captured_in_app = Rc::clone(&captured);
+
+    let mut mounted = ui()
+        .with(SystemColorScheme::new(host_appearance.clone()))
+        .theme(Material3::defaults())
+        .viewport(200, 100)
+        .mount_app(move |env| {
+            let active = current_color_scheme(&env);
+            let system = system_color_scheme(&env);
+            let bg = Background.resolve(&env).computed();
+            *captured_in_app.borrow_mut() = Some((active, system, bg));
+            App::new(env).window(Window::new("", || text("Follows host").body()))
+        });
+
+    mounted.query().label("Follows host").assert_exists();
+    let (active, system, bg) = captured.borrow().clone().expect("captured signals");
+    let light_bg = bg.snapshot().components.map(f32::to_bits);
+    assert_eq!(active.snapshot(), ColorScheme::Light);
+    assert_eq!(system.snapshot(), ColorScheme::Light);
+
+    host_appearance.set(ColorScheme::Dark);
+    let dark_bg = bg.snapshot().components.map(f32::to_bits);
+    assert_eq!(active.snapshot(), ColorScheme::Dark);
+    assert_eq!(system.snapshot(), ColorScheme::Dark);
+    assert_ne!(
+        light_bg, dark_bg,
+        "`Background` must follow host appearance in place"
+    );
+
+    host_appearance.set(ColorScheme::Light);
+    assert_eq!(active.snapshot(), ColorScheme::Light);
+    assert_eq!(system.snapshot(), ColorScheme::Light);
+    assert_eq!(bg.snapshot().components.map(f32::to_bits), light_bg);
 }
 
 // Origin: waterui `testing/src/tests.rs`.

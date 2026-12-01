@@ -96,8 +96,8 @@ fn app_view(
 /// one: `configure_environment!` captures the `ResourceContext` rooted at
 /// the assets the Kotlin host synced, which is where the font collection
 /// reads the application's staged faces from.
-fn build_app() -> App<impl Windows> {
-    App::new(environment()).window(Window::new("Hydrolysis Test App", move || {
+fn build_app(env: Environment) -> App<impl Windows> {
+    App::new(env).window(Window::new("Hydrolysis Test App", move || {
         #[cfg(feature = "filter-probe")]
         {
             filter_probe::view()
@@ -129,9 +129,9 @@ fn build_app() -> App<impl Windows> {
 
 /// The environment the app mounts in: what `configure_environment!` captures,
 /// plus the probe's own installs.
-fn environment() -> Environment {
+fn environment(env: Environment) -> Environment {
     #[cfg_attr(not(feature = "gpu-map-probe"), expect(unused_mut))]
-    let mut env = waterui::configure_environment!(Environment::new());
+    let mut env = waterui::configure_environment!(env);
     #[cfg(feature = "gpu-map-probe")]
     gpu_probe::install_map(&mut env);
     env
@@ -145,11 +145,11 @@ pub extern "system" fn JNI_OnLoad(
     _vm: *mut std::ffi::c_void,
     _reserved: *mut std::ffi::c_void,
 ) -> i32 {
-    hydrolysis::android::register_app(|| {
-        (
-            build_app(),
-            Rc::new(hydrolysis::testing::TestStyle::new()) as Rc<dyn hydrolysis::Style>,
-        )
+    hydrolysis::android::register_app(|env| {
+        let mut env = environment(env);
+        let style = Rc::new(hydrolysis::testing::TestStyle::new()) as Rc<dyn hydrolysis::Style>;
+        style.install_tokens(&mut env);
+        (build_app(env), style)
     });
     jni::sys::JNI_VERSION_1_6
 }

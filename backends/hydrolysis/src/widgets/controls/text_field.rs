@@ -1081,7 +1081,7 @@ impl LabelPlace {
         measured_label_height: f64,
         env: &Environment,
     ) -> Self {
-        let direction = waterui_core::layout::layout_direction(env).snapshot();
+        let direction = waterui_layout::layout_direction(env).snapshot();
         let inset = f64::from(look.metrics().horizontal_inset);
         let floating = look.floating_label();
         let resting = material_input_resting_label_rect(field_rect, inset, measured_label_height);

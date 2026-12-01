@@ -35,7 +35,8 @@ pub mod slots;
 
 use nami::Signal;
 use waterui_backend_core::Environment;
-use waterui_core::layout::{LayoutDirection, layout_direction};
+use waterui_core::layout::LayoutDirection;
+use waterui_layout::layout_direction;
 use waterui_structural_transition::{ReduceMotion, TransitionSpec};
 
 /// The `.transition(...)` declaration a leaf carries until a structural

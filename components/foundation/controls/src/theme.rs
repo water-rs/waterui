@@ -603,9 +603,10 @@ impl Plugin for Theme {
 // ============================================================================
 
 pub use waterui_color::{
-    ColorDerivation, ColorSlot, Tint, current_color_scheme, install_color_derivation,
-    install_color_scheme, install_color_signal, installed_color_scheme, installed_color_signal,
-    resolve_tint, token as color,
+    ColorDerivation, ColorSlot, SystemColorScheme, Tint, current_color_scheme,
+    install_color_derivation, install_color_scheme, install_color_signal, installed_color_scheme,
+    installed_color_signal, installed_system_color_scheme, resolve_tint, system_color_scheme,
+    token as color,
 };
 
 /// Installs an explicit font signal for a specific slot.
@@ -669,6 +670,42 @@ mod tests {
     fn an_uninstalled_color_scheme_is_light() {
         let scheme = current_color_scheme(&Environment::new()).snapshot();
         assert_eq!(scheme, ColorScheme::Light);
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "so it is the light scheme"))]
+    fn an_uninstalled_system_color_scheme_is_light() {
+        let scheme = system_color_scheme(&Environment::new()).snapshot();
+        assert_eq!(scheme, ColorScheme::Light);
+    }
+
+    #[test]
+    fn system_color_scheme_tracks_host_independently_of_theme_override() {
+        use waterui_core::extract::Extractor;
+
+        let host = Binding::new(ColorScheme::Light);
+        let mut env = Environment::new();
+        env.insert(SystemColorScheme::new(host.clone()));
+        install_color_scheme(&mut env, host.computed());
+
+        Theme::new()
+            .color_scheme(ColorScheme::Dark)
+            .install(&mut env);
+
+        assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Dark);
+        assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Light);
+        let extracted = SystemColorScheme::extract(&env)
+            .expect("SystemColorScheme should extract once installed");
+        assert_eq!(extracted.snapshot(), ColorScheme::Light);
+
+        host.set(ColorScheme::Dark);
+        assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Dark);
+        assert_eq!(extracted.snapshot(), ColorScheme::Dark);
+        assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Dark);
+
+        host.set(ColorScheme::Light);
+        assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Light);
+        assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Dark);
     }
 
     #[test]

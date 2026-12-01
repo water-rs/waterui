@@ -40,12 +40,13 @@ use waterui_core::animation::ChangeAnimation;
 use waterui_core::id::Id as RawId;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, Point, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis,
-    SubView, UnitPoint, ViewDimensions, layout_direction,
+    SubView, UnitPoint, ViewDimensions,
 };
 #[cfg(target_os = "macos")]
 use waterui_core::resolve::Resolvable;
 use waterui_core::views::{AnyViewsSnapshot, SharedAnyViews};
 use waterui_interaction::interaction::Disabled;
+use waterui_layout::layout_direction;
 use waterui_layout::padding::EdgeInsets;
 use waterui_layout::scroll::{Axis, ScrollPosition, ScrollRequest};
 use waterui_text::{StyledStr, Text};

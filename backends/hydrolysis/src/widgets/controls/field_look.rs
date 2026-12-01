@@ -86,7 +86,7 @@ use waterui_controls::ControlSize;
 /// The spec of a field of `size` in `env`.
 pub fn field_spec(size: ControlSize, env: &Environment) -> TextFieldSpec {
     TextFieldSpec::new(
-        waterui_core::layout::layout_direction(env).snapshot(),
+        waterui_layout::layout_direction(env).snapshot(),
         SpecTint::resolve(env),
     )
     .with_size(size)

@@ -113,7 +113,9 @@ pub mod prelude {
     pub use super::views::ForEach;
     pub use waterui_core::dynamic::{DynamicHandler, watch};
 
-    pub use super::theme::{self, ColorScheme, ColorSettings, FontSettings, Theme, Tint};
+    pub use super::theme::{
+        self, ColorScheme, ColorSettings, FontSettings, SystemColorScheme, Theme, Tint,
+    };
 
     pub use super::animation::Animation;
     pub use super::key::{Key, KeyHandling, KeyPress, Modifiers, NamedKey};
@@ -318,13 +320,21 @@ pub use waterui_capture::{
     ContentLedger, RenderError, RenderRequest, RenderResult, ViewRenderer, content_ledger,
     view_renderer,
 };
+/// Environment value extraction traits and handles.
+pub mod extract {
+    #[doc(inline)]
+    pub use waterui_core::extract::*;
+    #[doc(inline)]
+    pub use waterui_interaction::Dismiss;
+}
+
 #[doc(inline)]
 pub use waterui_core::{
-    Angle, AnyView, Dismiss, Error, OneOf2, OneOf3, OneOf4, OneOf5, OneOf6, OneOf7, OneOf8, Str,
-    animation, contract_violation,
+    Angle, AnyView, Error, OneOf2, OneOf3, OneOf4, OneOf5, OneOf6, OneOf7, OneOf8, Str, animation,
+    contract_violation,
     easing::{self, EasingCurve, Interpolatable},
     env::{self, Environment},
-    extract::{self, Extractor, State},
+    extract::{Extractor, State},
     handler::{self, Handler, HandlerOnce},
     id::{self, Identifiable},
     raw_view,
@@ -332,7 +342,7 @@ pub use waterui_core::{
     views,
 };
 #[doc(inline)]
-pub use waterui_interaction::{event, key};
+pub use waterui_interaction::{Dismiss, event, key};
 
 // Selective re-exports only: `waterui::transition` stays free for the
 // `waterui-transition` pixel-effects crate re-export (#1389).

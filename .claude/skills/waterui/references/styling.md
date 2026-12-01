@@ -112,7 +112,12 @@ declaring it under `[[assets.font]]` in `Water.toml` (see `references/project.md
 To read the active scheme, `waterui::theme::current_color_scheme(&env)` returns a
 `Computed<ColorScheme>` (a contract violation if no backend or theme installed one: panics in
 debug, logs and yields light in release); `installed_color_scheme(&env)` returns
-`Option<Computed<ColorScheme>>` for code that must tolerate its absence.
+`Option<Computed<ColorScheme>>` for code that must tolerate its absence. To observe the
+host OS's live ambient appearance independently of any `Theme::color_scheme(..)` or static
+style override, read `waterui::theme::system_color_scheme(&env)` (or
+`installed_system_color_scheme(&env)`, or extract `SystemColorScheme` as a handler/view
+extractor). Hosts install `SystemColorScheme`, `ColorScheme`, `ReduceMotion`, baseline
+tokens, and the active style's tokens before invoking `app(env)`.
 `env.install(theme)` on the app environment applies globally; `.install(theme)` on a view
 scopes it to that subtree. A `.color_scheme(..)` installed on a subtree re-derives the theme
 tokens that subtree resolves; a colour set through `ColorSettings` stays the same in every

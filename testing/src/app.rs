@@ -19,7 +19,8 @@ use hydrolysis::theme::{
 };
 use hydrolysis::{
     AccessibilityActivationPointError, FontFamilyResolution, HeadlessColorFormat, HeadlessRuntime,
-    KeyCode, Modifiers, OffscreenPainter, PainterUnavailable, PointerKind, SemanticRuntime, Style,
+    KeyCode, Modifiers, OffscreenPainter, PainterUnavailable, PointerKind, PreparedHeadlessState,
+    SemanticRuntime, Style,
 };
 use waterui::app::{App, AppMenuBar, AppParts, WindowSink, Windows};
 use waterui::background::Glass;
@@ -213,7 +214,10 @@ pub fn ui() -> UiBuilder {
 /// offscreen frame does not produce an accessibility tree.
 #[must_use]
 #[track_caller]
-pub fn mount_app<W: Windows, M: AppMenuBar>(app: App<W, M>, style: impl Style) -> OffscreenApp {
+pub fn mount_app<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    style: impl Style,
+) -> OffscreenApp {
     ui().theme(style)
         .mount_first_window(app, Viewport::FromWindow)
 }
@@ -494,6 +498,7 @@ enum Viewport {
 struct FirstWindow {
     builder: Option<UiBuilder>,
     env: Option<Environment>,
+    prepared: Option<PreparedHeadlessState>,
     viewport: Viewport,
     mounted: Option<OffscreenApp>,
 }
@@ -517,7 +522,11 @@ impl WindowSink for FirstWindow {
             .env
             .take()
             .expect("the first window takes the environment once");
-        self.mounted = Some(builder.mount_rendered_window(env, window));
+        let prepared = self
+            .prepared
+            .take()
+            .expect("the first window takes the prepared state once");
+        self.mounted = Some(builder.mount_rendered_window(env, prepared, window));
     }
 
     fn channel<C: ViewBuilder, T: WindowToolbar>(&mut self, channel: WindowChannel<C, T>) {
@@ -565,13 +574,13 @@ impl UiBuilder {
     /// Mounts a whole [`App`] on the rendered runtime and returns the
     /// offscreen session, constructed with the builder's style.
     ///
-    /// This is the application path: the session runs the app's own
-    /// [`Environment`] — the composition root [`App::new`] configured,
-    /// realizations included — layered over the builder's, so the values the
-    /// app carries win while what the test installed still applies
-    /// underneath. The builder's [`Self::viewport`] and [`Self::scale_factor`]
-    /// apply; [`mount_app`](crate::mount_app) is this method with the viewport
-    /// sized from the window's declared frame.
+    /// This is the application path: host services, `SystemColorScheme`,
+    /// framework baseline tokens, the builder's style tokens, and the
+    /// builder's own environment entries are assembled before invoking
+    /// `app(env)`, matching `hydrolysis::run(app, env, style)`. The builder's
+    /// [`Self::viewport`] and [`Self::scale_factor`] apply;
+    /// [`mount_app`](crate::mount_app) is this method with the viewport sized
+    /// from the window's declared frame.
     ///
     /// Only the app's first window is mounted: the headless runtime hosts a
     /// single window, so the app's menu bar and any further windows are not
@@ -586,7 +595,10 @@ impl UiBuilder {
     /// frame does not produce an accessibility tree.
     #[must_use]
     #[track_caller]
-    pub fn mount_app<W: Windows, M: AppMenuBar>(self, app: App<W, M>) -> OffscreenApp {
+    pub fn mount_app<W: Windows, M: AppMenuBar>(
+        self,
+        app: impl FnOnce(Environment) -> App<W, M>,
+    ) -> OffscreenApp {
         self.require_style("mount_app");
         self.mount_first_window(app, Viewport::Configured)
     }
@@ -595,26 +607,29 @@ impl UiBuilder {
     #[track_caller]
     fn mount_first_window<W: Windows, M: AppMenuBar>(
         self,
-        app: App<W, M>,
+        app: impl FnOnce(Environment) -> App<W, M>,
         viewport: Viewport,
     ) -> OffscreenApp {
+        let style = self
+            .style
+            .clone()
+            .expect("waterui-testing: `mount_app` requires a style — call `.theme(style)` first");
+        let mut caller_env = self.env.clone();
+        // As on `mount_env`, the package under test's crate-local declared
+        // fonts resolve here unless the builder's environment already carries
+        // a `DeclaredFonts`, as a CLI-launched runtime binary's does.
+        crate::declared_fonts::install_declared_fonts(&mut caller_env);
+        let (env, prepared) = HeadlessRuntime::prepare_app_env(&caller_env, &style);
         let AppParts {
             windows,
-            env: app_env,
+            env: mut app_env,
             ..
-        } = app.into_parts();
-        // The app's environment is the composition root, so it layers over
-        // the builder's — what the test installed applies underneath it.
-        let mut env = app_env.layered_on(&self.env);
-        // As on `mount_env`, the package under test's crate-local declared
-        // fonts resolve here unless the layered environment — the app's or
-        // the test's — already carries a `DeclaredFonts`, as a CLI-launched
-        // runtime binary's does (the CLI staged the fonts into the resource
-        // directory).
-        crate::declared_fonts::install_declared_fonts(&mut env);
+        } = app(env).into_parts();
+        crate::declared_fonts::install_declared_fonts(&mut app_env);
         let mut first = FirstWindow {
             builder: Some(self),
-            env: Some(env),
+            env: Some(app_env),
+            prepared: Some(prepared),
             viewport,
             mounted: None,
         };
@@ -678,6 +693,7 @@ impl UiBuilder {
     fn mount_rendered_window<C: ViewBuilder, T: WindowToolbar>(
         self,
         mut env: Environment,
+        prepared: PreparedHeadlessState,
         window: Window<C, T>,
     ) -> OffscreenApp {
         let painter = self
@@ -700,9 +716,10 @@ impl UiBuilder {
         } else {
             HeadlessColorFormat::SdrSrgb
         };
-        let runtime = HeadlessRuntime::new_with_window_on_painter_and_format(
+        let runtime = HeadlessRuntime::new_with_prepared_window_on_painter_and_format(
             painter,
             env,
+            prepared,
             window,
             width,
             height,

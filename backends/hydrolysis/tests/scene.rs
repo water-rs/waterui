@@ -246,7 +246,8 @@ fn clocked_canvas(
     use waterui::graphics::color::WorkingColor;
     use waterui_core::AnyView;
     use waterui_core::handler::AnyViewBuilder;
-    use waterui_core::layout::{Affine2, Rect};
+    use waterui_core::layout::Rect;
+    use waterui_layout::Affine2;
 
     let clock = Rc::new(clock);
     let seen = Rc::clone(seen);

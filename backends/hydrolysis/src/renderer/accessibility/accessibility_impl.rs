@@ -1017,7 +1017,7 @@ impl<E: crate::text::TextEngine> AccessibilityBuilder<E> {
             node.set_level(usize::from(*level));
         }
         node.set_text_direction(
-            if waterui_core::layout::layout_direction(env)
+            if waterui_layout::layout_direction(env)
                 .snapshot()
                 .is_right_to_left()
             {

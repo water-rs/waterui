@@ -514,7 +514,8 @@ mod tests {
     use waterui::sheet::Sheet;
     use waterui_core::extract::Extractor as _;
     use waterui_core::reactive::{Signal as _, binding};
-    use waterui_core::{Dismiss, Environment, State};
+    use waterui_core::{Environment, State};
+    use waterui_interaction::Dismiss;
 
     #[test]
     fn sheet_content_env_installs_innermost_dismiss_and_closes_sheet() {

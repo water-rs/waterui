@@ -9,8 +9,11 @@ use std::rc::Rc;
 use nami::{
     Computed, Signal, SignalExt,
     signal::{IntoComputed, IntoSignal},
+    watcher::Context as WatcherContext,
 };
-use waterui_core::{Environment, contract_violation, env::Store, resolve::Resolvable};
+use waterui_core::{
+    Environment, Error, contract_violation, env::Store, extract::Extractor, resolve::Resolvable,
+};
 
 use crate::{Color, ColorScheme, WorkingColor, token};
 
@@ -137,6 +140,76 @@ pub fn current_color_scheme(env: &Environment) -> Computed<ColorScheme> {
 #[must_use]
 pub fn installed_color_scheme(env: &Environment) -> Option<Computed<ColorScheme>> {
     env.query::<ColorScheme, Computed<ColorScheme>>().cloned()
+}
+
+/// The platform's ambient color scheme, independent of any application or
+/// subtree `Theme::color_scheme(...)` override.
+///
+/// Hosts install this from the live OS appearance signal before invoking the
+/// application factory. Theme overrides update [`current_color_scheme`] and
+/// never replace `SystemColorScheme`.
+#[derive(Clone, Debug)]
+pub struct SystemColorScheme(Computed<ColorScheme>);
+
+impl SystemColorScheme {
+    /// Creates a system color-scheme signal from a constant or reactive signal.
+    #[must_use]
+    pub fn new(scheme: impl IntoComputed<ColorScheme>) -> Self {
+        Self(scheme.into_computed())
+    }
+
+    /// Returns the underlying reactive color-scheme signal.
+    #[must_use]
+    pub const fn signal(&self) -> &Computed<ColorScheme> {
+        &self.0
+    }
+}
+
+impl Signal for SystemColorScheme {
+    type Output = ColorScheme;
+    type Guard = <Computed<ColorScheme> as Signal>::Guard;
+
+    fn snapshot(&self) -> Self::Output {
+        self.0.snapshot()
+    }
+
+    fn watch(&self, watcher: impl Fn(WatcherContext<Self::Output>) + 'static) -> Self::Guard {
+        self.0.watch(watcher)
+    }
+}
+
+impl Extractor for SystemColorScheme {
+    fn extract(env: &Environment) -> Result<Self, Error> {
+        env.get::<Self>().cloned().ok_or_else(|| {
+            Error::msg(
+                "SystemColorScheme is not installed in the environment; platform hosts install it at startup",
+            )
+        })
+    }
+}
+
+/// Returns the platform's ambient color-scheme signal installed by the host.
+#[must_use]
+pub fn installed_system_color_scheme(env: &Environment) -> Option<Computed<ColorScheme>> {
+    env.get::<SystemColorScheme>()
+        .map(|scheme| scheme.0.clone())
+}
+
+/// Returns the platform's ambient color-scheme signal from the environment.
+///
+/// # Contract
+///
+/// A host that has not installed [`SystemColorScheme`] breaks the contract:
+/// a debug build panics, and a release build logs the error and returns the
+/// light scheme.
+#[must_use]
+pub fn system_color_scheme(env: &Environment) -> Computed<ColorScheme> {
+    installed_system_color_scheme(env).unwrap_or_else(|| {
+        contract_violation!(
+            "SystemColorScheme is not installed in the environment, so it is the light scheme"
+        );
+        Computed::constant(ColorScheme::default())
+    })
 }
 
 /// Installs an explicit color signal for a specific slot.

@@ -295,20 +295,29 @@ where
         },
     };
 
+    let style = TestStyle::default();
+    let prepared = super::prepare_desktop_environment(
+        &parts.env,
+        &style,
+        ColorScheme::Light,
+        ReduceMotion::default(),
+        #[cfg(hydrolysis_inspector)]
+        None,
+    );
     let AssembledDesktop {
         state,
         #[cfg(feature = "menu")]
         menu_items,
     } = DesktopState::assemble(
         DesktopAssembly {
-            env: parts.env,
+            env: prepared.env,
+            #[cfg(feature = "accessibility")]
+            accessibility_active: prepared.accessibility_active,
             windows,
             #[cfg(feature = "menu")]
             menu_bar: parts.menu_bar,
             #[cfg(not(feature = "menu"))]
             _menu_bar: std::marker::PhantomData,
-            appearance: ColorScheme::Light,
-            reduce_motion: ReduceMotion::default(),
             last_window: parts.last_window,
             termination: parts.termination,
             termination_host: TestTerminationHost {
@@ -316,11 +325,9 @@ where
                 refused,
             },
             phase: parts.phase,
-            #[cfg(hydrolysis_inspector)]
-            inspector: None,
             signals,
         },
-        TestStyle::default(),
+        style,
     );
 
     TestDesktopHarness {

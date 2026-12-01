@@ -29,9 +29,11 @@ use waterui_controls::anchored_overlay::{AnchorEdge, AnchorPlacement, AnchoredOv
 use waterui_controls::slot::SlotBuilder;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, Point, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis,
-    SubView, ViewDimensions, layout_direction,
+    SubView, ViewDimensions,
 };
-use waterui_core::{Computed, Dismiss, Metadata, extract::State as EnvState};
+use waterui_core::{Computed, Metadata, extract::State as EnvState};
+use waterui_interaction::Dismiss;
+use waterui_layout::layout_direction;
 
 use crate::contract::{Held, Mounted, NativeLeaf, Renderer};
 use crate::transition::ghost::Ghost;
@@ -689,9 +691,10 @@ mod tests {
         use std::cell::Cell;
         use std::rc::Rc;
 
+        use waterui_core::State as EnvState;
         use waterui_core::extract::Extractor as _;
         use waterui_core::reactive::{Signal as _, binding};
-        use waterui_core::{Dismiss, State as EnvState};
+        use waterui_interaction::Dismiss;
 
         let outer_called = Rc::new(Cell::new(false));
         let outer_flag = Rc::clone(&outer_called);

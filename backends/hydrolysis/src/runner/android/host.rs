@@ -1622,8 +1622,56 @@ struct SessionMounts {
     android_webview: crate::widgets::platform::webview::AndroidSystemWebViewController,
 }
 
-/// Builds the session's mount inputs: instantiates the app, layers the
-/// window's environment over the process's, installs the component hooks,
+struct PreparedAndroidHostEnv {
+    env: Environment,
+    color_scheme: Binding<waterui_controls::theme::ColorScheme>,
+    reduce_motion: Binding<bool>,
+    safe_area: Binding<waterui_layout::padding::EdgeInsets>,
+    keyboard_area: Binding<waterui_layout::padding::EdgeInsets>,
+    platform_views: crate::platform_view::PlatformViewSink,
+    android_bridge: AndroidHostBridge,
+}
+
+fn prepare_android_host_env(
+    services: &'static UiThreadServices,
+    appearance: HostAppearance,
+    jni_env: &mut Env,
+    bridge: &HostBridge,
+) -> Result<PreparedAndroidHostEnv, JniError> {
+    let mut env = services.env.clone();
+    #[cfg(any(test, hydrolysis_platform_services))]
+    install_platform_services(&mut env);
+    install_window_registries::<super::AndroidTextEngine>(&mut env);
+    #[cfg(feature = "menu")]
+    env.insert(HydrolysisTextContextMenuMode::Overlay);
+    // The configuration's night mode is the colour-scheme signal: created
+    // with the real `uiMode` the create call carried and kept current by
+    // `nativeSetColorScheme` pushes, so the default tokens re-resolve on a
+    // theme flip the way macOS's appearance binding does (#1972).
+    let color_scheme = nami::binding(appearance.color_scheme);
+    let reduce_motion = Binding::new(appearance.reduce_motion);
+    env.insert(ReduceMotion::new(reduce_motion.clone()));
+    let safe_area = nami::binding(waterui_layout::padding::EdgeInsets::default());
+    env.insert(crate::platform::WindowSafeArea(safe_area.clone()));
+    let keyboard_area = nami::binding(waterui_layout::padding::EdgeInsets::default());
+    env.insert(crate::platform::WindowKeyboardArea(keyboard_area.clone()));
+    let platform_views = install_platform_view_surfaces(&mut env);
+    let android_bridge = AndroidHostBridge::resolve(jni_env, bridge)?;
+    env.insert(android_bridge.clone());
+    crate::theme::install_baseline_tokens(&mut env, color_scheme.clone());
+    Ok(PreparedAndroidHostEnv {
+        env,
+        color_scheme,
+        reduce_motion,
+        safe_area,
+        keyboard_area,
+        platform_views,
+        android_bridge,
+    })
+}
+
+/// Builds the session's mount inputs: assembles the host environment and
+/// baseline tokens, instantiates the app, installs the component hooks,
 /// theme, fonts and platform-view state, and mints the window's registry
 /// id — everything `create` then wires into the platform host and the
 /// runtime window.
@@ -1637,7 +1685,17 @@ fn session_mounts(
     jni_env: &mut Env,
     bridge: &HostBridge,
 ) -> Result<Option<SessionMounts>, JniError> {
-    let Some((parts, style)) = super::instantiate_app() else {
+    let PreparedAndroidHostEnv {
+        env: host_env,
+        color_scheme,
+        reduce_motion,
+        safe_area,
+        keyboard_area,
+        platform_views,
+        android_bridge,
+    } = prepare_android_host_env(services, appearance, jni_env, bridge)?;
+
+    let Some((parts, style)) = super::instantiate_app(host_env) else {
         return Ok(None);
     };
     let waterui_backend_core::app::AppParts {
@@ -1656,26 +1714,14 @@ fn session_mounts(
         termination: _,
         phase,
     } = parts;
-    let mut env = env.layered_on(&services.env);
     let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
-    #[cfg(any(test, hydrolysis_platform_services))]
-    install_platform_services(&mut env);
-    install_window_registries::<super::AndroidTextEngine>(&mut env);
     #[cfg(feature = "menu")]
     if let Some(menu_bar) = AppMenuBar::declared(&menu_bar) {
         menu_bar::register_menu_bar::<super::AndroidTextEngine>(menu_bar, &env);
     }
-    #[cfg(feature = "menu")]
-    env.insert(HydrolysisTextContextMenuMode::Overlay);
-    // The configuration's night mode is the colour-scheme signal: created
-    // with the real `uiMode` the create call carried and kept current by
-    // `nativeSetColorScheme` pushes, so the default tokens re-resolve on a
-    // theme flip the way macOS's appearance binding does (#1972).
-    let color_scheme = nami::binding(appearance.color_scheme);
-    let reduce_motion = Binding::new(appearance.reduce_motion);
-    env.insert(ReduceMotion::new(reduce_motion.clone()));
-    crate::theme::install_theme_tokens(&mut env, Some(&*style), color_scheme.clone());
     let theme: Rc<dyn WidgetTheme> = style;
+    #[cfg(hydrolysis_gpu_painter)]
+    let mut env = env;
     #[cfg(hydrolysis_gpu_painter)]
     let fonts = crate::text::fonts::native_collection(&env);
     #[cfg(hydrolysis_gpu_painter)]
@@ -1687,13 +1733,6 @@ fn session_mounts(
         );
         return Ok(None);
     };
-    let safe_area = nami::binding(waterui_layout::padding::EdgeInsets::default());
-    env.insert(crate::platform::WindowSafeArea(safe_area.clone()));
-    let keyboard_area = nami::binding(waterui_layout::padding::EdgeInsets::default());
-    env.insert(crate::platform::WindowKeyboardArea(keyboard_area.clone()));
-    let platform_views = install_platform_view_surfaces(&mut env);
-    let android_bridge = AndroidHostBridge::resolve(jni_env, bridge)?;
-    env.insert(android_bridge.clone());
     // The session-wide "focus sits inside a platform-view container"
     // state the Kotlin registry reports through
     // `onNativePlatformViewFocus`: while a mounted child holds the IME,
@@ -1959,7 +1998,7 @@ impl AndroidSession {
             return Ok(None);
         };
 
-        let insets_direction = waterui_core::layout::layout_direction(&env).snapshot();
+        let insets_direction = waterui_layout::layout_direction(&env).snapshot();
         safe_area.set(metrics.container_metrics(insets_direction).logical());
         keyboard_area.set(metrics.keyboard_metrics(insets_direction).logical());
         let mut platform = android_host_window(
@@ -2044,7 +2083,7 @@ impl AndroidSession {
         // right-to-left, so the direction is a third input the compared
         // value carries — a direction-only move re-publishes both
         // regions (water-rs/waterui#1827).
-        let direction = waterui_core::layout::layout_direction(&self.env).snapshot();
+        let direction = waterui_layout::layout_direction(&self.env).snapshot();
         let container = metrics.container_metrics(direction);
         let keyboard = metrics.keyboard_metrics(direction);
         let (size_changed, container_changed, keyboard_changed) = {

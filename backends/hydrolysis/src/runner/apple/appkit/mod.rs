@@ -41,7 +41,7 @@ use crate::platform::{EngineGpuContext, PlatformWindow as _};
 use crate::renderer::HydrolysisWindowOrigin;
 use crate::runner::desktop::{
     AssembledDesktop, DeclaredWindowId, DesktopAssembly, DesktopHost, DesktopSignals, DesktopState,
-    should_activate_at_launch,
+    prepare_desktop_environment, should_activate_at_launch,
 };
 #[cfg(not(hydrolysis_inspector))]
 use crate::runner::init_global_executor;
@@ -838,13 +838,44 @@ fn build_application_handlers(controller: &Rc<AppKitController>) -> ApplicationH
         })
 }
 
+struct MacosSystemObservers {
+    color_scheme: Binding<waterui_controls::theme::ColorScheme>,
+    reduce_motion: ReduceMotion,
+    _appearance: cocoa_ui::appkit::ColorSchemeObservation,
+    _reduce_motion: NotificationObserver,
+}
+
+fn observe_macos_signals(mtm: MainThreadMarker, application: &Application) -> MacosSystemObservers {
+    let color_scheme = Binding::new(framework_scheme(application.color_scheme()));
+    let appearance = application.observe_color_scheme({
+        let color_scheme = color_scheme.clone();
+        move |scheme| {
+            let resolved = framework_scheme(scheme);
+            crate::theme::sync_color_scheme(&color_scheme, resolved);
+        }
+    });
+    let reduce_motion_binding = Binding::new(system_reduce_motion());
+    let reduce_motion = ReduceMotion::new(reduce_motion_binding.clone());
+    let reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
+        if reduce_motion_binding.snapshot() != reduced {
+            reduce_motion_binding.set(reduced);
+        }
+    });
+    MacosSystemObservers {
+        color_scheme,
+        reduce_motion,
+        _appearance: appearance,
+        _reduce_motion: reduce_motion_observer,
+    }
+}
+
 /// Runs `app` on the macOS `AppKit` host via `cocoa-ui`.
 ///
 /// # Panics
 /// When called off the main thread.
 pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     app: impl FnOnce(Environment) -> App<W, M>,
-    env: Environment,
+    env: &Environment,
     style: impl crate::Style,
 ) {
     let mtm = MainThreadMarker::new().expect("hydrolysis::run must be called on the main thread");
@@ -872,7 +903,16 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let _ = application.set_activation_policy(ActivationPolicy::Regular);
     menu::install_default(mtm, &application);
 
-    let app = app(env);
+    let observers = observe_macos_signals(mtm, &application);
+    let prepared = prepare_desktop_environment(
+        env,
+        &style,
+        observers.color_scheme.clone(),
+        observers.reduce_motion,
+        #[cfg(hydrolysis_inspector)]
+        inspector,
+    );
+    let app = app(prepared.env);
     let AppParts {
         windows,
         #[cfg(feature = "menu")]
@@ -888,23 +928,6 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let windows = RootWindows::collect(windows, &env);
     let activate_at_launch = should_activate_at_launch(&windows.initial);
 
-    let color_scheme = Binding::new(framework_scheme(application.color_scheme()));
-    let _appearance_observer = application.observe_color_scheme({
-        let color_scheme = color_scheme.clone();
-        move |scheme| {
-            let resolved = framework_scheme(scheme);
-            crate::theme::sync_color_scheme(&color_scheme, resolved);
-        }
-    });
-
-    let reduce_motion_binding = Binding::new(system_reduce_motion());
-    let reduce_motion = ReduceMotion::new(reduce_motion_binding.clone());
-    let _reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
-        if reduce_motion_binding.snapshot() != reduced {
-            reduce_motion_binding.set(reduced);
-        }
-    });
-
     let gate = Rc::new(QuitGate::new(application.clone()));
     let termination_host = AppKitTerminationHost(Rc::clone(&gate));
 
@@ -918,19 +941,17 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     } = DesktopState::assemble(
         DesktopAssembly {
             env,
+            #[cfg(feature = "accessibility")]
+            accessibility_active: prepared.accessibility_active,
             windows,
             #[cfg(feature = "menu")]
             menu_bar,
             #[cfg(not(feature = "menu"))]
             _menu_bar: std::marker::PhantomData,
-            appearance: color_scheme,
-            reduce_motion,
             last_window,
             termination,
             termination_host,
             phase,
-            #[cfg(hydrolysis_inspector)]
-            inspector,
             signals,
         },
         style,

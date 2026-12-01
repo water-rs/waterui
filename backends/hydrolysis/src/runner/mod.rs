@@ -144,7 +144,7 @@ use diagnostics::{RenderPhaseSample, elapsed_or_zero};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 use executor::{DrainExecutorOnDrop, HeadlessMainThreadExecutor};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
-pub use headless::{HeadlessPumpResult, HeadlessRuntime};
+pub use headless::{HeadlessPumpResult, HeadlessRuntime, PreparedHeadlessState};
 #[cfg(hydrolysis_cherenkov)]
 pub use semantic::{SemanticPumpResult, SemanticRuntime};
 // Bare wasm has no window model until `web` compiles the browser runner.
@@ -504,9 +504,13 @@ use waterui_controls::theme::ColorScheme;
 ///
 /// # Panics
 /// Panics when the seeded environment lost its `MenuShortcutRegistry`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
 pub fn run<W: Windows, M: AppMenuBar>(
     app: impl FnOnce(Environment) -> App<W, M>,
-    env: Environment,
+    caller_env: Environment,
     style: impl crate::Style,
 ) {
     init_tracing();
@@ -514,7 +518,6 @@ pub fn run<W: Windows, M: AppMenuBar>(
     let inspector = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
     init_global_executor();
-    let app = app(env);
     #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector
         .as_ref()
@@ -542,6 +545,26 @@ pub fn run<W: Windows, M: AppMenuBar>(
     // Locale changes reach views through a mailbox, whose pump needs the
     // executor installed just above.
     waterui_locale::start_system_locale_listener();
+
+    let mut host_env = Environment::new();
+    #[cfg(hydrolysis_inspector)]
+    waterui_backend_core::inspector::install(&mut host_env, inspector);
+    #[cfg(any(test, hydrolysis_platform_services))]
+    install_platform_services(&mut host_env);
+    install_window_registries::<crate::text::ParleyEngine>(&mut host_env);
+    #[cfg(feature = "menu")]
+    host_env.insert(HydrolysisTextContextMenuMode::Overlay);
+    // A headless host has no platform appearance: the scheme is Light
+    // unless the application installs its own.
+    host_env.insert(ReduceMotion::default());
+    let mut env = crate::theme::assemble_app_environment(
+        host_env,
+        &caller_env,
+        Some(&style),
+        ColorScheme::Light,
+    );
+    install_application_resources(&mut env);
+
     // This host renders each window once and returns, so no window's closing
     // ends it and the last-window policy has nothing to decide. Its lifetime
     // is the pump's, not the app's, so the termination machine is never
@@ -552,20 +575,14 @@ pub fn run<W: Windows, M: AppMenuBar>(
         menu_bar,
         #[cfg(not(feature = "menu"))]
             menu_bar: _,
-        env,
+        mut env,
         last_window: _,
         termination: _,
         phase: _,
-    } = app.into_parts();
-    let mut env = env;
+    } = app(env).into_parts();
     install_application_resources(&mut env);
-    #[cfg(hydrolysis_inspector)]
-    waterui_backend_core::inspector::install(&mut env, inspector);
     let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
     let render_diagnostics_config = RenderDiagnosticsConfig::from_env();
-    #[cfg(any(test, hydrolysis_platform_services))]
-    install_platform_services(&mut env);
-    install_window_registries::<crate::text::ParleyEngine>(&mut env);
     // App-level menu bar: arms its chords on the shared registry. The
     // headless host renders no chrome, so there is no surface to draw.
     #[cfg(feature = "menu")]
@@ -574,12 +591,6 @@ pub fn run<W: Windows, M: AppMenuBar>(
     {
         menu_bar::register_menu_bar::<crate::text::ParleyEngine>(menu_bar, &env);
     }
-    #[cfg(feature = "menu")]
-    env.insert(HydrolysisTextContextMenuMode::Overlay);
-    // A headless host has no platform appearance: the scheme is Light
-    // unless the application installs its own.
-    let _ = env.get_or_insert_with::<ReduceMotion, _>(Default::default);
-    crate::theme::install_theme_tokens(&mut env, Some(&style), ColorScheme::Light);
     let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
     // The application's fonts, discovered once. Every window's renderer is
     // seeded from this collection, and a self-drawn component that typesets
@@ -645,6 +656,10 @@ pub fn run<W: Windows, M: AppMenuBar>(
 ///
 /// # Panics
 /// Propagates panics from `web_runner::run`.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
 pub fn run<W: Windows, M: AppMenuBar>(
     app: impl FnOnce(Environment) -> App<W, M>,
     env: Environment,
@@ -659,8 +674,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
         crate::platform::report_fatal_error(&info.to_string());
     }));
     init_global_executor();
-    let app = app(env);
-    web_runner::run(app, style);
+    web_runner::run(app, &env, style);
 }
 
 // The plan of record's Android host is the Kotlin `HydrolysisHostView`, not
@@ -676,6 +690,10 @@ pub fn run<W: Windows, M: AppMenuBar>(
 /// # Panics
 /// Propagates panics from `winit_runner::run` and tracing initialization.
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_winit))]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
 pub fn run<W: Windows, M: AppMenuBar>(
     app: impl FnOnce(Environment) -> App<W, M>,
     env: Environment,
@@ -686,11 +704,10 @@ pub fn run<W: Windows, M: AppMenuBar>(
     let executors = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
     init_global_executor();
-    let app = app(env);
     #[cfg(hydrolysis_inspector)]
-    winit_runner::run(app, style, executors);
+    winit_runner::run(app, &env, style, executors);
     #[cfg(not(hydrolysis_inspector))]
-    winit_runner::run(app, style);
+    winit_runner::run(app, &env, style);
 }
 
 /// Runs `app` on the macOS `AppKit` host via `cocoa-ui`.
@@ -702,12 +719,16 @@ pub fn run<W: Windows, M: AppMenuBar>(
 /// # Panics
 /// When called off the main thread.
 #[cfg(hydrolysis_appkit)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
 pub fn run<W: Windows, M: AppMenuBar>(
     app: impl FnOnce(Environment) -> App<W, M>,
     env: Environment,
     style: impl crate::Style,
 ) {
-    apple::appkit::run(app, env, style);
+    apple::appkit::run(app, &env, style);
 }
 
 /// Runs `app` on the Linux Wayland/X11 host.
@@ -715,12 +736,16 @@ pub fn run<W: Windows, M: AppMenuBar>(
 /// `WAYLAND_DISPLAY` selects Wayland when non-empty; otherwise `DISPLAY`
 /// selects X11. Starting with neither fails fast in the host connector.
 #[cfg(hydrolysis_linux)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
 pub fn run<W: Windows, M: AppMenuBar>(
     app: impl FnOnce(Environment) -> App<W, M>,
     env: Environment,
     style: impl crate::Style,
 ) {
-    linux::run(app, env, style);
+    linux::run(app, &env, style);
 }
 
 /// Runs `app` on the `UIKit` host and never returns: the process lives in

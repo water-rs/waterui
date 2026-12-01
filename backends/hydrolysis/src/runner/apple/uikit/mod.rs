@@ -168,21 +168,40 @@ impl UiKitApplication {
         }));
         let Launch {
             app,
-            env,
+            env: caller_env,
             style,
-            services,
+            mut services,
         } = self
             .launch
             .borrow_mut()
             .take()
             .expect("the application finishes launching once");
+        #[cfg(any(test, hydrolysis_platform_services))]
+        install_platform_services(&mut services);
+        install_uikit_accessibility_announcer(&mut services);
+        install_window_registries::<ParleyEngine>(&mut services);
+        #[cfg(feature = "menu")]
+        services.insert(HydrolysisTextContextMenuMode::Overlay);
+        let reduce_motion_binding = Binding::new(system_reduce_motion());
+        services.insert(ReduceMotion::new(reduce_motion_binding.clone()));
+        let reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
+            if reduce_motion_binding.snapshot() != reduced {
+                reduce_motion_binding.set(reduced);
+            }
+        });
+        let assembled_env = crate::theme::assemble_app_environment(
+            services,
+            &caller_env,
+            Some(&*style),
+            self.color_scheme.clone(),
+        );
         let LaunchParts {
             windows,
             #[cfg(feature = "menu")]
             menu_bar,
-            env,
+            mut env,
             phase,
-        } = app(env);
+        } = app(assembled_env);
         let RootWindows { initial, channels } = windows;
         let (open_windows, dormant_window_watches) = split_open_and_watch_dormant(initial, || {
             contract_violation!(
@@ -200,26 +219,10 @@ impl UiKitApplication {
         let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
         let opener = queue_window_opener(&pending_window_queue);
         RootWindows::connect_channels(channels, &opener);
-        let mut env = env.layered_on(&services);
-        #[cfg(any(test, hydrolysis_platform_services))]
-        install_platform_services(&mut env);
-        install_uikit_accessibility_announcer(&mut env);
-        install_window_registries::<ParleyEngine>(&mut env);
         #[cfg(feature = "menu")]
         if let Some(ref menu_bar) = menu_bar {
             menu_bar::register_menu_bar::<ParleyEngine>(menu_bar, &env);
         }
-        #[cfg(feature = "menu")]
-        env.insert(HydrolysisTextContextMenuMode::Overlay);
-        let mtm = MainThreadMarker::new().expect("launch runs on the main thread");
-        let reduce_motion_binding = Binding::new(system_reduce_motion());
-        env.insert(ReduceMotion::new(reduce_motion_binding.clone()));
-        let reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
-            if reduce_motion_binding.snapshot() != reduced {
-                reduce_motion_binding.set(reduced);
-            }
-        });
-        crate::theme::install_theme_tokens(&mut env, Some(&*style), self.color_scheme.clone());
         let theme: Rc<dyn WidgetTheme> = style;
         let fonts = crate::text::fonts::native_collection(&env);
         fonts.clone().install(&mut env);
