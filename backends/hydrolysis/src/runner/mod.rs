@@ -72,6 +72,9 @@ pub mod android_methods;
 /// iOS/iPadOS.
 #[cfg(hydrolysis_apple)]
 mod apple;
+/// The Linux Wayland/X11 desktop host.
+#[cfg(hydrolysis_linux)]
+pub mod linux;
 // Bare wasm has no window pump to drive these modules' diagnostics
 // and menu-bar plumbing.
 /// The insets-region metrics the Android session's `set_metrics`
@@ -134,8 +137,6 @@ mod web_runner;
 pub mod window;
 #[cfg(hydrolysis_winit)]
 mod winit_runner;
-#[cfg(hydrolysis_wayland_platform)]
-mod x11_state_watch;
 
 use diagnostics::{RenderDiagnostics, RenderDiagnosticsConfig};
 #[cfg(hydrolysis_cherenkov)]
@@ -165,8 +166,9 @@ use window::{advance_runtime, handle_input_events};
     all(test, not(target_arch = "wasm32")),
     all(
         not(target_arch = "wasm32"),
-        not(target_os = "android"),
-        not(hydrolysis_apple)
+        not(hydrolysis_desktop_host),
+        not(hydrolysis_uikit),
+        not(target_os = "android")
     ),
     all(target_arch = "wasm32", feature = "web")
 ))]
@@ -213,7 +215,11 @@ use window::{acquire_surface_frame, surface_error_requires_reconfigure};
 #[cfg(all(hydrolysis_inspector, hydrolysis_cherenkov))]
 mod inspector;
 
-#[cfg(hydrolysis_desktop_host)]
+#[cfg(any(
+    hydrolysis_appkit,
+    hydrolysis_winit,
+    all(test, hydrolysis_desktop_host)
+))]
 pub use window::window_requires_transparency;
 pub use window::{FrameCounters, FramePhases, FrameProfile};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
@@ -723,6 +729,23 @@ pub fn run<W: Windows, M: AppMenuBar>(
     style: impl crate::Style,
 ) {
     apple::appkit::run(app, &env, style);
+}
+
+/// Runs `app` on the Linux Wayland/X11 host.
+///
+/// `WAYLAND_DISPLAY` selects Wayland when non-empty; otherwise `DISPLAY`
+/// selects X11. Starting with neither fails fast in the host connector.
+#[cfg(hydrolysis_linux)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    env: Environment,
+    style: impl crate::Style,
+) {
+    linux::run(app, &env, style);
 }
 
 /// Runs `app` on the `UIKit` host and never returns: the process lives in
