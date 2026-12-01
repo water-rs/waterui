@@ -83,8 +83,8 @@ fn new_runtime(config: &PreviewRunConfig, ledger: &ContentLedger) -> HeadlessRun
     // preview style is constructed alongside exactly as `main` hands its style
     // to `hydrolysis::run`. The capture's ledger layers over that environment,
     // so every view the preview mounts owes its content to this capture.
-    let mut env = preview_symbol::app_environment();
     let color_scheme = resolve_color_scheme(config);
+    let mut env = preview_symbol::app_environment(color_scheme);
     if let Some(scheme) = color_scheme {
         waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
     }

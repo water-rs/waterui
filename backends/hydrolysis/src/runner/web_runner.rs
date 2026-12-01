@@ -603,55 +603,87 @@ impl BrowserRunnerHandle {
     clippy::too_many_lines,
     reason = "the runner wires every browser subsystem once at startup; the length is the enumeration, not logic"
 )]
-pub fn run<W: Windows, M: AppMenuBar>(app: App<W, M>, style: impl crate::Style) {
-    wasm_bindgen_futures::spawn_local(async move {
-        let schedule_frame_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
-        let browser_schedule = {
-            let schedule_frame_ref = schedule_frame_ref.clone();
-            Rc::new(move || {
-                // Setup observers — the IntersectionObserver's initial
-                // delivery, `visibilitychange`, a queued runnable — can
-                // request a frame before the runner installs the
-                // scheduler below. The `handle.schedule_frame()` after
-                // installation starts the pump unconditionally, so an
-                // early request needs no reply.
-                if let Some(schedule) = schedule_frame_ref.borrow().as_ref().cloned() {
-                    schedule();
-                }
-            }) as Rc<dyn Fn()>
-        };
-        // `visibilitychange` and the IntersectionObserver cannot report
-        // through the frame loop: a hidden tab's rAF callback never fires,
-        // so the pump would never learn it became hidden. This wake pulls
-        // the occlusion report into the pump synchronously — logging the
-        // transition and suppressing wake requests while hidden — then
-        // posts the frame that presents the restore.
-        let occlusion_wake_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
-        let browser_occlusion_wake = {
-            let occlusion_wake_ref = occlusion_wake_ref.clone();
-            Rc::new(move || {
-                if let Some(wake) = occlusion_wake_ref.borrow().as_ref().cloned() {
-                    wake();
-                }
-            }) as Rc<dyn Fn()>
-        };
-        let runnable_queue = Rc::new(RefCell::new(VecDeque::new()));
-        let local_executor = BrowserMainThreadExecutor {
-            runnable_queue: runnable_queue.clone(),
-            schedule_frame: browser_schedule.clone(),
-        };
-        // Nothing probes the browser executor: the inspector endpoint is a TCP
-        // server the page cannot host, so no probe exists to hand it. The
-        // browser's rAF rate is not queryable up front, so the executor budgets
-        // at the headless rate.
-        let _ = try_init_local_executor(
-            waterui_backend_core::task::monitored_local_executor_with_probes(
-                local_executor,
-                waterui_backend_core::task::RefreshRate::HEADLESS,
-                None,
-            ),
-        );
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    caller_env: &Environment,
+    style: impl crate::Style,
+) {
+    let schedule_frame_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
+    let browser_schedule = {
+        let schedule_frame_ref = schedule_frame_ref.clone();
+        Rc::new(move || {
+            // Setup observers — the IntersectionObserver's initial
+            // delivery, `visibilitychange`, a queued runnable — can
+            // request a frame before the runner installs the
+            // scheduler below. The `handle.schedule_frame()` after
+            // installation starts the pump unconditionally, so an
+            // early request needs no reply.
+            if let Some(schedule) = schedule_frame_ref.borrow().as_ref().cloned() {
+                schedule();
+            }
+        }) as Rc<dyn Fn()>
+    };
+    // `visibilitychange` and the IntersectionObserver cannot report
+    // through the frame loop: a hidden tab's rAF callback never fires,
+    // so the pump would never learn it became hidden. This wake pulls
+    // the occlusion report into the pump synchronously — logging the
+    // transition and suppressing wake requests while hidden — then
+    // posts the frame that presents the restore.
+    let occlusion_wake_ref: ScheduleFrameSlot = Rc::new(RefCell::new(None));
+    let browser_occlusion_wake = {
+        let occlusion_wake_ref = occlusion_wake_ref.clone();
+        Rc::new(move || {
+            if let Some(wake) = occlusion_wake_ref.borrow().as_ref().cloned() {
+                wake();
+            }
+        }) as Rc<dyn Fn()>
+    };
+    let runnable_queue = Rc::new(RefCell::new(VecDeque::new()));
+    let local_executor = BrowserMainThreadExecutor {
+        runnable_queue: runnable_queue.clone(),
+        schedule_frame: browser_schedule.clone(),
+    };
+    // Nothing probes the browser executor: the inspector endpoint is a TCP
+    // server the page cannot host, so no probe exists to hand it. The
+    // browser's rAF rate is not queryable up front, so the executor budgets
+    // at the headless rate.
+    let _ = try_init_local_executor(
+        waterui_backend_core::task::monitored_local_executor_with_probes(
+            local_executor,
+            waterui_backend_core::task::RefreshRate::HEADLESS,
+            None,
+        ),
+    );
 
+    let mut host_env = Environment::new();
+    #[cfg(any(test, hydrolysis_platform_services))]
+    super::install_platform_services(&mut host_env);
+    // Every runner seeds the chord table so mounted menus resolve
+    // shortcuts through the same path (water-rs/hydrolysis#247).
+    let _ = host_env.get_or_insert_with::<crate::renderer::WindowIdentities, _>(
+        crate::renderer::WindowIdentities::default,
+    );
+    let _ = host_env.get_or_insert_with::<MenuShortcutRegistry<crate::text::ParleyEngine>, _>(
+        MenuShortcutRegistry::default,
+    );
+    #[cfg(feature = "menu")]
+    host_env.insert(HydrolysisTextContextMenuMode::Overlay);
+    // The page's `prefers-color-scheme` media query is the host's
+    // appearance: `matches` seeds the scheme so the first frame already
+    // draws in it, and the query's `change` event writes each later
+    // one. The runner holds the observation for its lifetime.
+    let system_appearance = SystemAppearance::observe();
+    let system_locale = SystemLocale::observe();
+    host_env.insert(ReduceMotion::new(system_appearance.reduce_motion()));
+    let env = crate::theme::assemble_app_environment(
+        host_env,
+        caller_env,
+        Some(&style),
+        system_appearance.scheme(),
+    );
+    let app = app(env);
+
+    wasm_bindgen_futures::spawn_local(async move {
         // The page is the application's one window: it has no windowless
         // state to stay resident in, and closing the tab ends the application
         // whatever its policy says. The browser kills the page without
@@ -663,7 +695,7 @@ pub fn run<W: Windows, M: AppMenuBar>(app: App<W, M>, style: impl crate::Style) 
             menu_bar,
             #[cfg(not(feature = "menu"))]
                 menu_bar: _,
-            env,
+            mut env,
             last_window: _,
             termination: _,
             phase,
@@ -696,18 +728,7 @@ pub fn run<W: Windows, M: AppMenuBar>(app: App<W, M>, style: impl crate::Style) 
             return;
         };
 
-        let mut env = env;
         let render_diagnostics_config = RenderDiagnosticsConfig::from_env();
-        #[cfg(any(test, hydrolysis_platform_services))]
-        super::install_platform_services(&mut env);
-        // Every runner seeds the chord table so mounted menus resolve
-        // shortcuts through the same path (water-rs/hydrolysis#247).
-        let _ = env.get_or_insert_with::<crate::renderer::WindowIdentities, _>(
-            crate::renderer::WindowIdentities::default,
-        );
-        let _ = env.get_or_insert_with::<MenuShortcutRegistry<crate::text::ParleyEngine>, _>(
-            MenuShortcutRegistry::default,
-        );
         // A browser page cannot own the browser's menu bar, so the app menus
         // contribute their chords only — nothing renders.
         #[cfg(feature = "menu")]
@@ -716,16 +737,6 @@ pub fn run<W: Windows, M: AppMenuBar>(app: App<W, M>, style: impl crate::Style) 
         {
             super::menu_bar::register_menu_bar::<crate::text::ParleyEngine>(menu_bar, &env);
         }
-        #[cfg(feature = "menu")]
-        env.insert(HydrolysisTextContextMenuMode::Overlay);
-        // The page's `prefers-color-scheme` media query is the host's
-        // appearance: `matches` seeds the scheme so the first frame already
-        // draws in it, and the query's `change` event writes each later
-        // one. The runner holds the observation for its lifetime.
-        let system_appearance = SystemAppearance::observe();
-        let system_locale = SystemLocale::observe();
-        env.insert(ReduceMotion::new(system_appearance.reduce_motion()));
-        crate::theme::install_theme_tokens(&mut env, Some(&style), system_appearance.scheme());
         let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
 
         // The application's fonts are fetched while the GPU adapter and device

@@ -1289,10 +1289,11 @@ pub fn render_environment() -> Environment {
 
     let mut env = Environment::new();
     crate::dispatch::install(&mut env);
-    waterui_controls::theme::install_color_scheme(
-        &mut env,
-        binding(waterui_controls::theme::ColorScheme::Light).computed(),
-    );
+    let scheme = binding(waterui_controls::theme::ColorScheme::Light).computed();
+    env.insert(waterui_controls::theme::SystemColorScheme::new(
+        scheme.clone(),
+    ));
+    waterui_controls::theme::install_color_scheme(&mut env, scheme);
     let black = || binding(WorkingColor::BLACK).computed();
     waterui_controls::theme::install_color_signal::<waterui_controls::theme::color::Foreground>(
         &mut env,

@@ -392,9 +392,9 @@ pub mod gated {
     // accessors, `scale_factor`, and the builder form of `mount_app`. Not
     // counted as a rust block.
     // -----------------------------------------------------------------------
-    pub fn testing_snapshot_prose(
+    pub fn testing_snapshot_prose<W: waterui::app::Windows>(
         app: &mut OffscreenApp,
-        window_app: waterui::app::App<impl waterui::app::Windows>,
+        window_app: impl FnOnce(waterui::Environment) -> waterui::app::App<W>,
     ) {
         let shot = app.snapshot();
         let _: (u32, u32, &[u8]) = (shot.width(), shot.height(), shot.rgba8());

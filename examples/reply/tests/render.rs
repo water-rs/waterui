@@ -3,7 +3,6 @@
 
 use core::time::Duration;
 use reply_example::{app, demo};
-use waterui::Environment;
 use waterui_testing::{Role, SemanticApp, mount_app};
 
 fn reply_all_buttons(app: &mut SemanticApp) -> usize {
@@ -52,10 +51,7 @@ fn thread_opens_and_search_filters(app: &mut SemanticApp) {
 fn remote_avatars_render() {
     // Mirror the generated backend: `mount_app` installs the M3 style's
     // tokens on the app env.
-    let mut app = mount_app(
-        app(Environment::new()),
-        hydrolysis_m3::Material3::defaults(),
-    );
+    let mut app = mount_app(app, hydrolysis_m3::Material3::defaults());
     let before = app.snapshot();
     // Pump hot while spawned fetch work is pending; the timeout is wall-clock
     // because the network round-trip lives outside the virtual clock.

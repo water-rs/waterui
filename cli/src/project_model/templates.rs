@@ -1872,8 +1872,8 @@ mod tests {
                 &ctx,
             );
             assert!(
-                rendered.contains("app_environment()"),
-                "hydrolysis {relative} must take its environment from the generated `app_environment()` binding"
+                rendered.contains("app_environment("),
+                "hydrolysis {relative} must take its environment from the generated `app_environment` binding"
             );
         }
         let preview_bindings = include_str!("../templates/preview_target.rs.tpl");

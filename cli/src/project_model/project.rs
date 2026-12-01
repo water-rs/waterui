@@ -5017,7 +5017,7 @@ mod channel_tests {
             let mut metadata = toml::toml! {
                 [package.metadata.waterui]
                 minimum-cli-version = "0.1.4"
-                backend-contract = 1
+                backend-contract = 2
                 android-min-api-level = 33
                 android-gradle-version = "9.7.1"
             };

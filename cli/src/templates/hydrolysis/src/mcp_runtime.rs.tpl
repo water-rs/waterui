@@ -15,9 +15,6 @@ pub(crate) fn run() {
         crate::run_config::load_run_config::<McpRunConfig>(MCP_RUN_CONFIG_ENV, "mcp");
     waterui_mcp::serve_stdio(
         || {
-            let app = {{ ctx.crate_name_ident() }}::app(
-                waterui::configure_environment!(waterui::env::Environment::new()),
-            );
             let mut builder_env = waterui::env::Environment::new();
             // The CLI staged the graph's declared fonts into the resource directory.
             builder_env.insert(hydrolysis::DeclaredFonts::default());
@@ -26,7 +23,9 @@ pub(crate) fn run() {
                 .viewport(config.width(), config.height())
                 .scale_factor(config.scale_factor())
                 .theme(hydrolysis_m3::Material3::defaults())
-                .mount_app(app)
+                .mount_app(|env| {
+                    {{ ctx.crate_name_ident() }}::app(waterui::configure_environment!(env))
+                })
         },
         ServerInfo {
             name: "{{ ctx.app_display_name }}".to_owned(),

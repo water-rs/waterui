@@ -201,6 +201,9 @@ pub use renderer::GpuIdentity;
 pub use renderer::accessibility::{AccessibilityActivationPointError, AccessibilityContentTypes};
 #[cfg(hydrolysis_runtime)]
 pub use renderer::{HydroState, HydrolysisRenderer, RenderContext};
+#[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
+#[doc(hidden)]
+pub use runner::PreparedHeadlessState;
 #[cfg(all(target_os = "android", any(hydrolysis_gpu_painter, hydrolysis_hwui)))]
 pub use runner::android;
 #[cfg(all(

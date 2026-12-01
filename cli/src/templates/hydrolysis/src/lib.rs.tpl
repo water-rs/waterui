@@ -45,13 +45,14 @@ pub extern "system" fn JNI_OnLoad(
     {
         use std::rc::Rc;
 
-        hydrolysis::android::register_app(|| {
-            let env = waterui::configure_environment!(waterui::env::Environment::new());
+        hydrolysis::android::register_app(|env| {
+            let mut env = waterui::configure_environment!(env);
             {% if ctx.hydrolysis_theme_is_glass() %}
             let style = Rc::new(hydrolysis_glass::Glass::from_environment(&env)) as Rc<dyn hydrolysis::Style>;
             {% else %}
             let style = Rc::new(hydrolysis_m3::Material3::defaults()) as Rc<dyn hydrolysis::Style>;
             {% endif %}
+            style.install_tokens(&mut env);
             ({{ ctx.crate_name_ident() }}::app(env), style)
         });
     }

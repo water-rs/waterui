@@ -16,9 +16,9 @@ mod oklch;
 pub use oklch::Oklch;
 mod slot;
 pub use slot::{
-    ColorDerivation, ColorSlot, Tint, current_color_scheme, install_color_derivation,
-    install_color_scheme, install_color_signal, installed_color_scheme, installed_color_signal,
-    resolve_tint,
+    ColorDerivation, ColorSlot, SystemColorScheme, Tint, current_color_scheme,
+    install_color_derivation, install_color_scheme, install_color_signal, installed_color_scheme,
+    installed_color_signal, installed_system_color_scheme, resolve_tint, system_color_scheme,
 };
 pub mod token;
 pub mod working;
