@@ -1163,6 +1163,7 @@ impl DesktopHost for WinitHost<'_> {
         window: &RootWindow<ParleyEngine>,
         env: &Environment,
         activates: bool,
+        _theme: &Rc<dyn crate::theme::WidgetTheme>,
     ) -> Option<(Self::WindowId, Self::PlatformWindow)> {
         let attributes =
             native_window_attributes(window, env, activates, self.state.window_icon.clone());

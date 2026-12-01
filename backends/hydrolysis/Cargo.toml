@@ -115,7 +115,7 @@ waterui-watcher-set = { workspace = true, optional = true }
 
 # The winit runner and its companion crates: non-Apple, non-Android, non-wasm
 # desktop hosts while Linux (#3672) and Windows (#3671) still run on winit.
-[target.'cfg(not(any(target_os = "android", target_vendor = "apple", target_arch = "wasm32")))'.dependencies]
+[target.'cfg(all(target_os = "windows", not(target_arch = "wasm32")))'.dependencies]
 winit = { version = "0.30", optional = true }
 ui-events-winit = { workspace = true, optional = true }
 accesskit_winit = { version = "0.34.1", optional = true }
@@ -289,10 +289,9 @@ objc2-web-kit = { version = "0.3.2", optional = true, default-features = false, 
 # the raw display handle, never a second connection. `x11-dl`'s `xlib_xcb`
 # module turns the Xlib backend's `Display*` into its `xcb_connection_t`.
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "emscripten", target_os = "redox"))))'.dependencies]
-x11-dl = { version = "2.21", optional = true }
 # `allow-unsafe-code` exposes `xcb_ffi`, which 0.14 gates behind it: the
 # runner wraps the `xcb_connection_t` winit already owns.
-x11rb = { version = "0.14", features = ["allow-unsafe-code"], optional = true }
+x11rb = { version = "0.14", default-features = false, features = ["allow-unsafe-code", "present", "dri3", "randr", "resource_manager", "xinput", "cursor"], optional = true }
 # `ext-background-effect-v1` blur behind a Wayland window, bound on the
 # `wl_display` winit already owns — borrowed through the raw display handle,
 # never a second connection. `staging` carries the ext-* protocols, and
@@ -301,8 +300,8 @@ x11rb = { version = "0.14", features = ["allow-unsafe-code"], optional = true }
 # `ObjectId::from_ptr` need — winit happens to enable it, but the borrow
 # must not rely on that. Both crates track the versions winit 0.30 already
 # pulls in.
-wayland-client = { version = "0.31", features = ["system"], optional = true }
-wayland-protocols = { version = "0.32", features = ["client", "staging"], optional = true }
+wayland-client = { version = "0.31", default-features = false, features = ["system"], optional = true }
+wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"], optional = true }
 
 # The XDG desktop portal's `org.freedesktop.appearance color-scheme` feed for
 # the winit runner (`org.freedesktop.portal.Settings` `ReadOne` plus the
@@ -316,6 +315,13 @@ wayland-protocols = { version = "0.32", features = ["client", "staging"], option
 waterui-browser-wpe = { workspace = true, optional = true }
 zbus = { version = "5.19", default-features = false, features = ["async-io"], optional = true }
 futures-core = { version = "0.3", optional = true }
+smithay-client-toolkit = { version = "0.21", default-features = false, optional = true }
+memmap2 = { version = "0.9", optional = true }
+xim = { version = "0.6", default-features = false, features = ["x11rb-client", "x11rb-xcb"], optional = true }
+xkbcommon-dl = { version = "0.4", default-features = false, features = ["x11"], optional = true }
+polling = { version = "3.11", default-features = false, optional = true }
+libc = { version = "0.2", optional = true }
+accesskit_unix = { version = "0.24", default-features = false, features = ["async-io"], optional = true }
 
 # `GetCursorPos` / `GetMonitorInfoW` for `MonitorSelector::Pointer` and
 # `visible_frame`, `WS_EX_NOACTIVATE` for `Activation::Never`,
@@ -547,6 +553,7 @@ accessibility = [
     "dep:accesskit_ios",
     "dep:accesskit_macos",
     "dep:accesskit_winit",
+    "dep:accesskit_unix",
     "dep:serde_json",
 ]
 testing = []
@@ -574,12 +581,19 @@ gpu = [
     "dep:objc2",
     "dep:peniko",
     "dep:png",
+    "dep:raw-window-handle",
     "dep:serde",
     "dep:serde_json",
     "dep:signal-hook",
     "dep:tracing-log",
     "dep:tracing-subscriber",
     "dep:ui-events-winit",
+    "dep:smithay-client-toolkit",
+    "dep:xim",
+    "dep:xkbcommon-dl",
+    "dep:polling",
+    "dep:memmap2",
+    "dep:libc",
     "dep:unicode-segmentation",
     "dep:wayland-client",
     "dep:wayland-protocols",
@@ -587,7 +601,6 @@ gpu = [
     "dep:windows",
     "dep:windows-sys",
     "dep:winit",
-    "dep:x11-dl",
     "dep:x11rb",
     "dep:zbus",
     "dep:pollster",
@@ -635,6 +648,15 @@ cpu = [
     "dep:ndk-context",
     "dep:peniko",
     "dep:serde",
+    "dep:smithay-client-toolkit",
+    "dep:xim",
+    "dep:xkbcommon-dl",
+    "dep:polling",
+    "dep:memmap2",
+    "dep:libc",
+    "dep:x11rb",
+    "dep:wayland-client",
+    "dep:wayland-protocols",
     "dep:tracing-subscriber",
     "dep:unicode-segmentation",
     "cherenkov-cpu/shaders",

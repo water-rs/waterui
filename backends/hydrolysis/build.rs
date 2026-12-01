@@ -70,22 +70,24 @@ fn configure_cfg_aliases() {
         hydrolysis_appkit: { all(target_os = "macos", feature = "gpu") },
         // Either Apple host built on `cocoa-ui`.
         hydrolysis_apple: { any(hydrolysis_uikit, hydrolysis_appkit) },
+        // The Linux host: Wayland/X11 windows owned by Hydrolysis, never
+        // winit. It exists where a Cherenkov painter can render the windows.
+        hydrolysis_linux: { all(target_os = "linux", hydrolysis_cherenkov) },
         // The hosts that drive frames through the shared frame transaction
         // (`runner::window::run_frame_transaction`): the platform schedules
-        // each frame itself — Choreographer, `CADisplayLink` — instead of
-        // winit's event loop.
-        hydrolysis_frame_transaction: { any(android_platform, hydrolysis_apple) },
+        // each frame itself — Choreographer, `CADisplayLink`, a Wayland frame
+        // callback or X11 Present completion — instead of winit's event loop.
+        hydrolysis_frame_transaction: { any(android_platform, hydrolysis_apple, hydrolysis_linux) },
         free_unix: { all(unix, not(apple), not(android_platform), not(target_os = "emscripten")) },
-        // The winit runner remains on non-Apple, non-Android, non-wasm desktop
-        // targets under the GPU painter until the Linux (#3672) and Windows
-        // (#3671) hosts replace it. A CPU-only desktop build keeps the
-        // one-shot offscreen `run`.
+        // The winit runner remains on Windows under the GPU painter until the
+        // Win32 host (#3671) replaces it. Linux runs on `hydrolysis_linux`; a
+        // CPU-only Windows build keeps the one-shot offscreen `run`.
         hydrolysis_winit: {
-            all(feature = "gpu", not(android_platform), not(target_vendor = "apple"), not(target_arch = "wasm32"))
+            all(feature = "gpu", target_os = "windows")
         },
-        // Any windowed desktop host (`AppKit` on macOS, winit on Linux/Windows
-        // during migration).
-        hydrolysis_desktop_host: { any(hydrolysis_appkit, hydrolysis_winit) },
+        // Any windowed desktop host (`AppKit` on macOS, Wayland/X11 on Linux,
+        // winit on Windows during migration).
+        hydrolysis_desktop_host: { any(hydrolysis_appkit, hydrolysis_linux, hydrolysis_winit) },
         // Where `hydrolysis::run` exists: every target but Android, whose
         // entry point is the Kotlin host, and bare wasm32, which reaches no
         // windowing model until the browser runner is compiled in. The
@@ -116,13 +118,14 @@ fn configure_cfg_aliases() {
                 any(feature = "text-field", feature = "secure-field")
             )
         },
-        hydrolysis_wayland_platform: { all(hydrolysis_winit, free_unix, not(target_os = "redox")) },
+        hydrolysis_wayland_platform: { all(hydrolysis_linux, free_unix, not(target_os = "redox")) },
         // Desktop hosts whose windows the application closes itself (Close
         // Window, ⌘W/Ctrl+W). On iOS and the web the system or the page owns
         // the window, so the runner offers no close primitive.
         hydrolysis_closable_windows: {
             any(
                 hydrolysis_appkit,
+                hydrolysis_linux,
                 all(hydrolysis_winit, any(target_os = "windows", free_unix))
             )
         },

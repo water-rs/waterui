@@ -74,7 +74,7 @@ fn apply_portal_locale_change(namespace: &str, key: &str, raw: &str) {
     }
 }
 
-#[cfg(all(hydrolysis_winit, target_os = "linux"))]
+#[cfg(all(hydrolysis_linux, target_os = "linux"))]
 mod portal {
     use core::fmt;
     use core::future::poll_fn;
@@ -185,7 +185,7 @@ mod portal {
     }
 }
 
-#[cfg(all(hydrolysis_winit, target_os = "linux"))]
+#[cfg(all(hydrolysis_linux, target_os = "linux"))]
 pub use portal::SystemLocale;
 
 #[cfg(test)]

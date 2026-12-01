@@ -148,6 +148,7 @@ impl DesktopHost for AppKitHost<'_> {
         window: &RootWindow<ParleyEngine>,
         env: &Environment,
         activates: bool,
+        _theme: &Rc<dyn crate::theme::WidgetTheme>,
     ) -> Option<(Self::WindowId, Self::PlatformWindow)> {
         let gpu = self.state.gpu.clone()?;
         let id = self.state.next_window_id;

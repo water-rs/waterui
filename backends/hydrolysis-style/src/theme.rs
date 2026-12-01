@@ -83,6 +83,7 @@ mod table;
 #[cfg(waterui_feature = "navigation")]
 mod tabs;
 mod text_field;
+mod titlebar;
 mod toggle;
 mod tooltip;
 mod widget;
@@ -147,6 +148,7 @@ pub use tabs::{
     TabsSpec, TabsValue,
 };
 pub use text_field::{Caret, FloatingLabel, TextFieldLook, TextFieldSpec};
+pub use titlebar::{ResolvedTitlebarLook, TitlebarButtons, TitlebarLook, TitlebarSpec};
 #[cfg(waterui_feature = "toggle")]
 pub use toggle::ToggleSpec;
 pub use toggle::{CheckboxLook, SwitchDrag, SwitchLook, ToggleBackdrop, ToggleControl};
