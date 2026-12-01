@@ -18,8 +18,10 @@ use waterui::navigation::{
 // at the controls root; `ProgressStyle` sits beside `Progress`.
 use waterui::component::{ProgressStyle, button, field, label, slider, stepper, toggle};
 
-// Custom extractors reach the single `State` environment channel through `Extractor` and `State`.
-use waterui::extract::{Extractor, State};
+// Custom extractors reach the single `State` environment channel through `Extractor` and `State`,
+// and dismissible presentations surface `Dismiss` at both the root and `extract`.
+use waterui::Dismiss as FacadeDismiss;
+use waterui::extract::{Dismiss, Extractor, State};
 
 // Implementing a custom resolvable theme token.
 use waterui::resolve::{AnyResolvable, Resolvable};

@@ -13171,6 +13171,7 @@ dependencies = [
  "waterkit-haptic",
  "waterkit-hotkey",
  "waterui-core",
+ "waterui-macros",
  "waterui-url",
 ]
 
@@ -13464,6 +13465,7 @@ dependencies = [
  "waterui-core",
  "waterui-graphics",
  "waterui-icons-lucide",
+ "waterui-interaction",
  "waterui-structural-transition",
  "waterui-testing",
  "waterui-text",
