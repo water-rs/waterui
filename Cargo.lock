@@ -2130,7 +2130,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.2.2",
+ "unicode-width 0.1.14",
 ]
 
 [[package]]
@@ -4645,7 +4645,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#75d83c8cb6cc45d95b773512bf3232521f23ce09"
+source = "git+https://github.com/water-rs/hydrolysis-m3?branch=sync%2Fwaterui-animation#21a70549fa5bf7c7d70850b93798191eb74e0358"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
@@ -4654,6 +4654,7 @@ dependencies = [
  "native-executor",
  "num-traits",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-controls",
  "waterui-core",
  "waterui-graphics",
@@ -8532,7 +8533,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "syn 2.0.119",
@@ -12805,12 +12806,13 @@ dependencies = [
 [[package]]
 name = "waterui-chart"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/chart?branch=main#b0a62d05ab890d333330a696a267d1874ec1e63d"
+source = "git+https://github.com/water-rs/chart?branch=sync%2Fwaterui-animation#9b48c4836a301789ecf4b5e53b75fbd99d329576"
 dependencies = [
  "bytemuck",
  "nami",
  "num-traits",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-core",
  "waterui-graphics",
  "waterui-interaction",
@@ -13378,7 +13380,7 @@ dependencies = [
 [[package]]
 name = "waterui-map-gpu"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/map-gpu?branch=main#4869cd0babf29f3ae0d910e148ea6df132ff9b1c"
+source = "git+https://github.com/water-rs/map-gpu?branch=sync%2Fwaterui-animation#2e1ab2a4e1e03d807ee41a08d68c1925d46151b2"
 dependencies = [
  "arc-swap",
  "blocking",
@@ -13407,6 +13409,7 @@ dependencies = [
  "url",
  "wasm-bindgen-futures",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-core",
  "waterui-graphics",
  "waterui-interaction",
@@ -13783,7 +13786,7 @@ dependencies = [
 [[package]]
 name = "waterui-video-gpu"
 version = "0.4.0"
-source = "git+https://github.com/water-rs/video-gpu?branch=main#231ac94f2cb6d0d848234e07f2509c4acd6cf3be"
+source = "git+https://github.com/water-rs/video-gpu?branch=sync%2Fwaterui-animation#7c4406cb1ed0495235e1faccfc022c0a1d5178d3"
 dependencies = [
  "async-channel",
  "executor-core",
@@ -13801,6 +13804,7 @@ dependencies = [
  "waterkit-fs",
  "waterkit-video",
  "waterui-accessibility",
+ "waterui-animation",
  "waterui-controls",
  "waterui-core",
  "waterui-graphics",
