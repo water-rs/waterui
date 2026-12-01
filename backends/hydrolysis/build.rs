@@ -62,32 +62,29 @@ fn configure_cfg_aliases() {
         apple: { any(target_os = "ios", target_os = "macos") },
         android_platform: { target_os = "android" },
         // The UIKit host: iOS runs on `cocoa-ui`'s scene delegate and view,
-        // never on winit, and presents through the GPU painter.
+        // and presents through the GPU painter.
         hydrolysis_uikit: { all(target_os = "ios", feature = "gpu") },
         // The AppKit host: macOS runs on `cocoa-ui`'s application delegate,
-        // windows and input view, never on winit, and presents through the GPU
-        // painter.
+        // windows and input view, and presents through the GPU painter.
         hydrolysis_appkit: { all(target_os = "macos", feature = "gpu") },
         // Either Apple host built on `cocoa-ui`.
         hydrolysis_apple: { any(hydrolysis_uikit, hydrolysis_appkit) },
-        // The Linux host: Wayland/X11 windows owned by Hydrolysis, never
-        // winit. It exists where a Cherenkov painter can render the windows.
+        // The Linux host: Wayland/X11 windows owned by Hydrolysis. It exists
+        // where a Cherenkov painter can render the windows.
         hydrolysis_linux: { all(target_os = "linux", hydrolysis_cherenkov) },
+        // The Win32 host: Windows runs on registered Win32 window classes,
+        // a message-only executor/tick window, TSF/IMM input and
+        // DirectComposition over DX12.
+        hydrolysis_win32: { all(target_os = "windows", hydrolysis_cherenkov) },
         // The hosts that drive frames through the shared frame transaction
         // (`runner::window::run_frame_transaction`): the platform schedules
         // each frame itself — Choreographer, `CADisplayLink`, a Wayland frame
-        // callback or X11 Present completion — instead of winit's event loop.
-        hydrolysis_frame_transaction: { any(android_platform, hydrolysis_apple, hydrolysis_linux) },
+        // callback / X11 Present completion, or the Win32 compositor-clock pacer.
+        hydrolysis_frame_transaction: { any(android_platform, hydrolysis_apple, hydrolysis_linux, hydrolysis_win32) },
         free_unix: { all(unix, not(apple), not(android_platform), not(target_os = "emscripten")) },
-        // The winit runner remains on Windows under the GPU painter until the
-        // Win32 host (#3671) replaces it. Linux runs on `hydrolysis_linux`; a
-        // CPU-only Windows build keeps the one-shot offscreen `run`.
-        hydrolysis_winit: {
-            all(feature = "gpu", target_os = "windows")
-        },
         // Any windowed desktop host (`AppKit` on macOS, Wayland/X11 on Linux,
-        // winit on Windows during migration).
-        hydrolysis_desktop_host: { any(hydrolysis_appkit, hydrolysis_linux, hydrolysis_winit) },
+        // Win32 on Windows).
+        hydrolysis_desktop_host: { any(hydrolysis_appkit, hydrolysis_linux, hydrolysis_win32) },
         // Where `hydrolysis::run` exists: every target but Android, whose
         // entry point is the Kotlin host, and bare wasm32, which reaches no
         // windowing model until the browser runner is compiled in. The
@@ -114,7 +111,7 @@ fn configure_cfg_aliases() {
         // gate, beside this alias.
         hydrolysis_range_editing: {
             all(
-                any(android_platform, hydrolysis_apple),
+                any(android_platform, hydrolysis_apple, hydrolysis_win32),
                 any(feature = "text-field", feature = "secure-field")
             )
         },
@@ -126,14 +123,14 @@ fn configure_cfg_aliases() {
             any(
                 hydrolysis_appkit,
                 hydrolysis_linux,
-                all(hydrolysis_winit, any(target_os = "windows", free_unix))
+                hydrolysis_win32
             )
         },
-        // The winit desktops whose host answers the runner's direct queries:
+        // The desktop hosts whose host answers the runner's direct queries:
         // the live pointer position, a monitor's work area, and the
-        // activation attributes winit leaves unset.
+        // activation attributes a cross-platform windowing layer leaves unset.
         hydrolysis_desktop_queries: {
-            any(all(hydrolysis_winit, target_os = "windows"), hydrolysis_wayland_platform)
+            any(hydrolysis_win32, hydrolysis_wayland_platform)
         },
         // The macOS `WKWebView` bridge needs a real window: it is hosted on a
         // compositor plane under the AppKit window's view, so a headless build

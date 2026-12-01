@@ -114,20 +114,9 @@ waterui-browser-cef = { workspace = true, optional = true }
 [target.'cfg(any(target_vendor = "apple", target_os = "android", target_arch = "wasm32"))'.dependencies]
 waterui-watcher-set = { workspace = true, optional = true }
 
-# The winit runner and its companion crates: non-Apple, non-Android, non-wasm
-# desktop hosts while Linux (#3672) and Windows (#3671) still run on winit.
-[target.'cfg(all(target_os = "windows", not(target_arch = "wasm32")))'.dependencies]
-winit = { version = "0.30", optional = true }
-ui-events-winit = { workspace = true, optional = true }
-accesskit_winit = { version = "0.34.1", optional = true }
-# Decodes the CLI-staged window icon (always written as 8-bit RGBA PNG) —
-# only the winit runner reads one.
-png = { version = "0.18", optional = true }
-waterui-assets = { workspace = true, optional = true }
-
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows", target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd", target_os = "openbsd"))'.dependencies]
 # Software presentation buffer for desktop windows rendered through
-# `cherenkov-cpu` (`SoftwareWindowSurface` and `WinitRasterSurface`).
+# `cherenkov-cpu` (`SoftwareWindowSurface`).
 softbuffer = { version = "0.4.8", default-features = false, features = ["x11", "x11-dlopen", "wayland", "wayland-dlopen"], optional = true }
 raw-window-handle = { version = "0.6", default-features = false, optional = true }
 
@@ -194,8 +183,8 @@ cfg_aliases = "0.2.2"
 # host event loop, so the desktop hosts install their own watcher:
 # `signal-hook` on Unix — src/runner/termination.rs, gated on
 # `any(hydrolysis_desktop_host, test)`, so the pair is optional under `gpu`
-# and repeated as dev-dependencies for the test build — and `ctrlc` for the
-# Windows console control events.
+# and repeated as dev-dependencies for the test build —; the native Win32 host handles
+# console/session termination through its own window procedure.
 [target.'cfg(all(unix, not(target_os = "android")))'.dependencies]
 signal-hook = { version = "0.4", default-features = false, features = ["iterator"], optional = true }
 libc = { version = "0.2", optional = true }
@@ -208,7 +197,6 @@ signal-hook = { version = "0.4", default-features = false, features = ["iterator
 libc = "0.2"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-ctrlc = { version = "3.5", features = ["termination"], optional = true }
 # The native app menu-bar surface (`App::menu_bar`) on Windows: builds a Win32
 # HMENU on each window's HWND. See src/platform/native_menu_bar.rs.
 waterkit-menu = { workspace = true, optional = true }
@@ -285,29 +273,16 @@ objc2-web-kit = { version = "0.3.2", optional = true, default-features = false, 
     "WKWebsiteDataStore",
 ] }
 
-# Window placement (water-rs/waterui#1302): X11 reads the pointer position and
-# `_NET_WORKAREA` over the connection winit already holds — borrowed through
-# the raw display handle, never a second connection. `x11-dl`'s `xlib_xcb`
-# module turns the Xlib backend's `Display*` into its `xcb_connection_t`.
+# Linux Wayland and X11 desktop protocol clients owned by Hydrolysis
+# (`runner/linux/`).
 [target.'cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android", target_os = "emscripten", target_os = "redox"))))'.dependencies]
-# `allow-unsafe-code` exposes `xcb_ffi`, which 0.14 gates behind it: the
-# runner wraps the `xcb_connection_t` winit already owns.
 x11rb = { version = "0.14", default-features = false, features = ["allow-unsafe-code", "present", "dri3", "randr", "resource_manager", "xinput", "cursor"], optional = true }
-# `ext-background-effect-v1` blur behind a Wayland window, bound on the
-# `wl_display` winit already owns — borrowed through the raw display handle,
-# never a second connection. `staging` carries the ext-* protocols, and
-# wayland-client's `system` feature turns on wayland-backend's
-# `client_system`, which `Backend::from_foreign_display` and
-# `ObjectId::from_ptr` need — winit happens to enable it, but the borrow
-# must not rely on that. Both crates track the versions winit 0.30 already
-# pulls in.
 wayland-client = { version = "0.31", default-features = false, features = ["system"], optional = true }
 wayland-protocols = { version = "0.32", default-features = false, features = ["client", "staging", "unstable"], optional = true }
 
 # The XDG desktop portal's `org.freedesktop.appearance color-scheme` feed for
-# the winit runner (`org.freedesktop.portal.Settings` `ReadOne` plus the
-# `SettingChanged` signal) — winit reports no theme on X11 or Wayland. See
-# src/platform/linux_appearance.rs. The version tracks the one atspi and
+# the Linux host (`org.freedesktop.portal.Settings` `ReadOne` plus the
+# `SettingChanged` signal). See src/platform/linux_appearance.rs. The version tracks the one atspi and
 # mpris-server already pull in; `async-io` is the socket driver, and the
 # client polls its futures on the runner's local executor so the event loop
 # never blocks on D-Bus. `futures-core` names the `Stream` trait the signal
@@ -324,35 +299,38 @@ polling = { version = "3.11", default-features = false, optional = true }
 libc = { version = "0.2", optional = true }
 accesskit_unix = { version = "0.24", default-features = false, features = ["async-io"], optional = true }
 
-# `GetCursorPos` / `GetMonitorInfoW` for `MonitorSelector::Pointer` and
-# `visible_frame`, `WS_EX_NOACTIVATE` for `Activation::Never`,
-# `DwmGetWindowAttribute(DWMWA_CLOAKED)` for hidden-window occlusion,
-# `DwmSetWindowAttribute(DWMWA_SYSTEMBACKDROP_TYPE)` and
-# `DwmExtendFrameIntoClientArea` for the behind-window material's acrylic
-# backdrop, `RtlGetVersion` for the build floor that gates it.
+# The Win32 host's windowing, composition, DPI, input, text-services,
+# accessibility, DirectComposition, DXGI and DWM surface. Every Win32 API in
+# Hydrolysis comes through this crate (`windows-sys` is not in the graph).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", optional = true, features = [
+windows = { workspace = true, optional = true, features = [
     "Wdk_System_SystemServices",
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_DirectComposition",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
     "Win32_Graphics_Gdi",
+    "Win32_System_Com",
     "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_Ime",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
     "Win32_UI_Shell",
+    "Win32_UI_TextServices",
     "Win32_UI_WindowsAndMessaging",
 ] }
-# `waterkit-menu::MenuBar::attach` takes the `windows` crate's `HWND` — a
-# different type from `windows-sys`'s alias.
-windows = { workspace = true, optional = true, features = [
-    "Win32_Foundation",
-    "Win32_Graphics_Dxgi",
-    "Win32_Graphics_DirectComposition",
-] }
+accesskit_windows = { version = "0.35.1", optional = true }
+windows-core = { version = "0.62.2", optional = true }
 
 # The native menu bar's test creates real windows for its bars to attach to.
 [target.'cfg(windows)'.dev-dependencies]
@@ -553,7 +531,7 @@ accessibility = [
     "dep:accesskit",
     "dep:accesskit_ios",
     "dep:accesskit_macos",
-    "dep:accesskit_winit",
+    "dep:accesskit_windows",
     "dep:accesskit_unix",
     "dep:serde_json",
 ]
@@ -573,7 +551,6 @@ gpu = [
     "dep:async-task",
     "dep:cherenkov",
     "dep:cherenkov-gpu",
-    "dep:ctrlc",
     "dep:futures-core",
     "dep:half",
     "dep:libc",
@@ -581,32 +558,27 @@ gpu = [
     "dep:ndk-context",
     "dep:objc2",
     "dep:peniko",
-    "dep:png",
     "dep:raw-window-handle",
     "dep:serde",
     "dep:serde_json",
     "dep:signal-hook",
     "dep:tracing-log",
     "dep:tracing-subscriber",
-    "dep:ui-events-winit",
     "dep:smithay-client-toolkit",
     "dep:xim",
     "dep:xkbcommon-dl",
     "dep:polling",
     "dep:memmap2",
-    "dep:libc",
     "dep:unicode-segmentation",
     "dep:wayland-client",
     "dep:wayland-protocols",
     "dep:wgpu",
     "dep:windows",
-    "dep:windows-sys",
-    "dep:winit",
+    "dep:windows-core",
     "dep:x11rb",
     "dep:zbus",
     "dep:pollster",
     "dep:waterkit-clipboard",
-    "dep:waterui-assets",
     "dep:waterui-assets-core",
     "dep:native-executor",
     "dep:waterui-accessibility",
@@ -639,8 +611,8 @@ gpu = [
 # `ExternalFrameView`) panic at mount on it. Shader paints (`ShaderPaintView`
 # and `FlowingGradient`), a theme's backdrop shaders and a filtered view's
 # filter run on the CPU backend's lane executor. With `gpu` as well, both the offscreen runtime and
-# the desktop `winit` runner render on the GPU when adapter selection finds a
-# usable hardware adapter and fall back to the CPU otherwise (`winit` presents
+# the desktop hosts render on the GPU when adapter selection finds a
+# usable hardware adapter and fall back to the CPU otherwise (presenting
 # CPU frames through `softbuffer`).
 cpu = [
     "dep:cherenkov",

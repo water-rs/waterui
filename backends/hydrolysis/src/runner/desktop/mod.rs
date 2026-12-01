@@ -50,13 +50,13 @@ use crate::renderer::MenuShortcutRegistry;
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 use crate::renderer::PopupWindowManager;
 use crate::renderer::{FontFamilyResolution, HydrolysisRenderer};
-#[cfg(any(hydrolysis_winit, test))]
+#[cfg(test)]
 use crate::runner::advance_runtime;
 use crate::runner::{
     RenderDiagnosticsConfig, RuntimeWindow, handle_input_events_with, pump_window_semantics,
 };
 use crate::text::ParleyEngine;
-#[cfg(any(hydrolysis_winit, test))]
+#[cfg(test)]
 use crate::time::Instant;
 
 /// Index of an app-declared window retained across close/reopen cycles.
@@ -370,7 +370,7 @@ pub struct DesktopState<Id, W: PaintedWindow> {
     #[cfg(feature = "accessibility")]
     accessibility_active: Rc<Cell<bool>>,
     render_diagnostics_config: RenderDiagnosticsConfig,
-    #[cfg(any(hydrolysis_winit, test))]
+    #[cfg(test)]
     outside_pointer_presses: u32,
     focused_window: Option<Id>,
     last_pointer_window: Option<Id>,
@@ -624,7 +624,7 @@ where
             #[cfg(feature = "accessibility")]
             accessibility_active,
             render_diagnostics_config,
-            #[cfg(any(hydrolysis_winit, test))]
+            #[cfg(test)]
             outside_pointer_presses: 0,
             focused_window: None,
             last_pointer_window: None,
@@ -659,6 +659,7 @@ where
         self.termination.request(TerminationKind::Cancellable);
     }
 
+    #[cfg(any(hydrolysis_appkit, hydrolysis_linux, test))]
     pub fn request_required_termination(&self) {
         self.termination.request(TerminationKind::Required);
     }
@@ -671,12 +672,12 @@ where
         &mut self.windows
     }
 
-    #[cfg(hydrolysis_appkit)]
+    #[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
     pub fn is_popup(&self, id: Id) -> bool {
         self.popup_window_ids.contains(&id)
     }
 
-    #[cfg(hydrolysis_appkit)]
+    #[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
     pub fn has_open_popups(&self) -> bool {
         !self.popup_window_ids.is_empty()
     }
@@ -1002,21 +1003,21 @@ where
     /// Records a raw device-level pointer press (for hosts that detect presses
     /// outside every app window by balancing device presses against window
     /// presses).
-    #[cfg(any(hydrolysis_winit, test))]
+    #[cfg(test)]
     pub const fn note_device_pointer_press(&mut self) {
         self.outside_pointer_presses += 1;
     }
 
     /// Records a pointer press that landed on one of the application's windows,
     /// cancelling one raw device-level press.
-    #[cfg(any(hydrolysis_winit, test))]
+    #[cfg(test)]
     pub const fn note_window_pointer_press(&mut self) {
         self.outside_pointer_presses = self.outside_pointer_presses.saturating_sub(1);
     }
 
     /// Dismisses every open popup window if any raw device-level pointer press
     /// went unmatched by a window-level press.
-    #[cfg(any(hydrolysis_winit, test))]
+    #[cfg(test)]
     pub fn dismiss_popups_if_outside_pressed(&mut self) {
         if self.outside_pointer_presses > 0 {
             self.outside_pointer_presses = 0;
@@ -1048,7 +1049,7 @@ where
     }
 
     /// Updates suspension state and returns the previous value.
-    #[cfg(any(hydrolysis_winit, test))]
+    #[cfg(test)]
     pub const fn set_suspended(&mut self, suspended: bool) -> bool {
         mem::replace(&mut self.suspended, suspended)
     }
@@ -1085,7 +1086,7 @@ where
 
     /// Advances gestures and scheduled work across all mounted windows and
     /// returns the earliest deadline to wake for.
-    #[cfg(any(hydrolysis_winit, test))]
+    #[cfg(test)]
     pub fn advance_windows(&mut self, now: Instant) -> Option<Instant> {
         let mut next_deadline: Option<Instant> = None;
         for runtime in self.windows.values_mut() {

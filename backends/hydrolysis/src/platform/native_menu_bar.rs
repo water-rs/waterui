@@ -26,10 +26,10 @@
 //!   registry stays armed for the keys `AppKit` does not claim — the two
 //!   dispatch paths see disjoint keys.
 //! - **Windows**: the bar's accelerators are row text plus an `HACCEL`
-//!   (`MenuBar::accelerator_table`), which nothing translates — winit's
-//!   message pump never calls `TranslateAcceleratorW` — so the chord
-//!   itself fires only through the registry. Click goes through the bar's
-//!   stream, chord through the registry.
+//!   (`MenuBar::accelerator_table`), translated by the Win32 host's message
+//!   pump. `TranslateAcceleratorW` consumes a claimed chord and turns it into
+//!   the bar's `WM_COMMAND`, so click and chord both go through the bar's
+//!   stream; the registry never sees the consumed key.
 //!
 //! Reactivity: every resolved `Menu`'s items signal is watched and a change
 //! rebuilds the whole bar (menu trees are small, rebuilds rare). `disabled`
@@ -778,6 +778,23 @@ impl NativeMenuBar {
     /// detaches the `HMENU` and removes the subclass while the handle is
     /// still live, so no attachment ever outlives its window. A `HWND` that
     /// was never attached (a popup window) is a no-op.
+    /// The accelerator table of the bar attached to `hwnd`, when that bar
+    /// declares shortcuts. The host's message loop translates it before
+    /// ordinary key translation.
+    #[cfg(target_os = "windows")]
+    pub(crate) fn accelerator_table(
+        &self,
+        hwnd: isize,
+    ) -> Option<windows::Win32::UI::WindowsAndMessaging::HACCEL> {
+        self.bar
+            .borrow()
+            .as_ref()
+            .expect("install fills the slot and a rebuild refills it before releasing it")
+            .windows
+            .get(&hwnd)
+            .and_then(|window_bar| window_bar.bar.accelerator_table())
+    }
+
     #[cfg(target_os = "windows")]
     pub(crate) fn detach_hwnd(&self, hwnd: isize) {
         let removed = self
@@ -884,11 +901,13 @@ fn dispatch_action(
 // rebuild re-attaches only the still-open windows.
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
+    use std::cell::Cell;
+
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GetMenu, RegisterClassW,
-        WINDOW_EX_STYLE, WNDCLASSW, WS_OVERLAPPED,
+        SendMessageW, WINDOW_EX_STYLE, WM_COMMAND, WNDCLASSW, WS_OVERLAPPED,
     };
     use windows::core::PCWSTR;
 
@@ -988,5 +1007,55 @@ mod tests {
             // SAFETY: `hwnd` is a window this test created on this thread.
             unsafe { DestroyWindow(hwnd) }.expect("DestroyWindow failed");
         }
+    }
+
+    /// A `TranslateAcceleratorW`-generated `WM_COMMAND` (`HIWORD` 1) on an
+    /// attached window is projected by `waterkit-menu` and dispatched to the
+    /// Hydrolysis command action. This is the Win32 host's end-to-end menu
+    /// accelerator contract; `waterkit-menu`'s own tests cover the chord row
+    /// encoding and virtual-key mapping.
+    #[test]
+    fn an_accelerator_command_reaches_the_declared_action() {
+        use waterui_controls::menu::{
+            Command as MenuCommand, Menu, MenuItem, Shortcut, resolve_menu_bar_items,
+        };
+
+        let activated = Rc::new(Cell::new(false));
+        let action_activated = Rc::clone(&activated);
+        let command = MenuCommand::builder("Open")
+            .action(move || action_activated.set(true))
+            .shortcut(Shortcut::new('o').command());
+        let menus = Computed::constant(vec![Menu::new("File", vec![MenuItem::Command(command)])]);
+        let env = Environment::new();
+        let items = resolve_menu_bar_items::<_, waterui_controls::slot::NoopSlot>(&menus, &env);
+        let native = NativeMenuBar::install(&items, &env);
+        let hwnd = test_windows(1)[0];
+        let key = hwnd.0 as isize;
+        native.attach_hwnd(key, WindowId::Runner(0));
+
+        assert!(
+            native.accelerator_table(key).is_some(),
+            "a command with Ctrl+O produces the host's HACCEL"
+        );
+        // `waterkit-menu` allocates command ids from 1 inside each window bar;
+        // HIWORD 1 is exactly what TranslateAcceleratorW produces.
+        // SAFETY: the test-created HWND is alive for the duration of this synchronous message send.
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_COMMAND,
+                Some(WPARAM((1 << 16) | 1)),
+                Some(LPARAM(0)),
+            );
+        }
+        native.pump_menu_events();
+        assert!(
+            activated.get(),
+            "the accelerator activation ran the command action"
+        );
+
+        native.detach_hwnd(key);
+        // SAFETY: `hwnd` is a window this test created on this thread.
+        unsafe { DestroyWindow(hwnd) }.expect("DestroyWindow failed");
     }
 }

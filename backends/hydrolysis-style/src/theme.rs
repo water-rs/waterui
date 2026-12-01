@@ -299,7 +299,8 @@ fn install_default_colors(env: &mut Environment) {
 /// Writes `resolved` into `scheme`, only when it moved.
 ///
 /// The host's appearance feeds reach the scheme binding through this seam —
-/// winit's theme reports on Windows, the portal's `color-scheme` on Linux —
+/// `AppsUseLightTheme` / `WM_SETTINGCHANGE` on Windows, `NSApp` on macOS,
+/// and the portal's `color-scheme` on Linux —
 /// and a report repeating the held scheme writes nothing, so the token
 /// slots never re-resolve for a report that moved nothing.
 #[doc(hidden)]

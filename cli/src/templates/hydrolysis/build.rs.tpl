@@ -19,11 +19,10 @@ fn main() {
     );
     let mut resource = winresource::WindowsResource::new();
     resource.set_icon("app-icon.ico");
-    // The subclassing APIs hydrolysis uses (SetWindowSubclass,
-    // GetWindowSubclass, RemoveWindowSubclass, DefSubclassProc) are only
-    // exported by comctl32 v6, which the system binds only when the
-    // executable declares the Common-Controls v6 dependency — without it
-    // the loader resolves comctl32 v5.82 and the process cannot start.
+    // Declare Per-Monitor-V2 DPI awareness so Win32 receives physical-pixel
+    // metrics and WM_DPICHANGED on every monitor. Common-Controls v6 remains
+    // declared for the comctl32 windowing APIs the native menu/accessibility
+    // layer links.
     resource.set_manifest(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
@@ -38,6 +37,11 @@ fn main() {
           language="*"/>
     </dependentAssembly>
   </dependency>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
 </assembly>"#,
     );
     resource

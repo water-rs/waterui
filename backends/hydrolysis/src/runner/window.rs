@@ -396,7 +396,7 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
     /// Writes a platform-driven window state transition (miniaturize, zoom,
     /// fullscreen) back into `Window::state` without echoing it to the
     /// declared-window state watcher.
-    #[cfg(hydrolysis_appkit)]
+    #[cfg(any(hydrolysis_appkit, hydrolysis_win32))]
     pub(super) fn write_window_state_from_platform(
         &self,
         target: waterui_backend_core::window::WindowState,
@@ -2467,18 +2467,6 @@ pub(super) fn render_engine_presented_frame<S: crate::platform::EnginePresented>
     })
 }
 
-#[cfg(all(target_os = "macos", hydrolysis_winit, hydrolysis_gpu_painter))]
-impl PaintedFrame for crate::platform::WinitSurface {
-    fn render_frame(
-        &mut self,
-        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
-        clear_color: peniko::Color,
-        display_scale: f64,
-    ) -> Result<SurfaceRenderResult, FrameFailure> {
-        render_engine_presented_frame(self, renderer, clear_color, display_scale)
-    }
-}
-
 #[cfg(hydrolysis_software_surface)]
 impl<D, W> PaintedFrame for crate::platform::SoftwareWindowSurface<D, W>
 where
@@ -2492,35 +2480,6 @@ where
         display_scale: f64,
     ) -> Result<SurfaceRenderResult, FrameFailure> {
         self.present_frame(renderer, clear_color, display_scale, || {})
-    }
-}
-
-#[cfg(all(hydrolysis_winit, hydrolysis_cpu_painter))]
-impl PaintedFrame for crate::platform::WinitRasterSurface {
-    fn render_frame(
-        &mut self,
-        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
-        clear_color: peniko::Color,
-        display_scale: f64,
-    ) -> Result<SurfaceRenderResult, FrameFailure> {
-        self.present_frame(renderer, clear_color, display_scale)
-    }
-}
-
-#[cfg(hydrolysis_winit)]
-impl PaintedFrame for crate::platform::WinitPresentation {
-    fn render_frame(
-        &mut self,
-        renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
-        clear_color: peniko::Color,
-        display_scale: f64,
-    ) -> Result<SurfaceRenderResult, FrameFailure> {
-        match self {
-            #[cfg(hydrolysis_gpu_painter)]
-            Self::Gpu(surface) => (**surface).render_frame(renderer, clear_color, display_scale),
-            #[cfg(hydrolysis_cpu_painter)]
-            Self::Cpu(surface) => surface.render_frame(renderer, clear_color, display_scale),
-        }
     }
 }
 
@@ -3006,7 +2965,7 @@ crate::engine::cfg_async_fn! {
         runtime.next_paced_due = Some(Instant::now() + interval);
     } else {
         runtime.next_paced_due = None;
-        #[cfg(not(any(hydrolysis_frame_transaction, target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         if matches!(runtime.engine_next, Next::At { .. }) {
             runtime.platform.request_redraw();
         }

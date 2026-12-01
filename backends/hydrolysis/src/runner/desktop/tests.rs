@@ -206,8 +206,6 @@ impl DesktopHost for FakeDesktopHost {
     fn host_window_id(&self, id: crate::renderer::WindowId) -> Option<Self::WindowId> {
         match id {
             crate::renderer::WindowId::Runner(raw) => Some(raw),
-            #[cfg(hydrolysis_winit)]
-            crate::renderer::WindowId::Winit(_) => None,
             crate::renderer::WindowId::Orphan => None,
         }
     }

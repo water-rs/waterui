@@ -1,42 +1,39 @@
-# Event order source: Windows IMM (winit-0.30
-# src/platform_impl/windows/event_loop.rs: WM_IME_COMPOSITION with
-# GCS_RESULTSTR | GCS_COMPSTR in one message emits `Ime::Preedit("")`,
-# `Ime::Commit`, then `Ime::Preedit` for the remaining segment). Japanese
-# kana-to-kanji conversion commits one clause at a time while the rest keeps
-# composing, and GCS_CURSORPOS reports the conversion caret INSIDE the
-# marked string. Keys are consumed by the IME entirely.
-# Order derived from the documented IMM message flow above; not an
-# observed platform trace.
-final_text = "今日は"
-selection = [9, 9]
+initial = ""
+final_text = "今日"
+selection = [6, 6]
 committing_key_swallowed = true
+final_composing = ""
+final_selection = [2, 2]
 
-# Typed "きょうは": the whole phrase is one composition.
-[[step]]
-events = [
-    { preedit = { text = "きょうは", caret = 9 } },
-]
+[[steps]]
+op = "imm_composition"
+text = "き"
 
-# Space converts the first clause: IMM delivers the committed segment and
-# the still-composing remainder together — the caret is now inside the
-# preedit string rather than at its end.
-[[step]]
-events = [
-    { preedit = { text = "" } },
-    { commit = "今日" },
-    { preedit = { text = "は", caret = 0 } },
-]
+[[steps]]
+op = "imm_composition"
+text = "きょ"
 
-# The conversion caret moves to the end of the remaining segment — same
-# preedit text, different caret offset.
-[[step]]
-events = [
-    { preedit = { text = "は", caret = 3 } },
-]
+[[steps]]
+op = "imm_composition"
+text = "きょう"
 
-# Enter commits the rest.
+[[steps]]
+op = "imm_commit"
+text = "今日"
+
+[[steps]]
+op = "finish"
+
+# Generic platform-input replay of the same composition; the `[[steps]]`
+# entries above remain the Win32 TSF/IMM bridge replay.
 [[step]]
-events = [
-    { preedit = { text = "" } },
-    { commit = "は" },
-]
+events = [ { preedit = { text = "き", caret = 3 } } ]
+
+[[step]]
+events = [ { preedit = { text = "きょ", caret = 6 } } ]
+
+[[step]]
+events = [ { preedit = { text = "きょう", caret = 9 } } ]
+
+[[step]]
+events = [ { preedit = { text = "" } }, { commit = "今日" } ]

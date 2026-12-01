@@ -1298,33 +1298,6 @@ fn window_focus_changes_reach_the_focused_surface() {
     );
 }
 
-/// The winit translation this backend delegates to `ui-events-winit` is not
-/// reachable from a headless test, so the two quirks the mapping depends on
-/// are pinned here directly: get either wrong and space stops activating
-/// buttons, or the platform modifier arrives as the wrong key.
-#[cfg(hydrolysis_winit)]
-#[test]
-fn the_winit_translation_follows_the_w3c_vocabulary() {
-    use winit::keyboard::{Key as WinitKey, NamedKey as WinitNamedKey, PhysicalKey};
-
-    assert_eq!(
-        ui_events_winit::keyboard::from_winit_key(WinitKey::Named(WinitNamedKey::Space)),
-        Key::Character(" ".to_owned()),
-        "the W3C vocabulary has no named Space: it is the character it types"
-    );
-    assert_eq!(
-        ui_events_winit::keyboard::from_winit_key(WinitKey::Named(WinitNamedKey::Super)),
-        Key::Named(NamedKey::Meta),
-        "winit's Super is the W3C Meta key"
-    );
-    assert_eq!(
-        ui_events_winit::keyboard::from_winit_code(PhysicalKey::Code(
-            winit::keyboard::KeyCode::KeyA
-        )),
-        Code::KeyA
-    );
-}
-
 /// A secondary press into a `.context_menu`-wrapped surface still focuses it
 /// — the menu's commands act on the focused content — but the enclosing menu
 /// claims the button itself: the surface sees only the pointer move.

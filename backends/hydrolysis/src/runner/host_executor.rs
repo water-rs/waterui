@@ -202,7 +202,7 @@ impl<W: HostWake> HostMainThreadExecutor<W> {
 
     /// The wake the host's registration observes — the same one every waker
     /// fires.
-    #[cfg(any(android_platform, target_os = "linux"))]
+    #[cfg(any(android_platform, target_os = "linux", target_os = "windows"))]
     pub(crate) const fn wake(&self) -> &Arc<W> {
         &self.wake
     }

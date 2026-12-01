@@ -114,8 +114,6 @@ pub mod ime;
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web")), allow(dead_code))]
 #[cfg(feature = "menu")]
 pub mod menu_bar;
-#[cfg(hydrolysis_winit)]
-pub mod placement;
 #[cfg(hydrolysis_cherenkov)]
 mod semantic;
 /// The windowed runner's SIGINT/SIGTERM/SIGHUP contract on Unix — compiled
@@ -135,8 +133,8 @@ mod web_runner;
 // `PaintedFrame` from outside `runner`.
 #[cfg_attr(all(target_arch = "wasm32", not(feature = "web")), allow(dead_code))]
 pub mod window;
-#[cfg(hydrolysis_winit)]
-mod winit_runner;
+#[cfg(hydrolysis_win32)]
+mod windows;
 
 use diagnostics::{RenderDiagnostics, RenderDiagnosticsConfig};
 #[cfg(hydrolysis_cherenkov)]
@@ -158,11 +156,10 @@ use window::RuntimeWindow;
     hydrolysis_cherenkov
 ))]
 use window::{advance_runtime, handle_input_events};
-// One frame's entry is shared by the winit pump, the headless `run`, the
-// `#[cfg(test)]` suite, and the browser runner; the Android and Apple hosts
-// reach it through `window::` itself, so it stays out of this re-export.
+// One frame's entry is shared by the headless `run`, the `#[cfg(test)]` suite,
+// and the browser runner; the platform-transaction hosts reach it through
+// `window::` itself, so it stays out of this re-export.
 #[cfg(any(
-    hydrolysis_winit,
     all(test, not(target_arch = "wasm32")),
     all(
         not(target_arch = "wasm32"),
@@ -217,7 +214,7 @@ mod inspector;
 
 #[cfg(any(
     hydrolysis_appkit,
-    hydrolysis_winit,
+    hydrolysis_win32,
     all(test, hydrolysis_desktop_host)
 ))]
 pub use window::window_requires_transparency;
@@ -681,35 +678,6 @@ pub fn run<W: Windows, M: AppMenuBar>(
 // winit (no NativeActivity/GameActivity): `run` is absent on Android under
 // every feature combination, so a winit-enabled Android build cannot
 // silently dispatch to a windowing model the host does not have.
-/// Runs `app` on the winit runner.
-///
-/// `app` is a factory, not a built value: the tracing subscriber is
-/// installed before it runs, so events the application emits while building
-/// its `App` reach the log (water-rs/waterui#2513).
-///
-/// # Panics
-/// Propagates panics from `winit_runner::run` and tracing initialization.
-#[cfg(all(not(target_arch = "wasm32"), hydrolysis_winit))]
-#[expect(
-    clippy::needless_pass_by_value,
-    reason = "public runner signature owns the caller Environment uniformly across all hosts"
-)]
-pub fn run<W: Windows, M: AppMenuBar>(
-    app: impl FnOnce(Environment) -> App<W, M>,
-    env: Environment,
-    style: impl crate::Style,
-) {
-    init_tracing();
-    #[cfg(hydrolysis_inspector)]
-    let executors = init_main_thread_executors();
-    #[cfg(not(hydrolysis_inspector))]
-    init_global_executor();
-    #[cfg(hydrolysis_inspector)]
-    winit_runner::run(app, &env, style, executors);
-    #[cfg(not(hydrolysis_inspector))]
-    winit_runner::run(app, &env, style);
-}
-
 /// Runs `app` on the macOS `AppKit` host via `cocoa-ui`.
 ///
 /// `app` is a factory, not a built value: the tracing subscriber and executors
@@ -746,6 +714,24 @@ pub fn run<W: Windows, M: AppMenuBar>(
     style: impl crate::Style,
 ) {
     linux::run(app, &env, style);
+}
+
+/// Runs `app` on the native Win32 host.
+///
+/// `app` is a factory, not a built value: the tracing subscriber and executors
+/// are installed before it runs, so events the application emits while building
+/// its `App` reach the log (water-rs/waterui#2513).
+#[cfg(hydrolysis_win32)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public runner signature owns the caller Environment uniformly across all hosts"
+)]
+pub fn run<W: Windows, M: AppMenuBar>(
+    app: impl FnOnce(Environment) -> App<W, M>,
+    env: Environment,
+    style: impl crate::Style,
+) {
+    windows::run(app, &env, style);
 }
 
 /// Runs `app` on the `UIKit` host and never returns: the process lives in
