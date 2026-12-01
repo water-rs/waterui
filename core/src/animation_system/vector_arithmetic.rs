@@ -22,7 +22,6 @@
 //! ```
 
 use core::ops::{Add, Mul, Sub};
-use num_traits::ToPrimitive;
 
 /// Types that can be linearly interpolated.
 ///
@@ -136,9 +135,11 @@ impl Mul<f64> for Point2 {
     type Output = Self;
 
     fn mul(self, scalar: f64) -> Self {
-        let s = scalar.to_f32().expect(
-            "`ToPrimitive::to_f32` is total for f64: it saturates to infinity rather than failing",
-        );
+        #[allow(
+            clippy::cast_possible_truncation,
+            reason = "scalar multiplication narrows f64 to f32"
+        )]
+        let s = scalar as f32;
         Self([self.0[0] * s, self.0[1] * s])
     }
 }

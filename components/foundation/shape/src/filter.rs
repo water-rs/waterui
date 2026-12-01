@@ -4,7 +4,8 @@
 //! Backends should map it to native alpha/compositor properties when possible.
 
 use nami::{Computed, SignalExt};
-use waterui_core::{IntoSignalF32, metadata::MetadataKey};
+use waterui_core::metadata::MetadataKey;
+use waterui_signal::IntoSignalF32;
 
 /// Compositor opacity metadata.
 ///

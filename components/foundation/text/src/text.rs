@@ -14,8 +14,9 @@ use waterui_color::Color;
 use waterui_core::configurable;
 use waterui_core::layout::HorizontalAlignment;
 use waterui_core::plugin::Plugin;
-use waterui_core::{Environment, View, contract_violation, flatten_signal};
+use waterui_core::{Environment, View, contract_violation};
 use waterui_locale::{Locale, TranslationCatalog, locale_binding};
+use waterui_signal::flatten_signal;
 
 use crate::font::FontWeight;
 use crate::{font::Font, styled::StyledStr};

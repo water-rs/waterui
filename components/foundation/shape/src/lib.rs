@@ -26,8 +26,9 @@ use core::marker::PhantomData;
 
 use nami::{Computed, SignalExt};
 pub use waterui_core::Angle;
-use waterui_core::{Environment, IntoSignalF32, View, metadata::MetadataKey};
+use waterui_core::{Environment, View, metadata::MetadataKey};
 pub use waterui_graphics::{ColorPaint, DirectPaint, GradientPaint, IntoPaint, Paint};
+use waterui_signal::IntoSignalF32;
 
 pub mod background;
 pub mod border;

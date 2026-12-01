@@ -42,13 +42,14 @@ use alloc::rc::Rc;
 use core::fmt;
 use nami::{Binding, Computed, SignalExt, signal::IntoComputed};
 use waterui_core::{
-    AnyView, Environment, IntoSignalF32, Str, View,
+    AnyView, Environment, Str, View,
     backend::{Backend, ChildSlot},
     contract_violation,
     handler::{AnyViewBuilder, ViewBuilder},
     plugin::Plugin,
 };
 use waterui_layout::stack::hstack;
+use waterui_signal::IntoSignalF32;
 use waterui_text::{IntoText, Text, font::Font, styled::StyledStr};
 
 use crate::slot::IconSlot;

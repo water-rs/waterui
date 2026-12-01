@@ -12,6 +12,10 @@
 
 extern crate alloc;
 
+mod serial;
+
+pub use serial::{LatestDispatch, SerialDispatch};
+
 use alloc::boxed::Box;
 use alloc::rc::{Rc, Weak};
 use alloc::vec::Vec;

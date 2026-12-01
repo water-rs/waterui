@@ -1,9 +1,10 @@
 //! Border modifier metadata for applying borders to views.
 
 use nami::{Computed, SignalExt, signal::IntoSignal};
-use waterui_core::{IntoSignalF32, metadata::MetadataKey};
+use waterui_core::metadata::MetadataKey;
 use waterui_graphics::color::Color;
 use waterui_layout::EdgeSet;
+use waterui_signal::IntoSignalF32;
 
 use crate::{ClipShape, Shape};
 

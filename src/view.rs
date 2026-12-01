@@ -19,7 +19,6 @@ use nami::{
     Binding, Computed, Signal, SignalExt as _,
     signal::{IntoComputed, IntoSignal},
 };
-use waterui_core::IntoSignalF32;
 pub use waterui_core::view::*;
 use waterui_core::{
     Angle, Environment, Metadata, Retain,
@@ -32,6 +31,7 @@ use waterui_core::{
 };
 use waterui_graphics::color::Color;
 use waterui_icon::IconSize;
+use waterui_signal::IntoSignalF32;
 
 /// All view-level filter modifiers (`.blur()`, `.brightness()`, ...) come
 /// from [`waterui_graphics::filter_view::FilterViewExt`]. This re-export

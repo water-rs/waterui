@@ -3,7 +3,8 @@
 use alloc::{vec, vec::Vec};
 use nami::{Computed, Signal, SignalExt};
 use waterui_contract::contract_violation;
-use waterui_core::{IntoSignalF32, View, layout::LayoutInvalidationCallback};
+use waterui_core::{View, layout::LayoutInvalidationCallback};
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     Layout, LayoutError, PlacementInput, Point, ProposalSize, Rect, Size, StretchAxis, SubView,

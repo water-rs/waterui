@@ -16,6 +16,7 @@ waterui-ts-schema.workspace = true
 waterui-accessibility.workspace = true
 waterui-controls = { workspace = true, features = ["avatar", "link", "list", "table", "slider", "stepper", "text-field", "toggle"] }
 waterui-core.workspace = true
+waterui-signal.workspace = true
 waterui-form = { workspace = true, features = ["picker"] }
 # The theme the mounted module sees: `ColorScheme` and the environment's
 # colour tokens. `default-features = false` keeps the GPU stack out — this

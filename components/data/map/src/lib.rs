@@ -36,8 +36,9 @@ use suiteki::Str;
 use waterui_core::id::{Id, Mapping};
 use waterui_core::{
     Computed, Environment, Metadata, Native, NativeView, OneOf2, Retain, SignalExt, View,
-    flatten_signal, layout::StretchAxis,
+    layout::StretchAxis,
 };
+use waterui_signal::flatten_signal;
 use waterui_text::{IntoText, Text};
 
 // Re-export waterkit-location for downstream convenience.

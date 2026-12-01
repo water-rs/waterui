@@ -22,6 +22,7 @@ tracing = { workspace = true, optional = true }
 waterkit-haptic = { workspace = true, optional = true }
 waterkit-hotkey = { workspace = true, optional = true }
 waterui-core = { workspace = true, default-features = false }
+waterui-watcher-set.workspace = true
 waterui-macros.workspace = true
 waterui-url.workspace = true
 

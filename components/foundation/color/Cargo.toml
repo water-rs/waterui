@@ -12,6 +12,7 @@ categories = ["gui"]
 
 [dependencies]
 waterui-core.workspace = true
+waterui-signal.workspace = true
 nami.workspace = true
 # The working colour (`WorkingColor`) and the space markers the authoring
 # spaces resolve into: the render-target-neutral recorder's colour vocabulary.

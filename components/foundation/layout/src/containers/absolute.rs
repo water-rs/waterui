@@ -28,8 +28,9 @@ use core::fmt;
 
 use nami::{Computed, Signal, SignalExt, watcher::BoxWatcherGuard};
 use waterui_core::{
-    IntoSignalF32, View, contract_violation, layout::LayoutInvalidationCallback, view::ViewSequence,
+    View, contract_violation, layout::LayoutInvalidationCallback, view::ViewSequence,
 };
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     Layout, LayoutError, PlacementInput, Point, ProposalSize, Rect, Size, StretchAxis, SubView,
@@ -706,7 +707,7 @@ mod tests {
     use crate::{LayoutError, Rect, ResolvedExtent};
     use alloc::vec;
     use core::cell::Cell;
-    use waterui_core::MainThreadBound;
+    use waterui_signal::MainThreadBound;
 
     struct MockSubView {
         size: Size,

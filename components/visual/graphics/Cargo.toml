@@ -65,6 +65,7 @@ cpu = [
 [dependencies]
 arc-swap = { workspace = true, optional = true }
 waterui-core.workspace = true
+waterui-signal.workspace = true
 waterui-layout.workspace = true
 waterui-frame-rate.workspace = true
 waterui-macros = { workspace = true, features = ["shader"], optional = true }

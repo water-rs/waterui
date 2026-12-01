@@ -86,7 +86,7 @@
 //!
 //! This enables modular functionality like theming, localization, and platform-specific features.
 
-#![cfg_attr(not(feature = "std"), no_std)]
+#![no_std]
 extern crate self as waterui_core;
 
 extern crate alloc;
@@ -97,7 +97,6 @@ mod angle;
 mod animation_system;
 mod components;
 mod foundation;
-mod state;
 mod ui;
 
 pub use angle::Angle;
@@ -109,14 +108,10 @@ pub use components::*;
 pub use easing::{EasingCurve, Interpolatable};
 pub use env::Environment;
 pub use extract::State;
-pub use foundation::main_thread::MainThreadBound;
-pub use foundation::serial::{LatestDispatch, SerialDispatch};
-pub use foundation::signal::flatten_signal;
-pub use foundation::{env, extract, handler, id, main_thread, plugin, resolve};
+pub use foundation::{env, extract, handler, id, plugin, resolve};
 pub use nami as reactive;
 pub use nami::signal::IntoSignal;
 pub use nami::{Binding, Computed, Signal, SignalExt, binding, constant, impl_constant};
-pub use state::IntoSignalF32;
 pub use suiteki::Str;
 pub use ui::{backend, layout, view, views};
 pub use view::View;

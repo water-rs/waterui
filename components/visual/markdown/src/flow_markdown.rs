@@ -17,13 +17,14 @@ use native_executor::sleep;
 use suiteki::Str;
 use tree_sitter::{InputEdit, Parser, Point, Tree};
 use waterui_core::{
-    Metadata, Retain, SerialDispatch, View,
+    Metadata, Retain, View,
     animation::Animation,
     dynamic::{Dynamic, DynamicHandler},
     id::Identifiable,
 };
 use waterui_layout::stack::{HorizontalAlignment, VStack};
 use waterui_text::styled::StyledStr;
+use waterui_watcher_set::SerialDispatch;
 
 use crate::rich_text::{RichText, RichTextElement};
 

@@ -45,10 +45,12 @@ use waterui_core::extract::State as EnvState;
 use waterui_core::handler::{AnyViewBuilder, Handler, ViewBuilder, boxed_action};
 use waterui_core::metadata::Metadata;
 use waterui_core::plugin::Plugin;
-use waterui_core::{AnyView, Environment, SerialDispatch, View, flatten_signal};
+use waterui_core::{AnyView, Environment, View};
 use waterui_graphics::{Color, color::WorkingColor};
 use waterui_layout::{Point, Rect, Size};
+use waterui_signal::flatten_signal;
 use waterui_text::{IntoText, Text};
+use waterui_watcher_set::SerialDispatch;
 
 pub use super::window_close::CloseReply;
 use super::window_close::{CloseRequest, Question, WeakCloseRequest};

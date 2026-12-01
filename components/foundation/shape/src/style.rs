@@ -4,8 +4,9 @@ use nami::{
     Computed, SignalExt,
     signal::{IntoComputed, IntoSignal},
 };
-use waterui_core::{Angle, IntoSignalF32, metadata::MetadataKey};
+use waterui_core::{Angle, metadata::MetadataKey};
 use waterui_graphics::color::Color;
+use waterui_signal::IntoSignalF32;
 
 use crate::{ClipShape, Shape};
 

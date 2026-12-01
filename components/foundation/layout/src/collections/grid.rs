@@ -6,9 +6,9 @@ use nami::{Computed, Signal, SignalExt};
 use num_traits::ToPrimitive;
 use waterui_contract::contract_violation;
 use waterui_core::{
-    Environment, IntoSignalF32, View, backend::ChildSlot, layout::LayoutInvalidationCallback,
-    view::ViewSequence,
+    Environment, View, backend::ChildSlot, layout::LayoutInvalidationCallback, view::ViewSequence,
 };
+use waterui_signal::IntoSignalF32;
 
 use crate::{
     Layout, LayoutError, PlacedSubview, PlacementInput, Point, ProposalSize, Rect, Size,

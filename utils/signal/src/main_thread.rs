@@ -10,8 +10,8 @@
 //! check never fires in correct operation; it is a fail-fast net for state that
 //! escaped to a worker, not a hot-path guard.
 //!
-//! Layout measurement does **not** need it: [`SubView`](crate::layout::SubView) is
-//! single-threaded by contract, so a measurement cache is a plain `RefCell`.
+//! Layout measurement does **not** need it: `SubView` is single-threaded by
+//! contract, so a measurement cache is a plain `RefCell`.
 
 use core::fmt;
 use core::mem::ManuallyDrop;
