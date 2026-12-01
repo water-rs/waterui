@@ -50,7 +50,8 @@ use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::handler::{Handler, SharedAction, ViewBuilder, shared_action};
 use waterui_core::metadata::MetadataKey;
 use waterui_core::plugin::Plugin;
-use waterui_core::{AnyView, Dismiss, Environment, Metadata, View};
+use waterui_core::{AnyView, Environment, Metadata, View};
+use waterui_interaction::Dismiss;
 use waterui_text::text::{IntoText, Text};
 
 /// Medium detent proportion of available window height (matches iOS `mediumDetent` / M3 50% sheet).

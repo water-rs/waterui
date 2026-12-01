@@ -425,7 +425,7 @@ mod platform {
             &self,
             view: ResolvedNavigationView<Held>,
             mount: Mount,
-            dismiss: Option<waterui_core::Dismiss>,
+            dismiss: Option<waterui_interaction::Dismiss>,
         ) -> Entry {
             let renderer = self
                 .renderer
@@ -1117,7 +1117,7 @@ mod platform {
             &self,
             view: ResolvedNavigationView<Held>,
             mount: Mount,
-            dismiss: Option<waterui_core::Dismiss>,
+            dismiss: Option<waterui_interaction::Dismiss>,
         ) -> Entry {
             let renderer = self
                 .renderer

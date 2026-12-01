@@ -3,11 +3,12 @@
 use crate::slot::SlotBuilder;
 use nami::Binding;
 use waterui_core::{
-    AnyView, Dismiss, Environment, Metadata, View,
+    AnyView, Environment, Metadata, View,
     backend::{Backend, ChildSlot, MapSlots},
     handler::ViewBuilder,
     metadata::MetadataKey,
 };
+use waterui_interaction::Dismiss;
 
 /// A view presented next to the view it is attached to (its anchor),
 /// above all other content in the window.
