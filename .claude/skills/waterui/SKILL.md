@@ -478,10 +478,11 @@ value to a subtree rather than the whole app.
 
 Extraction is fast-fail: a missing type panics with a message naming it. That is
 deliberate — wrap the parameter in `Option<T>` (or use `env.get`) where absence is
-legitimate. Theme tokens are the one absence that cannot happen: the runtimes install
-the framework's default colour and font set themselves, and a style's `install_tokens`
-layers over them at mount, so a hand-built `Environment::new()` resolves every `Font`
-and colour slot without an install step.
+legitimate. Theme tokens and platform appearance are the one absence that cannot happen:
+the runtimes install platform signals (`SystemColorScheme`, `ColorScheme`, `ReduceMotion`),
+the framework's default colour and font set, and the style's `install_tokens` before calling
+`app(env)`, so `current_color_scheme(&env)`, `system_color_scheme(&env)`, and every `Font`
+and colour slot resolve from inside `app(env)` onward.
 
 `.state(&value)` from rule 3 is the same machinery with a narrower scope: it installs into
 the environment of one view, and a `State<T>` or `#[state]`-marked parameter reads it back.

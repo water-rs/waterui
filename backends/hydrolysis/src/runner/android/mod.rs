@@ -9,8 +9,11 @@
 //! The app's own `cdylib` registers its app factory from `JNI_OnLoad`:
 //!
 //! ```ignore
-//! hydrolysis::android::register_app(|| {
-//!     (build_app(), Rc::new(Material3::defaults()) as Rc<dyn Style>)
+//! hydrolysis::android::register_app(|env| {
+//!     let mut env = waterui::configure_environment!(env);
+//!     let style = Rc::new(Material3::defaults()) as Rc<dyn Style>;
+//!     style.install_tokens(&mut env);
+//!     (build_app(env), style)
 //! });
 //! ```
 //!
@@ -56,7 +59,7 @@ use waterui_backend_core::app::DeclaredMenuBar;
 #[cfg(not(feature = "menu"))]
 use waterui_backend_core::app::NoMenuBar;
 use waterui_backend_core::app::{App, AppMenuBar, AppParts, Windows};
-use waterui_core::contract_violation;
+use waterui_core::{Environment, contract_violation};
 
 pub use preview::register_preview;
 
@@ -71,10 +74,10 @@ pub(super) type AndroidTextEngine = crate::text::ParleyEngine;
 
 /// The app factory the Kotlin host instantiates per session create.
 ///
-/// A factory is a plain `Fn()` — the app cdylib registers it once at
-/// `JNI_OnLoad`, and every `nativeCreateSession` calls it again so a
-/// recreated activity gets a fresh `App`, not a reused tree.
-type AppFactory = Box<dyn Fn() -> InstantiatedApp + Send + Sync>;
+/// The app cdylib registers it once at `JNI_OnLoad`, and every
+/// `nativeCreateSession` invokes it with the assembled Android host
+/// environment so a recreated activity gets a fresh `App`, not a reused tree.
+type AppFactory = Box<dyn Fn(Environment) -> InstantiatedApp + Send + Sync>;
 
 #[cfg(feature = "menu")]
 pub(super) type AndroidMenuBar = Option<DeclaredMenuBar>;
@@ -98,10 +101,10 @@ static APP_FACTORY: OnceLock<AppFactory> = OnceLock::new();
 /// so a debug build panics and a release build logs the violation and keeps
 /// the first factory.
 pub fn register_app<W: Windows, M: AppMenuBar>(
-    factory: impl Fn() -> (App<W, M>, Rc<dyn crate::Style>) + Send + Sync + 'static,
+    factory: impl Fn(Environment) -> (App<W, M>, Rc<dyn crate::Style>) + Send + Sync + 'static,
 ) {
-    let factory: AppFactory = Box::new(move || {
-        let (app, style) = factory();
+    let factory: AppFactory = Box::new(move |env| {
+        let (app, style) = factory(env);
         let parts = app.into_parts();
         let env = parts.env.clone();
         let parts = parts.map_windows(|windows| RootWindows::collect(windows, &env));
@@ -212,7 +215,7 @@ fn android_log(message: &[u8]) {
 /// `None` after a [`contract_violation!`] when no app was registered: the
 /// app cdylib must call `hydrolysis::android::register_app` from
 /// `JNI_OnLoad`.
-pub(crate) fn instantiate_app() -> Option<InstantiatedApp> {
+pub(crate) fn instantiate_app(env: Environment) -> Option<InstantiatedApp> {
     let Some(factory) = APP_FACTORY.get() else {
         contract_violation!(
             "hydrolysis android: no app registered — the app cdylib must call \
@@ -220,5 +223,5 @@ pub(crate) fn instantiate_app() -> Option<InstantiatedApp> {
         );
         return None;
     };
-    Some(factory())
+    Some(factory(env))
 }

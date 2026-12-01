@@ -42,9 +42,26 @@ pub(crate) fn preview_style(
 /// This goes through the application's own composition root — `app(env)` is
 /// what installs the realizations and options the application configures
 /// (`waterui_map_gpu::MapGpu`, provider options, fonts) — so a preview sees
-/// the same environment a run would.
-pub(crate) fn app_environment() -> waterui::env::Environment {
-    let env = waterui::configure_environment!(waterui::env::Environment::new());
+/// the same environment a run would, with baseline theme tokens,
+/// `SystemColorScheme`, `ReduceMotion`, and the preview style already
+/// installed before `app(env)` runs.
+pub(crate) fn app_environment(
+    color_scheme: Option<waterui::theme::ColorScheme>,
+) -> waterui::env::Environment {
+    let style = preview_style(color_scheme);
+    let appearance = color_scheme.unwrap_or(waterui::theme::ColorScheme::Light);
+    let mut host_env = waterui::env::Environment::new();
+    host_env.insert(waterui::ReduceMotion::default());
+    let caller_env = waterui::configure_environment!(waterui::env::Environment::new());
+    let mut env = hydrolysis::theme::assemble_app_environment(
+        host_env,
+        &caller_env,
+        Some(&style),
+        appearance,
+    );
+    if let Some(scheme) = color_scheme {
+        waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
+    }
     {{ crate_name_ident }}::app(env).into_parts().env
 }
 {% endif -%}

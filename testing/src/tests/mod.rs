@@ -19,7 +19,6 @@ use accesskit::{
 use hydrolysis::InputEvent;
 use waterui::Binding;
 use waterui::ContentLedger;
-use waterui::Environment;
 use waterui::ViewExt as _;
 use waterui::accessibility::AccessibilityGeometry;
 use waterui::app::App;
@@ -672,18 +671,18 @@ fn styled_semantic_mount_installs_style_tokens_over_framework_defaults() {
 /// report the frame the mount assigned.
 #[test]
 fn styled_builder_mount_app_mounts_at_the_builder_viewport() {
-    use waterui::Environment;
     use waterui::app::App;
     use waterui::window::Window;
 
-    let app = App::new(Environment::new()).window(Window::new("", || {
-        text("app content").a11y_geometry(AccessibilityGeometry::Allocation)
-    }));
     let mut app = ui()
         .theme(token_probe::TokenProbeStyle)
         .viewport(320, 240)
         .scale_factor(2.0)
-        .mount_app(app);
+        .mount_app(|env| {
+            App::new(env).window(Window::new("", || {
+                text("app content").a11y_geometry(AccessibilityGeometry::Allocation)
+            }))
+        });
     let bounds = app.query().role(Role::LABEL).single().bounds();
     assert_eq!(bounds, NodeBounds::new(0.0, 0.0, 320.0, 240.0));
 }
@@ -695,14 +694,17 @@ fn styled_builder_mount_app_mounts_at_the_builder_viewport() {
 /// than the text's centred response.
 #[test]
 fn free_mount_app_mounts_at_the_window_frame() {
-    use waterui::Environment;
     use waterui::app::App;
     use waterui::window::Window;
 
-    let app = App::new(Environment::new()).window(Window::new("", || {
-        text("app content").a11y_geometry(AccessibilityGeometry::Allocation)
-    }));
-    let mut app = mount_app(app, token_probe::TokenProbeStyle);
+    let mut app = mount_app(
+        |env| {
+            App::new(env).window(Window::new("", || {
+                text("app content").a11y_geometry(AccessibilityGeometry::Allocation)
+            }))
+        },
+        token_probe::TokenProbeStyle,
+    );
     let bounds = app.query().role(Role::LABEL).single().bounds();
     assert_eq!(bounds, NodeBounds::new(0.0, 0.0, 800.0, 600.0));
 }
@@ -716,8 +718,7 @@ fn unstyled_mount_offscreen_panics_without_theme() {
 #[test]
 #[should_panic(expected = "requires a style")]
 fn unstyled_mount_app_panics_without_theme() {
-    let app = App::new(Environment::new()).window(Window::new("", || text("unstyled")));
-    let _ = ui().mount_app(app);
+    let _ = ui().mount_app(|env| App::new(env).window(Window::new("", || text("unstyled"))));
 }
 
 #[test]

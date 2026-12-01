@@ -3020,7 +3020,7 @@ pub(crate) fn manifest_rust_version(manifest: &toml::Value) -> Result<Option<car
 /// `[package.metadata.waterui].backend-contract` declares the integer contract
 /// a framework revision builds against. Raise both in the same commit when a
 /// change to generated backend crates breaks older framework revisions.
-pub(crate) const BACKEND_CONTRACT: u64 = 1;
+pub(crate) const BACKEND_CONTRACT: u64 = 2;
 
 /// The backend contract a `package.metadata.waterui` metadata table declares.
 ///
@@ -3650,7 +3650,7 @@ pub(crate) mod test_fixtures {
             minimum_cli_version: None,
             rust_version: None,
             metadata: toml::toml! {
-                backend-contract = 1
+                backend-contract = 2
                 apple-deployment-targets = { macos = "26.0", ios = "26.0", tvos = "26.0", watchos = "26.0", visionos = "2.5" }
                 web-frontend-apple-deployment-targets = { macos = "27.0", ios = "27.0", tvos = "27.0", watchos = "27.0", visionos = "27.0" }
                 android-min-api-level = 33
@@ -3755,7 +3755,7 @@ pub(crate) mod test_fixtures {
             minimum_cli_version: None,
             rust_version: None,
             metadata: toml::toml! {
-                backend-contract = 1
+                backend-contract = 2
                 apple-deployment-targets = { macos = "26.0", ios = "26.0", tvos = "26.0", watchos = "26.0", visionos = "2.5" }
                 web-frontend-apple-deployment-targets = { macos = "27.0", ios = "27.0", tvos = "27.0", watchos = "27.0", visionos = "27.0" }
                 android-min-api-level = 33
@@ -5660,7 +5660,7 @@ mod tests {
             minimum_cli_version: None,
             rust_version: None,
             metadata: toml::toml! {
-                backend-contract = 1
+                backend-contract = 2
                 android-min-api-level = 33
                 android-gradle-version = "9.7.1"
                 apple-backend-path = "backends/apple"
@@ -7148,7 +7148,7 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
             scaffold: BTreeMap::new(),
             experimental_packages: BTreeMap::new(),
             metadata: toml::toml! {
-                backend-contract = 1
+                backend-contract = 2
                 android-min-api-level = 33
                 android-gradle-version = "9.7.1"
                 apple-backend-path = "backends/apple"
@@ -7271,7 +7271,7 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
             },
             "metadata": {
                 "minimum-cli-version": "0.1.0",
-                "backend-contract": 1,
+                "backend-contract": 2,
                 "android-min-api-level": 33,
                 "android-gradle-version": "9.7.1",
                 "apple-backend-path": "backends/apple",

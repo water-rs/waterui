@@ -113,7 +113,9 @@ pub mod prelude {
     pub use super::views::ForEach;
     pub use waterui_core::dynamic::{DynamicHandler, watch};
 
-    pub use super::theme::{self, ColorScheme, ColorSettings, FontSettings, Theme, Tint};
+    pub use super::theme::{
+        self, ColorScheme, ColorSettings, FontSettings, SystemColorScheme, Theme, Tint,
+    };
 
     pub use super::animation::Animation;
     pub use super::key::{Key, KeyHandling, KeyPress, Modifiers, NamedKey};

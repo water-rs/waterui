@@ -278,11 +278,11 @@ impl SemanticRuntime {
         // and actions do not depend on one. No platform appearance either: the
         // scheme is Light unless the application installs its own.
         let _ = env.get_or_insert_with::<ReduceMotion, _>(Default::default);
-        crate::theme::install_theme_tokens(
-            &mut env,
-            None,
-            waterui_controls::theme::ColorScheme::Light,
-        );
+        let appearance = waterui_controls::theme::installed_system_color_scheme(&env)
+            .unwrap_or_else(|| {
+                nami::Computed::constant(waterui_controls::theme::ColorScheme::Light)
+            });
+        crate::theme::install_theme_tokens(&mut env, None, appearance);
         let fonts = build_fonts(&env);
         fonts.clone().install(&mut env);
 

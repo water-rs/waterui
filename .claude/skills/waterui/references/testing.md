@@ -309,9 +309,11 @@ per logical pixel: a `200x100` viewport then yields a `400x200` snapshot.
 thresholds, bbox approximations, dominant-color checks, and similar proxies do not verify
 appearance and should not be written.
 
-A whole `App` mounts through `waterui_testing::mount_app(app, style)`, which sizes the
-session from the window's declared frame; a host that owns the viewport and DPI — `water
-mcp` is one — uses the builder form `ui().theme(style).viewport(w,
+A whole `App` mounts through `waterui_testing::mount_app(app, style)` where `app` is a
+factory `impl FnOnce(Environment) -> App<W, M>`, sizing the session from the window's
+declared frame and assembling host signals (`SystemColorScheme`, `ReduceMotion`), baseline
+tokens, and `style` before invoking `app(env)`; a host that owns the viewport and DPI —
+`water mcp` is one — uses the builder form `ui().theme(style).viewport(w,
 h).scale_factor(dpi).mount_app(app)` instead. Either mounts only the app's first window
 and panics when the app declares none: the app's menu bar and further windows are not
 mounted, though popups the app opens at runtime (context menus, pickers) join the tree.

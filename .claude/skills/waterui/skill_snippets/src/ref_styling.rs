@@ -89,6 +89,9 @@ pub mod styling_block_02 {
 pub fn styling_color_scheme_read_prose(env: &Environment) {
     let _: Computed<ColorScheme> = waterui::theme::current_color_scheme(env);
     let _: Option<Computed<ColorScheme>> = waterui::theme::installed_color_scheme(env);
+    let _: Computed<ColorScheme> = waterui::theme::system_color_scheme(env);
+    let _: Option<Computed<ColorScheme>> = waterui::theme::installed_system_color_scheme(env);
+    let _: SystemColorScheme = SystemColorScheme::new(ColorScheme::Light);
 }
 
 // ---------------------------------------------------------------------------

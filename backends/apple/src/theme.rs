@@ -212,7 +212,9 @@ pub fn install_controller(
 /// the platform appearance changes.
 pub fn install(env: &mut Environment, scheme: ColorScheme) -> ThemeSignals {
     let scheme_binding = nami::binding(color_scheme(scheme));
-    theme::install_color_scheme(env, scheme_binding.computed());
+    let scheme_computed = scheme_binding.computed();
+    env.insert(theme::SystemColorScheme::new(scheme_computed.clone()));
+    theme::install_color_scheme(env, scheme_computed);
 
     let mut signals = ThemeSignals {
         scheme: scheme_binding,
