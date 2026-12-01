@@ -138,10 +138,10 @@ pub const fn f64_as_usize(v: f64) -> usize {
 )]
 #[cfg(any(
     test,
-    hydrolysis_winit,
     all(not(target_arch = "wasm32"), hydrolysis_cherenkov),
     all(feature = "accessibility", target_os = "android"),
-    all(target_os = "android", not(hydrolysis_hwui))
+    all(target_os = "android", not(hydrolysis_hwui)),
+    hydrolysis_win32
 ))]
 pub const fn f64_as_i32(v: f64) -> i32 {
     v as i32
@@ -189,7 +189,7 @@ pub const fn u128_as_u64(v: u128) -> u64 {
     clippy::cast_possible_truncation,
     reason = "the values are extents and counts within u32 range"
 )]
-#[cfg(test)]
+#[cfg(any(test, hydrolysis_win32))]
 pub const fn usize_as_u32(v: usize) -> u32 {
     v as u32
 }
@@ -200,7 +200,7 @@ pub const fn usize_as_u32(v: usize) -> u32 {
     clippy::cast_precision_loss,
     reason = "i32 inputs here are small coordinate offsets well below 2^24"
 )]
-#[cfg(any(test, target_os = "android"))]
+#[cfg(any(test, target_os = "android", hydrolysis_win32))]
 pub const fn i32_as_f32(v: i32) -> f32 {
     v as f32
 }
@@ -215,7 +215,8 @@ pub const fn i32_as_f32(v: i32) -> f32 {
     target_os = "android",
     feature = "list",
     feature = "picker",
-    feature = "navigation"
+    feature = "navigation",
+    hydrolysis_win32
 ))]
 pub const fn i32_as_u32(v: i32) -> u32 {
     v as u32
@@ -268,6 +269,21 @@ pub const fn usize_as_i64(v: usize) -> i64 {
     v as i64
 }
 
+/// Narrows a `usize` UTF-16 offset to `i32`, wrapping; text-field documents
+/// are far below the TSF/IMM protocol's `i32` range.
+#[cfg(all(
+    hydrolysis_win32,
+    any(feature = "text-field", feature = "secure-field")
+))]
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::cast_possible_truncation,
+    reason = "text-field UTF-16 offsets are far below i32::MAX"
+)]
+pub const fn usize_as_i32(v: usize) -> i32 {
+    v as i32
+}
+
 /// Widens an `i32` to `usize` with `as` semantics; callers clamp the JNI
 /// value with `max(0)` first, so the sign never reaches the conversion.
 #[expect(
@@ -279,8 +295,7 @@ pub const fn usize_as_i64(v: usize) -> i64 {
     all(
         all(test, not(target_arch = "wasm32")),
         any(feature = "text-field", feature = "secure-field")
-    ),
-    all(target_os = "linux", hydrolysis_winit)
+    )
 ))]
 pub const fn i32_as_usize(v: i32) -> usize {
     v as usize
@@ -320,4 +335,27 @@ pub const fn i64_as_f64(v: i64) -> f64 {
 )]
 pub const fn f64_as_i64(v: f64) -> i64 {
     v as i64
+}
+
+/// Narrows an `isize` window-long bit pattern to `u32`, keeping the low 32
+/// Win32 style bits exactly as the window manager exposes them.
+#[cfg(hydrolysis_win32)]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "Win32 window-long values carry 32-bit style bit patterns in a pointer-sized signed slot"
+)]
+pub const fn isize_as_u32(v: isize) -> u32 {
+    v as u32
+}
+
+/// Widens a `u32` window style bit pattern to the pointer-sized signed slot
+/// accepted by `SetWindowLongPtrW`.
+#[cfg(hydrolysis_win32)]
+#[expect(
+    clippy::cast_possible_wrap,
+    reason = "Win32 window styles are 32-bit bit patterns carried in a pointer-sized signed slot"
+)]
+pub const fn u32_as_isize(v: u32) -> isize {
+    v as isize
 }

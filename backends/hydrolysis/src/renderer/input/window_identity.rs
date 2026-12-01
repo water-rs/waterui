@@ -10,11 +10,8 @@ use waterui_core::{Environment, Error};
 /// renderer moves nor alias a recycled allocation (water-rs/hydrolysis#247).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowId {
-    /// A winit window — its native `winit::window::WindowId`.
-    #[cfg(hydrolysis_winit)]
-    Winit(winit::window::WindowId),
-    /// A window on a runner without a native window id — an ordinal the
-    /// registry hands out in window-creation order.
+    /// A runner-owned window identified by the ordinal the registry hands out
+    /// in window-creation order.
     Runner(u64),
     /// A renderer no runner claimed — embedded GPU hosts and renderers built
     /// directly in tests. Their mounted sources answer only to their own
@@ -23,17 +20,8 @@ pub enum WindowId {
 }
 
 impl WindowId {
-    /// The winit window this id names, when it names one.
-    #[cfg(all(hydrolysis_winit, hydrolysis_closable_windows, feature = "menu"))]
-    pub(crate) const fn as_winit(self) -> Option<winit::window::WindowId> {
-        match self {
-            Self::Winit(id) => Some(id),
-            Self::Runner(_) | Self::Orphan => None,
-        }
-    }
-
     /// The runner ordinal this id names, when it names one.
-    #[cfg(all(hydrolysis_appkit, feature = "menu"))]
+    #[cfg(all(any(hydrolysis_appkit, hydrolysis_win32), feature = "menu"))]
     pub(crate) const fn as_runner(self) -> Option<u64> {
         match self {
             Self::Runner(id) => Some(id),

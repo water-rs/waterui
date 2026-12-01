@@ -600,7 +600,7 @@ web and headless hosts).
 
 Lifecycle phases and background persistence: `AppPhase` (`Active`, `Inactive`, `Background`,
 re-exported in `waterui::app` and `waterui::prelude`) tracks the application's foreground state
-across macOS, iOS, desktop `winit`, Android, and web. `App::on_phase_change(handler)` takes
+across macOS, iOS, Linux, Windows, Android, and web. `App::on_phase_change(handler)` takes
 `(phase: AppPhase, ...extractors...) -> impl Future<Output = ()> + 'static`; multiple calls
 compose, and redundant transitions are deduplicated. On iOS, transitions to
 `AppPhase::Background` hold a `UIApplication` background task assertion around the hook future;

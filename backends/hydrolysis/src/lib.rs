@@ -157,8 +157,6 @@ pub use keyboard_types;
 pub use platform::RasterOffscreen;
 #[cfg(hydrolysis_software_surface)]
 pub use platform::SoftwareWindowSurface;
-#[cfg(all(hydrolysis_winit, hydrolysis_cpu_painter))]
-pub use platform::WinitRasterSurface;
 #[cfg(hydrolysis_runtime)]
 pub use platform::{
     BackEdge, BackNavigation, EdgeBounce, EdgeStretch, ExponentialDecay, FlingDeceleration,
@@ -180,8 +178,6 @@ pub use platform::{
 };
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 pub use platform::{OffscreenPainter, PainterUnavailable};
-#[cfg(hydrolysis_winit)]
-pub use platform::{WinitPainter, WinitPresentation, WinitWindow};
 #[cfg(hydrolysis_runtime)]
 pub use platform_view::{
     PlacementStretch, PlatformView, PlatformViewPlacement, PlatformViewSink, PlatformViewSource,

@@ -2,8 +2,8 @@
 //!
 //! Style packages (such as `hydrolysis-m3` and `hydrolysis-glass`) depend on
 //! this crate to implement [`Style`] and [`theme::WidgetTheme`] without
-//! pulling in the Hydrolysis renderer, Cherenkov GPU/CPU painters, `winit`,
-//! or Android JNI host dependencies.
+//! pulling in the Hydrolysis renderer, Cherenkov GPU/CPU painters, desktop
+//! windowing hosts, or Android JNI host dependencies.
 
 pub mod theme;
 

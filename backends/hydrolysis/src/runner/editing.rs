@@ -56,6 +56,7 @@ const CURSOR_UPDATE_FILTER_EDITOR_BOUNDS: i32 = 0x04;
 /// Filter bit for the composing text payload.
 #[cfg(any(android_platform, test))]
 const CURSOR_UPDATE_FILTER_EDITING_TEXT: i32 = 0x08;
+#[cfg(any(android_platform, hydrolysis_apple, test))]
 /// `EditorInfo.IME_ACTION_UNSPECIFIED` — a plain Enter.
 const IME_ACTION_UNSPECIFIED: i32 = 0;
 
@@ -546,7 +547,7 @@ impl EditingSession {
     /// edges are ordered and clamped into the text, and the selection and
     /// composing endpoints map through the edit exactly as for the other
     /// mutating ops.
-    #[cfg(any(hydrolysis_apple, test))]
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32, test))]
     pub fn replace_range(&mut self, editor_id: u64, start: usize, end: usize, text: &str) -> bool {
         if !self.live(editor_id) {
             return false;
@@ -562,7 +563,7 @@ impl EditingSession {
     /// `setComposingRegion`: mark a range of the existing text as composing —
     /// how an IME *uncommits* text it intends to revise (CJK reconversion).
     /// The covered text becomes pre-edit at the next flush.
-    #[cfg(any(android_platform, test))]
+    #[cfg(any(android_platform, hydrolysis_win32, test))]
     pub fn set_composing_region(&mut self, editor_id: u64, start: i32, end: i32) -> bool {
         if !self.live(editor_id) {
             return false;
@@ -695,6 +696,7 @@ impl EditingSession {
         core.perform_focused_context_action(action)
     }
 
+    #[cfg(any(android_platform, hydrolysis_apple, test))]
     /// `performEditorAction`: `IME_ACTION_UNSPECIFIED` behaves like Enter —
     /// submit when the field declares it, a newline otherwise; an explicit
     /// action only ever submits, returning false when the field declines it
@@ -840,7 +842,7 @@ impl EditingSession {
     /// The caret rectangle at the UTF-16 `offset` of the mirror text, in
     /// window logical coordinates — the geometry a platform input method
     /// places its candidate UI against.
-    #[cfg(hydrolysis_apple)]
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32))]
     pub fn caret_rect_at<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,
@@ -854,7 +856,7 @@ impl EditingSession {
 
     /// The rectangles covering the UTF-16 range `start..end` of the mirror
     /// text, one per line, in window logical coordinates.
-    #[cfg(hydrolysis_apple)]
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32))]
     pub fn range_rects<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,
@@ -874,7 +876,7 @@ impl EditingSession {
 
     /// The UTF-16 offset of the mirror text nearest the window-logical
     /// point `(x, y)`.
-    #[cfg(hydrolysis_apple)]
+    #[cfg(any(hydrolysis_apple, hydrolysis_win32))]
     pub fn offset_at_point<E: crate::text::TextEngine>(
         &self,
         snapshot: &FocusedEditorSnapshot<E>,

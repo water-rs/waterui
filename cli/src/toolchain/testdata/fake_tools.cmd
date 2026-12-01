@@ -383,7 +383,7 @@ set "krate="
 for %%a in (%*) do (
     if not defined krate (
         set "arg=%%~a"
-        if not "!arg:~0,1!"=="-" if not /i "%%a"=="install" if not /i "%%a"=="binstall" set "krate=%%a"
+        if not "!arg:~0,1!"=="-" if /i not "%%a"=="install" if /i not "%%a"=="binstall" set "krate=%%a"
     )
 )
 if defined krate if not exist "%~dp0!krate!.cmd" copy /y "%~f0" "%~dp0!krate!.cmd" >nul
