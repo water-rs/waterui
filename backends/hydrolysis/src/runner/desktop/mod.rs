@@ -659,7 +659,7 @@ where
         self.termination.request(TerminationKind::Cancellable);
     }
 
-    #[cfg(any(hydrolysis_appkit, test))]
+    #[cfg(any(hydrolysis_appkit, hydrolysis_linux, test))]
     pub fn request_required_termination(&self) {
         self.termination.request(TerminationKind::Required);
     }
