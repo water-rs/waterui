@@ -35,15 +35,7 @@ impl WindowPresentation {
         }
     }
 
-    #[cfg(all(
-        any(hydrolysis_winit, hydrolysis_linux),
-        not(target_os = "macos"),
-        hydrolysis_gpu_painter
-    ))]
-    #[expect(
-        dead_code,
-        reason = "some painter configurations negotiate output without consulting the explicit-request assertion"
-    )]
+    #[cfg(all(hydrolysis_winit, not(target_os = "macos"), hydrolysis_gpu_painter))]
     #[must_use]
     pub const fn has_explicit_request(self) -> bool {
         !matches!(self.present_mode, PresentMode::DisplaySynchronized) || self.color_space.is_some()
