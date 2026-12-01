@@ -419,10 +419,7 @@ pub enum Next {
     #[cfg_attr(hydrolysis_hwui, expect(dead_code))]
     At {
         /// When the frame is wanted.
-        #[cfg_attr(
-            not(any(hydrolysis_frame_transaction, trybuild, test)),
-            expect(dead_code)
-        )]
+        #[cfg_attr(all(target_arch = "wasm32", not(test)), expect(dead_code))]
         time: Instant,
         /// The refresh-rate vote the frame requests.
         rate: waterui_frame_rate::FrameRate,
