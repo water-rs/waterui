@@ -296,8 +296,8 @@ waterui-navigation = { version = "0.5.1", path = "components/foundation/navigati
 waterui-webview = { version = "0.5.1", path = "components/platform/webview" }
 waterui-widgets = { version = "0.5.1", path = "components/platform/widgets" }
 waterui-chromium = { version = "0.5.1", path = "components/platform/chromium" }
-waterui-browser-cef = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
-waterui-browser-wpe = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
+waterui-browser-cef = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "sync/waterui-signal", default-features = false }
+waterui-browser-wpe = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "sync/waterui-signal", default-features = false }
 wgpu-external-frame = "0.4.0"
 waterui-icon = { version = "0.5.1", path = "components/foundation/icon" }
 waterui-icons-material-icon = { version = "0.5.1", path = "components/icon/material" }
@@ -731,7 +731,7 @@ waterui-watcher-set = { path = "utils/watcher-set" }
 # once a release has these changes.
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "sync/waterui-signal" }
 # The waterkit family follows waterkit's `dev` so the framework consumes its
 # unreleased changes; the patches apply only while the `[workspace.dependencies]`
 # requirements admit `dev`'s version (0.3). Every waterkit crate the
@@ -800,12 +800,12 @@ wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame",
 
 # Split component repositories, the waterkit family and suiteki follow their
 # `main` branch; `Cargo.lock` records the exact commit.
-waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "sync/layout-transforms" }
-waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
+waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "sync/waterui-signal" }
+waterui-chart = { git = "https://github.com/water-rs/chart", branch = "sync/waterui-signal" }
 waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
 waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "main" }
-waterui-particle = { git = "https://github.com/water-rs/particle", branch = "main" }
-waterui-image = { git = "https://github.com/water-rs/image", branch = "main" }
+waterui-particle = { git = "https://github.com/water-rs/particle", branch = "sync/waterui-signal" }
+waterui-image = { git = "https://github.com/water-rs/image", branch = "sync/waterui-signal" }
 waterui-svg = { git = "https://github.com/water-rs/svg", branch = "sync/layout-transforms" }
 waterkit-build = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-camera = { git = "https://github.com/water-rs/waterkit", branch = "main" }

@@ -2129,7 +2129,7 @@ checksum = "af491d569909a7e4dee0ad7db7f5341fef5c614d5b8ec8cf765732aba3cff681"
 dependencies = [
  "serde",
  "termcolor",
- "unicode-width 0.1.14",
+ "unicode-width 0.2.2",
 ]
 
 [[package]]
@@ -4620,7 +4620,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#75d83c8cb6cc45d95b773512bf3232521f23ce09"
+source = "git+https://github.com/water-rs/hydrolysis-m3?branch=sync%2Fwaterui-signal#aec63799dd3857493577e83b95ec3b1d3bfc09e2"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
@@ -4636,6 +4636,7 @@ dependencies = [
  "waterui-layout",
  "waterui-navigation",
  "waterui-shape",
+ "waterui-signal",
  "waterui-text",
 ]
 
@@ -8506,7 +8507,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.13.0",
+ "itertools 0.14.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "syn 2.0.119",
@@ -12640,7 +12641,7 @@ dependencies = [
 [[package]]
 name = "waterui-barcode"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/barcode?branch=sync%2Flayout-transforms#bbba61a8dbfe0b5c4658cb896121193ad5ce1762"
+source = "git+https://github.com/water-rs/barcode?branch=sync%2Fwaterui-signal#086f4151b4a48f8ac613a116ccf31a4f7b1a3b5d"
 dependencies = [
  "barcoders",
  "fast_qr",
@@ -12650,12 +12651,13 @@ dependencies = [
  "waterui-core",
  "waterui-graphics",
  "waterui-layout",
+ "waterui-signal",
 ]
 
 [[package]]
 name = "waterui-browser-cef"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=main#2e87bcd8eb9d6fbde80d5685d073e5cca38193ec"
+source = "git+https://github.com/water-rs/browsers?branch=sync%2Fwaterui-signal#fb03c98bf5ddb1726fb35b56b9beef2111f6670e"
 dependencies = [
  "async-channel",
  "base64 0.23.1",
@@ -12696,7 +12698,7 @@ dependencies = [
 [[package]]
 name = "waterui-browser-wpe"
 version = "0.1.0"
-source = "git+https://github.com/water-rs/browsers?branch=main#2e87bcd8eb9d6fbde80d5685d073e5cca38193ec"
+source = "git+https://github.com/water-rs/browsers?branch=sync%2Fwaterui-signal#fb03c98bf5ddb1726fb35b56b9beef2111f6670e"
 dependencies = [
  "cookie",
  "executor-core",
@@ -12734,7 +12736,7 @@ dependencies = [
 [[package]]
 name = "waterui-chart"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/chart?branch=main#b0a62d05ab890d333330a696a267d1874ec1e63d"
+source = "git+https://github.com/water-rs/chart?branch=sync%2Fwaterui-signal#01e292a835475da1bc5aa377c74465c24f587487"
 dependencies = [
  "bytemuck",
  "nami",
@@ -12745,6 +12747,7 @@ dependencies = [
  "waterui-interaction",
  "waterui-layout",
  "waterui-shape",
+ "waterui-signal",
  "waterui-text",
 ]
 
@@ -13104,7 +13107,7 @@ dependencies = [
 [[package]]
 name = "waterui-image"
 version = "0.5.0"
-source = "git+https://github.com/water-rs/image?branch=main#e6894e5062a5a9c74b665af4142254bfb91a3cde"
+source = "git+https://github.com/water-rs/image?branch=sync%2Fwaterui-signal#31796b43336bbceb52bc4117efaa72c51bd84014"
 dependencies = [
  "half",
  "image",
@@ -13115,6 +13118,7 @@ dependencies = [
  "waterui-core",
  "waterui-graphics",
  "waterui-layout",
+ "waterui-signal",
 ]
 
 [[package]]
@@ -13490,7 +13494,7 @@ dependencies = [
 [[package]]
 name = "waterui-particle"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/particle?branch=main#e8aa6f835567143310e392f4dd77023231f8b9ff"
+source = "git+https://github.com/water-rs/particle?branch=sync%2Fwaterui-signal#9e2e8809f8c889bbd9e1a843f3fabc99d6c29f12"
 dependencies = [
  "bytemuck",
  "encase",
@@ -13500,6 +13504,7 @@ dependencies = [
  "shaderloom",
  "waterui-core",
  "waterui-graphics",
+ "waterui-signal",
 ]
 
 [[package]]
