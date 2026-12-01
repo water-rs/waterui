@@ -180,6 +180,7 @@ impl DesktopHost for FakeDesktopHost {
         window: &RootWindow<ParleyEngine>,
         _env: &Environment,
         _activates: bool,
+        _theme: &Rc<dyn crate::theme::WidgetTheme>,
     ) -> Option<(Self::WindowId, Self::PlatformWindow)> {
         if self.fail_create {
             return None;

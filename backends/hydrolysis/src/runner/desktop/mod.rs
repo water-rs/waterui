@@ -262,6 +262,7 @@ pub trait DesktopHost {
         window: &RootWindow<ParleyEngine>,
         env: &Environment,
         activates: bool,
+        theme: &Rc<dyn crate::theme::WidgetTheme>,
     ) -> Option<(Self::WindowId, Self::PlatformWindow)>;
 
     /// Returns the environment a mounted window's content runs under, layering
@@ -342,6 +343,13 @@ pub trait DesktopHost {
 pub struct AssembledDesktop<Id, W: PaintedWindow> {
     pub state: DesktopState<Id, W>,
     #[cfg(feature = "menu")]
+    #[cfg_attr(
+        all(hydrolysis_linux, not(test)),
+        expect(
+            dead_code,
+            reason = "hosts that project a native menu bar consume this signal; Linux keeps it assembled for parity"
+        )
+    )]
     pub menu_items: nami::Computed<Vec<waterui_controls::menu::ResolvedMenuItem>>,
 }
 
@@ -761,7 +769,8 @@ where
             window.frame.set((placement.place())(&monitor));
         }
 
-        let (id, mut platform) = host.create_platform_window(&window, &self.env, activates)?;
+        let (id, mut platform) =
+            host.create_platform_window(&window, &self.env, activates, &self.theme)?;
         let window_env = host.window_env(&platform, &self.env);
         platform.apply_properties(&window);
         let renderer = self.create_window_renderer();

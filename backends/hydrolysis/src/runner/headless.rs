@@ -1699,10 +1699,17 @@ impl HeadlessRuntime {
         let _ = advance_runtime(&mut self.runtime, &self.env, at);
         let animation = animation_started_at.elapsed();
         self.mount_pending_popup_windows();
+        if matches!(self.runtime.engine_next, crate::renderer::Next::At { time, .. } if time <= at)
+        {
+            self.runtime.platform.request_redraw();
+        }
         for popup in &mut self.popup_windows {
             popup.renderer.set_frame_instant(at);
             let _ = handle_input_events(popup, &self.env);
             let _ = advance_runtime(popup, &self.env, at);
+            if matches!(popup.engine_next, crate::renderer::Next::At { time, .. } if time <= at) {
+                popup.platform.request_redraw();
+            }
         }
         // A popup whose state flipped `Closed` — its menu group dismissed it
         // — leaves the merged tree. Flag the main window so the update

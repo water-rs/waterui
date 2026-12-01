@@ -16,7 +16,7 @@
 //! paying a second registration (water-rs/waterui#2287).
 
 use std::fmt::Debug;
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::rc::Rc;
 #[cfg(hydrolysis_frame_transaction)]
@@ -55,11 +55,11 @@ impl HostWake for cocoa_ui::main_queue::MainQueueWake {
 /// Android's wake: a coalescing `eventfd` the main `ALooper` watches. The
 /// load hook registers this same fd, so a wake written while the looper idles
 /// is observed on the fd the looper watches.
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 #[derive(Debug)]
 pub struct EventFdWake(OwnedFd);
 
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 impl EventFdWake {
     /// Wraps the `eventfd` every wake writes and the looper registration
     /// watches — the registration can never drift onto a different fd.
@@ -74,7 +74,7 @@ impl EventFdWake {
     }
 }
 
-#[cfg(any(target_os = "android", all(test, target_os = "linux")))]
+#[cfg(any(target_os = "android", target_os = "linux"))]
 impl HostWake for EventFdWake {
     fn wake(&self) {
         // Coalesced wake: one counter increment regardless of how many
@@ -202,7 +202,7 @@ impl<W: HostWake> HostMainThreadExecutor<W> {
 
     /// The wake the host's registration observes — the same one every waker
     /// fires.
-    #[cfg(any(android_platform, all(test, target_os = "linux")))]
+    #[cfg(any(android_platform, target_os = "linux"))]
     pub(crate) const fn wake(&self) -> &Arc<W> {
         &self.wake
     }

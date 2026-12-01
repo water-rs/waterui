@@ -8,7 +8,7 @@ use nami::Signal;
 use waterui_backend_core::window::WindowParts as WuiWindow;
 #[cfg(hydrolysis_cherenkov)]
 use waterui_backend_core::window::WindowState;
-#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux))]
 use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
 use waterui_core::contract_violation;
 use waterui_frame_rate::FrameRate;
@@ -18,14 +18,14 @@ use waterui_interaction::cursor::CursorStyle;
 use crate::engine::format_output_color;
 
 /// Creation-time window presentation policy forwarded from [`WuiWindow`].
-#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowPresentation {
     pub present_mode: PresentMode,
     pub color_space: Option<WindowColorSpace>,
 }
 
-#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux))]
 impl WindowPresentation {
     #[must_use]
     pub const fn from_parts<C, T>(window: &WuiWindow<C, T>) -> Self {
@@ -35,14 +35,25 @@ impl WindowPresentation {
         }
     }
 
-    #[cfg(all(hydrolysis_winit, not(target_os = "macos"), hydrolysis_gpu_painter))]
+    #[cfg(all(
+        any(hydrolysis_winit, hydrolysis_linux),
+        not(target_os = "macos"),
+        hydrolysis_gpu_painter
+    ))]
+    #[expect(
+        dead_code,
+        reason = "some painter configurations negotiate output without consulting the explicit-request assertion"
+    )]
     #[must_use]
     pub const fn has_explicit_request(self) -> bool {
         !matches!(self.present_mode, PresentMode::DisplaySynchronized) || self.color_space.is_some()
     }
 }
 
-#[cfg(all(any(hydrolysis_winit, hydrolysis_apple), hydrolysis_gpu_painter))]
+#[cfg(all(
+    any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux),
+    hydrolysis_gpu_painter
+))]
 const fn map_window_color_range(range: WindowColorRange) -> cherenkov_gpu::interop::ColorRange {
     match range {
         WindowColorRange::Standard => cherenkov_gpu::interop::ColorRange::Standard,
@@ -51,7 +62,10 @@ const fn map_window_color_range(range: WindowColorRange) -> cherenkov_gpu::inter
     }
 }
 
-#[cfg(all(any(hydrolysis_winit, hydrolysis_apple), hydrolysis_gpu_painter))]
+#[cfg(all(
+    any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux),
+    hydrolysis_gpu_painter
+))]
 const fn window_color_space_request(
     color_space: Option<WindowColorSpace>,
 ) -> cherenkov_gpu::interop::ColorSpaceRequest {
@@ -74,7 +88,7 @@ const fn window_color_space_request(
     }
 }
 
-#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux))]
 #[cfg(hydrolysis_gpu_painter)]
 pub const fn hydrolysis_output_request_for(
     transparent: bool,
@@ -115,7 +129,7 @@ pub const fn hydrolysis_output_request(transparent: bool) -> cherenkov_gpu::inte
 /// [`cherenkov::SurfaceError::UnsupportedTarget`] when the surface
 /// advertises nothing the request admits; the error names the request
 /// and the offer.
-#[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+#[cfg(any(all(hydrolysis_winit, not(target_os = "macos")), hydrolysis_linux))]
 #[cfg(hydrolysis_gpu_painter)]
 pub fn negotiate_host_output(
     surface: &wgpu::Surface<'_>,
@@ -329,7 +343,7 @@ pub enum GpuUnavailable {
         source: cherenkov::EngineError,
     },
     /// The window's presentation surface could not be created.
-    #[cfg(hydrolysis_winit)]
+    #[cfg(any(hydrolysis_winit, hydrolysis_linux))]
     #[error("{context}: failed to create the window's GPU surface")]
     Surface {
         /// The host step that created the surface.
@@ -340,7 +354,7 @@ pub enum GpuUnavailable {
     },
     /// The window's surface offers no output configuration the engine can
     /// present through on this adapter.
-    #[cfg(hydrolysis_winit)]
+    #[cfg(any(hydrolysis_winit, hydrolysis_linux))]
     #[error(
         "{context}: the window's surface cannot present on the GPU adapter '{adapter}': {reason}"
     )]
@@ -2027,7 +2041,7 @@ pub enum SurfaceFrame {
     },
     /// A platform surface frame presented through winit. The macOS winit
     /// window is engine-presented and acquires no frame.
-    #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+    #[cfg(any(all(hydrolysis_winit, not(target_os = "macos")), hydrolysis_linux))]
     Window {
         /// The surface texture this frame was acquired into; presenting it
         /// queues the frame for display.
@@ -2044,7 +2058,7 @@ impl SurfaceFrame {
     pub const fn texture(&self) -> &wgpu::Texture {
         match self {
             Self::Offscreen { texture, .. } => texture,
-            #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+            #[cfg(any(all(hydrolysis_winit, not(target_os = "macos")), hydrolysis_linux))]
             Self::Window { output, .. } => &output.texture,
         }
     }
@@ -2054,13 +2068,13 @@ impl SurfaceFrame {
     pub const fn view(&self) -> &wgpu::TextureView {
         match self {
             Self::Offscreen { view, .. } => view,
-            #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+            #[cfg(any(all(hydrolysis_winit, not(target_os = "macos")), hydrolysis_linux))]
             Self::Window { view, .. } => view,
         }
     }
 }
 
-#[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+#[cfg(any(all(hydrolysis_winit, not(target_os = "macos")), hydrolysis_linux))]
 #[cfg(hydrolysis_gpu_painter)]
 pub fn acquire_surface_texture(
     surface: &wgpu::Surface<'_>,
@@ -3337,10 +3351,10 @@ async fn request_instance_and_adapter(
 /// The winit side of [`request_instance_and_adapter`]: the surface has to be
 /// created on the instance that produced the adapter, so each tier creates its
 /// own surface before probing and the winning tier returns both.
-#[cfg(hydrolysis_winit)]
+#[cfg(any(hydrolysis_winit, hydrolysis_linux))]
 #[cfg(not(target_os = "macos"))]
 #[cfg(hydrolysis_gpu_painter)]
-async fn request_instance_surface_adapter(
+pub async fn request_instance_surface_adapter(
     context: &'static str,
     make_surface: impl Fn(&wgpu::Instance) -> Result<wgpu::Surface<'static>, wgpu::CreateSurfaceError>,
 ) -> Result<
@@ -3528,7 +3542,7 @@ impl OffscreenSurface {
                 // is idempotent.
                 self.generation.loss().note_frame_presented();
             }
-            #[cfg(all(hydrolysis_winit, not(target_os = "macos")))]
+            #[cfg(any(all(hydrolysis_winit, not(target_os = "macos")), hydrolysis_linux))]
             SurfaceFrame::Window { .. } => {
                 contract_violation!(
                     "hydrolysis offscreen surface received a window frame; the frame is dropped"
@@ -4512,20 +4526,22 @@ pub mod web_appearance;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 pub mod web_locale;
 
-#[cfg(hydrolysis_wayland_platform)]
-mod wayland_blur;
-
 #[cfg(hydrolysis_appkit)]
 pub mod macos_blur_behind;
 
+#[cfg(hydrolysis_linux)]
+mod linux_surface;
+#[cfg(hydrolysis_linux)]
+pub use linux_surface::{LinuxPainter, LinuxPresentation, LinuxSurfaceHandle};
+
 // Compiled under `test` on every host: the module's pure mapping seam is
 // covered off-device, while the zbus client inside stays Linux-gated.
-#[cfg(any(all(hydrolysis_winit, target_os = "linux"), test))]
+#[cfg(any(all(hydrolysis_linux, target_os = "linux"), test))]
 pub mod linux_appearance;
 
 // Compiled under `test` on every host: the portal locale parser is covered
 // off-device, while the zbus client inside stays Linux-gated.
-#[cfg(any(all(hydrolysis_winit, target_os = "linux"), test))]
+#[cfg(any(all(hydrolysis_linux, target_os = "linux"), test))]
 pub mod linux_locale;
 
 #[cfg(all(hydrolysis_winit, target_os = "windows"))]
@@ -4534,7 +4550,7 @@ pub mod native_menu_bar;
 
 /// The GPU device chain an engine-presented window renders on, shared by
 /// every window of the process: the winit desktops and the Apple hosts.
-#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux))]
 #[cfg(hydrolysis_gpu_painter)]
 #[derive(Clone, Debug)]
 pub struct EngineGpuContext {
@@ -4550,7 +4566,7 @@ pub struct EngineGpuContext {
     context: &'static str,
 }
 
-#[cfg(any(hydrolysis_winit, hydrolysis_apple))]
+#[cfg(any(hydrolysis_winit, hydrolysis_apple, hydrolysis_linux))]
 #[cfg(hydrolysis_gpu_painter)]
 impl EngineGpuContext {
     /// Opens the GPU device behind `instance`/`adapter` on the engine's
@@ -4564,7 +4580,7 @@ impl EngineGpuContext {
     /// # Errors
     /// [`GpuUnavailable`] when the adapter refuses the device or the
     /// engine cannot start on it.
-    async fn open(
+    pub(crate) async fn open(
         instance: wgpu::Instance,
         adapter: wgpu::Adapter,
         backends: wgpu::Backends,

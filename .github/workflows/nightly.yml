@@ -182,6 +182,47 @@ jobs:
         with:
           name: nightly-msrv
 
+  wayland-linux:
+    name: Wayland Linux
+    needs: target
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.target.outputs.sha }}
+      - uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-linux-deps
+        with:
+          gpu: "true"
+      - name: Install headless Wayland compositor and D-Bus session tools
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends weston dbus-x11
+      - name: Run the Vulkan Wayland window probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --locked -p hydrolysis --example window_api_probe --features accessibility,testing
+          runtime_dir="$RUNNER_TEMP/wayland-runtime"
+          mkdir -p "$runtime_dir"
+          chmod 0700 "$runtime_dir"
+          export XDG_RUNTIME_DIR="$runtime_dir"
+          export WAYLAND_DISPLAY=waterui-nightly
+          export WGPU_BACKEND=vulkan
+          dbus-run-session -- bash -euxo pipefail -c '
+            weston --backend=headless-backend.so --socket="$WAYLAND_DISPLAY" --idle-time=0 &
+            weston_pid=$!
+            trap "kill $weston_pid 2>/dev/null || true" EXIT
+            for _ in $(seq 1 100); do
+              [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ] && break
+              sleep 0.1
+            done
+            [ -S "$XDG_RUNTIME_DIR/$WAYLAND_DISPLAY" ]
+            cargo run --locked -p hydrolysis --example window_api_probe --features accessibility,testing
+          '
+
   coverage:
     name: Coverage
     needs: target
