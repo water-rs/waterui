@@ -1815,14 +1815,14 @@ impl HeadlessRuntime {
         self.mount_pending_popup_windows();
         if matches!(self.runtime.engine_next, crate::renderer::Next::At { time, .. } if time <= at)
         {
-            self.runtime.platform.request_redraw();
+            self.runtime.request_redraw();
         }
         for popup in &mut self.popup_windows {
             popup.renderer.set_frame_instant(at);
             let _ = handle_input_events(popup, &self.env);
             let _ = advance_runtime(popup, &self.env, at);
             if matches!(popup.engine_next, crate::renderer::Next::At { time, .. } if time <= at) {
-                popup.platform.request_redraw();
+                popup.request_redraw();
             }
         }
         // A popup whose state flipped `Closed` — its menu group dismissed it
@@ -2594,6 +2594,129 @@ mod hdr_capture_tests {
         assert!(
             max_channel > 1.5,
             "CPU painter HDR capture must preserve >1.0 EDR highlights, got max_channel={max_channel}"
+        );
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod engine_next_tests {
+    use super::*;
+    use crate::renderer::Next;
+    use crate::renderer::tests::{MinimalTestTheme, test_environment};
+    use core::time::Duration;
+    use std::time::Instant;
+    use waterui_core::{AnyView, handler::AnyViewBuilder};
+    use waterui_frame_rate::FrameRate;
+
+    fn idle_runtime(start: Instant) -> (HeadlessRuntime, Instant) {
+        let mut runtime = HeadlessRuntime::new_for_tests(
+            test_environment(),
+            AnyViewBuilder::<AnyView>::new(|| AnyView::new(waterui::text!("Idle"))),
+            64,
+            32,
+            MinimalTestTheme::default(),
+        );
+        let mut at = start;
+        let mut quiesced = false;
+        for _ in 0..16 {
+            let result = runtime.pump_at(false, at);
+            if runtime.is_settled() && !result.profile().counters().rendered() {
+                quiesced = true;
+                break;
+            }
+            at += Duration::from_millis(16);
+        }
+        assert!(
+            quiesced,
+            "test runtime never reached an idle non-rendering pump"
+        );
+        (runtime, at)
+    }
+
+    #[test]
+    fn pump_at_renders_due_engine_next_without_busy_spinning_future_deadlines() {
+        let (mut runtime, t0) = idle_runtime(Instant::now());
+
+        let due_at = t0 + Duration::from_millis(16);
+        runtime.runtime.engine_next = Next::At {
+            time: due_at,
+            rate: FrameRate::FAST,
+        };
+
+        let early = runtime.pump_at(false, t0 + Duration::from_millis(8));
+        assert!(
+            !early.profile().counters().rendered(),
+            "a future Next::At deadline must not render before its instant"
+        );
+        assert!(matches!(runtime.runtime.engine_next, Next::At { .. }));
+
+        let due = runtime.pump_at(false, due_at);
+        assert!(
+            due.profile().counters().rendered(),
+            "a due Next::At deadline must render when at reaches time"
+        );
+        assert!(matches!(runtime.runtime.engine_next, Next::Idle));
+
+        runtime.set_hidden_for_tests(true);
+        runtime.runtime.engine_next = Next::At {
+            time: due_at + Duration::from_millis(16),
+            rate: FrameRate::FAST,
+        };
+        let hidden = runtime.pump_at(false, due_at + Duration::from_millis(32));
+        assert!(
+            !hidden.profile().counters().rendered(),
+            "a hidden runtime must not schedule Next::At redraws"
+        );
+
+        runtime.set_hidden_for_tests(false);
+        let restored = runtime.pump_at(false, due_at + Duration::from_millis(32));
+        assert!(
+            restored.profile().counters().rendered(),
+            "un-hiding the runtime must render the pending Next::At frame"
+        );
+        assert!(matches!(runtime.runtime.engine_next, Next::Idle));
+    }
+
+    #[test]
+    fn pump_at_renders_due_popup_engine_next_without_busy_spinning_future_deadlines() {
+        let (mut runtime, t0) = idle_runtime(Instant::now());
+
+        let popup = root_window(
+            Window::new("", || AnyView::new(waterui::text!("Popup"))),
+            &runtime.env,
+        );
+        runtime.pending_window_queue.borrow_mut().push(popup);
+        let mut at = t0 + Duration::from_millis(16);
+        for _ in 0..16 {
+            let _ = runtime.pump_at(false, at);
+            if runtime.popup_windows.len() == 1 && runtime.is_settled() {
+                break;
+            }
+            at += Duration::from_millis(16);
+        }
+        assert_eq!(runtime.popup_windows.len(), 1);
+        assert!(runtime.is_settled(), "popup runtime never settled");
+
+        let settle_at = at + Duration::from_millis(16);
+        let _ = runtime.pump_at(false, settle_at);
+        assert!(matches!(runtime.popup_windows[0].engine_next, Next::Idle));
+
+        let due_at = settle_at + Duration::from_millis(16);
+        runtime.popup_windows[0].engine_next = Next::At {
+            time: due_at,
+            rate: FrameRate::FAST,
+        };
+
+        let _ = runtime.pump_at(false, settle_at + Duration::from_millis(8));
+        assert!(
+            matches!(runtime.popup_windows[0].engine_next, Next::At { .. }),
+            "a popup window must not render before its Next::At deadline"
+        );
+
+        let _ = runtime.pump_at(false, due_at);
+        assert!(
+            matches!(runtime.popup_windows[0].engine_next, Next::Idle),
+            "a popup window must render once at reaches its Next::At deadline"
         );
     }
 }
