@@ -394,7 +394,7 @@ impl<V> fmt::Debug for AnyViewBuilder<V> {
 mod tests {
     use super::*;
     use crate::extract::State;
-    use alloc::rc::Rc;
+    use alloc::{rc::Rc, string::ToString};
     use core::cell::Cell;
 
     #[test]

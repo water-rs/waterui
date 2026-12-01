@@ -10,7 +10,7 @@ use core::{cell::RefCell, fmt, future::Future, pin::Pin};
 use nami::Signal;
 use nami::watcher::BoxWatcherGuard;
 use waterui_core::{
-    Environment, LatestDispatch, Metadata, Retain, View,
+    Environment, Metadata, Retain, View,
     extract::State,
     handler::{
         BoxedAction, BoxedActionOnce, EventHandler, Handler, HandlerOnce, ReportExtraction,
@@ -19,6 +19,7 @@ use waterui_core::{
     layout::Point,
     metadata::MetadataKey,
 };
+use waterui_watcher_set::LatestDispatch;
 
 /// Lifecycle events that occur once per view attachment/detachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

@@ -1,0 +1,23 @@
+[package]
+name = "waterui-signal"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+license.workspace = true
+readme = "README.md"
+repository.workspace = true
+description = "Signal composition, f32 coercion, and main-thread confinement helpers for WaterUI"
+keywords = ["signal", "reactive", "main-thread", "no-std", "waterui"]
+categories = ["no-std", "gui"]
+
+[dependencies]
+nami.workspace = true
+num-traits = { version = "0.2", default-features = false }
+
+[features]
+default = ["std"]
+std = ["nami/std"]
+
+[lints]
+workspace = true

@@ -274,6 +274,7 @@ waterui-resources = { version = "0.5.1", path = "utils/resources" }
 # Renamed and extracted to water-rs/suiteki.
 suiteki = { version = "0.1", features = ["nami"] }
 waterui-url = { version = "0.5.1", path = "utils/url" }
+waterui-signal = { version = "0.5.1", path = "utils/signal" }
 waterui-watcher-set = { version = "0.5.1", path = "utils/watcher-set" }
 waterui-text = { version = "0.5.1", path = "components/foundation/text", default-features = false }
 waterui-media = { version = "0.5.1", path = "components/multimedia/media" }
@@ -719,6 +720,7 @@ waterui-webview = { path = "components/platform/webview" }
 # must resolve to the in-tree members or the engine traits split across two
 # copies of each.
 waterui-chromium = { path = "components/platform/chromium" }
+waterui-signal = { path = "utils/signal" }
 waterui-watcher-set = { path = "utils/watcher-set" }
 # `hydrolysis-m3` declares its renderer requirement against the registry;
 # this entry makes it resolve to the in-tree backend so the graph carries
@@ -843,3 +845,4 @@ homedir = { git = "https://github.com/water-rs/homedir", branch = "windows-0.62-
 [patch."https://github.com/water-rs/waterui"]
 waterui-accessibility = { path = "components/foundation/accessibility" }
 waterui-interaction = { path = "components/foundation/interaction" }
+waterui-signal = { path = "utils/signal" }

@@ -48,9 +48,10 @@ use alloc::{rc::Rc, string::String, vec::Vec};
 
 use nami::{Computed, Signal, SignalExt, impl_constant, signal::IntoSignal};
 use waterui_core::{
-    Environment, IntoSignalF32, Str, contract_violation,
+    Environment, Str, contract_violation,
     resolve::{AnyResolvable, Resolvable},
 };
+use waterui_signal::IntoSignalF32;
 
 /// Font configuration for text rendering.
 ///

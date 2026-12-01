@@ -22,15 +22,14 @@
 //! });
 use crate::backend::{Backend, ChildSlot, MapSlots};
 use crate::components::metadata::Retain;
-use crate::{
-    AnyView, Environment, LatestDispatch, Metadata, Native, NativeView, SerialDispatch, View,
-};
+use crate::{AnyView, Environment, Metadata, Native, NativeView, View};
 use alloc::rc::Rc;
 use core::cell::RefCell;
 use core::marker::PhantomData;
 use nami::watcher::Context;
 use nami::{Signal, watcher::Metadata as WatcherMetadata};
 use waterui_macros::state;
+use waterui_watcher_set::{LatestDispatch, SerialDispatch};
 
 /// A view whose content is replaced at runtime, by a [`DynamicHandler`].
 ///

@@ -60,7 +60,7 @@ mod real {
     use objc2_foundation::{NSDate, NSDefaultRunLoopMode, NSRunLoop};
     use serde_json::Value;
     use tiny_http::{Header, Response, Server};
-    use waterui_core::MainThreadBound;
+    use waterui_signal::MainThreadBound;
     use waterui_webview::{
         BackendEvent, BridgeOrigins, IntoJsReply, JsReply, Json, OriginPolicy, ScriptInjectionTime,
         ScriptMessageHandler, Url, UserScript, WatcherGuard, WebViewConfig, WebViewController as _,

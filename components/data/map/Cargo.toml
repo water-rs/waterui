@@ -12,6 +12,7 @@ categories = ["gui"]
 
 [dependencies]
 waterui-core.workspace = true
+waterui-signal.workspace = true
 waterui-text.workspace = true
 suiteki.workspace = true
 waterkit-location.workspace = true

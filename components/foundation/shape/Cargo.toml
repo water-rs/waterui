@@ -12,6 +12,7 @@ categories = ["gui"]
 
 [dependencies]
 waterui-core.workspace = true
+waterui-signal.workspace = true
 waterui-graphics = { workspace = true, default-features = false }
 waterui-layout.workspace = true
 nami.workspace = true

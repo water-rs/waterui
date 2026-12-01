@@ -145,7 +145,6 @@ use nami::watcher::BoxWatcherGuard;
 use nami::{Binding, Computed};
 use std::rc::{Rc, Weak};
 use waterui_backend_core::scroll::animated_row_scroll_approach;
-use waterui_core::MainThreadBound;
 use waterui_core::animation::Animation;
 use waterui_core::id::Id as RawId;
 use waterui_core::layout::{LayoutPriority, PlacedGeometry, Point, Rect, Size, UnitPoint};
@@ -153,6 +152,7 @@ use waterui_core::views::{AnyViews, AnyViewsSnapshot};
 use waterui_layout::scroll::{
     Axis as ScrollAxis, ScrollCollectionId, ScrollDriver, ScrollItemTarget, ScrollTarget,
 };
+use waterui_signal::MainThreadBound;
 
 /// The type-erased item identity used by [`CollectionNode`]'s reconcile.
 type CollectionItemId = RawId;

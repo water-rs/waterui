@@ -10,7 +10,8 @@ extern crate alloc;
 
 use nami::{Computed, SignalExt as _, signal::IntoSignal};
 use waterui_color::Color;
-use waterui_core::{Environment, flatten_signal};
+use waterui_core::Environment;
+use waterui_signal::flatten_signal;
 
 use crate::draw;
 use crate::gradient::Gradient;

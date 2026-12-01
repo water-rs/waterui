@@ -17,6 +17,7 @@ erased-dispatch = ["waterui-core/erased-dispatch"]
 
 [dependencies]
 waterui-core.workspace = true
+waterui-signal.workspace = true
 waterui-contract.workspace = true
 nami.workspace = true
 smallvec.workspace = true

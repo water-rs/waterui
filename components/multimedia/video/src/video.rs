@@ -29,10 +29,11 @@ use waterui_core::handler::{
     BoxedEventAction, EventHandler, ReportExtraction as _, boxed_event_handler,
 };
 use waterui_core::{
-    Angle, Binding, Computed, Environment, Native, NativeView, SerialDispatch, View, binding,
-    contract_violation, layout::StretchAxis,
+    Angle, Binding, Computed, Environment, Native, NativeView, View, binding, contract_violation,
+    layout::StretchAxis,
 };
 pub use waterui_layout::ContentMode;
+use waterui_watcher_set::SerialDispatch;
 
 use crate::{
     Url,
