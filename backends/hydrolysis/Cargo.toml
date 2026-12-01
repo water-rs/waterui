@@ -13,6 +13,7 @@ categories = ["gui", "graphics"]
 
 [dependencies]
 hydrolysis-style.workspace = true
+waterui-animation.workspace = true
 waterui-core.workspace = true
 waterui-signal.workspace = true
 waterui-frame-rate.workspace = true

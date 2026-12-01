@@ -496,17 +496,19 @@ mod tests {
         assert_eq!(source.snapshot(), 3);
     }
 
-    /// A change that carries `NoAnimation` must reach the receiver with that
-    /// metadata, so a structural transition can be suppressed.
+    /// Change metadata attached to a watched signal must reach the receiver,
+    /// so structural sites can inspect it.
     #[test]
     fn watch_forwards_change_metadata_to_the_receiver() {
-        use crate::animation::NoAnimation;
         use nami::SignalExt as _;
+
+        #[derive(Clone, Copy)]
+        struct ChangeMarker;
 
         let source = Binding::new(1_i32);
         let seen = Rc::new(RefCell::new(Vec::new()));
         let env = Environment::new();
-        let view = Dynamic::watch(source.with(NoAnimation), |value| {
+        let view = Dynamic::watch(source.with(ChangeMarker), |value| {
             Metadata::new(
                 (),
                 Probe(usize::try_from(value).expect("watch values are non-negative")),
@@ -520,14 +522,14 @@ mod tests {
             let seen = Rc::clone(&seen);
             move |context| {
                 seen.borrow_mut()
-                    .push(context.metadata().try_get::<NoAnimation>().is_some());
+                    .push(context.metadata().try_get::<ChangeMarker>().is_some());
             }
         });
 
         source.set(2);
 
         // The initial snapshot carries only `DynamicInitialContent`; the
-        // change made through `.with(NoAnimation)` carries `NoAnimation`.
+        // change made through `.with(ChangeMarker)` carries `ChangeMarker`.
         assert_eq!(&*seen.borrow(), &[false, true]);
     }
 }

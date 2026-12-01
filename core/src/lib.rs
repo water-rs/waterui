@@ -93,19 +93,13 @@ extern crate alloc;
 
 #[macro_use]
 mod macros;
-mod angle;
-mod animation_system;
 mod components;
 mod foundation;
 mod ui;
 
-pub use angle::Angle;
-pub use animation::{Animatable, AnimationExt, AnimationTrack};
-pub use animation_system::{animation, easing, vector_arithmetic};
 pub use anyhow::Error;
 pub use anyview::AnyView;
 pub use components::*;
-pub use easing::{EasingCurve, Interpolatable};
 pub use env::Environment;
 pub use extract::State;
 pub use foundation::{env, extract, handler, id, plugin, resolve};

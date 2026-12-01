@@ -3,7 +3,7 @@
 
 use core::time::Duration;
 
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::layout::{LayoutDirection, Size};
 use waterui_structural_transition::{
     PropertyTransition, Transition, TransitionGeometry, TransitionPhase, TransitionProperties,

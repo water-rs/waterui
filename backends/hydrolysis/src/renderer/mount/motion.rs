@@ -19,8 +19,8 @@ use cherenkov_record::{
 };
 use nami::Signal;
 use nami::watcher::{BoxWatcherGuard, Context, Metadata, WatcherManager, WatcherManagerGuard};
+use waterui_animation::animation::ChangeAnimation;
 use waterui_backend_core::frame_signals::FrameSignals;
-use waterui_core::animation::ChangeAnimation;
 use waterui_graphics::animation::engine_animation;
 
 use super::placement::PlacementClock;

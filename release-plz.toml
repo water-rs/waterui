@@ -116,6 +116,10 @@ name = "waterui-accessibility"
 version_group = "waterui"
 
 [[package]]
+name = "waterui-animation"
+version_group = "waterui"
+
+[[package]]
 name = "waterui-interaction"
 version_group = "waterui"
 

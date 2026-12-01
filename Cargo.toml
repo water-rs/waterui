@@ -288,6 +288,7 @@ waterui-graphics = { version = "0.5.1", path = "components/visual/graphics", def
 waterui-shape = { version = "0.5.1", path = "components/foundation/shape", default-features = false }
 waterui-structural-transition = { version = "0.5.1", path = "components/foundation/transition" }
 waterui-accessibility = { version = "0.5.1", path = "components/foundation/accessibility" }
+waterui-animation = { version = "0.5.1", path = "components/foundation/animation" }
 waterui-interaction = { version = "0.5.1", path = "components/foundation/interaction" }
 waterui-svg = "0.4.0"
 waterui-math = "0.2.0"
@@ -690,6 +691,7 @@ shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
 # published crates keep their registry pins.
 waterui-core = { path = "core" }
 waterui-accessibility = { path = "components/foundation/accessibility" }
+waterui-animation = { path = "components/foundation/animation" }
 waterui-interaction = { path = "components/foundation/interaction" }
 waterui-graphics = { path = "components/visual/graphics" }
 waterui-layout = { path = "components/foundation/layout" }
@@ -731,7 +733,7 @@ waterui-watcher-set = { path = "utils/watcher-set" }
 # once a release has these changes.
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "sync/waterui-signal" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "sync/waterui-animation" }
 # The waterkit family follows waterkit's `dev` so the framework consumes its
 # unreleased changes; the patches apply only while the `[workspace.dependencies]`
 # requirements admit `dev`'s version (0.3). Every waterkit crate the
@@ -801,9 +803,9 @@ wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame",
 # Split component repositories, the waterkit family and suiteki follow their
 # `main` branch; `Cargo.lock` records the exact commit.
 waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "sync/waterui-signal" }
-waterui-chart = { git = "https://github.com/water-rs/chart", branch = "sync/waterui-signal" }
-waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
-waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "main" }
+waterui-chart = { git = "https://github.com/water-rs/chart", branch = "sync/waterui-animation" }
+waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "sync/waterui-animation" }
+waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "sync/waterui-animation" }
 waterui-particle = { git = "https://github.com/water-rs/particle", branch = "sync/waterui-signal" }
 waterui-image = { git = "https://github.com/water-rs/image", branch = "sync/waterui-signal" }
 waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
@@ -839,10 +841,12 @@ suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
 # `windows = "0.62"` requirement bump (renaming `Error::from_win32` to
 # `from_thread`); drop the pin once an upstream release admits 0.62.
 homedir = { git = "https://github.com/water-rs/homedir", branch = "windows-0.62-signed" }
-# Split repositories depend on `waterui-accessibility` and `waterui-interaction`
-# from git until their first crates.io release; resolve them to the in-tree
-# workspace crates so only one copy exists in the graph.
+# Split repositories depend on `waterui-accessibility`, `waterui-animation`,
+# and `waterui-interaction` from git until their first crates.io release;
+# resolve them to the in-tree workspace crates so only one copy exists in the
+# graph.
 [patch."https://github.com/water-rs/waterui"]
 waterui-accessibility = { path = "components/foundation/accessibility" }
+waterui-animation = { path = "components/foundation/animation" }
 waterui-interaction = { path = "components/foundation/interaction" }
 waterui-signal = { path = "utils/signal" }

@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use cherenkov_record::Recorder;
 use kurbo::{Rect, Vec2};
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::layout::LayoutDirection;
 use waterui_interaction::interaction::InteractionState;
 
@@ -694,7 +694,7 @@ mod tests {
 
     use cherenkov_record::{Paint, WorkingColor};
     use kurbo::{Rect, Vec2};
-    use waterui_core::animation::Animation;
+    use waterui_animation::animation::Animation;
 
     use super::super::CornerShape;
     use super::{

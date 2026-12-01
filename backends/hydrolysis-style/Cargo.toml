@@ -15,6 +15,7 @@ categories = ["gui", "graphics"]
 cherenkov-record.workspace = true
 kurbo.workspace = true
 nami.workspace = true
+waterui-animation.workspace = true
 waterui-controls.workspace = true
 waterui-core.workspace = true
 waterui-graphics.workspace = true

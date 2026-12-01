@@ -487,7 +487,7 @@ mod tests {
 
     #[test]
     fn angular_gradient_maps_a_partial_sweep() {
-        use waterui_core::Angle;
+        use waterui_animation::Angle;
 
         let gradient = Gradient::angular(
             vec![
@@ -522,7 +522,7 @@ mod tests {
 
     #[test]
     fn angular_gradient_with_a_full_turn_sweep_ends_at_location_one() {
-        use waterui_core::Angle;
+        use waterui_animation::Angle;
 
         let gradient = Gradient::angular(
             vec![(0.0, working(RED)), (1.0, working(BLUE))],

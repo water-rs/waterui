@@ -703,7 +703,7 @@ mod tests {
             icon_label_spacing: 4.0,
             icon_size: 24.0,
         };
-        let motion = Motion::uniform(waterui_core::animation::Animation::linear(
+        let motion = Motion::uniform(waterui_animation::animation::Animation::linear(
             Duration::from_millis(10),
         ));
         let chrome = Chrome::new(
@@ -755,7 +755,7 @@ mod tests {
 
         let vertical = TabsMetrics::new(62.0, 64.0, 12.0, 1.5, 23.0);
         let horizontal = TabsMetrics::new(48.0, 64.0, 16.0, 8.0, 18.0);
-        let motion = Motion::uniform(waterui_core::animation::Animation::linear(
+        let motion = Motion::uniform(waterui_animation::animation::Animation::linear(
             Duration::from_millis(10),
         ));
         let chrome = Chrome::new(

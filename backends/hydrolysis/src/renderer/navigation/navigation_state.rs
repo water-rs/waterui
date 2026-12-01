@@ -1480,7 +1480,7 @@ mod tests {
     use crate::text::ParleyEngine;
     use crate::theme::NavigationMotion;
     use std::time::{Duration, Instant};
-    use waterui_core::EasingCurve;
+    use waterui_animation::EasingCurve;
     use waterui_core::layout::LayoutDirection;
 
     fn material_navigation_motion() -> NavigationMotion {

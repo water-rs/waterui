@@ -214,7 +214,7 @@ fn solid_image() -> waterui_graphics::canvas::ImageSource {
 
 #[test]
 fn transformed_image_brushes_count() {
-    use waterui_core::Angle;
+    use waterui_animation::Angle;
     use waterui_core::layout::{Point as LPoint, Rect as LRect, Size as LSize};
     use waterui_graphics::canvas::{Canvas, ImagePattern, Paint, Path};
     use waterui_layout::Affine2;

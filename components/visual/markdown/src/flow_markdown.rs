@@ -16,9 +16,9 @@ use nami::{
 use native_executor::sleep;
 use suiteki::Str;
 use tree_sitter::{InputEdit, Parser, Point, Tree};
+use waterui_animation::animation::Animation;
 use waterui_core::{
     Metadata, Retain, View,
-    animation::Animation,
     dynamic::{Dynamic, DynamicHandler},
     id::Identifiable,
 };

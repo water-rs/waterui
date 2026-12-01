@@ -20,8 +20,8 @@ use cocoa_ui::slider::ValueAnimation;
 use cocoa_ui::{PlatformView, Rect, Retained, view};
 use nami::watcher::Metadata;
 use nami::{Binding, Computed, Signal};
+use waterui_animation::animation::ChangeAnimation;
 use waterui_controls::slider::{SliderConfig, clamp_value_to_range, snap};
-use waterui_core::animation::ChangeAnimation;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, Size, StretchAxis, SubView,
     ViewDimensions,
@@ -490,7 +490,7 @@ pub fn realize_slider_config(config: SliderConfig<Held>, ctx: &RenderContext<'_>
 mod tests {
     use core::time::Duration;
 
-    use waterui_core::animation::{Animation, NoAnimation};
+    use waterui_animation::animation::{Animation, NoAnimation};
 
     use super::*;
 

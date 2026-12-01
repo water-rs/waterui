@@ -17,7 +17,7 @@
 //! `sublayerTransform` is not part of that sync.
 
 use nami::watcher::Metadata as WatchMetadata;
-use waterui_core::animation::ChangeAnimation;
+use waterui_animation::animation::ChangeAnimation;
 
 use cocoa_ui::core_animation::Playback;
 use cocoa_ui::objc2_quartz_core::CATransform3D;

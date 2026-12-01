@@ -24,6 +24,7 @@ use native_executor::sleep;
 use waterui_accessibility::{
     AccessibilityAnnouncer, AccessibilityLiveRegion, AccessibilityRole, LiveRegion,
 };
+use waterui_animation::animation::Animation;
 use waterui_backend_core::{Environment, SlotView};
 use waterui_controls::button::{Button, ButtonStyle, button};
 use waterui_controls::label::{Label, label};
@@ -33,7 +34,6 @@ use waterui_controls::snackbar::{
 };
 use waterui_controls::theme::ForegroundOverride;
 use waterui_controls::theme::color::{Accent, Border, Foreground, Surface};
-use waterui_core::animation::Animation;
 use waterui_core::env::Installed;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, ProposalSize, Rect, ResolvedExtent, StretchAxis, SubView,

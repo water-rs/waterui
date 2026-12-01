@@ -10,9 +10,10 @@
 use core::time::Duration;
 
 use nami::{Computed, SignalExt as _, signal::IntoComputed};
-use waterui_core::animation::{Animation, Repeat};
+use waterui_animation::Angle;
+use waterui_animation::animation::{Animation, Repeat};
 use waterui_core::layout::{Point, Size};
-use waterui_core::{Angle, Environment, View, contract_violation};
+use waterui_core::{Environment, View, contract_violation};
 use waterui_graphics::Paint;
 use waterui_graphics::backend::draw;
 use waterui_graphics::canvas::{

@@ -107,13 +107,13 @@ mod imp {
     use cocoa_ui::main_queue::enqueue_local;
     use cocoa_ui::{MainThreadMarker, Retained};
     use nami::{Binding, Computed, Signal};
+    use waterui_animation::animation::ChangeAnimation;
     use waterui_backend_core::Environment;
     use waterui_backend_core::window::{
         Activation, PresentMode, ResolvedWindowBackground, UserAttention, Window, WindowColorRange,
         WindowColorSpace, WindowHandle, WindowLevel, WindowState, WindowStyle as WuiStyle,
         WindowToolbar,
     };
-    use waterui_core::animation::ChangeAnimation;
     use waterui_core::handler::ViewBuilder;
 
     use crate::contract::KeepAlive;

@@ -53,7 +53,7 @@ pub fn artifact_snapshot_path(suite: &str, case: &str, stage: &str) -> PathBuf {
 pub fn plain_toggle_control() -> crate::theme::ToggleControl {
     crate::theme::ToggleControl::new(
         kurbo::Size::new(10.0, 20.0),
-        crate::theme::Motion::uniform(waterui_core::animation::Animation::linear(
+        crate::theme::Motion::uniform(waterui_animation::animation::Animation::linear(
             std::time::Duration::from_millis(100),
         )),
     )
@@ -73,7 +73,7 @@ pub fn plain_chrome() -> crate::theme::Chrome {
         )),
         PressFeedback::new(),
         FocusIndicator::Tint,
-        Motion::uniform(waterui_core::animation::Animation::linear(
+        Motion::uniform(waterui_animation::animation::Animation::linear(
             std::time::Duration::from_millis(15),
         )),
     )
@@ -112,7 +112,7 @@ pub const fn plain_navigation_metrics() -> crate::theme::NavigationMetrics {
 pub const fn plain_navigation_motion() -> crate::theme::NavigationMotion {
     crate::theme::NavigationMotion {
         transition_duration: std::time::Duration::from_millis(450),
-        transition_easing: waterui_core::easing::EasingCurve::bezier(0.2, 0.0, 0.0, 1.0),
+        transition_easing: waterui_animation::easing::EasingCurve::bezier(0.2, 0.0, 0.0, 1.0),
         shared_axis_slide_distance: 30.0,
         fade_through_threshold: 0.35,
     }
@@ -150,7 +150,7 @@ pub const fn plain_tabs_metrics() -> crate::theme::TabsMetrics {
 #[must_use]
 #[cfg(waterui_feature = "navigation")]
 pub fn plain_tabs_motion() -> crate::theme::Motion {
-    crate::theme::Motion::uniform(waterui_core::animation::Animation::linear(
+    crate::theme::Motion::uniform(waterui_animation::animation::Animation::linear(
         std::time::Duration::from_millis(15),
     ))
 }
@@ -242,9 +242,9 @@ pub fn plain_list_look() -> crate::theme::ListLook {
             swipe_threshold: 0.5,
             reorder_threshold: 0.5,
             slop: 8.0,
-            settle: waterui_core::animation::Animation::linear(std::time::Duration::from_millis(
-                15,
-            )),
+            settle: waterui_animation::animation::Animation::linear(
+                std::time::Duration::from_millis(15),
+            ),
         },
         Custom::new((), |_recorder, _frame, ()| {}),
         Custom::new((), |_recorder, _frame, ()| {}),
@@ -342,7 +342,7 @@ pub fn plain_radio_group_look() -> crate::theme::RadioGroupLook {
     RadioGroupLook::new(
         ToggleControl::new(
             kurbo::Size::new(16.0, 16.0),
-            Motion::uniform(waterui_core::animation::Animation::linear(
+            Motion::uniform(waterui_animation::animation::Animation::linear(
                 std::time::Duration::from_millis(1),
             )),
         )
@@ -410,7 +410,7 @@ pub fn plain_segmented_look() -> crate::theme::SegmentedLook {
             waterui_text::font::Font::default(),
             waterui_graphics::Color::new(waterui_controls::theme::color::Foreground),
         ),
-        Motion::uniform(waterui_core::animation::Animation::linear(
+        Motion::uniform(waterui_animation::animation::Animation::linear(
             std::time::Duration::from_millis(15),
         )),
     )
@@ -429,7 +429,7 @@ pub fn plain_text_field_look(
     use crate::theme::{Caret, FloatingLabel, Label, TextCaretMotion, TextFieldLook, ValueMotion};
     use cherenkov_record::Paint;
     use std::time::Duration;
-    use waterui_core::animation::Animation;
+    use waterui_animation::animation::Animation;
     use waterui_graphics::color::Srgb;
     let label = FloatingLabel::new(
         Label::new(),
@@ -497,8 +497,8 @@ mod test_style {
         waterui_feature = "color-picker"
     ))]
     use crate::theme::{TextFieldLook, TextFieldSpec};
+    use waterui_animation::animation::Animation;
     use waterui_core::Environment;
-    use waterui_core::animation::Animation;
     use waterui_graphics::color::Color;
 
     type TokenInstaller = std::sync::Arc<dyn Fn(&mut Environment) + Send + Sync>;

@@ -24,7 +24,7 @@ use waterui_capture::ViewRenderer;
 #[cfg(waterui_feature = "capture")]
 use waterui_capture::view_renderer::CaptureBinder;
 
-use waterui_core::animation::FrameRateVote;
+use waterui_animation::animation::FrameRateVote;
 use waterui_core::backend::{Backend, DynBackend, ErasedPayload, HookSlot, MapSlots, cast};
 use waterui_core::metadata::MetadataKey;
 use waterui_core::view::hook::{ComposeErased, ErasedHooks, HookList, HookableView};

@@ -375,7 +375,7 @@ pub fn realize_shadow_metadata(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use waterui_core::Angle;
+    use waterui_animation::Angle;
     use waterui_shape::ShapeKind as WaterShapeKind;
 
     #[test]

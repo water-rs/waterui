@@ -1805,13 +1805,13 @@ mod tests {
     use kurbo::Rect;
     use nami::{Signal as _, SignalExt as _, constant};
     use std::borrow::Cow;
+    use waterui_animation::animation::Animation;
     use waterui_controls::ControlSize;
     use waterui_controls::button::{ButtonRole, ButtonStyle};
     #[cfg(feature = "menu")]
     use waterui_controls::menu::{Menu, ResolvedMenu};
     use waterui_controls::theme::{color::Error as ThemeError, install_color_signal};
     use waterui_core::Environment;
-    use waterui_core::animation::Animation;
     #[cfg(feature = "menu")]
     use waterui_core::backend::peel_native;
     use waterui_core::layout::{ProposalSize, Size};

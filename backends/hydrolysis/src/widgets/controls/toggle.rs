@@ -695,8 +695,8 @@ mod tests {
     use crate::theme::{Motion, ToggleControl};
     use kurbo::Rect;
     use std::time::Duration;
+    use waterui_animation::animation::Animation;
     use waterui_controls::toggle::ToggleStyle;
-    use waterui_core::animation::Animation;
     use waterui_core::layout::{LayoutDirection, Size};
 
     fn control(width: f64, height: f64, spacing: f32) -> ToggleControl {

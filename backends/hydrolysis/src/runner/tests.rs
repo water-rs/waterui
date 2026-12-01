@@ -27,7 +27,7 @@ use std::time::Instant;
 use waterui::component::list::List;
 use waterui::window::Window;
 use waterui::{Binding, Signal, ViewExt as _};
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::id::SelfId;
 use waterui_core::{AnyView, Environment, binding};
 use waterui_graphics::Color;

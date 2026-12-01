@@ -8,7 +8,8 @@
 
 use core::time::Duration;
 
-use waterui_core::{Environment, animation::Animation};
+use waterui_animation::animation::Animation;
+use waterui_core::Environment;
 use waterui_graphics::color::Color;
 use waterui_graphics::color::token::{Accent, Background, Foreground};
 use waterui_layout::padding::EdgeInsets;

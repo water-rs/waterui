@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use kurbo::Rect;
 use nami::{Binding, Signal as _};
+use waterui_animation::animation::Animation;
 use waterui_controls::theme::{ForegroundOverride, install_font_signal};
 use waterui_controls::{CardConfig, CardStyle};
 use waterui_core::Environment;
-use waterui_core::animation::Animation;
 use waterui_core::layout::{
     LayoutDirection, ProposalSize, Size as LayoutSize, StretchAxis, ViewDimensions,
 };

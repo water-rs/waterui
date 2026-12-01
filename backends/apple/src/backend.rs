@@ -16,9 +16,9 @@ use crate::components::anchored_overlay::realize_anchored_overlay_metadata;
 use crate::components::frame_rate::realize_frame_rate_metadata;
 use crate::components::sheet::realize_sheet_metadata;
 use crate::contract::{NativeLeaf, RenderContext};
+use waterui_animation::animation::FrameRateVote;
 use waterui_controls::anchored_overlay::AnchoredOverlay;
 use waterui_controls::sheet::Sheet;
-use waterui_core::animation::FrameRateVote;
 
 /// Realizes views into `AppKit`/`UIKit` leaves.
 #[derive(Debug, Clone)]

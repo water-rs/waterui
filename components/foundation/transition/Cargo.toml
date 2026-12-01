@@ -11,6 +11,7 @@ keywords = ["transition", "animation", "ui", "waterui"]
 categories = ["gui"]
 
 [dependencies]
+waterui-animation.workspace = true
 waterui-core = { workspace = true, default-features = false }
 
 [lints]

@@ -2276,7 +2276,7 @@ pub fn mount(
 mod tests {
     use super::{keyframe_sample_offsets, plan};
     use core::time::Duration;
-    use waterui_core::animation::{Animation, AnimationTrack, Repeat};
+    use waterui_animation::animation::{Animation, AnimationTrack, Repeat};
     use waterui_graphics::backend::filtrate::filters;
     use waterui_graphics::backend::{AnyEffect, ParamGuards};
     use waterui_graphics::filter_view as fv;

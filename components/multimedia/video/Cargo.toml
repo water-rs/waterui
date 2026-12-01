@@ -11,6 +11,7 @@ keywords = ["video", "player", "ui", "components"]
 categories = ["gui", "multimedia::video"]
 
 [dependencies]
+waterui-animation.workspace = true
 waterui-core.workspace = true
 waterui-watcher-set.workspace = true
 waterui-layout.workspace = true

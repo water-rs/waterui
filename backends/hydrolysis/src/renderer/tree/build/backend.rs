@@ -3,8 +3,8 @@
 
 use core::marker::PhantomData;
 
+use waterui_animation::animation::FrameRateVote;
 use waterui_controls::sheet::Sheet;
-use waterui_core::animation::FrameRateVote;
 
 #[cfg(waterui_feature = "dialog")]
 use crate::theme::DialogLook;

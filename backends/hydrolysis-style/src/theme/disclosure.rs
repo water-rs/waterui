@@ -10,8 +10,9 @@ use core::time::Duration;
 
 use cherenkov_record::{Draw as _, FillRule, Paint, ShapeData, WorkingColor};
 use kurbo::{BezPath, Cap, Join, Rect, Size, Stroke};
+use waterui_animation::animation::Animation;
+use waterui_core::Environment;
 use waterui_core::layout::LayoutDirection;
-use waterui_core::{Environment, animation::Animation};
 use waterui_graphics::color::Color;
 use waterui_graphics::color::token::{Foreground, MutedForeground};
 

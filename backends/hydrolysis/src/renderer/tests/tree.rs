@@ -1710,7 +1710,7 @@ fn wheel_picker_records_drum_and_selection_band_chromes() {
     use std::rc::Rc;
     use std::time::Instant;
     use waterui::reactive::binding;
-    use waterui_core::animation::Animation;
+    use waterui_animation::animation::Animation;
     use waterui_core::handler::AnyViewBuilder;
     use waterui_form::picker::picker;
     use waterui_graphics::color::Color;

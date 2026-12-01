@@ -12,7 +12,7 @@ use core::time::Duration;
 use std::rc::Rc;
 
 use cherenkov_record::WorkingColor;
-use waterui_core::EasingCurve;
+use waterui_animation::EasingCurve;
 use waterui_core::layout::LayoutDirection;
 use waterui_text::font::Font;
 

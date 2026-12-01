@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use cherenkov_record::Recorder;
 use kurbo::Rect;
+use waterui_animation::animation::Animation;
 use waterui_controls::list::ListStyle;
-use waterui_core::animation::Animation;
 use waterui_core::layout::LayoutDirection;
 
 use super::look::record_at_rest;

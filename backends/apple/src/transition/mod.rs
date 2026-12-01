@@ -82,8 +82,8 @@ mod tests {
     use core::time::Duration;
 
     use nami::{Binding, Signal as _};
+    use waterui_animation::animation::Animation;
     use waterui_backend_core::Environment;
-    use waterui_core::animation::Animation;
     use waterui_core::layout::{LayoutDirection, Size};
     use waterui_structural_transition::{
         Edge, PropertyTransition, ReduceMotion, TransitionGeometry, TransitionPhase, TransitionSpec,

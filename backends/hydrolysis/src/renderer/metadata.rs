@@ -26,7 +26,7 @@ use kurbo::{Affine, Shape as _};
 use kurbo::{Rect, RoundedRect, Stroke, Vec2};
 use nami::watcher::Context as WatcherContext;
 use nami::{Computed, Signal, SignalExt as _};
-use waterui_core::animation::ChangeAnimation;
+use waterui_animation::animation::ChangeAnimation;
 use waterui_core::contract_violation;
 use waterui_core::handler::ReportExtraction as _;
 use waterui_core::layout::Point;
@@ -34,7 +34,7 @@ use waterui_graphics::animation::engine_animation;
 use waterui_interaction::gesture::{PointerButton, TapEvent};
 use waterui_shape::{CornerRadius, ShapeKind};
 
-/// Adapts a reactive signal so changes carrying a [`waterui_core::animation::Animation`]
+/// Adapts a reactive signal so changes carrying a [`waterui_animation::animation::Animation`]
 /// expose the matching [`cherenkov_record::Animation`] in their metadata.
 #[derive(Clone)]
 pub struct EngineAnimated<S>(pub S);

@@ -25,11 +25,12 @@ use nami::{Signal as _, SignalExt as _};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::rc::Rc;
 use std::time::Duration;
+use waterui_animation::Angle;
 use waterui_core::handler::{
     BoxedEventAction, EventHandler, ReportExtraction as _, boxed_event_handler,
 };
 use waterui_core::{
-    Angle, Binding, Computed, Environment, Native, NativeView, View, binding, contract_violation,
+    Binding, Computed, Environment, Native, NativeView, View, binding, contract_violation,
     layout::StretchAxis,
 };
 pub use waterui_layout::ContentMode;

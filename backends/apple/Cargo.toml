@@ -129,6 +129,7 @@ native-test = [
 [dependencies]
 nami = { workspace = true }
 waterui-accessibility = { workspace = true }
+waterui-animation = { workspace = true }
 waterui-controls = { workspace = true, default-features = false }
 waterui-interaction = { workspace = true }
 waterui-core = { workspace = true }

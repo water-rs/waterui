@@ -2108,7 +2108,7 @@ pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngin
     // `min_size`/`max_size` when present — are subscribed once on the
     // `RuntimeWindow` for its lifetime; the pump only consumes the values.
     runtime.platform.apply_properties(&runtime.window);
-    #[cfg(hydrolysis_desktop_host)]
+    #[cfg(all(hydrolysis_desktop_host, feature = "accessibility"))]
     runtime
         .renderer
         .set_accessibility_root_label(runtime.window.title.snapshot().as_str());
@@ -2786,7 +2786,7 @@ crate::engine::cfg_async_fn! {
     } -> RenderWindowResult {
     let capture_snapshot = reader.captures();
     runtime.platform.apply_properties(&runtime.window);
-    #[cfg(hydrolysis_desktop_host)]
+    #[cfg(all(hydrolysis_desktop_host, feature = "accessibility"))]
     runtime
         .renderer
         .set_accessibility_root_label(runtime.window.title.snapshot().as_str());

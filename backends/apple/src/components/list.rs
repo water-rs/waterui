@@ -29,6 +29,7 @@ use nami::Signal;
 use nami::binding::Binding;
 use nami::collection::{CollectionChange, diff, has_duplicate_ids};
 use nami::watcher::{BoxWatcherGuard, Metadata};
+use waterui_animation::animation::ChangeAnimation;
 use waterui_backend_core::Environment;
 use waterui_backend_core::scroll::animated_row_scroll_approach;
 use waterui_controls::list::{
@@ -36,7 +37,6 @@ use waterui_controls::list::{
     ListSection, ListSections, ListSelection, ListStyle, ListTagId,
 };
 use waterui_core::Computed;
-use waterui_core::animation::ChangeAnimation;
 use waterui_core::id::Id as RawId;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, Point, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis,

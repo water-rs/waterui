@@ -17,7 +17,7 @@
 //!
 //! Reactive parameters are [`Reactive`] slots: a nami signal on the UI side
 //! feeds a `Send` value slot the render side samples, and a change naming
-//! a public [`Animation`](waterui_core::animation::Animation) in its
+//! a public [`Animation`](waterui_animation::animation::Animation) in its
 //! metadata hands an interpolator to every watcher. The engine consumes its own `crate::draw::Animation`, so the
 //! metadata type is mapped through the public `curve()`/`duration()`
 //! contract at the watcher boundary.
@@ -39,7 +39,7 @@ use core::fmt;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 
-use waterui_core::animation::Repeat;
+use waterui_animation::animation::Repeat;
 
 use crate::animation::engine_animation;
 use crate::draw::{Animation as EngineAnimation, Timing as EngineTiming};
@@ -79,9 +79,10 @@ pub use filtrate::{Filter, FilterImage, LutImage, Reach};
 #[cfg(feature = "gpu")]
 use nami::SignalExt;
 use nami::{Signal, signal::IntoComputed, watcher::Metadata};
-use waterui_core::animation::ChangeAnimation;
+use waterui_animation::Angle;
+use waterui_animation::animation::ChangeAnimation;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
-use waterui_core::{Angle, AnyView, Environment, Native, View};
+use waterui_core::{AnyView, Environment, Native, View};
 use waterui_signal::IntoSignalF32;
 
 #[cfg(feature = "gpu")]
@@ -1987,7 +1988,7 @@ mod tests {
     #[cfg(feature = "gpu")]
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
-    use waterui_core::animation::Animation;
+    use waterui_animation::animation::Animation;
 
     /// Records each stage's kind, name and parameter offset, and checks that
     /// it carries its shader source.

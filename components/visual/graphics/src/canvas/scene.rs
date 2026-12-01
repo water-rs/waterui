@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use nami::SignalExt as _;
 use nami::watcher::{BoxWatcherGuard, Context, Metadata};
 use nami::{Computed, Signal};
-use waterui_core::animation::Animation;
+use waterui_animation::animation::Animation;
 use waterui_core::layout::Size;
 use waterui_core::{Environment, Str};
 use waterui_layout::Affine2;

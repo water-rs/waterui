@@ -14,9 +14,9 @@ use cocoa_ui::{PlatformView, Rect, view};
 #[cfg(target_os = "macos")]
 use cocoa_ui::{core_animation, layer};
 use nami::Signal;
-use waterui_core::Metadata;
 #[cfg(target_os = "macos")]
-use waterui_core::animation::ChangeAnimation;
+use waterui_animation::animation::ChangeAnimation;
+use waterui_core::Metadata;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect as LayoutRect, ResolvedExtent, StretchAxis, SubView,
     ViewDimensions,

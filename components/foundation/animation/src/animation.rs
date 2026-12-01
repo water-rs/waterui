@@ -24,8 +24,8 @@
 //! animation configurations:
 //!
 //! ```rust
-//! use waterui_core::{animation::Animation, AnimationExt, SignalExt};
-//! use nami::binding;
+//! use waterui_animation::{animation::Animation, AnimationExt};
+//! use nami::{SignalExt, binding};
 //! use core::time::Duration;
 //!
 //! let opacity: nami::Binding<f32> = binding(1.0);
@@ -50,8 +50,8 @@
 //! UI components automatically respect animation metadata when rendering:
 //!
 //! ```rust
-//! use waterui_core::{animation::Animation, AnimationExt, SignalExt};
-//! use nami::binding;
+//! use waterui_animation::{animation::Animation, AnimationExt};
+//! use nami::{SignalExt, binding};
 //! use core::time::Duration;
 //!
 //! let scale: nami::Binding<f32> = binding(1.0);
@@ -85,8 +85,8 @@
 //! Complex animations can be created by coordinating multiple animated values:
 //!
 //! ```rust
-//! use waterui_core::{animation::Animation, SignalExt};
-//! use nami::binding;
+//! use waterui_animation::animation::Animation;
+//! use nami::{SignalExt, binding};
 //! use core::time::Duration;
 //!
 //! let opacity: nami::Binding<f32> = binding(0.0);
@@ -108,8 +108,8 @@
 //! Animation metadata seamlessly composes with other reactive features:
 //!
 //! ```rust
-//! use waterui_core::{animation::Animation, AnimationExt, SignalExt};
-//! use nami::binding;
+//! use waterui_animation::{animation::Animation, AnimationExt};
+//! use nami::{SignalExt, binding};
 //! use core::time::Duration;
 //!
 //! let count: nami::Binding<i32> = binding(0i32);
@@ -133,12 +133,12 @@
 
 use core::time::Duration;
 
-pub use crate::animation_system::frame_rate::{FrameRate, FrameRateVote};
 pub use crate::easing::Repeat;
 use crate::easing::{
     EasingCurve, Interpolatable, Lanes, Playback, Spring, Timing, bezier_is_valid, cubic_bezier,
     lanes_of,
 };
+pub use crate::frame_rate::{FrameRate, FrameRateVote};
 
 /// SwiftUI-style animation protocol.
 ///
@@ -389,7 +389,7 @@ fn physical(stiffness: f32, damping: f32) -> Spring {
 /// Whether spring parameters describe a physical spring that settles: a
 /// finite stiffness and damping, both greater than zero — exactly when
 /// [`Spring::from_physics`] gives a [valid](Spring::is_valid) spring.
-pub(super) const fn spring_is_valid(stiffness: f32, damping: f32) -> bool {
+pub(crate) const fn spring_is_valid(stiffness: f32, damping: f32) -> bool {
     stiffness.is_finite() && stiffness > 0.0 && damping.is_finite() && damping > 0.0
 }
 
@@ -459,7 +459,7 @@ impl Animation {
     /// # Examples
     ///
     /// ```
-    /// use waterui_core::animation::Animation;
+    /// use waterui_animation::animation::Animation;
     /// use core::time::Duration;
     ///
     /// let animation = Animation::linear(Duration::from_millis(300)); // 300ms
@@ -481,7 +481,7 @@ impl Animation {
     /// # Examples
     ///
     /// ```
-    /// use waterui_core::animation::Animation;
+    /// use waterui_animation::animation::Animation;
     /// use core::time::Duration;
     ///
     /// let animation = Animation::ease_in(Duration::from_millis(300)); // 300ms
@@ -503,7 +503,7 @@ impl Animation {
     /// # Examples
     ///
     /// ```
-    /// use waterui_core::animation::Animation;
+    /// use waterui_animation::animation::Animation;
     /// use core::time::Duration;
     ///
     /// let animation = Animation::ease_out(Duration::from_millis(300)); // 300ms
@@ -525,7 +525,7 @@ impl Animation {
     /// # Examples
     ///
     /// ```
-    /// use waterui_core::animation::Animation;
+    /// use waterui_animation::animation::Animation;
     /// use core::time::Duration;
     ///
     /// let animation = Animation::ease_in_out(Duration::from_millis(300)); // 300ms
@@ -548,7 +548,7 @@ impl Animation {
     /// # Examples
     ///
     /// ```
-    /// use waterui_core::animation::Animation;
+    /// use waterui_animation::animation::Animation;
     /// use core::time::Duration;
     ///
     /// // ω₀ = 10 rad/s, damping ratio 0.5: it overshoots, then settles.
@@ -583,7 +583,7 @@ impl Animation {
     /// # Examples
     ///
     /// ```
-    /// use waterui_core::animation::Animation;
+    /// use waterui_animation::animation::Animation;
     /// use core::time::Duration;
     ///
     /// // Custom bounce-like curve
@@ -662,7 +662,7 @@ impl Animation {
         if kind_valid && speed_is_valid(self.speed) {
             self
         } else {
-            crate::contract_violation!("invalid animation parameters: {self:?}");
+            waterui_contract::contract_violation!("invalid animation parameters: {self:?}");
             Self::DEFAULT
         }
     }
@@ -716,7 +716,7 @@ impl Animation {
             AnimationKind::Spring { stiffness, damping } => physical(stiffness, damping)
                 .unit_settling_duration()
                 .unwrap_or_else(|| {
-                    crate::contract_violation!(
+                    waterui_contract::contract_violation!(
                         "a spring that never settles has no duration: {self:?}"
                     );
                     Duration::MAX
@@ -787,7 +787,7 @@ impl Animation {
     /// # Examples
     ///
     /// ```
-    /// use waterui_core::animation::Animation;
+    /// use waterui_animation::animation::Animation;
     /// use core::time::Duration;
     ///
     /// let anim = Animation::ease_in_out(Duration::from_millis(300));
@@ -839,7 +839,7 @@ use nami::watcher::Metadata;
 /// Attach it the way an animation is attached:
 ///
 /// ```rust
-/// use waterui_core::animation::NoAnimation;
+/// use waterui_animation::animation::NoAnimation;
 /// use nami::{SignalExt, binding};
 ///
 /// let is_on: nami::Binding<bool> = binding(false);
@@ -876,7 +876,7 @@ impl ChangeAnimation {
     /// Reads the animation case a change's `metadata` states.
     ///
     /// ```rust
-    /// use waterui_core::animation::{Animation, ChangeAnimation, NoAnimation};
+    /// use waterui_animation::animation::{Animation, ChangeAnimation, NoAnimation};
     /// use nami::watcher::Metadata;
     ///
     /// assert_eq!(ChangeAnimation::of(&Metadata::new()), ChangeAnimation::Unspecified);
