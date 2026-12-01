@@ -181,7 +181,7 @@ pub fn draw_badge_indicator<E: crate::text::TextEngine>(
         }
     };
 
-    let x0 = if waterui_core::layout::layout_direction(env)
+    let x0 = if waterui_layout::layout_direction(env)
         .snapshot()
         .is_right_to_left()
     {

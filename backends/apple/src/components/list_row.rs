@@ -14,8 +14,9 @@ use waterui_core::contract_violation;
 use waterui_core::env::Installed;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView,
-    ViewDimensions, layout_direction,
+    ViewDimensions,
 };
+use waterui_layout::layout_direction;
 
 use crate::contract::{Held, Mounted, NativeLeaf, RenderContext};
 use crate::proposal::{self, Placement};

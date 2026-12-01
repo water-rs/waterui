@@ -223,7 +223,7 @@ fn slider_spec<S>(
         size,
         range.clone(),
         step,
-        waterui_core::layout::layout_direction(env).snapshot(),
+        waterui_layout::layout_direction(env).snapshot(),
         SpecTint::resolve(env),
         !matches!(label.effective_display_mode(env), LabelDisplayMode::Hidden),
         value_labels,

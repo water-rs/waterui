@@ -14,10 +14,9 @@ use kurbo::Rect;
 use nami::{Binding, Signal as _};
 use waterui_controls::disclosure::DisclosureConfig;
 use waterui_core::Environment;
-use waterui_core::layout::{
-    LayoutDirection, ProposalSize, Size as LayoutSize, ViewDimensions, layout_direction,
-};
+use waterui_core::layout::{LayoutDirection, ProposalSize, Size as LayoutSize, ViewDimensions};
 use waterui_interaction::interaction::InteractionState;
+use waterui_layout::layout_direction;
 
 use crate::num_cast::f64_as_f32;
 use crate::renderer::chrome::{ChromeContent, LiveChromeParts};

@@ -42,12 +42,11 @@ use waterui_core::contract_violation;
 use waterui_core::extract::State;
 use waterui_core::handler::{BoxedAction, boxed_action};
 use waterui_core::id::Id as RawId;
-use waterui_core::layout::{
-    ProposalSize, Size as LayoutSize, UnitPoint, ViewDimensions, layout_direction,
-};
+use waterui_core::layout::{ProposalSize, Size as LayoutSize, UnitPoint, ViewDimensions};
 use waterui_core::views::AnyViewsSnapshot;
 use waterui_interaction::gesture::{DragEvent, DragGesture, Gesture, GesturePhase};
 use waterui_interaction::interaction::{InteractionState, Selected};
+use waterui_layout::layout_direction;
 use waterui_layout::padding::EdgeInsets;
 use waterui_layout::scroll::Axis as ScrollAxis;
 use waterui_text::Text;

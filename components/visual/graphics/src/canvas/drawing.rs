@@ -4,7 +4,8 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
 
-use waterui_core::layout::{Affine2, Rect, Size};
+use waterui_core::layout::{Rect, Size};
+use waterui_layout::Affine2;
 
 use crate::canvas::geometry::{Shape, lower_rect, positive_extent};
 use crate::canvas::names::Names;

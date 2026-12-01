@@ -18,11 +18,12 @@ use waterui::graphics::canvas::{
 };
 use waterui::graphics::color::{Srgb, WorkingColor};
 use waterui::graphics::gradient::{AnimatedMeshGradient, AnimatedMeshGradientConfig};
+use waterui::layout::Affine2;
 use waterui::reactive::Signal as _;
 use waterui::reactive::binding;
 use waterui::text::StyledStr;
 use waterui_core::layout::HorizontalAlignment;
-use waterui_core::layout::{Affine2, Point, Rect, Size};
+use waterui_core::layout::{Point, Rect, Size};
 
 use crate::{Role, ui};
 

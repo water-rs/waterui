@@ -11,8 +11,9 @@ use waterui_core::{
         EventHandler, Handler, HandlerOnce, ReportExtraction as _, ViewBuilder, boxed_action,
         boxed_action_once, boxed_event_handler,
     },
-    layout::{AutomaticLayoutDirection, LayoutDirection},
+    layout::LayoutDirection,
 };
+use waterui_layout::AutomaticLayoutDirection;
 use waterui_locale::layout_direction_computed;
 
 use crate::window::{AnyWindow, Window, WindowChannel, WindowToolbar};
@@ -725,7 +726,8 @@ mod tests {
     use core::cell::{Cell, RefCell};
 
     use nami::{Binding, Signal};
-    use waterui_core::layout::{LayoutDirection, layout_direction};
+    use waterui_core::layout::LayoutDirection;
+    use waterui_layout::layout_direction;
     use waterui_locale::locales;
 
     use super::*;

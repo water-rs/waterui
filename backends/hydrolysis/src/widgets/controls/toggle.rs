@@ -67,7 +67,7 @@ fn toggle_spec<S>(config: &ToggleConfig<S>, env: &Environment) -> ToggleSpec {
     ToggleSpec::new(
         config.style(),
         config.size(),
-        waterui_core::layout::layout_direction(env).snapshot(),
+        waterui_layout::layout_direction(env).snapshot(),
         SpecTint::resolve(env),
     )
 }

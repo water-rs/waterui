@@ -52,7 +52,12 @@ pub use waterui_core::layout::*;
 pub mod alignment;
 mod collections;
 mod containers;
+mod direction;
 mod modifiers;
+mod transform;
+
+pub use direction::{AutomaticLayoutDirection, layout_direction};
+pub use transform::{Affine2, Vec2};
 
 pub use collections::{grid, scroll};
 pub use containers::{absolute, aspect_ratio, container, frame, spacer};

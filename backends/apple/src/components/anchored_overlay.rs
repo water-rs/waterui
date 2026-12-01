@@ -29,10 +29,11 @@ use waterui_controls::anchored_overlay::{AnchorEdge, AnchorPlacement, AnchoredOv
 use waterui_controls::slot::SlotBuilder;
 use waterui_core::layout::{
     LayoutDirection, LayoutError, Point, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis,
-    SubView, ViewDimensions, layout_direction,
+    SubView, ViewDimensions,
 };
 use waterui_core::{Computed, Metadata, extract::State as EnvState};
 use waterui_interaction::Dismiss;
+use waterui_layout::layout_direction;
 
 use crate::contract::{Held, Mounted, NativeLeaf, Renderer};
 use crate::transition::ghost::Ghost;

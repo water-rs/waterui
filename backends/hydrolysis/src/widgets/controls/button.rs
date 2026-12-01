@@ -296,7 +296,7 @@ pub(super) fn button_spec(
         style,
         size,
         icon_only,
-        waterui_core::layout::layout_direction(env).snapshot(),
+        waterui_layout::layout_direction(env).snapshot(),
         SpecTint::resolve(env),
     )
 }

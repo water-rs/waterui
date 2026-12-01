@@ -154,7 +154,7 @@ impl<E: crate::text::TextEngine> StepperRenderState<E> {
 /// The spec of a stepper of `size` in `env`.
 fn stepper_spec(size: waterui_controls::ControlSize, env: &Environment) -> StepperSpec {
     StepperSpec::new(
-        waterui_core::layout::layout_direction(env).snapshot(),
+        waterui_layout::layout_direction(env).snapshot(),
         SpecTint::resolve(env),
     )
     .with_size(size)
@@ -381,7 +381,7 @@ pub fn render_stepper_parts<E: crate::text::TextEngine>(
         ctx.renderer_mut().read_signal(&signal)
     };
     let look = state.look(&theme, env).clone();
-    let direction = waterui_core::layout::layout_direction(env).snapshot();
+    let direction = waterui_layout::layout_direction(env).snapshot();
     // The label is offered the room before the buttons: a label that
     // stretches fills it, while text keeps its own width at the leading edge.
     let room =
