@@ -15,10 +15,12 @@ use icu_datetime::{
     },
 };
 use icu_time::{
-    DateTime as IcuDateTime, Time as IcuTime, TimeZoneInfo, ZonedDateTime, zone::models::AtTime,
+    DateTime as IcuDateTime, Time as IcuTime, TimeZone as IcuTimeZone, TimeZoneInfo,
+    ZonedDateTime as IcuZonedDateTime,
+    zone::{IanaParser, UtcOffset, ZoneNameTimestamp, models::AtTime},
 };
 use jiff::{
-    ToSpan, Zoned,
+    ToSpan, ZonedDateTime,
     civil::{Date, DateTime, Time, Weekday},
 };
 use nami::impl_constant;
@@ -89,7 +91,7 @@ impl FormattedDate {
 
 impl LocalizedDisplay for FormattedDate {
     fn fmt(&self, locale: &Locale, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let icu_date = IcuDate::<Gregorian>::from(self.date);
+        let icu_date = to_icu_date(self.date);
         let formatter = date_formatter(locale, self.style);
         write!(f, "{}", formatter.format(&icu_date))
     }
@@ -127,7 +129,7 @@ impl FormattedTime {
 
 impl LocalizedDisplay for FormattedTime {
     fn fmt(&self, locale: &Locale, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let icu_time = IcuTime::from(self.time);
+        let icu_time = to_icu_time(self.time);
         let formatter = time_formatter(locale, self.style);
         write!(f, "{}", formatter.format(&icu_time))
     }
@@ -176,20 +178,20 @@ impl FormattedDateTime {
 
 impl LocalizedDisplay for FormattedDateTime {
     fn fmt(&self, locale: &Locale, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let icu_datetime = IcuDateTime::<Gregorian>::from(self.datetime);
+        let icu_datetime = to_icu_datetime(self.datetime);
         let formatter = datetime_formatter(locale, self.date_style, self.time_style);
         write!(f, "{}", formatter.format(&icu_datetime))
     }
 }
 
-/// Locale-aware display wrapper for a [`jiff::Zoned`] timestamp.
+/// Locale-aware display wrapper for a [`jiff::ZonedDateTime`] timestamp.
 ///
 /// Implements [`LocalizedDisplay`] and [`nami::Signal`] so `text!` re-formats
 /// the zoned date-time whenever either the value signal or the active locale
 /// changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FormattedZoned {
-    zoned: Zoned,
+    zoned: ZonedDateTime,
     date_style: DateStyle,
     time_style: TimeStyle,
 }
@@ -197,7 +199,7 @@ pub struct FormattedZoned {
 impl FormattedZoned {
     /// Wraps `zoned` with `date_style` and `time_style` for locale-aware display.
     #[must_use]
-    pub const fn new(zoned: Zoned, date_style: DateStyle, time_style: TimeStyle) -> Self {
+    pub const fn new(zoned: ZonedDateTime, date_style: DateStyle, time_style: TimeStyle) -> Self {
         Self {
             zoned,
             date_style,
@@ -207,7 +209,7 @@ impl FormattedZoned {
 
     /// Returns the wrapped zoned date-time.
     #[must_use]
-    pub const fn zoned(&self) -> &Zoned {
+    pub const fn zoned(&self) -> &ZonedDateTime {
         &self.zoned
     }
 
@@ -226,7 +228,7 @@ impl FormattedZoned {
 
 impl LocalizedDisplay for FormattedZoned {
     fn fmt(&self, locale: &Locale, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let icu_zoned = ZonedDateTime::<Gregorian, TimeZoneInfo<AtTime>>::from(&self.zoned);
+        let icu_zoned = to_icu_zoned(&self.zoned);
         let formatter = zoned_datetime_formatter(locale, self.date_style, self.time_style);
         write!(f, "{}", formatter.format(&icu_zoned))
     }
@@ -290,7 +292,7 @@ impl LocalizedDateTimeExt for DateTime {
     }
 }
 
-impl LocalizedDateTimeExt for Zoned {
+impl LocalizedDateTimeExt for ZonedDateTime {
     type Style = (DateStyle, TimeStyle);
     type Output = FormattedZoned;
 
@@ -408,10 +410,53 @@ fn zoned_datetime_formatter(
     }
 }
 
+fn to_icu_date(date: Date) -> IcuDate<Gregorian> {
+    let month = u8::try_from(date.month()).expect("jiff civil month is in 1..=12");
+    let day = u8::try_from(date.day()).expect("jiff civil day is in 1..=31");
+    IcuDate::try_new_gregorian(i32::from(date.year()), month, day)
+        .expect("jiff::civil::Date is always a valid Gregorian date")
+}
+
+fn to_icu_time(time: Time) -> IcuTime {
+    let hour = u8::try_from(time.hour()).expect("jiff civil hour is in 0..=23");
+    let minute = u8::try_from(time.minute()).expect("jiff civil minute is in 0..=59");
+    let second = u8::try_from(time.second()).expect("jiff civil second is in 0..=59");
+    let nanosecond =
+        u32::try_from(time.subsec_nanosecond()).expect("jiff civil subsec nanosecond is >= 0");
+    IcuTime::try_new(hour, minute, second, nanosecond)
+        .expect("jiff::civil::Time is always a valid ICU time")
+}
+
+fn to_icu_datetime(datetime: DateTime) -> IcuDateTime<Gregorian> {
+    IcuDateTime {
+        date: to_icu_date(datetime.date()),
+        time: to_icu_time(datetime.time()),
+    }
+}
+
+fn to_icu_zoned(zoned: &ZonedDateTime) -> IcuZonedDateTime<Gregorian, TimeZoneInfo<AtTime>> {
+    let zone = zoned
+        .time_zone()
+        .iana_name()
+        .map_or(IcuTimeZone::UNKNOWN, |iana| IanaParser::new().parse(iana))
+        .with_offset(Some(
+            UtcOffset::try_from_seconds(zoned.offset().seconds())
+                .expect("jiff timezone offset is within UTC offset bounds"),
+        ))
+        .with_zone_name_timestamp(ZoneNameTimestamp::from_epoch_seconds(
+            zoned.timestamp().as_second(),
+        ));
+    IcuZonedDateTime {
+        date: to_icu_date(zoned.date()),
+        time: to_icu_time(zoned.time()),
+        zone,
+    }
+}
+
 /// Format a calendar month header using locale conventions.
 #[must_use]
 pub fn format_calendar_month_year(locale: &Locale, date: &Date) -> String {
-    let icu_date = IcuDate::<Gregorian>::from(*date);
+    let icu_date = to_icu_date(*date);
     calendar_month_formatter(locale)
         .format(&icu_date)
         .to_string()
@@ -426,7 +471,7 @@ pub fn format_calendar_month_year(locale: &Locale, date: &Date) -> String {
 pub fn format_calendar_weekday(locale: &Locale, weekday: Weekday) -> String {
     let probe_date = Date::new(2024, 1, 1).expect("calendar weekday probe date must be valid")
         + i32::from(weekday.to_monday_zero_offset()).days();
-    let icu_date = IcuDate::<Gregorian>::from(probe_date);
+    let icu_date = to_icu_date(probe_date);
     calendar_weekday_formatter(locale)
         .format(&icu_date)
         .to_string()
@@ -459,11 +504,11 @@ pub fn format_datetime(
 #[must_use]
 pub fn format_zoned(
     locale: &Locale,
-    zoned: &Zoned,
+    zoned: &ZonedDateTime,
     date_style: DateStyle,
     time_style: TimeStyle,
 ) -> String {
-    let icu_zoned = ZonedDateTime::<Gregorian, TimeZoneInfo<AtTime>>::from(zoned);
+    let icu_zoned = to_icu_zoned(zoned);
     zoned_datetime_formatter(locale, date_style, time_style)
         .format(&icu_zoned)
         .to_string()
