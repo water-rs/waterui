@@ -13,7 +13,7 @@ use waterui_testing::{Role, TestStyle, ui};
 
 #[test]
 fn on_hover_mirrors_enter_and_exit_into_binding() {
-    let is_hovered = Binding::new(false);
+    let is_hovered = Binding::bool(false);
     let transitions: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
     let state_handle = is_hovered.clone();
     let log = Rc::clone(&transitions);

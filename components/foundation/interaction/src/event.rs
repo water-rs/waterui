@@ -599,7 +599,7 @@ mod tests {
         use super::{Event, OnEvent};
 
         let transitions = Rc::new(RefCell::new(Vec::new()));
-        let count = Binding::new(0_i32);
+        let count = Binding::i32(0);
         let (mut on_enter, mut on_exit) = OnEvent::hover({
             let transitions = Rc::clone(&transitions);
             move |hovered: bool, State(count): State<Binding<i32>>| {
