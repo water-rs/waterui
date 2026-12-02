@@ -881,16 +881,16 @@ impl PlatformWindow for AndroidHostWindow {
     }
 
     fn apply_properties<C, T>(&mut self, window: &WindowParts<C, T>) {
-        if window.state.snapshot() == WindowState::Closed {
+        if window.state().snapshot() == WindowState::Closed {
             return;
         }
         assert_eq!(
-            window.present_mode,
+            window.present_mode(),
             waterui_backend_core::window::PresentMode::DisplaySynchronized,
             "unsatisfiable window present_mode {:?}: Android offers only DisplaySynchronized",
-            window.present_mode
+            window.present_mode()
         );
-        let color_mode = android_color_mode_code(window.color_space);
+        let color_mode = android_color_mode_code(window.color_space());
         if self.color_mode_pushed != Some(color_mode) {
             self.color_mode_pushed = Some(color_mode);
             self.bridge.set_color_mode(color_mode);
@@ -901,7 +901,7 @@ impl PlatformWindow for AndroidHostWindow {
         // value-gated: `window.frame` is subscribed by the render pass itself,
         // so an unconditional `set` re-arms a refresh every frame and the
         // pump never idles.
-        let current = validated_window_frame(window.frame.snapshot());
+        let current = validated_window_frame(window.frame().snapshot());
         let logical_width = f64::from(self.metrics.width_px) / self.metrics.density;
         let logical_height = f64::from(self.metrics.height_px) / self.metrics.density;
         let target = waterui_core::layout::Rect::new(
@@ -912,7 +912,7 @@ impl PlatformWindow for AndroidHostWindow {
             ),
         );
         if current != target {
-            window.frame.set(target);
+            window.frame().set(target);
         }
     }
 
@@ -1698,25 +1698,17 @@ fn session_mounts(
     let Some((parts, style)) = super::instantiate_app(host_env) else {
         return Ok(None);
     };
-    let waterui_backend_core::app::AppParts {
-        windows,
-        #[cfg(feature = "menu")]
-        menu_bar,
-        #[cfg(not(feature = "menu"))]
-            menu_bar: _,
-        env,
-        // A phone activity already embodies both policies: when the last
-        // window asks to close the host finishes the activity, and the OS
-        // itself decides whether the process stays resident.
-        last_window: _,
-        // Android kills the process without notice, so the termination
-        // hooks are never called and the machine is never started.
-        termination: _,
-        phase,
-    } = parts;
+    // A phone activity already embodies both policies: when the last
+    // window asks to close the host finishes the activity, and the OS
+    // itself decides whether the process stays resident.
+    // Android kills the process without notice, so the termination
+    // hooks are never called and the machine is never started.
+    let (windows, mut parts) = parts.take_windows();
+    let env = parts.take_env();
+    let phase = parts.take_phase();
     let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
     #[cfg(feature = "menu")]
-    if let Some(menu_bar) = AppMenuBar::declared(&menu_bar) {
+    if let Some(menu_bar) = AppMenuBar::declared(parts.menu_bar()) {
         menu_bar::register_menu_bar::<super::AndroidTextEngine>(menu_bar, &env);
     }
     let theme: Rc<dyn WidgetTheme> = style;
@@ -1823,7 +1815,7 @@ fn gpu_runtime_window(
         ParleyEngine::from_collection(fonts, FontFamilyResolution::Lenient),
     );
     renderer.set_window_id(window_id);
-    renderer.set_window_closable(window.closable);
+    renderer.set_window_closable(window.is_closable());
     Ok(RuntimeWindow::new_painted(
         window,
         platform,
@@ -1879,7 +1871,7 @@ fn hwui_runtime_window(
             .clone(),
     )?;
     renderer.set_window_id(window_id);
-    renderer.set_window_closable(window.closable);
+    renderer.set_window_closable(window.is_closable());
     renderer.set_host_redraw_handle(platform.content_redraw_handle());
     Ok(Some((
         hwui,
@@ -2449,7 +2441,7 @@ impl AndroidSession {
                     let elapsed = submitted.elapsed();
                     sample.render += elapsed;
                     sample.total += elapsed;
-                    let title = self.runtime.window.title.snapshot();
+                    let title = self.runtime.window.title().snapshot();
                     self.runtime
                         .render_diagnostics
                         .record_frame(title.as_str(), sample);
@@ -2683,7 +2675,7 @@ impl AndroidSession {
 
     /// Whether the window's content asked the host to close.
     pub(crate) fn should_close(&self) -> bool {
-        self.runtime.window.state.snapshot() == WindowState::Closed
+        self.runtime.window.state().snapshot() == WindowState::Closed
     }
 
     /// The deadline (ns from now) the last frame transaction left behind.

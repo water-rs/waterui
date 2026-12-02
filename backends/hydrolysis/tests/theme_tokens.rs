@@ -101,7 +101,7 @@ fn token_probe() -> (TokenProbe, Rc<RefCell<CapturedTokens>>) {
 /// composition-root installs, so `env` carries the same entries a real
 /// application's environment does.
 fn app_environment(env: Environment) -> Environment {
-    App::new(env).into_parts().env
+    App::new(env).into_parts().into_env()
 }
 
 /// Mounts a probe under the styled headless runtime — the same environment
@@ -444,7 +444,7 @@ fn app_factory_observes_host_signals_and_tokens_before_app_new() {
 
     // Override active scheme to Dark inside `app(env)`.
     env.install(Theme::new().color_scheme(ColorScheme::Dark));
-    let parts_env = App::new(env).into_parts().env;
+    let parts_env = App::new(env).into_parts().into_env();
 
     assert_eq!(
         current_color_scheme(&parts_env).snapshot(),
@@ -507,7 +507,7 @@ fn app_without_override_tracks_live_host_appearance_in_place() {
         host_appearance.clone(),
     );
 
-    let parts_env = App::new(env).into_parts().env;
+    let parts_env = App::new(env).into_parts().into_env();
     let active = current_color_scheme(&parts_env);
     let system = system_color_scheme(&parts_env);
     let bg = Background.resolve(&parts_env);

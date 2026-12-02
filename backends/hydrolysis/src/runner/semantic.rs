@@ -146,7 +146,7 @@ impl SemanticWindow {
             ParleyEngine::from_collection(fonts, family_resolution),
         );
         core.set_window_id(window_id);
-        core.set_window_closable(window.closable);
+        core.set_window_closable(window.is_closable());
         install_core_window_openers(&mut core, opener);
         // The semantic pump is driven explicitly by the harness — a request
         // recorded on the frame signals is consumed by the next `pump` the
@@ -154,7 +154,7 @@ impl SemanticWindow {
         core.install_host_wake(Rc::new(|| {}));
         #[cfg(feature = "accessibility")]
         {
-            core.set_window_frame(kurbo_frame(window.frame.snapshot()));
+            core.set_window_frame(kurbo_frame(window.frame().snapshot()));
             core.use_semantic_keyboard_activation();
             core.use_semantic_walk();
         }
@@ -223,6 +223,16 @@ impl SemanticRuntime {
         family_resolution: FontFamilyResolution,
     ) -> Self {
         let window = root_window(Window::new("", content), &env);
+        Self::with_root_window(env, window, width, height, family_resolution)
+    }
+
+    fn with_root_window(
+        env: Environment,
+        window: RootWindow<crate::text::ParleyEngine>,
+        width: u32,
+        height: u32,
+        family_resolution: FontFamilyResolution,
+    ) -> Self {
         // A native app loads the fonts its `ResourceContext` stages; a browser
         // page has no synchronous resource directory to scan, so the semantic
         // runtime there shapes with the default collection alone.
@@ -304,7 +314,7 @@ impl SemanticRuntime {
             ),
         );
 
-        window.frame.set(waterui_core::layout::Rect::new(
+        window.frame().set(waterui_core::layout::Rect::new(
             waterui_core::layout::Point::zero(),
             waterui_core::layout::Size::new(
                 crate::num_cast::u32_as_f32(width.max(1)),
@@ -505,10 +515,10 @@ impl SemanticRuntime {
         // — leaves the tree. Flag the main window so the merged update
         // re-emits without it.
         if self.popup_windows.iter().any(|popup| {
-            popup.window.state.snapshot() == waterui_backend_core::window::WindowState::Closed
+            popup.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed
         }) {
             self.popup_windows.retain(|popup| {
-                popup.window.state.snapshot() != waterui_backend_core::window::WindowState::Closed
+                popup.window.state().snapshot() != waterui_backend_core::window::WindowState::Closed
             });
             self.window.refresh_requested = true;
         }
@@ -621,8 +631,8 @@ fn kurbo_frame(frame: waterui_core::layout::Rect) -> kurbo::Rect {
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 fn semantic_window_origin(window: &SemanticWindow) -> HydrolysisWindowOrigin {
     HydrolysisWindowOrigin {
-        x: window.window.frame.snapshot().x(),
-        y: window.window.frame.snapshot().y(),
+        x: window.window.frame().snapshot().x(),
+        y: window.window.frame().snapshot().y(),
     }
 }
 
@@ -635,7 +645,7 @@ fn semantic_window_origin(window: &SemanticWindow) -> HydrolysisWindowOrigin {
 )]
 fn handle_semantic_input_events(window: &mut SemanticWindow, env: &Environment) -> bool {
     let mut should_close =
-        window.window.state.snapshot() == waterui_backend_core::window::WindowState::Closed;
+        window.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed;
     let events: Vec<InputEvent> = window.pending_events.drain(..).collect();
     // Same ordered IME keystroke ownership as the rendered runner
     // (`ime::ime_owned_events` tracks the composition through the batch).
@@ -654,26 +664,26 @@ fn handle_semantic_input_events(window: &mut SemanticWindow, env: &Environment) 
                 // closable one files it through the close-request machine —
                 // an `on_close_request` handler answers it on the local
                 // executor.
-                if window.window.closable {
+                if window.window.is_closable() {
                     window.window.request_close(env);
-                    should_close = window.window.state.snapshot()
+                    should_close = window.window.state().snapshot()
                         == waterui_backend_core::window::WindowState::Closed;
                 }
                 true
             }
             InputEvent::Moved { x, y } => {
-                let frame = window.window.frame.snapshot();
+                let frame = window.window.frame().snapshot();
                 let frame = waterui_core::layout::Rect::new(
                     waterui_core::layout::Point::new(x, y),
                     *frame.size(),
                 );
-                window.window.frame.set(frame);
+                window.window.frame().set(frame);
                 #[cfg(feature = "accessibility")]
                 window.core.set_window_frame(kurbo_frame(frame));
                 false
             }
             InputEvent::Resize { width, height } => {
-                let frame = window.window.frame.snapshot();
+                let frame = window.window.frame().snapshot();
                 let frame = waterui_core::layout::Rect::new(
                     frame.origin(),
                     waterui_core::layout::Size::new(
@@ -681,7 +691,7 @@ fn handle_semantic_input_events(window: &mut SemanticWindow, env: &Environment) 
                         crate::num_cast::u32_as_f32(height),
                     ),
                 );
-                window.window.frame.set(frame);
+                window.window.frame().set(frame);
                 #[cfg(feature = "accessibility")]
                 window.core.set_window_frame(kurbo_frame(frame));
                 false
@@ -824,7 +834,7 @@ fn pump_semantic_window(window: &mut SemanticWindow, env: &Environment) -> bool 
     #[cfg(feature = "accessibility")]
     window
         .core
-        .set_accessibility_root_label(window.window.title.snapshot().as_str());
+        .set_accessibility_root_label(window.window.title().snapshot().as_str());
 
     if window.core.has_structure_marks() {
         window.refresh_requested = true;
@@ -848,7 +858,7 @@ fn pump_semantic_window(window: &mut SemanticWindow, env: &Environment) -> bool 
     }
     window
         .window
-        .content
+        .content()
         .capture_semantics(&mut window.core, env);
     window.refresh_requested = false;
     true
@@ -1079,6 +1089,24 @@ mod tests {
     #[test]
     fn a_close_request_closes_only_a_closable_window() {
         let builder = AnyViewBuilder::<AnyView>::new(|| AnyView::new(vstack(((),))));
+        let env = semantic_environment();
+        let non_closable = root_window(Window::new("", builder).closable(false), &env);
+        let mut runtime = SemanticRuntime::with_root_window(
+            env,
+            non_closable,
+            800,
+            600,
+            FontFamilyResolution::Strict,
+        );
+        runtime.push_input_event(InputEvent::CloseRequested);
+        runtime.pump();
+        assert_eq!(
+            runtime.window.window.state().snapshot(),
+            waterui_backend_core::window::WindowState::Normal,
+            "a non-closable window must ignore a close request"
+        );
+
+        let builder = AnyViewBuilder::<AnyView>::new(|| AnyView::new(vstack(((),))));
         let mut runtime = SemanticRuntime::new(
             semantic_environment(),
             builder,
@@ -1086,20 +1114,10 @@ mod tests {
             600,
             FontFamilyResolution::Strict,
         );
-        runtime.window.window.closable = false;
         runtime.push_input_event(InputEvent::CloseRequested);
         runtime.pump();
         assert_eq!(
-            runtime.window.window.state.snapshot(),
-            waterui_backend_core::window::WindowState::Normal,
-            "a non-closable window must ignore a close request"
-        );
-
-        runtime.window.window.closable = true;
-        runtime.push_input_event(InputEvent::CloseRequested);
-        runtime.pump();
-        assert_eq!(
-            runtime.window.window.state.snapshot(),
+            runtime.window.window.state().snapshot(),
             waterui_backend_core::window::WindowState::Closed,
             "a closable window must close on a close request"
         );

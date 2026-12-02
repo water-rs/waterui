@@ -9030,7 +9030,7 @@ pub mod apple_preview {
             .expect("render Apple preview main template");
             assert!(
                 rendered.contains(
-                    "demo_app::app(waterui::configure_environment!(env)).into_parts().env"
+                    "demo_app::app(waterui::configure_environment!(env)).into_parts().into_env()"
                 ),
                 "{rendered}"
             );

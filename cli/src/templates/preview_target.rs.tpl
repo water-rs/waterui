@@ -62,7 +62,7 @@ pub(crate) fn app_environment(
     if let Some(scheme) = color_scheme {
         waterui::theme::install_color_scheme(&mut env, waterui::Computed::constant(scheme));
     }
-    {{ crate_name_ident }}::app(env).into_parts().env
+    {{ crate_name_ident }}::app(env).into_parts().into_env()
 }
 {% endif -%}
 {% if let Some(body) = semantic_automation_body %}

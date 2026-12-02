@@ -30,8 +30,8 @@ impl WindowPresentation {
     #[must_use]
     pub const fn from_parts<C, T>(window: &WuiWindow<C, T>) -> Self {
         Self {
-            present_mode: window.present_mode,
-            color_space: window.color_space,
+            present_mode: window.present_mode(),
+            color_space: window.color_space(),
         }
     }
 
@@ -4417,10 +4417,10 @@ impl<S: OffscreenTarget> PlatformWindow for OffscreenWindow<S> {
 
     /// Applies the window's declarative properties to the platform window.
     fn apply_properties<C, T>(&mut self, window: &WuiWindow<C, T>) {
-        if window.state.snapshot() == WindowState::Closed {
+        if window.state().snapshot() == WindowState::Closed {
             return;
         }
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         // `frame` is in logical units; the surface is allocated in physical
         // pixels, so the scale factor has to be applied here or a HiDPI window
         // would rasterize at one physical pixel per logical pixel.

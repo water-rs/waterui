@@ -170,7 +170,7 @@ mod imp {
     /// An app-declared window retained across close/reopen cycles and driven
     /// by its [`WindowState`] binding.
     struct DeclaredWindow {
-        declaration: RootWindow,
+        declaration: waterui_backend_core::window::WindowParts<super::Root>,
         toolbar: RefCell<Option<ToolbarRoot>>,
         env: Environment,
         phase: RefCell<DeclaredPhase>,
@@ -205,7 +205,7 @@ mod imp {
         }
 
         fn handle_state_write(self: &Rc<Self>, mtm: MainThreadMarker) {
-            let target = self.declaration.state.snapshot();
+            let target = self.declaration.state().snapshot();
             if target == WindowState::Closed {
                 let closing_host = {
                     let mut phase = self.phase.borrow_mut();
@@ -242,7 +242,8 @@ mod imp {
                 self.applying_state.set(true);
                 apply_state(&window, target);
                 self.applying_state.set(false);
-                if target == WindowState::Normal && self.declaration.activation != Activation::Never
+                if target == WindowState::Normal
+                    && self.declaration.activation() != Activation::Never
                 {
                     window.make_key_and_order_front();
                     Application::shared(mtm).activate();
@@ -260,13 +261,13 @@ mod imp {
                     if !matches!(*phase, DeclaredPhase::PendingOpen) {
                         return;
                     }
-                    if declared.declaration.state.snapshot() == WindowState::Closed {
+                    if declared.declaration.state().snapshot() == WindowState::Closed {
                         *phase = DeclaredPhase::Closed;
                         return;
                     }
                 }
                 let host = realize_declared(&declared, mtm);
-                if declared.declaration.state.snapshot() == WindowState::Closed {
+                if declared.declaration.state().snapshot() == WindowState::Closed {
                     declared.applying_state.set(true);
                     host.window.close();
                     declared.applying_state.set(false);
@@ -326,14 +327,7 @@ mod imp {
         env: &Environment,
         mtm: MainThreadMarker,
     ) -> (DeclaredHandle, bool) {
-        let mut toolbar = None;
-        let declaration = declaration.map(
-            |content| content,
-            |slot| {
-                toolbar = slot;
-                None
-            },
-        );
+        let (toolbar, declaration) = declaration.take_toolbar();
         let declared = Rc::new(DeclaredWindow {
             declaration,
             toolbar: RefCell::new(toolbar),
@@ -344,7 +338,7 @@ mod imp {
             state_watch: RefCell::new(None),
         });
         let mut watch = KeepAlive::default();
-        watch.watch(&declared.declaration.state, {
+        watch.watch(declared.declaration.state(), {
             let weak = Rc::downgrade(&declared);
             move |_| {
                 let Some(declared) = weak.upgrade() else {
@@ -357,7 +351,7 @@ mod imp {
             }
         });
         *declared.state_watch.borrow_mut() = Some(watch);
-        let opened = if declared.declaration.state.snapshot() == WindowState::Closed {
+        let opened = if declared.declaration.state().snapshot() == WindowState::Closed {
             false
         } else {
             let host = realize_declared(&declared, mtm);
@@ -421,14 +415,7 @@ mod imp {
         env: &Environment,
         mtm: MainThreadMarker,
     ) -> WindowHost {
-        let mut toolbar = None;
-        let declaration = declaration.map(
-            |content| content,
-            |slot| {
-                toolbar = slot;
-                None
-            },
-        );
+        let (toolbar, declaration) = declaration.take_toolbar();
         realize_window(&declaration, toolbar, env, mtm, StateWiring::OneShot)
     }
 
@@ -437,7 +424,7 @@ mod imp {
         reason = "one sequential realization: order is the point, splitting it obscures the wiring"
     )]
     fn realize_window(
-        declaration: &RootWindow,
+        declaration: &waterui_backend_core::window::WindowParts<super::Root>,
         toolbar: Option<ToolbarRoot>,
         env: &Environment,
         mtm: MainThreadMarker,
@@ -447,22 +434,22 @@ mod imp {
 
         declaration.arm_close_requests(env);
         assert_eq!(
-            declaration.present_mode,
+            declaration.present_mode(),
             PresentMode::DisplaySynchronized,
             "unsatisfiable window present_mode {:?}: AppKit Core Animation offers only DisplaySynchronized",
-            declaration.present_mode
+            declaration.present_mode()
         );
 
         let style = style_mask(
-            declaration.style.snapshot(),
-            declaration.closable,
-            declaration.resizable,
+            declaration.style().snapshot(),
+            declaration.is_closable(),
+            declaration.is_resizable(),
         );
         // `Window.frame` is the content rect — every other backend treats
         // the binding as content-space (winit `inner_size`, GTK
         // `set_default_size`), and the twin scaffold pins `contentRect`
         // unconditionally.
-        let frame = declaration.frame.snapshot();
+        let frame = declaration.frame().snapshot();
         let window = Rc::new(cocoa_ui::appkit::Window::new(
             mtm,
             into_kit_rect(frame),
@@ -489,7 +476,7 @@ mod imp {
         // resizes publish back. The `applying` flag is what stops each side
         // from echoing the other's write.
         let applying_frame = Rc::new(Cell::new(false));
-        keepalive.watch(&declaration.frame, {
+        keepalive.watch(declaration.frame(), {
             let window = window.clone();
             let applying = applying_frame.clone();
             move |context| {
@@ -505,7 +492,7 @@ mod imp {
         });
         let publish_frame = {
             let window = window.clone();
-            let frame = declaration.frame.clone();
+            let frame = declaration.frame().clone();
             let applying = applying_frame;
             move || {
                 if !applying.get() {
@@ -517,8 +504,8 @@ mod imp {
         // so the state publish joins the frame publish on that hook.
         let (publish_state, declared_for_close) = match state_wiring {
             StateWiring::OneShot => {
-                let (applying_state, publish_state) = state_publisher(&declaration.state);
-                keepalive.watch(&declaration.state, {
+                let (applying_state, publish_state) = state_publisher(declaration.state());
+                keepalive.watch(declaration.state(), {
                     let window = window.clone();
                     move |context| {
                         applying_state.set(true);
@@ -533,7 +520,7 @@ mod imp {
                     let declared_ref = declared
                         .upgrade()
                         .expect("DeclaredWindow outlives its realization call");
-                    let state = declaration.state.clone();
+                    let state = declaration.state().clone();
                     let applying = Rc::clone(&declared_ref.applying_state);
                     let publishing = Rc::clone(&declared_ref.publishing_state);
                     Rc::new(move |to: WindowState| {
@@ -588,14 +575,14 @@ mod imp {
 
         // Size limits apply only while declared; an undeclared axis keeps
         // AppKit's defaults.
-        if let Some(min_size) = &declaration.min_size {
+        if let Some(min_size) = declaration.min_size() {
             window.set_content_min_size(into_kit_size(min_size.snapshot()));
             keepalive.watch(min_size, {
                 let window = window.clone();
                 move |context| window.set_content_min_size(into_kit_size(*context.value()))
             });
         }
-        if let Some(max_size) = &declaration.max_size {
+        if let Some(max_size) = declaration.max_size() {
             window.set_content_max_size(into_kit_size(max_size.snapshot()));
             keepalive.watch(max_size, {
                 let window = window.clone();
@@ -605,28 +592,24 @@ mod imp {
 
         // Level: where the window stacks relative to other applications'
         // windows — a change after the window is shown is re-applied.
-        wire_level(&window, &mut keepalive, &declaration.level);
+        wire_level(&window, &mut keepalive, declaration.level());
 
         // Attention: a write asks for the dock-icon bounce; the window
         // gaining focus settles the binding back to `None`.
-        wire_attention(&window, &mut keepalive, &declaration.attention, mtm);
+        wire_attention(&window, &mut keepalive, declaration.attention(), mtm);
 
         // Resize increments: the steps the content size moves in while the
         // user resizes.
-        wire_resize_increments(
-            &window,
-            &mut keepalive,
-            declaration.resize_increments.as_ref(),
-        );
+        wire_resize_increments(&window, &mut keepalive, declaration.resize_increments());
 
         // Style: the window started with the declared mask; every later
         // change is re-applied — `observeStyle`'s half of the port.
         wire_style(
             &window,
             &mut keepalive,
-            &declaration.style,
-            declaration.closable,
-            declaration.resizable,
+            declaration.style(),
+            declaration.is_closable(),
+            declaration.is_resizable(),
         );
 
         // Content: the declared tree becomes one leaf whose view fills the
@@ -635,10 +618,10 @@ mod imp {
         let mut window_env = env.clone();
         window_env.insert(WindowFrameRateVotes::default());
         let env = &window_env;
-        let leaf = (declaration.content)(env, mtm);
+        let leaf = (declaration.content())(env, mtm);
 
         let host = HostView::new(mtm, window.content_rect());
-        apply_appkit_color_space(&window, &host, declaration.color_space);
+        apply_appkit_color_space(&window, &host, declaration.color_space());
         host.add_subview(leaf.view());
         let leaf_view = cocoa_ui::view::retain_base(leaf.view());
         let leaf_content = leaf_view.clone();
@@ -707,7 +690,7 @@ mod imp {
         // `PresentedFrame` receipt turns the alpha up. No timer, no
         // force-reveal: a window that never presents simply never appears,
         // which is the failure the acceptance asks to see.
-        apply_state(&window, declaration.state.snapshot());
+        apply_state(&window, declaration.state().snapshot());
         // `alphaValue` is already 0 from construction — ordering in stays
         // invisible until the first presented frame says otherwise.
         // Ordering in builds the window's key-view loop from the geometry
@@ -826,7 +809,7 @@ mod imp {
     /// back on screen — the same post-teardown answer the winit hook's
     /// weak reference gives.
     pub fn wire_focus_requests(
-        declaration: &RootWindow,
+        declaration: &waterui_backend_core::window::WindowParts<super::Root>,
         window: &Rc<cocoa_ui::appkit::Window>,
         mtm: MainThreadMarker,
     ) {
@@ -1436,9 +1419,9 @@ mod imp {
         let mut open = Vec::new();
         let mut dormant_watches = Vec::new();
         for window in windows {
-            if window.state.snapshot() == WindowState::Closed {
+            if window.state().snapshot() == WindowState::Closed {
                 let mut watch = KeepAlive::default();
-                watch.watch(&window.state, |ctx| {
+                watch.watch(window.state(), |ctx| {
                     if *ctx.value() != WindowState::Closed {
                         show_unsupported_on_ios();
                     }
@@ -1520,12 +1503,12 @@ mod imp {
         use waterui_backend_core::window::{PresentMode, WindowColorRange, WindowColorSpace};
 
         assert_eq!(
-            declaration.present_mode,
+            declaration.present_mode(),
             PresentMode::DisplaySynchronized,
             "unsatisfiable window present_mode {:?}: UIKit Core Animation offers only DisplaySynchronized",
-            declaration.present_mode
+            declaration.present_mode()
         );
-        let Some(request) = declaration.color_space else {
+        let Some(request) = declaration.color_space() else {
             return;
         };
         match request {
@@ -1602,7 +1585,7 @@ mod imp {
         let mut window_env = env.clone();
         window_env.insert(WindowFrameRateVotes::default());
         let env = &window_env;
-        let leaf = (declaration.content)(env, mtm);
+        let leaf = (declaration.content())(env, mtm);
         let leaf_view = cocoa_ui::view::retain_base(leaf.view());
         #[cfg(feature = "gpu_surface")]
         let reveal_view = leaf_view.clone();
@@ -1762,9 +1745,9 @@ mod tests {
     fn root_window_preserves_absent_and_present_toolbars() {
         let env = Environment::new();
         let plain = root_window(Window::new("Plain", || ()), &env);
-        assert!(plain.toolbar.is_none());
+        assert!(plain.toolbar().is_none());
 
         let with_toolbar = root_window(Window::new("Toolbar", || ()).toolbar(Divider), &env);
-        assert!(with_toolbar.toolbar.is_some());
+        assert!(with_toolbar.toolbar().is_some());
     }
 }

@@ -22,7 +22,7 @@ use hydrolysis::{
     KeyCode, Modifiers, OffscreenPainter, PainterUnavailable, PointerKind, PreparedHeadlessState,
     SemanticRuntime, Style,
 };
-use waterui::app::{App, AppMenuBar, AppParts, WindowSink, Windows};
+use waterui::app::{App, AppMenuBar, WindowSink, Windows};
 use waterui::background::Glass;
 use waterui::widget::CardStyle;
 use waterui::window::{Window, WindowChannel, WindowState, WindowToolbar};
@@ -620,11 +620,8 @@ impl UiBuilder {
         // a `DeclaredFonts`, as a CLI-launched runtime binary's does.
         crate::declared_fonts::install_declared_fonts(&mut caller_env);
         let (env, prepared) = HeadlessRuntime::prepare_app_env(&caller_env, &style);
-        let AppParts {
-            windows,
-            env: mut app_env,
-            ..
-        } = app(env).into_parts();
+        let (windows, mut parts) = app(env).into_parts().take_windows();
+        let mut app_env = parts.take_env();
         crate::declared_fonts::install_declared_fonts(&mut app_env);
         let mut first = FirstWindow {
             builder: Some(self),
