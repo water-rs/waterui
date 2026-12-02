@@ -275,7 +275,7 @@ mod tests {
         )
         .render()
         .expect("render hydrolysis preview target template");
-        assert!(rendered.contains("demo_app::app(env).into_parts().env"));
+        assert!(rendered.contains("demo_app::app(env).into_parts().into_env()"));
         assert!(!rendered.contains("demo_app::app(env).env"));
     }
 }

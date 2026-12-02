@@ -202,7 +202,7 @@ impl X11Connection {
             .get(self.screen_num)
             .expect("XCBConnection::connect returns a valid screen")
             .clone();
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         let scale = self.scale;
         let width = f64_as_u32(f64::from(frame.width()) * scale).max(1);
         let height = f64_as_u32(f64::from(frame.height()) * scale).max(1);
@@ -1034,12 +1034,12 @@ impl X11Window {
                 &bytes,
             );
         }
-        if let Some(icon) = window.icon.snapshot() {
+        if let Some(icon) = window.icon().snapshot() {
             self.apply_icon(&icon);
         }
-        let attention = window.attention.snapshot();
+        let attention = window.attention().snapshot();
         self.set_attention(attention.is_some());
-        let increments = window.resize_increments.snapshot().map(|size| {
+        let increments = window.resize_increments().snapshot().map(|size| {
             let scale = self.scale;
             (
                 f64_as_u32(f64::from(size.width) * scale).max(1),
@@ -1047,7 +1047,7 @@ impl X11Window {
             )
         });
         self.resize_increments = increments;
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         self.logical_frame = (frame.x(), frame.y(), frame.width(), frame.height());
         let scale = self.scale;
         let _ = self.conn.configure_window(
@@ -1058,9 +1058,9 @@ impl X11Window {
                 .width(f64_as_u32(f64::from(frame.width()) * scale).max(1))
                 .height(f64_as_u32(f64::from(frame.height()) * scale).max(1)),
         );
-        self.apply_state(window.state.snapshot());
-        self.apply_style(window.style.snapshot());
-        self.apply_level(window.level.snapshot());
+        self.apply_state(window.state().snapshot());
+        self.apply_style(window.style().snapshot());
+        self.apply_level(window.level().snapshot());
         let _ = self.conn.flush();
     }
 
