@@ -1,7 +1,7 @@
 //! Hover Example - Demonstrates `WaterUI`'s hover and cursor capabilities
 //!
 //! This example showcases:
-//! - Hover enter/exit events with `on_hover_enter` and `on_hover_exit`
+//! - Hover state changes (`on_hover`) and enter/exit events (`on_hover_enter`, `on_hover_exit`)
 //! - Static cursor styles with `.cursor()`
 //! - Reactive cursor styles that change based on state
 //! - Lifecycle events with `on_appear` and `on_disappear`
@@ -159,8 +159,7 @@ fn reactive_cursor_section(is_dragging: &Binding<bool>) -> impl View + use<> {
                 .select(0.8, 1.0)
                 .with(Animation::default()),
         )
-        .on_hover_enter(|State(dragging): State<Binding<bool>>| dragging.set(true))
-        .on_hover_exit(|State(dragging): State<Binding<bool>>| dragging.set(false))
+        .on_hover(|hovered: bool, State(dragging): State<Binding<bool>>| dragging.set(hovered))
         .state(is_dragging),
     ))
     .padding()

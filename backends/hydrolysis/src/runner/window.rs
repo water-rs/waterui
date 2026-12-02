@@ -3292,6 +3292,9 @@ where
                 schedule_redraw_or_refresh(runtime, changed);
             }
             InputEvent::PointerCancel { id, kind } => {
+                if kind == crate::PointerKind::Mouse {
+                    runtime.pointer_position = None;
+                }
                 let changed = runtime.renderer.handle_pointer_cancel_with_source(
                     id,
                     kind,

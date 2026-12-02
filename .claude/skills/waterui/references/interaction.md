@@ -142,14 +142,16 @@ subtree its disabled look and accessibility state.
 
 ## Hover
 
-`.on_hover_enter(handler)` / `.on_hover_exit(handler)` fire where a pointer exists —
-macOS, iPadOS with a trackpad, Android with a pointer. On a phone they simply never fire,
-so hover may *enhance* an interaction but must never be the only way to reach it.
+`.on_hover(handler)` fires with `true` on hover enter and `false` on hover exit where a
+pointer exists — macOS, iPadOS with a trackpad, Android with a pointer. Use
+`.on_hover_enter`, `.on_hover_exit`, or `.on_hover_move(|event: HoverEvent, ...| ...)`
+when enter, exit, or pointer movement need separate handlers. On a phone hover events
+simply never fire, so hover may *enhance* an interaction but must never be the only way to
+reach it.
 
 ```rust
 card()
-    .on_hover_enter(|State(hovered): State<Binding<bool>>| hovered.set(true))
-    .on_hover_exit(|State(hovered): State<Binding<bool>>| hovered.set(false))
+    .on_hover(|hovered: bool, State(is_hovered): State<Binding<bool>>| is_hovered.set(hovered))
     .state(&is_hovered)
 ```
 

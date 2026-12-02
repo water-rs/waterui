@@ -471,6 +471,58 @@ fn hover_exit_delivers_state_installed_on_an_ancestor() {
     );
 }
 
+#[test]
+fn on_hover_tracks_enter_and_exit_with_state_in_both_placements() {
+    for state_after in [false, true] {
+        let hovered: Binding<bool> = nami::binding(false);
+        let transitions: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink = Rc::clone(&transitions);
+        let handler = move |is_hovered: bool, State(flag): State<Binding<bool>>| {
+            sink.borrow_mut().push(is_hovered);
+            flag.set(is_hovered);
+        };
+        let view = if state_after {
+            AnyView::new(handle().on_hover(handler).state(&hovered))
+        } else {
+            AnyView::new(handle().state(&hovered).on_hover(handler))
+        };
+        let mut runtime = runtime_with(split(view));
+
+        pointer_move(&mut runtime, 400.0, 300.0);
+        assert!(*hovered.get_mut(), "enter must set hovered state to true");
+        assert_eq!(*transitions.borrow(), vec![true]);
+
+        pointer_move(&mut runtime, 10.0, 10.0);
+        assert!(!*hovered.get_mut(), "exit must set hovered state to false");
+        assert_eq!(*transitions.borrow(), vec![true, false]);
+    }
+}
+
+#[test]
+fn on_hover_delivers_false_on_pointer_cancel() {
+    let transitions: Rc<RefCell<Vec<bool>>> = Rc::new(RefCell::new(Vec::new()));
+    let sink = Rc::clone(&transitions);
+    let hovered: Binding<bool> = nami::binding(false);
+    let view = handle()
+        .on_hover(move |is_hovered: bool, State(flag): State<Binding<bool>>| {
+            sink.borrow_mut().push(is_hovered);
+            flag.set(is_hovered);
+        })
+        .state(&hovered);
+    let mut runtime = runtime_with(split(AnyView::new(view)));
+
+    pointer_move(&mut runtime, 400.0, 300.0);
+    assert!(*hovered.get_mut());
+    runtime.push_input_event(InputEvent::PointerCancel {
+        id: POINTER_ID,
+        kind: PointerKind::Mouse,
+    });
+    let _ = runtime.pump(false);
+
+    assert!(!*hovered.get_mut());
+    assert_eq!(*transitions.borrow(), vec![true, false]);
+}
+
 /// Repeated `.state` of the same type binds positionally — `.state(&a)` feeds
 /// the first `State<Binding<i32>>` parameter, `.state(&b)` the second — and the
 /// order is identical whether the installs sit inside or outside the handler.
