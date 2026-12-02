@@ -54,6 +54,9 @@
 
 extern crate alloc;
 
+/// Live camera preview view and session controller.
+#[cfg(feature = "camera")]
+pub mod camera;
 /// Live Photo components and types.
 ///
 /// This module provides the [`LivePhoto`] component for displaying paired still
@@ -74,6 +77,11 @@ pub mod media_picker;
 pub mod video {
     pub use waterui_video::video::*;
 }
+#[cfg(feature = "camera")]
+pub use camera::{
+    CameraFacing, CameraOrientation, CameraPreview, CameraPreviewConfig, CameraSession,
+    CameraSessionState, IntoCameraSource, IntoContentMode, camera_preview,
+};
 #[cfg(all(feature = "media-picker", feature = "std"))]
 pub use media_picker::{MediaPicker, PickerStatus};
 #[cfg(feature = "video")]

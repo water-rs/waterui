@@ -1,3 +1,5 @@
+#[cfg(feature = "camera")]
+mod camera_preview;
 mod canvas;
 mod harness;
 mod pager;

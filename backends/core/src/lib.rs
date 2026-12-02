@@ -93,7 +93,7 @@ pub use waterui_form as form;
 pub use waterui_inspector_runtime as inspector;
 #[cfg(feature = "map")]
 pub use waterui_map as map;
-#[cfg(feature = "image")]
+#[cfg(any(feature = "image", feature = "camera"))]
 pub use waterui_media as media;
 #[cfg(feature = "navigation")]
 pub use waterui_navigation as navigation;

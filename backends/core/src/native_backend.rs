@@ -860,6 +860,9 @@ native_backend! {
         #[cfg(waterui_feature = "video")]
         /// A video player.
         video_player: waterui_video::video::NativeVideoPlayerConfig,
+        #[cfg(waterui_feature = "camera")]
+        /// A live camera preview surface.
+        camera_preview: waterui_media::camera::CameraPreviewConfig,
         #[cfg(waterui_feature = "webview")]
         /// A web view.
         web_view: waterui_webview::WebViewOpen,

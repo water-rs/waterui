@@ -72,6 +72,8 @@ ts = ["harness", "waterui/ts"]
 # The GPU video player as Hydrolysis's realization of `Video`, as an
 # application selecting `waterui/video-gpu` gets it.
 video-gpu = ["harness", "hydrolysis/video-gpu", "waterui/video-gpu"]
+# Live camera preview in tests (`CameraPreview`, `camera_preview`, `CameraSession`).
+camera = ["harness", "gpu", "hydrolysis/camera", "waterui/camera"]
 # The GPU map as Hydrolysis's realization of `Map`, as an application selecting
 # `waterui/map-gpu` or linking `waterui-map-gpu` gets it.
 map-gpu = ["harness", "hydrolysis/map-gpu", "waterui/map-gpu"]

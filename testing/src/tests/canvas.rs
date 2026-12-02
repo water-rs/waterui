@@ -677,3 +677,28 @@ fn canvas_child_accessibility_interpolated_text_strips_bidi_isolates() {
         .value("$120")
         .assert_exists();
 }
+
+#[test]
+fn canvas_observes_host_scale_factor() {
+    let seen = binding(0.0_f32);
+    let seen_cb = seen.clone();
+    let mut app = ui()
+        .viewport(100, 100)
+        .scale_factor(2.0)
+        .theme(Material3::defaults())
+        .mount_offscreen(move || {
+            let seen_cb = seen_cb.clone();
+            Canvas::new(move |cx| {
+                let scale = cx.scale_factor();
+                cx.keep(scale.watch(move |change| seen_cb.set(*change.value())));
+                cx.fill(cx.size().map(Rect::from_size), rgb(0.2, 0.4, 0.8));
+            })
+        });
+
+    let _snapshot = app.snapshot();
+    assert!(
+        (seen.snapshot() - 2.0).abs() < f32::EPSILON,
+        "expected Canvas Cx::scale_factor() to observe host scale_factor 2.0, got {}",
+        seen.snapshot()
+    );
+}
