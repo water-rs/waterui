@@ -30,12 +30,9 @@ pub mod widget;
 pub use view::View;
 pub use waterui_accessibility as accessibility;
 
-/// The shared `waterui_meta_*` record emitters — `dir_static!` lands its
-/// section and retention cfg at the invoking crate's profile — re-exported
-/// for the asset macros that emit into user code. Gated on `assets`:
-/// generated expansions only reference `__meta` when that feature's code
-/// exists.
-#[cfg(feature = "assets")]
+/// The shared `waterui_meta_*` record emitters and codecs — `dir_static!`
+/// lands its section and retention cfg at the invoking crate's profile —
+/// re-exported for `#[preview]` and asset macro expansions into user code.
 #[doc(hidden)]
 pub use waterui_meta as __meta;
 
@@ -375,39 +372,152 @@ pub use reactive::{Binding, Computed, Project, Signal, binding, signal};
 
 pub use waterui_core::plugin::Plugin;
 /// Graphics primitives including GPU rendering surface.
-pub use waterui_graphics as graphics;
+///
+/// Re-exports the public authoring and surface contracts from
+/// [`waterui_graphics`] without its internal backend-engine module
+/// (`waterui_graphics::backend`), so low-level engine majors (`cherenkov*`,
+/// `filtrate`) remain decoupled from the top-level `waterui` facade semver.
+pub mod graphics {
+    pub use waterui_graphics::animation;
+    pub use waterui_graphics::canvas;
+    pub use waterui_graphics::color;
+    #[cfg(feature = "effects")]
+    pub use waterui_graphics::filter_view;
+    #[cfg(feature = "gpu")]
+    pub use waterui_graphics::gpu;
+    pub use waterui_graphics::gradient;
+    #[cfg(any(feature = "canvas", feature = "gpu"))]
+    pub use waterui_graphics::input;
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::offscreen;
+    pub use waterui_graphics::paint;
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::shader_paint;
+
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::FlowingGradient;
+    #[cfg(feature = "image")]
+    pub use waterui_graphics::ImageDecodeError;
+    #[cfg(feature = "gpu")]
+    pub use waterui_graphics::WithEffect;
+    pub use waterui_graphics::{
+        ANIMATED_MESH_PALETTE_LEN, AnimatedMeshGradient, AnimatedMeshGradientConfig, Gradient,
+        GradientStops, GradientType, MeshGradient,
+    };
+    pub use waterui_graphics::{
+        Angle, Color, ColorScheme, Colorspace, CurrentColorScheme, WorkingColor,
+    };
+    #[cfg(feature = "effects")]
+    pub use waterui_graphics::{
+        AnyEffect, BackgroundReplace, BlendWithImage, Bloom, Blur, Brightness, BumpDistortion,
+        ColorMatrix, Contrast, Convolution3x3, Convolution5x5, Crystallize, DepthAwareBlur,
+        DisplacementTransitionToImage, DisplacementWarp, DotHalftone, EdgeWork, Exposure,
+        FilterDescription, FilterSignal, FilterViewExt, Filtered, FilteredView, Gamma,
+        GaussianBlur, Gloom, Grayscale, GuidedSmooth, HighlightsShadows, HueRotation, Invert,
+        Kaleidoscope, LineHalftone, LutColorGrade, MaskedBlur, Median3x3, MirrorTile,
+        MorphologyGradient, MorphologyMax, MorphologyMin, MotionBlur, OutputSize, ParamGuards,
+        PerspectiveCorrection, PerspectiveTransform, PhotoEffectChrome, PhotoEffectFade,
+        PhotoEffectInstant, PhotoEffectMono, PhotoEffectNoir, PhotoEffectProcess, PhotoEffectTonal,
+        PhotoEffectTransfer, PinchDistortion, Pixellate, Prewitt, RadialTransitionToImage,
+        Reactive, RenderTransfer, Saturation, Sepia, Sharpen, Sobel, SwipeTransitionToImage,
+        TemperatureTint, TemporalDenoise, ToneCurve, TransitionToImage, TwirlDistortion,
+        UnsharpMask, Vibrance, Vignette, VortexDistortion, WhitePoint, ZoomBlur,
+        ZoomTransitionToImage,
+    };
+    #[cfg(feature = "gpu")]
+    pub use waterui_graphics::{
+        CaretQuery, Context, DeviceLoss, ExternalFrameSource, ExternalFrameStream,
+        ExternalFrameView, Frame, FrameHook, FrameOutput, GpuContent, GpuContentHandle, GpuRuntime,
+        GpuView, InputHandler, RedrawHandle, SharedGpuContext,
+    };
+    #[cfg(any(feature = "canvas", feature = "gpu"))]
+    pub use waterui_graphics::{
+        Code, GesturePhase, Key, Modifiers, NamedKey, ScrollPhase, ScrollUnit, SurfaceInputEvent,
+        SurfacePointerButton,
+    };
+    pub use waterui_graphics::{ColorPaint, DirectPaint, GradientPaint, IntoPaint, Paint};
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::{OffscreenError, OffscreenImage, OffscreenRenderer, OffscreenSize};
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::{SHADER_MAX_PARAMS, ShaderError, ShaderPaintView, shader};
+}
 
 pub use tracing as log;
 
-/// Internal helper macro for generating preview export symbols.
+/// Internal helper macro for generating `#[preview]` export symbols and
+/// `.wmeta` directory records.
 ///
-/// Symbol format: `waterui_preview_{crate_name}_{fn_name}`
+/// Symbol format: `waterui_preview_{module_path}::{fn_name}`
+/// Directory record name: `waterui_meta_preview_{module_path}::{fn_name}`
 ///
-/// The export exists in debug builds of the emitting crate — the same gate
-/// the compiler-emitted `waterui_meta_*` records use — so a release build
-/// never carries the entry point or the view it forces into the artifact.
-/// The preview host loads it from the debug artifact, whether that is the
-/// dynamic-linking desktop dylib or the static Android cdylib.
+/// Both the export and the `.wmeta` record exist only under
+/// `cfg(debug_assertions)` so a release build carries zero preview symbols,
+/// metadata records, or view code.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __export_preview {
-    ($fn_name:expr, $body:block) => {
-        $crate::__private::pastey::paste! {
+    ($fn_name:expr, $file:expr, $line:expr, $frame_size:expr, $body:block) => {
+        #[cfg(debug_assertions)]
+        const _: () = {
+            const __WATERUI_PREVIEW_SYMBOL: &str =
+                ::core::concat!("waterui_preview_", ::core::module_path!(), "::", $fn_name);
+            const __WATERUI_PREVIEW_RECORD_NAME: &[u8] = ::core::concat!(
+                "waterui_meta_preview_",
+                ::core::module_path!(),
+                "::",
+                $fn_name
+            )
+            .as_bytes();
+            const __WATERUI_PREVIEW_FRAME_SIZE: ::core::option::Option<(f32, f32)> = $frame_size;
+            const __WATERUI_PREVIEW_PAYLOAD_LEN: usize = $crate::__meta::preview_payload_len(
+                __WATERUI_PREVIEW_SYMBOL,
+                $fn_name,
+                ::core::module_path!(),
+                $file,
+                $line,
+                __WATERUI_PREVIEW_FRAME_SIZE,
+            );
+            const __WATERUI_PREVIEW_PAYLOAD: [u8; __WATERUI_PREVIEW_PAYLOAD_LEN] =
+                $crate::__meta::preview_payload::<__WATERUI_PREVIEW_PAYLOAD_LEN>(
+                    __WATERUI_PREVIEW_SYMBOL,
+                    $fn_name,
+                    ::core::module_path!(),
+                    $file,
+                    $line,
+                    __WATERUI_PREVIEW_FRAME_SIZE,
+                );
+            const __WATERUI_PREVIEW_ENTRY_LEN: usize =
+                __WATERUI_PREVIEW_RECORD_NAME.len() + __WATERUI_PREVIEW_PAYLOAD_LEN + 2;
+
+            $crate::__meta::dir_static! {
+                #[allow(non_upper_case_globals)]
+                static waterui_meta_preview_record: [u8; __WATERUI_PREVIEW_ENTRY_LEN] =
+                    $crate::__meta::dir_entry::<__WATERUI_PREVIEW_ENTRY_LEN>(
+                        __WATERUI_PREVIEW_RECORD_NAME,
+                        &__WATERUI_PREVIEW_PAYLOAD,
+                    );
+            }
+
             #[doc(hidden)]
-            #[cfg(debug_assertions)]
-            #[unsafe(no_mangle)]
-            pub unsafe extern "C" fn [<waterui_preview_ env!("CARGO_PKG_NAME") _ $fn_name>]() -> *mut () {
+            #[unsafe(export_name = ::core::concat!("waterui_preview_", ::core::module_path!(), "::", $fn_name))]
+            pub unsafe extern "C" fn __waterui_preview_entry() -> *mut () {
                 $body
             }
-        }
+        };
     };
 }
 
 #[doc(hidden)]
 pub mod __private {
-    pub use pastey;
     #[cfg(all(feature = "webview", not(target_arch = "wasm32")))]
     pub use waterui_webview::__private::{serde, serde_json};
+
+    /// Boxes a preview view into an erased raw pointer for the C preview entry
+    /// point generated by `#[preview]`.
+    #[must_use]
+    pub fn box_preview_view(view: impl crate::View) -> *mut () {
+        alloc::boxed::Box::into_raw(alloc::boxed::Box::new(crate::AnyView::new(view))).cast()
+    }
 }
 
 /// Expands `waterui-ts` runtime conversions (`IntoJs` / `FromJs`) only when the

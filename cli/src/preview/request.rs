@@ -192,6 +192,9 @@ pub struct PreviewRequest {
     width: f32,
     /// Frame height in logical units.
     height: f32,
+    /// Whether the caller explicitly provided `--frame` / `frame` (overriding
+    /// any `#[preview(width = ..., height = ...)]` declaration).
+    explicit_frame: bool,
     /// How long a capture waits for the content its views owe — a decoding
     /// image, a `Suspense` future — before the preview fails naming them.
     content_deadline: Duration,
@@ -227,11 +230,19 @@ impl PreviewRequest {
             target,
             width,
             height,
+            explicit_frame: false,
             content_deadline,
             color_scheme,
             scale,
             hdr: false,
         }
+    }
+
+    /// Marks whether the caller explicitly supplied a frame override.
+    #[must_use]
+    pub const fn with_explicit_frame(mut self, explicit_frame: bool) -> Self {
+        self.explicit_frame = explicit_frame;
+        self
     }
 
     /// Enables or disables extended-dynamic-range HDR capture (`--hdr`).
@@ -276,6 +287,12 @@ impl PreviewRequest {
     #[must_use]
     pub const fn height(&self) -> f32 {
         self.height
+    }
+
+    /// Whether the caller explicitly provided a frame override.
+    #[must_use]
+    pub const fn explicit_frame(&self) -> bool {
+        self.explicit_frame
     }
 
     /// How long a capture waits for the content its views owe — a decoding

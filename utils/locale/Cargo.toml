@@ -24,16 +24,16 @@ nami.workspace = true
 # this crate's core purpose, and CLDR plural rules select the categories that
 # translation catalogs describe themselves in terms of.
 icu_locale = { version = "2.4", features = ["unstable"] }
-icu_plurals = "2.3"
-icu_provider = "2.3"
+icu_plurals = "2.4"
+icu_provider = "2.4"
 fixed_decimal = "0.7"
 # Each formatter below carries its own slice of CLDR data, and an application
 # usually wants one of them rather than all three.
-icu_decimal = { version = "2.3", optional = true }
-icu_datetime = { version = "2.3", optional = true }
-icu_time = { version = "2.3", features = ["unstable_jiff_0_2"], optional = true }
-icu_calendar = { version = "2.3", optional = true }
-icu_list = { version = "2.3", optional = true }
+icu_decimal = { version = "2.4", optional = true }
+icu_datetime = { version = "2.4", optional = true }
+icu_time = { version = "2.4", optional = true }
+icu_calendar = { version = "2.4", optional = true }
+icu_list = { version = "2.4", optional = true }
 icu_experimental = { version = "0.7", default-features = false, features = ["compiled_data"], optional = true }
 jiff = { workspace = true, optional = true }
 

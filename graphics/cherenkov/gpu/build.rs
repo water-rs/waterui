@@ -44,19 +44,8 @@ mod programs;
 mod stroke_abi;
 
 mod build_tile_spirv;
-/// The SPIR-V writer flags `cherenkov_shader::emit::spirv` emits with,
-/// pulled in the same way so the two emitters cannot drift
-/// (water-rs/waterui#3079).
-#[path = "../shader/src/spv_flags.rs"]
-mod spv_flags;
 #[path = "build_tile.rs"]
 mod tile;
-/// The union member cap the WGSL fold compiles against — the same
-/// definition `cherenkov::BackdropUnion::MAX_MEMBERS` re-exports, kept
-/// free of a crate dependency so this build script does not link the
-/// engine.
-#[path = "../record/src/union_cap.rs"]
-mod union_cap;
 
 use std::env;
 use std::fmt::Write as _;
@@ -355,7 +344,7 @@ fn main() {
     // `shader_plain.wgsl`, which also drops every `// image-source` span.
     let union_max = format!(
         "const UNION_MAX_MEMBERS: u32 = {}u;\n",
-        union_cap::UNION_MAX_MEMBERS
+        cherenkov_record::BackdropUnion::MAX_MEMBERS
     );
     std::fs::write(out_dir.join("union_max_members.wgsl"), &union_max).unwrap();
     // The coverage module is the stroke ABI prelude, `coverage.wgsl` and the
@@ -1102,9 +1091,9 @@ fn write_spirv(out_dir: &Path, spec: &Spec, module: &naga::Module, info: &naga::
         // The attachment pass finds the reads by name; it strips the
         // names again, so the written module matches the others.
         flags: if spec.attachment {
-            spv_flags::SPIRV_WRITER_FLAGS | spv::WriterFlags::DEBUG
+            cherenkov_shader::SPIRV_WRITER_FLAGS | spv::WriterFlags::DEBUG
         } else {
-            spv_flags::SPIRV_WRITER_FLAGS
+            cherenkov_shader::SPIRV_WRITER_FLAGS
         },
         fake_missing_bindings: false,
         binding_map: binding_map(spec, module),

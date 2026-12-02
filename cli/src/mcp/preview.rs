@@ -99,6 +99,7 @@ impl PreviewArgs {
     /// Returns an error for a malformed frame or content timeout, or an
     /// unsupported platform/backend/theme combination.
     pub fn resolve(&self, project: &Manifest, crate_name: &str) -> Result<PreviewRequest> {
+        let explicit_frame = self.frame.is_some();
         let frame = self.frame.as_deref().unwrap_or(DEFAULT_FRAME);
         let (width, height) = request::parse_frame(frame)?;
         let content_deadline = request::parse_content_timeout(self.content_timeout)?;
@@ -118,6 +119,7 @@ impl PreviewArgs {
             self.color_scheme.map(Into::into),
             scale,
         )
+        .with_explicit_frame(explicit_frame)
         .with_hdr(self.hdr))
     }
 }
@@ -232,6 +234,7 @@ impl PreviewTool {
                         platform,
                         width: request.width(),
                         height: request.height(),
+                        explicit_frame: request.explicit_frame(),
                         content_deadline: request.content_deadline(),
                         color_scheme: request.color_scheme(),
                         scale: request.scale(),
@@ -257,6 +260,7 @@ impl PreviewTool {
                         source: request.target().source(),
                         width: request.width(),
                         height: request.height(),
+                        explicit_frame: request.explicit_frame(),
                         content_deadline: request.content_deadline(),
                         color_scheme: request.color_scheme(),
                         scale: request.scale(),
@@ -421,6 +425,7 @@ mod tests {
                 None,
                 DEFAULT_PREVIEW_SCALE,
             )
+            .with_explicit_frame(true)
         );
     }
 }

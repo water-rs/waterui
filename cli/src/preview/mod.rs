@@ -32,7 +32,7 @@ pub use apple::{
     render_preview_with_apple,
 };
 pub use hydrolysis::{
-    HydrolysisPreviewRequest, HydrolysisPreviewTheme, discover_hydrolysis_preview_exports,
+    HydrolysisPreviewRequest, HydrolysisPreviewTheme, discover_hydrolysis_previews,
     render_preview_with_hydrolysis, test_preview_with_hydrolysis,
 };
 
@@ -157,6 +157,36 @@ pub enum PreviewSource<'a> {
     Symbol(&'a str),
     /// Inline Rust expression returning `impl View`.
     Expression(&'a str),
+}
+
+/// Resolves the logical `(width, height)` frame to render at.
+///
+/// When the caller did not pass an explicit `--frame` override and `source`
+/// names a `#[preview]` symbol whose `.wmeta` record declares a
+/// `#[preview(width = ..., height = ...)]` frame size, that declared frame
+/// size wins over the default fallback `(width, height)`.
+pub(crate) fn effective_preview_frame(
+    symbols: &crate::artifact_symbols::ArtifactSymbols,
+    source: PreviewSource<'_>,
+    explicit_frame: bool,
+    width: f32,
+    height: f32,
+) -> Result<(f32, f32)> {
+    if explicit_frame {
+        return Ok((width, height));
+    }
+    let PreviewSource::Symbol(symbol) = source else {
+        return Ok((width, height));
+    };
+    let records = symbols.preview_records()?;
+    if let Some(frame) = records
+        .iter()
+        .find(|record| record.symbol() == symbol)
+        .and_then(waterui_meta::PreviewMeta::frame_size)
+    {
+        return Ok(frame);
+    }
+    Ok((width, height))
 }
 
 /// The `preview_target.rs` template every generated preview binary's

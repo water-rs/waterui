@@ -352,7 +352,7 @@ resources; `render(&mut self, frame: &mut Frame<'_>)` draws via accessors such a
 `frame.queue()`, `frame.view()`, `frame.width()`, `frame.height()`, `frame.elapsed()`, and
 `frame.delta()`, calling `frame.request_redraw()` at the end to keep animating) and wrap it in the
 authoring builder `GpuView::new(content).size(w, h)` (which lowers to the backend-only
-`waterui::graphics::backend::GpuContentLeaf`). The content is `Send`
+`waterui_graphics::backend::GpuContentLeaf`). The content is `Send`
 and lives on the render thread once installed — it must NOT hold `Binding`s or other UI-thread
 state. To feed reactive UI state into GPU content, set `type Params = MyParams;` (where
 `MyParams: Send + Clone + 'static`), override `update(&mut self, params: MyParams)`, and bind a

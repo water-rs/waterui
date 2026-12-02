@@ -657,8 +657,11 @@ first: `text(StyledStr::plain("Terms").on_tap("terms", |page: &'static str| open
 
 `.font(..)` takes a slot struct from the prelude's `font` module — `font::Title`,
 `Headline`, `Subheadline` (note the spelling; the method is `.subheadline()`), `Body`,
-`Caption`, `Footnote` — the form to use when the style is chosen dynamically. On `Text`,
-`.font_size(..)` sets the font size and is reactive (`impl IntoSignal<f64>`), leaving the
+`Caption`, `Footnote` — or any `Font` / reactive font signal (`impl IntoSignal<Font>`).
+On a container (`ViewExt::font`, installing `DefaultFont`), `.font(..)` sets the default
+font for unstyled `Text` in that subtree while leaving explicitly styled text (`.body()`,
+`.title()`, `.caption()`, …) untouched: `vstack((text("a"), text("b"))).font(font::Caption)`.
+On `Text`, `.font_size(..)` sets the font size and is reactive (`impl IntoSignal<f64>`), leaving the
 two-argument frame `.size(w, h)` available directly on `Text`.
 
 A `font::Font` built from a slot carries the same overrides, and every one of them —
