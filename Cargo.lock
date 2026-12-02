@@ -4548,7 +4548,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=fix%2F251-into-signal#bf763f4c28459574f500922c12272fa67fb71ef6"
+source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#3cc8328a5b381694239698bfd62ebf3e30209caf"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
@@ -12487,7 +12487,7 @@ dependencies = [
 [[package]]
 name = "waterui-barcode"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/barcode?branch=fix%2F75-into-signal#a6b67d4624f031b47a308adcee08bea1edd78cba"
+source = "git+https://github.com/water-rs/barcode?branch=main#c00c6405d901fb24e85c96f091e7b530b6c054b3"
 dependencies = [
  "barcoders",
  "fast_qr",
@@ -12582,7 +12582,7 @@ dependencies = [
 [[package]]
 name = "waterui-chart"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/chart?branch=fix%2F85-into-signal#fbb8575e1b64780c5eacf3eaa7eeb3f16ecde038"
+source = "git+https://github.com/water-rs/chart?branch=main#700f9a68f05dbfbf31e972915469cd31dc20da61"
 dependencies = [
  "bytemuck",
  "nami",
@@ -13239,7 +13239,7 @@ dependencies = [
 [[package]]
 name = "waterui-math"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/math?branch=fix%2F58-into-signal#217da2260dd33be1e4261c578bb2f89b8ede733a"
+source = "git+https://github.com/water-rs/math?branch=main#0de1f1510e4694a835de3d73b1b1525f6a8a58ca"
 dependencies = [
  "kurbo",
  "mathcat",
