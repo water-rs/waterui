@@ -317,13 +317,13 @@ let combined = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b);   // still ani
 
 ## Reactive collections
 
-`StateList<T>` (in the prelude; `waterui::reactive::collection::StateList`) is a reactive
+`BindingList<T>` (in the prelude; `waterui::reactive::collection::BindingList`) is a reactive
 sequence: mutating it emits a membership patch rather than a whole-collection invalidation.
 
 ```rust
 use waterui::layout::scroll::scroll_horizontal;
 
-let mut rows = StateList::from(seed_vec);      // bulk-seed in one move — not a push loop
+let mut rows = BindingList::from(seed_vec);      // bulk-seed in one move — not a push loop
 rows.push(Row { id: 9, title: "Last".into() });
 rows.insert(0, Row { id: 0, title: "First".into() });   // positional splice, id-diffed
 rows.move_item(0, 1);                // single move patch — no remove + insert pair
@@ -342,7 +342,7 @@ scroll_horizontal(HStack::for_each(rows.clone(), row_view))
 consume it. `VStack::for_each` / `HStack::for_each` virtualize automatically when inside a
 co-axial `ScrollView` (`scroll` / `scroll_horizontal` / `scroll_both`) and materialize
 eagerly outside one (or when `.eager()` is called). They accept any `nami::collection::Collection`
-— a `StateList` of `Identifiable` items, or an array or static slice identified by index
+— a `BindingList` of `Identifiable` items, or an array or static slice identified by index
 (see components.md for per-row `.transition(PropertyTransition::opacity())` membership
 animation).
 

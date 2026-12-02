@@ -4,7 +4,7 @@ use waterui::ViewExt as _;
 use waterui::component::{text, vstack};
 use waterui::id::SelfId;
 use waterui::layout::Pager;
-use waterui::reactive::{binding, collection::StateList};
+use waterui::reactive::{binding, collection::BindingList};
 use waterui_core::Signal as _;
 
 use crate::{Role, ui};
@@ -99,7 +99,7 @@ fn pager_tagged_pages_report_and_adjust_position_and_hide_indicator() {
 #[test]
 fn pager_for_each_preserves_identity_across_insertions_and_relocates_on_removal() {
     let selected = binding(2_i32);
-    let mut cards = StateList::from(vec![
+    let mut cards = BindingList::from(vec![
         SelfId::new(1_i32),
         SelfId::new(2_i32),
         SelfId::new(3_i32),

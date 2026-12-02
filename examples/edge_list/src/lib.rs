@@ -65,7 +65,7 @@ fn record_row(index: u64) -> impl View {
 /// The edge-list example page: a list of records with per-row detail.
 #[preview]
 pub fn demo() -> impl View {
-    let records = StateList::from((0..ROW_COUNT).map(|id| Row { id }).collect::<Vec<_>>());
+    let records = BindingList::from((0..ROW_COUNT).map(|id| Row { id }).collect::<Vec<_>>());
     let list = List::for_each(records, |row| record_row(row.id));
 
     vstack((

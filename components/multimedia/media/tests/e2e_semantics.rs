@@ -12,7 +12,7 @@ use waterui::component::text;
 use waterui::layout::frame::Frame;
 use waterui::layout::scroll::scroll;
 use waterui::layout::stack::VStack;
-use waterui::reactive::collection::StateList;
+use waterui::reactive::collection::BindingList;
 use waterui_media::{
     LivePhoto, Media, MediaPicker, Photo, PhotoCache, PhotoEvent, PhotoStatus, PickerStatus, Url,
     live::LivePhotoSource, photo,
@@ -264,7 +264,7 @@ fn photo_in_lazy_list_serves_from_environment_cache_without_refetch(ui: UiBuilde
     let status_for_view = row_zero_status.clone();
     let cache = PhotoCache::new(1024 * 1024);
 
-    let mut items = StateList::from_iter((0..12_usize).map(|id| LazyRowItem {
+    let mut items = BindingList::from_iter((0..12_usize).map(|id| LazyRowItem {
         id,
         url: (id == 0).then(|| row_zero_url.clone()),
     }));

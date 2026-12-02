@@ -351,7 +351,7 @@ impl<P: PagerPages> View for Pager<P> {
 mod tests {
     use super::*;
     use alloc::vec;
-    use nami::{Signal as _, binding, collection::StateList, id::SelfId};
+    use nami::{Signal as _, binding, collection::BindingList, id::SelfId};
     use waterui_core::Str;
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn for_each_maps_identities_across_dynamic_insertions() {
         let selected = binding(2_i32);
-        let mut cards = StateList::from(vec![SelfId::new(1_i32), SelfId::new(2_i32)]);
+        let mut cards = BindingList::from(vec![SelfId::new(1_i32), SelfId::new(2_i32)]);
         let pager = Pager::for_each(&selected, cards.clone(), |card: SelfId<i32>| {
             Str::from(match *card {
                 1 => "First",

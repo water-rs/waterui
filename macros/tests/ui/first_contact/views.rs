@@ -14,7 +14,7 @@ struct Row {
 }
 
 fn broken() -> impl View {
-    let rows = StateList::from(vec![Row { id: 1, name: "one" }]);
+    let rows = BindingList::from(vec![Row { id: 1, name: "one" }]);
     LazyContainer::new(VStackLayout::default(), rows)
 }
 

@@ -38,7 +38,7 @@ pub fn main() -> impl View {
     let panes = [Pane::Surfaces, Pane::Controls, Pane::About, Pane::Search].map(SelfId::new);
     Tabs::new(
         &pane,
-        ForEach::new(StateList::from(panes.to_vec()), |pane: SelfId<Pane>| {
+        ForEach::new(BindingList::from(panes.to_vec()), |pane: SelfId<Pane>| {
             pane_tab(pane.into_inner())
         }),
     )

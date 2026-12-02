@@ -65,7 +65,7 @@ pub trait ViewSnapshot {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a WaterUI view collection",
     label = "expected a collection of views",
-    note = "`Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `VStack::for_each` / `List::for_each` — over any `nami` collection: a `StateList` of `Identifiable` items, or an array or static slice, whose rows are identified by index."
+    note = "`Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `VStack::for_each` / `List::for_each` — over any `nami` collection: a `BindingList` of `Identifiable` items, or an array or static slice, whose rows are identified by index."
 )]
 pub trait Views {
     /// The type of unique identifier for items in the collection; `Ord` is
@@ -690,7 +690,7 @@ where
 /// transforming data models into view representations.
 ///
 /// Rows take their identity from the source collection's [`Collection::Id`]:
-/// a `StateList` of [`Identifiable`](crate::id::Identifiable) items identifies a
+/// a `BindingList` of [`Identifiable`](crate::id::Identifiable) items identifies a
 /// row by its item's id, and an array or static slice such as `[&str; N]`
 /// identifies a row by its index.
 #[derive(Debug)]
@@ -1360,7 +1360,7 @@ mod tests {
     use crate::id::Identifiable;
     use alloc::{rc::Rc, vec, vec::Vec};
     use core::cell::{Cell, RefCell};
-    use nami::{Binding, Signal, SignalExt, binding, collection::StateList};
+    use nami::{Binding, Signal, SignalExt, binding, collection::BindingList};
 
     #[derive(Clone, Debug)]
     struct TestItem {
@@ -1375,8 +1375,8 @@ mod tests {
         }
     }
 
-    fn items(ids: &[i32]) -> StateList<TestItem> {
-        StateList::from(
+    fn items(ids: &[i32]) -> BindingList<TestItem> {
+        BindingList::from(
             ids.iter()
                 .map(|id| TestItem { id: *id })
                 .collect::<Vec<_>>(),
@@ -1425,12 +1425,12 @@ mod tests {
 
     /// A collection that reports three rows but an id for only the first two.
     #[derive(Clone)]
-    struct MissingId(StateList<TestItem>);
+    struct MissingId(BindingList<TestItem>);
 
     impl Collection for MissingId {
         type Item = TestItem;
         type Id = i32;
-        type Guard = <StateList<TestItem> as Collection>::Guard;
+        type Guard = <BindingList<TestItem> as Collection>::Guard;
 
         fn get_item(&self, index: usize) -> Option<Self::Item> {
             self.0.get_item(index)
@@ -1614,7 +1614,7 @@ mod tests {
     #[test]
     fn snapshot_row_data_stays_live_through_its_signals() {
         let value = binding(10i32);
-        let list = StateList::from(vec![SignalItem {
+        let list = BindingList::from(vec![SignalItem {
             id: 1,
             value: value.clone(),
         }]);
@@ -1761,7 +1761,7 @@ mod tests {
     }
 
     #[test]
-    fn for_each_over_state_list_bindings_mutates_in_place_without_structural_notify() {
+    fn for_each_over_element_bindings_mutates_in_place_without_structural_notify() {
         #[derive(Clone, Debug, PartialEq, Eq)]
         struct TodoItem {
             id: i32,
@@ -1775,7 +1775,7 @@ mod tests {
             }
         }
 
-        let mut todos = StateList::from(vec![
+        let mut todos = BindingList::from(vec![
             TodoItem { id: 1, done: false },
             TodoItem { id: 2, done: false },
             TodoItem { id: 3, done: false },
@@ -1807,7 +1807,7 @@ mod tests {
         assert_eq!(captured.borrow().len(), 3);
 
         // Mutating an element through its per-row Binding writes back to the
-        // StateList without emitting a structural notification on ForEach.
+        // BindingList without emitting a structural notification on ForEach.
         captured.borrow()[1].set(TodoItem { id: 2, done: true });
         assert_eq!(structural_events.get(), 0);
         assert!(todos.get(1).expect("row 1 exists").done);

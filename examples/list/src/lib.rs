@@ -21,7 +21,7 @@ struct Record {
 #[state]
 #[derive(Clone)]
 struct DemoState {
-    records: StateList<Record>,
+    records: BindingList<Record>,
     editing: Binding<bool>,
     scroll: ScrollController<u64>,
 }
@@ -32,7 +32,7 @@ impl DemoState {
             .map(|index| Record { id: index as u64 })
             .collect::<Vec<_>>();
         Self {
-            records: StateList::from(records),
+            records: BindingList::from(records),
             editing: binding(false),
             scroll: ScrollController::new(0),
         }

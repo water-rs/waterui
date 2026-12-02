@@ -1,4 +1,4 @@
-error[E0277]: `waterui::prelude::StateList<Row>` is not a WaterUI view collection
+error[E0277]: `waterui::prelude::BindingList<Row>` is not a WaterUI view collection
   --> tests/ui/first_contact/views.rs:18:49
    |
 18 |     LazyContainer::new(VStackLayout::default(), rows)
@@ -6,8 +6,8 @@ error[E0277]: `waterui::prelude::StateList<Row>` is not a WaterUI view collectio
    |     |
    |     required by a bound introduced by this call
    |
-   = help: the trait `Views` is not implemented for `waterui::prelude::StateList<Row>`
-   = note: `Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `VStack::for_each` / `List::for_each` — over any `nami` collection: a `StateList` of `Identifiable` items, or an array or static slice, whose rows are identified by index.
+   = help: the trait `Views` is not implemented for `waterui::prelude::BindingList<Row>`
+   = note: `Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `VStack::for_each` / `List::for_each` — over any `nami` collection: a `BindingList` of `Identifiable` items, or an array or static slice, whose rows are identified by index.
    = help: the following other types implement trait `Views`:
              AnyViews<V>
              ContentRows<C, R>

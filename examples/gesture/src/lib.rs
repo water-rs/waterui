@@ -146,7 +146,7 @@ struct TabChip {
 /// A tab strip where a middle click closes a tab: each chip's
 /// `MIDDLE`-only tap runs alongside its primary selection tap without
 /// competing for the same press.
-fn middle_click_tab_section(tabs: &StateList<TabChip>) -> impl View + use<> {
+fn middle_click_tab_section(tabs: &BindingList<TabChip>) -> impl View + use<> {
     let tabs_for_rows = tabs.clone();
     vstack((
         text("Middle Click").headline(),
@@ -160,7 +160,7 @@ fn middle_click_tab_section(tabs: &StateList<TabChip>) -> impl View + use<> {
                     .background(Srgb::from_hex("#607D8B").with_opacity(0.3))
                     .gesture(
                         TapGesture::new().buttons(PointerButtons::MIDDLE),
-                        move |_: TapEvent, State(mut tabs): State<StateList<TabChip>>| {
+                        move |_: TapEvent, State(mut tabs): State<BindingList<TabChip>>| {
                             if let Some(index) = tabs.position(&tab_id) {
                                 let _ = tabs.remove(index);
                             }
@@ -201,7 +201,7 @@ pub fn demo() -> impl View {
     let long_press_count = Binding::i32(0);
     let drag_count = Binding::i32(0);
     let chained_status = Binding::container("Waiting for tap...");
-    let tabs = StateList::from(
+    let tabs = BindingList::from(
         ["Overview", "Details", "Activity", "Settings"]
             .iter()
             .enumerate()

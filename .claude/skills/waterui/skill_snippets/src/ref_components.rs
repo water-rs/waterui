@@ -401,7 +401,7 @@ pub fn components_pager_block() {
         Done,
     }
 
-    let records = StateList::from(vec![Record {
+    let records = BindingList::from(vec![Record {
         id: 1,
         title: Str::from("One"),
     }]);
@@ -1073,7 +1073,7 @@ pub mod components_block_27 {
     #[state]
     #[derive(Clone)]
     pub struct AppState {
-        pub rows: StateList<Record>,
+        pub rows: BindingList<Record>,
     }
 
     use waterui::component::list::{ListDelete, ListMove}; // NOT in the prelude
@@ -1100,8 +1100,8 @@ pub mod components_block_27 {
     }
 
     pub fn body() {
-        let records = StateList::<Record>::new();
-        let todos = StateList::<Todo>::new();
+        let records = BindingList::<Record>::new();
+        let todos = BindingList::<Todo>::new();
         let is_editing = Binding::bool(false);
         let controller = ScrollController::<u64>::new(0);
 
@@ -1145,7 +1145,7 @@ pub mod components_block_27 {
 pub fn components_block_28() {
     use core::time::Duration;
 
-    let rows = StateList::<Record>::new();
+    let rows = BindingList::<Record>::new();
 
     use waterui::PropertyTransition; // NOT in the prelude
     use waterui::layout::stack::VStack;
@@ -1184,7 +1184,7 @@ pub fn components_block_29() -> impl View {
 // the `Row` modifiers. Not counted as a rust block. Glue: `today` stands for
 // the prose's reactive collection.
 // ---------------------------------------------------------------------------
-pub fn components_reactive_section_prose(today: StateList<Record>) -> impl View {
+pub fn components_reactive_section_prose(today: BindingList<Record>) -> impl View {
     use waterui::component::list::row;
     use waterui::views::ForEach;
 
@@ -1203,7 +1203,7 @@ pub fn components_reactive_section_prose(today: StateList<Record>) -> impl View 
 // components.md § "## Lists and collections" (prose): the list row modifiers
 // and `list_min_row_height`. Not counted as a rust block.
 // ---------------------------------------------------------------------------
-pub fn components_list_item_prose(records: StateList<Record>) {
+pub fn components_list_item_prose(records: BindingList<Record>) {
     use waterui::component::list::row;
     use waterui::layout::padding::EdgeInsets;
     use waterui::views::ForEach;
@@ -1652,7 +1652,7 @@ pub fn components_table_prose() {
         Name,
     }
 
-    let people = StateList::from(vec![Person {
+    let people = BindingList::from(vec![Person {
         id: 1,
         name: "Ada".into(),
     }]);

@@ -17,7 +17,7 @@ struct Todo {
 
 #[test]
 fn list_for_each_bindings_mutates_element_in_place_without_row_rebuilds() {
-    let mut todos = StateList::from(vec![
+    let mut todos = BindingList::from(vec![
         Todo {
             id: 1,
             title: Str::from("Buy milk"),
@@ -65,7 +65,7 @@ fn list_for_each_bindings_mutates_element_in_place_without_row_rebuilds() {
     let initial_builds = row_builds.get();
     assert_eq!(initial_builds, 3);
 
-    // Toggling a row updates its projected `done` field in `StateList` without
+    // Toggling a row updates its projected `done` field in `BindingList` without
     // rebuilding any row view.
     app.query().role(Role::SWITCH).label("Ship 0.6.0").tap();
     assert!(todos.get(1).expect("row 1 exists").done);

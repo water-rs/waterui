@@ -3,7 +3,7 @@
 use core::fmt;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use nami::{Computed, Signal, SignalExt as _, collection::StateList};
+use nami::{Computed, Signal, SignalExt as _, collection::BindingList};
 use waterui_core::{Binding, binding, contract_violation};
 
 use crate::{
@@ -50,7 +50,7 @@ pub enum RepeatMode {
 /// A non-empty reactive media playlist.
 #[derive(Clone)]
 pub struct Playlist {
-    items: StateList<MediaItem>,
+    items: BindingList<MediaItem>,
 }
 
 impl fmt::Debug for Playlist {
@@ -72,7 +72,7 @@ impl Playlist {
         let mut items = vec![first.into()];
         items.extend(remaining);
         Self {
-            items: StateList::from(items),
+            items: BindingList::from(items),
         }
     }
 
@@ -514,7 +514,7 @@ impl PlayerController {
     /// Appends one item to the active playlist.
     pub fn add_item(&self, item: impl Into<MediaItem>) {
         let state = self.state.borrow();
-        // `StateList` handles share one list: mutate through a handle of our own.
+        // `BindingList` handles share one list: mutate through a handle of our own.
         state.playlist.items.clone().push(item.into());
         state.update_navigation();
     }
