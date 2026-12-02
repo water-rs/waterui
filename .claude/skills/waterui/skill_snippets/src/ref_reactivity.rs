@@ -555,14 +555,17 @@ pub fn reactivity_block_16() {
             title: "First".into(),
         },
     ); // positional splice, id-diffed
+    rows.move_item(0, 1); // single move patch — no remove + insert pair
+    let _ = rows.position(&9); // O(n) id lookup without snapshotting
     let _ = rows.remove(0); // #[must_use] — bind the removed value
+    let count = rows.len_signal(); // reactive length (CollectionExt in prelude); also is_empty_signal()
     let snapshot = rows.snapshot(); // Vec<Row>, for read-only work
     let _ = rows.replace(new_vec); // wholesale swap, diffed by id: moves and changed rows
 
     let _ = { scroll(VStack::for_each(rows.clone(), row_view)) };
     let _ = { scroll_horizontal(HStack::for_each(rows.clone(), row_view)) };
 
-    let _ = snapshot;
+    let _ = (count, snapshot, rows.bindings());
 }
 
 // ---------------------------------------------------------------------------

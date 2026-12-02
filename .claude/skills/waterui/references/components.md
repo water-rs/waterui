@@ -788,15 +788,20 @@ scroll_horizontal(HStack::for_each(records.clone(), record_card)) // record_card
 List::for_each(records.clone(), |r| text(r.title))
     .editing(is_editing.clone())          // impl IntoSignal<bool>
     .on_delete(|ListDelete(id): ListDelete<u64>, mut s: AppState| {
-        if let Some(i) = s.rows.snapshot().iter().position(|r| r.id == id) {
+        if let Some(i) = s.rows.position(&id) {
             let _ = s.rows.remove(i);
         }
     })
     .on_move(|ListMove(m): ListMove<u64>, mut s: AppState| {
-        let moved = s.rows.remove(m.from());
-        s.rows.insert(m.to(), moved);
+        s.rows.move_item(m.from(), m.to());
     })
     .scroll_controller(&controller)
+
+// Per-element two-way bindings: mutating fields updates only that row without rebuilding it.
+List::for_each(todos.bindings(), |todo: Binding<Todo>| {
+    let t = todo.project();
+    toggle(text!("{title}", title = t.title), &t.done)
+})
 ```
 
 `VStack::for_each` and `HStack::for_each` automatically virtualize along their stack axis

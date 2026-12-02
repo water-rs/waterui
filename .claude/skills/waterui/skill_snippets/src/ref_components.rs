@@ -1087,12 +1087,21 @@ pub mod components_block_27 {
         title: Str,
     }
 
+    #[derive(Clone, Identifiable, Project)]
+    pub struct Todo {
+        #[id]
+        id: u64,
+        title: Str,
+        done: bool,
+    }
+
     fn record_card(r: Record) -> Text {
         text(r.title)
     }
 
     pub fn body() {
         let records = StateList::<Record>::new();
+        let todos = StateList::<Todo>::new();
         let is_editing = Binding::bool(false);
         let controller = ScrollController::<u64>::new(0);
 
@@ -1107,16 +1116,20 @@ pub mod components_block_27 {
             List::for_each(records.clone(), |r| text(r.title))
                 .editing(is_editing.clone()) // impl IntoSignal<bool>
                 .on_delete(|ListDelete(id): ListDelete<u64>, mut s: AppState| {
-                    if let Some(i) = s.rows.snapshot().iter().position(|r| r.id == id) {
+                    if let Some(i) = s.rows.position(&id) {
                         let _ = s.rows.remove(i);
                     }
                 })
                 .on_move(|ListMove(m): ListMove<u64>, mut s: AppState| {
-                    let moved = s.rows.remove(m.from());
-                    s.rows.insert(m.to(), moved);
+                    s.rows.move_item(m.from(), m.to());
                 })
                 .scroll_controller(&controller)
         };
+
+        let _ = List::for_each(todos.bindings(), |todo: Binding<Todo>| {
+            let t = todo.project();
+            toggle(text!("{title}", title = t.title), &t.done)
+        });
 
         // Prose: spaced / eager stacks and `List::new` over pre-built rows.
         let _ = scroll(VStack::for_each(records.clone(), record_card).spacing(8.0));

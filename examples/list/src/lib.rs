@@ -22,7 +22,6 @@ struct Record {
 #[derive(Clone)]
 struct DemoState {
     records: StateList<Record>,
-    remaining: Binding<i32>,
     editing: Binding<bool>,
     scroll: ScrollController<u64>,
 }
@@ -34,9 +33,6 @@ impl DemoState {
             .collect::<Vec<_>>();
         Self {
             records: StateList::from(records),
-            remaining: binding(
-                i32::try_from(DATASET_SIZE).expect("DATASET_SIZE is 100,000, which fits in i32"),
-            ),
             editing: binding(false),
             scroll: ScrollController::new(0),
         }
@@ -57,18 +53,13 @@ fn record_row(record: Record) -> impl View {
 }
 
 fn delete_record(ListDelete(id): ListDelete<u64>, mut state: DemoState) {
-    let records = state.records.snapshot();
-    if let Some(index) = records.iter().position(|record| record.id == id) {
+    if let Some(index) = state.records.position(&id) {
         let _ = state.records.remove(index);
-        *state.remaining.get_mut() -= 1;
     }
 }
 
 fn move_record(ListMove(movement): ListMove<u64>, mut state: DemoState) {
-    let mut records = state.records.snapshot();
-    let record = records.remove(movement.from());
-    records.insert(movement.to(), record);
-    let _ = state.records.replace(records);
+    state.records.move_item(movement.from(), movement.to());
 }
 
 #[expect(
@@ -76,8 +67,8 @@ fn move_record(ListMove(movement): ListMove<u64>, mut state: DemoState) {
     reason = "the button action extracts DemoState by value, as the Handler contract requires"
 )]
 fn scroll_top(state: DemoState) {
-    if let Some(first) = state.records.snapshot().first() {
-        state.scroll.animate_to(first.id, Animation::default());
+    if let Some(first) = state.records.id(0) {
+        state.scroll.animate_to(first, Animation::default());
     }
 }
 
@@ -86,9 +77,8 @@ fn scroll_top(state: DemoState) {
     reason = "the button action extracts DemoState by value, as the Handler contract requires"
 )]
 fn scroll_middle(state: DemoState) {
-    let records = state.records.snapshot();
-    if let Some(middle) = records.get(records.len() / 2) {
-        state.scroll.animate_to(middle.id, Animation::default());
+    if let Some(middle) = state.records.id(state.records.len() / 2) {
+        state.scroll.animate_to(middle, Animation::default());
     }
 }
 
@@ -97,8 +87,10 @@ fn scroll_middle(state: DemoState) {
     reason = "the button action extracts DemoState by value, as the Handler contract requires"
 )]
 fn scroll_last(state: DemoState) {
-    if let Some(last) = state.records.snapshot().last() {
-        state.scroll.animate_to(last.id, Animation::default());
+    if let Some(last_index) = state.records.len().checked_sub(1)
+        && let Some(last) = state.records.id(last_index)
+    {
+        state.scroll.animate_to(last, Animation::default());
     }
 }
 
@@ -123,7 +115,7 @@ fn content(state: &DemoState) -> impl View + use<> {
             text("100,000-row lazy List").title(),
             text!(
                 "{remaining} active rows",
-                remaining = state.remaining.clone()
+                remaining = state.records.len_signal()
             )
             .subheadline()
             .muted(),

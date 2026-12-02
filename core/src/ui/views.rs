@@ -13,7 +13,7 @@ use core::any::type_name;
 use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Bound, Range, RangeBounds};
-use nami::collection::{Collection, CollectionChange, clamp_range, resolve_range};
+use nami::collection::{Collection, CollectionChange, CollectionExt, clamp_range, resolve_range};
 use nami::watcher::{BoxWatcherGuard, Context, WatcherGuard};
 use nami::{Computed, Signal};
 
@@ -749,32 +749,6 @@ where
     }
 }
 
-/// The length of a collection as a signal: notifies only when a change
-/// inserts or removes items.
-#[derive(Clone)]
-struct CollectionLenSignal<C>(C);
-
-impl<C> Signal for CollectionLenSignal<C>
-where
-    C: Collection + Clone,
-{
-    type Output = usize;
-    type Guard = C::Guard;
-
-    fn snapshot(&self) -> Self::Output {
-        self.0.count()
-    }
-
-    fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
-        self.0.watch(.., move |ctx, change| {
-            if change.insertions().next().is_none() && change.removals().next().is_none() {
-                return;
-            }
-            watcher(ctx.map(<[C::Item]>::len));
-        })
-    }
-}
-
 /// A `ForEach` is a collection of its source's items, with the source's ids.
 impl<C, F, V> Collection for ForEach<C, F, V>
 where
@@ -929,7 +903,7 @@ where
     type Snapshot = ForEachSnapshot<C, F, V>;
 
     fn len(&self) -> Computed<usize> {
-        Computed::new(CollectionLenSignal(self.data.clone()))
+        Computed::new(self.data.len_signal())
     }
 
     fn snapshot(&self) -> Self::Snapshot {
@@ -1784,5 +1758,68 @@ mod tests {
         let snapshot = borrowed.as_ref().expect("the push delivered a snapshot");
         let range = snapshot.range();
         assert_eq!(ids_in(&**snapshot, range), vec![1, 2]);
+    }
+
+    #[test]
+    fn for_each_over_state_list_bindings_mutates_in_place_without_structural_notify() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct TodoItem {
+            id: i32,
+            done: bool,
+        }
+
+        impl Identifiable for TodoItem {
+            type Id = i32;
+            fn id(&self) -> Self::Id {
+                self.id
+            }
+        }
+
+        let mut todos = StateList::from(vec![
+            TodoItem { id: 1, done: false },
+            TodoItem { id: 2, done: false },
+            TodoItem { id: 3, done: false },
+        ]);
+        let captured: Rc<RefCell<Vec<nami::Binding<TodoItem>>>> = Rc::new(RefCell::new(Vec::new()));
+        let views = ForEach::new(todos.bindings(), {
+            let captured = captured.clone();
+            move |todo: nami::Binding<TodoItem>| {
+                captured.borrow_mut().push(todo);
+            }
+        });
+
+        let structural_events = Rc::new(core::cell::Cell::new(0usize));
+        let _guard = Views::watch(&views, .., {
+            let structural_events = structural_events.clone();
+            move |_ctx, _change| {
+                structural_events.set(structural_events.get() + 1);
+            }
+        });
+
+        let len_sig = Views::len(&views);
+        assert_eq!(len_sig.snapshot(), 3);
+
+        let snapshot = views.snapshot();
+        assert_eq!(ids_in(&snapshot, 0..3), vec![1, 2, 3]);
+        for index in 0..3 {
+            snapshot.get_view(index).expect("row exists");
+        }
+        assert_eq!(captured.borrow().len(), 3);
+
+        // Mutating an element through its per-row Binding writes back to the
+        // StateList without emitting a structural notification on ForEach.
+        captured.borrow()[1].set(TodoItem { id: 2, done: true });
+        assert_eq!(structural_events.get(), 0);
+        assert!(todos.get(1).expect("row 1 exists").done);
+
+        // Structural moves and removals still flow through ForEach::watch and len().
+        todos.move_item(0, 2);
+        assert_eq!(structural_events.get(), 1);
+        assert_eq!(len_sig.snapshot(), 3);
+
+        let removed_index = todos.position(&2).expect("id 2 still present");
+        let _ = todos.remove(removed_index);
+        assert_eq!(structural_events.get(), 2);
+        assert_eq!(len_sig.snapshot(), 2);
     }
 }
