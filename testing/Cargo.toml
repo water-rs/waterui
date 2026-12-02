@@ -28,7 +28,7 @@ askama = { version = "0.16", default-features = false, features = ["derive", "st
 # Optional: headless Hydrolysis UI testing harness (`harness` feature).
 hydrolysis = { workspace = true, features = ["accessibility", "testing", "all-controls"], optional = true }
 waterui-core = { workspace = true, optional = true }
-waterui = { workspace = true, features = ["assets", "canvas", "dialog", "effects", "snackbar", "highlight", "locale-datetime", "locale-list"], optional = true }
+waterui = { workspace = true, features = ["assets", "canvas", "dialog", "effects", "snackbar", "highlight", "locale-datetime", "locale-list", "toggle"], optional = true }
 accesskit = { version = "0.25", optional = true }
 pollster = { workspace = true, optional = true }
 executor-core = { workspace = true, optional = true }
