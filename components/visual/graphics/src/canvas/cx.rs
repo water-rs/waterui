@@ -437,6 +437,15 @@ impl Cx {
         Computed::new(self.shared.clock.clone())
     }
 
+    /// Whether the environment requests reduced motion, as a reactive signal.
+    ///
+    /// Defaults to `false` when the host has not installed
+    /// [`ReduceMotion`](waterui_structural_transition::ReduceMotion).
+    #[must_use]
+    pub fn reduce_motion(&self) -> Computed<bool> {
+        crate::host::reduce_motion(&self.shared.env)
+    }
+
     /// The time since the canvas was mounted, held at `end` once it gets
     /// there.
     ///

@@ -1,7 +1,8 @@
 // Flowing animated gradient shader paint.
-// Uses uniforms.time and uniforms.resolution. The palette is linear sRGB and
-// the field is laid out with y running up, so `main` flips the engine's
-// top-down `uv` and converts the result into the working space.
+// Uses uniforms.time, uniforms.resolution, shader_param(0u..11u) for the
+// 4 linear Display P3 palette stops, and shader_param(12u) for speed.
+// The field is laid out with y running up, so `main` flips the engine's
+// top-down `uv` and adds the linear-sRGB sheen converted into working space.
 
 const PI: f32 = 3.14159265359;
 
@@ -57,10 +58,10 @@ fn fbm(p0: vec2<f32>) -> f32 {
 }
 
 fn palette(t: f32) -> vec3<f32> {
-    let c0 = vec3<f32>(0.05, 0.08, 0.18);
-    let c1 = vec3<f32>(0.12, 0.30, 0.52);
-    let c2 = vec3<f32>(0.45, 0.28, 0.60);
-    let c3 = vec3<f32>(0.95, 0.96, 1.00);
+    let c0 = vec3<f32>(shader_param(0u), shader_param(1u), shader_param(2u));
+    let c1 = vec3<f32>(shader_param(3u), shader_param(4u), shader_param(5u));
+    let c2 = vec3<f32>(shader_param(6u), shader_param(7u), shader_param(8u));
+    let c3 = vec3<f32>(shader_param(9u), shader_param(10u), shader_param(11u));
 
     let t1 = smoothstep(0.0, 0.5, t);
     let t2 = smoothstep(0.35, 0.85, t);
@@ -79,7 +80,8 @@ fn main(@location(0) engine_uv: vec2<f32>) -> @location(0) vec4<f32> {
     let aspect = res.x / res.y;
     var p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
 
-    let t = uniforms.time * 0.08;
+    let speed = max(shader_param(12u), 0.0);
+    let t = uniforms.time * 0.08 * speed;
     let drift = vec2<f32>(0.08 * sin(t * 1.1), 0.06 * cos(t * 0.9));
     p = rot(0.15 * sin(t * 0.6)) * (p + drift);
 
@@ -94,10 +96,10 @@ fn main(@location(0) engine_uv: vec2<f32>) -> @location(0) vec4<f32> {
     var col = palette(v);
 
     let sheen = smoothstep(0.55, 0.9, n);
-    col += vec3<f32>(0.18, 0.20, 0.22) * sheen * 0.6;
+    col += cherenkov_linear_srgb(vec3<f32>(0.18, 0.20, 0.22)) * sheen * 0.6;
 
     let vign = smoothstep(1.15, 0.2, length(p));
     col *= 0.85 + 0.15 * vign;
 
-    return vec4<f32>(cherenkov_linear_srgb(col), 1.0);
+    return vec4<f32>(col, 1.0);
 }

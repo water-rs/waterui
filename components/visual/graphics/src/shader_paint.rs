@@ -209,7 +209,13 @@ impl NativeView for ShaderPaintView {
 }
 
 impl View for ShaderPaintView {
-    fn body(self, _env: &Environment) -> impl View {
+    fn body(mut self, env: &Environment) -> impl View {
+        let reduce_motion = crate::host::reduce_motion(env);
+        let continuous = self.continuous;
+        self.continuous = continuous
+            .zip(&reduce_motion)
+            .map(|(continuous, reduced)| continuous && !reduced)
+            .computed();
         Native::new(self)
     }
 }
@@ -688,7 +694,11 @@ impl GpuContent for ShaderContent {
         };
         #[expect(clippy::cast_precision_loss, reason = "texture sides fit f32 exactly")]
         let globals = [
-            frame.elapsed().as_secs_f32(),
+            if self.params.continuous {
+                frame.elapsed().as_secs_f32()
+            } else {
+                0.0
+            },
             0.0,
             frame.width() as f32,
             frame.height() as f32,
@@ -965,6 +975,56 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         );
         param0.set(4.0);
         assert_eq!(wakes.load(core::sync::atomic::Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn continuous_shader_paint_holds_still_under_reduce_motion() {
+        use waterui_structural_transition::ReduceMotion;
+
+        let reduced = Binding::new(true);
+        let mut env = Environment::new();
+        env.insert(ReduceMotion::new(reduced.clone()));
+
+        let view = ShaderPaintView::new(FRAGMENT)
+            .expect("valid fragment shader")
+            .continuous(true);
+        let native = AnyView::new(view.body(&env))
+            .downcast::<Native<ShaderPaintView>>()
+            .expect("ShaderPaintView::body returns Native<ShaderPaintView>")
+            .into_inner();
+        let scene = ShaderPaintScene::new(native);
+
+        let backend = Rc::new(DummyShaders { next: Cell::new(0) });
+        let table = SceneResources::with_shaders(Rc::clone(&backend), backend);
+        let mut session = ShaderPaintSession::new();
+        let size = LayoutSize::new();
+        let frame = SceneFrame::new(40.0, 20.0, 1.0, Instant::now());
+
+        let _ = crate::draw::Content::record(&size, |recorder| {
+            let mut recording = table.recording();
+            assert_eq!(
+                scene.record(&mut session, recorder, &mut recording, frame),
+                NextFrame::Idle,
+                "ReduceMotion(true) must hold continuous ShaderPaintView idle"
+            );
+            let _held = recording.finish();
+        });
+
+        reduced.set(false);
+        assert_eq!(
+            scene.prepare(&mut session, &table, frame),
+            SceneUpdate::Record,
+            "toggling ReduceMotion off must invalidate to re-register time-dependent shader"
+        );
+        let _ = crate::draw::Content::record(&size, |recorder| {
+            let mut recording = table.recording();
+            assert_eq!(
+                scene.record(&mut session, recorder, &mut recording, frame),
+                NextFrame::Perpetual,
+                "disabling ReduceMotion must restore perpetual ShaderPaintView animation"
+            );
+            let _held = recording.finish();
+        });
     }
 
     #[cfg(feature = "gpu")]

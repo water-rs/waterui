@@ -1,10 +1,11 @@
 use alloc::sync::Arc;
 use core::fmt;
 
-use nami::Signal;
 use nami::watcher::BoxWatcherGuard;
-use waterui_core::contract_violation;
+use nami::{Computed, Signal};
 use waterui_core::layout::{ProposalSize, Size, StretchAxis};
+use waterui_core::{Environment, contract_violation};
+use waterui_structural_transition::ReduceMotion;
 
 use crate::draw::Instant;
 
@@ -41,6 +42,15 @@ impl RedrawHandle {
 pub fn invalidate_on_change<S: Signal>(redraw: &RedrawHandle, signal: &S) -> BoxWatcherGuard {
     let redraw = redraw.clone();
     Box::new(signal.watch(move |_| redraw.request_redraw()))
+}
+
+/// Reads [`ReduceMotion`] from `env` as a reactive signal, defaulting to
+/// `false` when the host has not installed it.
+pub fn reduce_motion(env: &Environment) -> Computed<bool> {
+    env.get::<ReduceMotion>()
+        .map(ReduceMotion::signal)
+        .cloned()
+        .unwrap_or_else(|| Computed::constant(false))
 }
 
 /// The frame a host presents a mounted scene leaf in.

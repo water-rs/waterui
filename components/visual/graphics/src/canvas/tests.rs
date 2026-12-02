@@ -617,6 +617,32 @@ fn scale_factor_follows_host_frames() {
     assert!((seen.get() - 3.0).abs() < f32::EPSILON);
 }
 
+#[test]
+fn reduce_motion_tracks_environment_signal() {
+    use waterui_structural_transition::ReduceMotion;
+
+    let reduced = binding(false);
+    let mut env = Environment::new();
+    env.insert(ReduceMotion::new(reduced.clone()));
+
+    let seen = Rc::new(Cell::new(false));
+    let seen_cb = Rc::clone(&seen);
+    let _view = CanvasView::mount(
+        Canvas::new(move |cx| {
+            let signal = cx.reduce_motion();
+            seen_cb.set(signal.snapshot());
+            let seen_watch = Rc::clone(&seen_cb);
+            cx.keep(signal.watch(move |change| seen_watch.set(*change.value())));
+        }),
+        &env,
+    );
+    assert!(!seen.get());
+    reduced.set(true);
+    assert!(seen.get());
+    reduced.set(false);
+    assert!(!seen.get());
+}
+
 #[cfg(feature = "text")]
 mod text {
     use alloc::rc::Rc;
