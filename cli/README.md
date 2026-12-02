@@ -116,7 +116,7 @@ fn my_card() -> impl View {
 }
 ```
 
-The preview system generates symbols with the format `waterui_preview_{crate_name}_{fn_name}` to avoid conflicts between crates.
+The preview system generates module-unique symbols (`waterui_preview_{module_path}::{fn_name}`) and `.wmeta` records (`waterui_meta_preview_{module_path}::{fn_name}`) so sibling modules can define previews with the same function name without link collisions.
 
 ## Core Concepts
 

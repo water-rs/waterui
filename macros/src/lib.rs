@@ -666,8 +666,11 @@ use syn::{Expr, Token, parse::Parse, punctuated::Punctuated};
 
 /// Attribute macro for enabling view preview functionality.
 ///
-/// This macro marks a function as previewable, generating a C-exported symbol that
-/// the preview system can load to render the view without running the full app.
+/// This macro marks a function as previewable, generating a module-unique C-exported
+/// entry symbol and a `.wmeta` directory record so `water preview` can discover and
+/// render the view without running the full app. Both the export and the `.wmeta`
+/// record are gated on `cfg(debug_assertions)`, so release builds carry zero preview
+/// symbols, metadata, or view code.
 ///
 /// # Example
 ///
@@ -684,6 +687,12 @@ use syn::{Expr, Token, parse::Parse, punctuated::Punctuated};
 ///     ))
 /// }
 ///
+/// // Explicit default preview frame size
+/// #[preview(width = 320, height = 240)]
+/// fn compact_card() -> impl View {
+///     text("Card")
+/// }
+///
 /// // Function with arguments - provide defaults in the macro
 /// #[preview(count = 5, name = "John")]
 /// fn user_card(count: i32, name: &str) -> impl View {
@@ -693,19 +702,14 @@ use syn::{Expr, Token, parse::Parse, punctuated::Punctuated};
 ///
 /// # How It Works
 ///
-/// The macro generates a C-exported symbol with the naming pattern:
-/// `waterui_preview_<crate_name>_<function_name>`
-///
-/// For example, `card` in `my-crate` becomes `waterui_preview_my_crate_card`.
-///
-/// This symbol is what a generated preview binary resolves to render the view.
-///
-/// # Symbol Naming
-///
-/// Preview function names must be unique within a crate because Rust procedural macros do not
-/// receive the surrounding module path. The CLI reports duplicate names during `--all` discovery.
-///
-/// This allows even private functions to be previewable since the symbol is always public.
+/// The macro emits:
+/// - a C-exported entry point named `waterui_preview_<module_path>::<function_name>`
+///   (disambiguated with `module_path!()`, so sibling modules may both define
+///   `#[preview] fn card()` without link collisions, including private functions);
+/// - a `waterui_meta_preview_<module_path>::<function_name>` record in `.wmeta`
+///   (`__DATA,__wmeta` on Apple debug builds) carrying the symbol name, function
+///   name, `module_path!()`, `file!()`, `line!()`, and optional `(width, height)`
+///   frame size.
 ///
 /// # Panics
 ///
@@ -753,49 +757,17 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         Err(error) => return error.to_compile_error().into(),
     };
 
-    // Build a map of parameter defaults from the macro arguments
-    let mut defaults = HashMap::<String, Expr>::with_capacity(args.len());
-    for arg in args {
-        let name = arg.name.to_string();
-        if !params.iter().any(|param| param == &arg.name) {
-            return syn::Error::new_spanned(
-                arg.name,
-                format!("unknown `#[preview]` parameter default `{name}`"),
-            )
-            .to_compile_error()
-            .into();
-        }
-        if defaults.insert(name.clone(), arg.value).is_some() {
-            return syn::Error::new_spanned(
-                arg.name,
-                format!("duplicate `#[preview]` parameter default `{name}`"),
-            )
-            .to_compile_error()
-            .into();
-        }
-    }
-
-    // Check that all parameters have defaults if the function has arguments
-    if !params.is_empty() {
-        for param_name in &params {
-            if !defaults.contains_key(&param_name.to_string()) {
-                return syn::Error::new_spanned(
-                    param_name,
-                    format!(
-                        "Function parameter `{param_name}` needs a default value in #[preview({param_name} = ...)]"
-                    ),
-                )
-                .to_compile_error()
-                .into();
-            }
-        }
-    }
+    let parsed = match parse_preview_args(&args, &params) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.to_compile_error().into(),
+    };
 
     // Generate the call expression with defaults
     let call_args: Vec<_> = params
         .iter()
         .map(|name| {
-            defaults
+            parsed
+                .defaults
                 .get(&name.to_string())
                 .cloned()
                 .expect("checked above")
@@ -808,26 +780,147 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         quote! { #fn_name(#(#call_args),*) }
     };
 
-    // Generate the export function - we use a helper macro to construct the symbol name
-    // at compile time using CARGO_PKG_NAME
+    let fn_span = fn_name.span();
+    let file_expr = quote::quote_spanned!(fn_span => ::core::file!());
+    let line_expr = quote::quote_spanned!(fn_span => ::core::line!());
+    let frame_size_expr = if let Some((width, height)) = parsed.frame_size {
+        quote! { ::core::option::Option::Some((#width, #height)) }
+    } else {
+        quote! { ::core::option::Option::None }
+    };
+
     let expanded = quote! {
         #(#fn_attrs)*
-        // The preview export is gated on `debug_assertions` (the gate the
-        // `waterui_meta_*` records use); a release build has no preview host,
-        // so without the export the function is dead code there.
+        // The preview export and `.wmeta` record are gated on `debug_assertions`;
+        // a release build has no preview host, so without the export the function
+        // is dead code there.
         #[cfg_attr(not(debug_assertions), allow(dead_code))]
         #fn_vis #fn_sig #fn_block
 
-        // Generate C export symbol for preview
-        // Symbol name: waterui_preview_<crate_name>_<fn_name>
-        // Uses a helper that expands CARGO_PKG_NAME at compile time
-        #waterui::__export_preview!(#fn_name_str, {
+        #waterui::__export_preview!(#fn_name_str, #file_expr, #line_expr, #frame_size_expr, {
             let view = #call_expr;
-            Box::into_raw(Box::new(#waterui::AnyView::new(view))).cast()
+            #waterui::__private::box_preview_view(view)
         });
     };
 
     TokenStream::from(expanded)
+}
+
+struct ParsedPreviewArgs {
+    defaults: HashMap<String, Expr>,
+    frame_size: Option<(f32, f32)>,
+}
+
+fn parse_preview_dimension(name: &syn::Ident, expr: &Expr) -> syn::Result<f32> {
+    let value = match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(lit),
+            ..
+        }) => lit
+            .base10_digits()
+            .parse::<f32>()
+            .map_err(|err| syn::Error::new_spanned(lit, err))?,
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Float(lit),
+            ..
+        }) => lit.base10_parse::<f32>()?,
+        _ => {
+            return Err(syn::Error::new_spanned(
+                expr,
+                format!("`#[preview]` `{name}` must be a positive numeric literal"),
+            ));
+        }
+    };
+    if !value.is_finite() || value <= 0.0 {
+        return Err(syn::Error::new_spanned(
+            expr,
+            format!("`#[preview]` `{name}` must be a positive finite number"),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_preview_args(
+    args: &Punctuated<PreviewArg, Token![,]>,
+    params: &[syn::Ident],
+) -> syn::Result<ParsedPreviewArgs> {
+    let mut defaults = HashMap::<String, Expr>::with_capacity(args.len());
+    let mut width: Option<(syn::Ident, f32)> = None;
+    let mut height: Option<(syn::Ident, f32)> = None;
+
+    for arg in args {
+        let name = arg.name.to_string();
+        if params.iter().any(|param| param == &arg.name) {
+            if defaults.insert(name.clone(), arg.value.clone()).is_some() {
+                return Err(syn::Error::new_spanned(
+                    &arg.name,
+                    format!("duplicate `#[preview]` parameter default `{name}`"),
+                ));
+            }
+            continue;
+        }
+        match name.as_str() {
+            "width" => {
+                if width.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &arg.name,
+                        "duplicate `#[preview]` argument `width`",
+                    ));
+                }
+                width = Some((
+                    arg.name.clone(),
+                    parse_preview_dimension(&arg.name, &arg.value)?,
+                ));
+            }
+            "height" => {
+                if height.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &arg.name,
+                        "duplicate `#[preview]` argument `height`",
+                    ));
+                }
+                height = Some((
+                    arg.name.clone(),
+                    parse_preview_dimension(&arg.name, &arg.value)?,
+                ));
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &arg.name,
+                    format!(
+                        "unknown `#[preview]` argument `{name}` (expected `width`, `height`, or a function parameter name)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let frame_size = match (width, height) {
+        (Some((_, w)), Some((_, h))) => Some((w, h)),
+        (Some((ident, _)), None) | (None, Some((ident, _))) => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`#[preview]` frame size requires both `width` and `height`",
+            ));
+        }
+        (None, None) => None,
+    };
+
+    for param_name in params {
+        if !defaults.contains_key(&param_name.to_string()) {
+            return Err(syn::Error::new_spanned(
+                param_name,
+                format!(
+                    "Function parameter `{param_name}` needs a default value in #[preview({param_name} = ...)]"
+                ),
+            ));
+        }
+    }
+
+    Ok(ParsedPreviewArgs {
+        defaults,
+        frame_size,
+    })
 }
 
 /// A single argument in the preview macro like `name = "value"`
@@ -2301,4 +2394,58 @@ pub fn tsx(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn shader(input: TokenStream) -> TokenStream {
     shader::shader(input)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use syn::parse::Parser as _;
+
+    fn parse_args(source: &str) -> Punctuated<PreviewArg, Token![,]> {
+        Punctuated::<PreviewArg, Token![,]>::parse_terminated
+            .parse_str(source)
+            .expect("preview args parse")
+    }
+
+    #[test]
+    fn parses_optional_frame_size_ints_and_floats() {
+        let parsed = parse_preview_args(&parse_args("width = 320, height = 240"), &[])
+            .expect("integer dimensions parse");
+        assert_eq!(parsed.frame_size, Some((320.0, 240.0)));
+
+        let parsed = parse_preview_args(&parse_args("width = 390.5, height = 844.25"), &[])
+            .expect("float dimensions parse");
+        assert_eq!(parsed.frame_size, Some((390.5, 844.25)));
+    }
+
+    #[test]
+    fn rejects_partial_or_invalid_frame_size() {
+        assert!(parse_preview_args(&parse_args("width = 320"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = 0, height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = -10, height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = \"320\", height = 240"), &[]).is_err());
+        assert!(
+            parse_preview_args(&parse_args("width = 100, width = 200, height = 240"), &[]).is_err()
+        );
+    }
+
+    #[test]
+    fn combines_frame_size_with_parameter_defaults() {
+        let params = vec![syn::Ident::new("count", Span::call_site())];
+        let parsed =
+            parse_preview_args(&parse_args("width = 320, height = 240, count = 5"), &params)
+                .expect("frame size and param default combine");
+        assert_eq!(parsed.frame_size, Some((320.0, 240.0)));
+        assert!(parsed.defaults.contains_key("count"));
+    }
+
+    #[test]
+    fn binds_function_param_named_width_as_default() {
+        let params = vec![syn::Ident::new("width", Span::call_site())];
+        let parsed = parse_preview_args(&parse_args("width = 42"), &params)
+            .expect("parameter named width binds to default");
+        assert_eq!(parsed.frame_size, None);
+        assert!(parsed.defaults.contains_key("width"));
+    }
 }

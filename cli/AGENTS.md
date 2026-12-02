@@ -44,7 +44,7 @@ Framework channels are not Rust toolchain channels. The CLI supports:
 
 ## Preview
 
-`#[preview]` marks a view function for rendering without running the app; its exported symbol is `waterui_preview_{crate_name}_{fn_name}`, the crate name avoiding conflicts. `water preview` builds and runs a generated preview binary in-process and the platform's backend renders the view to PNG:
+`#[preview]` marks a view function for rendering without running the app; its exported symbol is `waterui_preview_{module_path}::{fn_name}` and its `.wmeta` directory record is `waterui_meta_preview_{module_path}::{fn_name}`, disambiguating sibling modules and carrying optional `(width, height)` frame metadata. `water preview` builds and runs a generated preview binary in-process and the platform's backend renders the view to PNG:
 
 - `--platform macos` / `--platform ios`: a generated Apple preview binary (`waterui-apple/preview`) — AppKit on macOS, headless `UIKit` on `aarch64-apple-ios-sim` against the installed Xcode iOS Simulator runtime for iOS (without booting CoreSimulator or opening any macOS window).
 - `--platform android`: the Hydrolysis preview host's instrumentation on a connected device, over `adb`.

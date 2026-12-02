@@ -38,9 +38,10 @@ waterui-widgets = { workspace = true, optional = true }
 # through `waterui_locale::LocalizedArgument`, so a WaterUI application that
 # formats a number into a string already depends on it.
 waterui-locale = { workspace = true, features = ["number"] }
-# `dir_static!` expansion lands inside the `assets` feature's generated
-# code, so the record helpers it names ride that feature's gate.
-waterui-meta = { workspace = true, optional = true }
+# `dir_static!` and preview record codecs are referenced by `#[preview]` and
+# asset macro expansions, so `waterui-meta` (zero-dependency `no_std`) is always
+# available regardless of feature selection.
+waterui-meta.workspace = true
 tracing.workspace = true
 waterui-macros.workspace = true
 waterui-graphics = { workspace = true, default-features = false, features = ["text"] }
@@ -59,7 +60,6 @@ waterui-markdown = { workspace = true, optional = true }
 waterui-assets = { workspace = true, optional = true }
 waterui-assets-macros = { workspace = true, optional = true }
 waterui-ts = { workspace = true, optional = true }
-pastey.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The inspector endpoint is a TCP server that also launches the inspector
@@ -166,7 +166,7 @@ cpu = ["effects", "waterui-graphics/cpu", "waterui-core/cpu"]
 # behind `waterui-assets`' `media` feature) and video-kind assets into
 # `waterui::video` (`VideoAsset`, behind `waterui-assets`' `video` feature);
 # each is enabled only when both sides are present.
-assets = ["dep:waterui-assets", "dep:waterui-assets-macros", "dep:waterui-meta", "waterui-core/assets"]
+assets = ["dep:waterui-assets", "dep:waterui-assets-macros", "waterui-core/assets"]
 image = ["dep:waterui-media", "waterui-assets?/media", "waterui-controls/image", "waterui-graphics/image-decode", "waterui-markdown?/media", "waterui-ts?/image", "waterui-backend-core/image", "waterui-core/image"]
 video = ["dep:waterui-video", "waterui-media?/video", "waterui-assets?/video", "waterui-core/video", "waterui-backend-core/video"]
 # Remote fetching (`Url::fetch`, `Data::from_remote`, remote `Photo` sources)
