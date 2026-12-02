@@ -97,7 +97,7 @@ struct Capture {
 /// resolves its `Body` slot, and the shared font collection its text engine
 /// shapes from.
 fn capture_environment() -> Environment {
-    capture_environment_with_fonts(waterui_text::FontCollection::from_parley(
+    capture_environment_with_fonts(crate::text::fonts::from_parley_context(
         parley::FontContext::new(),
     ))
 }
@@ -127,7 +127,7 @@ fn isolated_collection(blobs: &[&[u8]]) -> waterui_text::FontCollection {
             None,
         );
     }
-    waterui_text::FontCollection::from_parley(font_cx)
+    crate::text::fonts::from_parley_context(font_cx)
 }
 
 impl Capture {

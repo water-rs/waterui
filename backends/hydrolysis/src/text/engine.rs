@@ -53,6 +53,18 @@ pub trait TextLayout: Clone + Send + Sync + 'static {
     fn next_visual(&self, selection: TextSelection, extend: bool) -> TextSelection;
 }
 
+/// Borrowed face data passed to a Cherenkov font-registration callback.
+#[cfg(hydrolysis_cherenkov)]
+#[derive(Clone, Copy, Debug)]
+pub struct FontFaceRef<'a> {
+    /// Stable identifier for the backing font blob.
+    pub blob_id: u64,
+    /// Raw font bytes.
+    pub data: &'a [u8],
+    /// Face index inside a font collection (0 for standalone fonts).
+    pub index: u32,
+}
+
 /// A text shaping, measurement and recording engine.
 pub trait TextEngine: Send + Sync + 'static {
     /// The layout this engine produces.
@@ -113,9 +125,7 @@ pub trait TextEngine: Send + Sync + 'static {
     fn cherenkov_text(
         &self,
         layout: &Self::Layout,
-        font: &mut dyn FnMut(
-            &parley::FontData,
-        ) -> Result<cherenkov::Font, cherenkov::ResourceError>,
+        font: &mut dyn FnMut(FontFaceRef<'_>) -> Result<cherenkov::Font, cherenkov::ResourceError>,
     ) -> Result<cherenkov::TextLayout, cherenkov::ResourceError> {
         let _ = (layout, font);
         waterui_core::contract_violation!(

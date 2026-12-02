@@ -32,13 +32,13 @@ skia-metal = ["dep:skia-safe", "dep:objc2", "dep:objc2-metal", "objc2-metal/bloc
 # below; their `dep:` entries resolve only on the matching target.
 cherenkov = [
     "dep:cherenkov", "dep:cherenkov-gpu", "cherenkov-gpu/bench", "dep:wgpu", "dep:ash",
-    "dep:half", "dep:filtrate", "dep:nami", "cherenkov-scene/text",
+    "dep:half", "dep:filtrate", "dep:nami", "dep:parley", "cherenkov-scene/text",
     "dep:objc2", "dep:objc2-metal", "dep:objc2-core-video",
     # `external-cost`'s IOSurface plane textures (#168).
     "objc2-metal/objc2-io-surface",
     "dep:objc2-core-foundation", "dep:ndk-sys",
 ]
-cherenkov-cpu = ["dep:cherenkov", "dep:cherenkov-cpu", "cherenkov-cpu/shaders", "dep:filtrate", "dep:nami", "cherenkov-scene/text"]
+cherenkov-cpu = ["dep:cherenkov", "dep:cherenkov-cpu", "cherenkov-cpu/shaders", "dep:filtrate", "dep:nami", "dep:parley", "cherenkov-scene/text"]
 
 [dependencies]
 cherenkov = { path = "..", optional = true }
@@ -49,6 +49,7 @@ cherenkov-oracle = { path = "../oracle" }
 filtrate = { path = "../../filtrate", optional = true }
 kurbo = "0.13"
 nami = { version = "0.13", default-features = false, features = ["std", "kurbo"], optional = true }
+parley = { workspace = true, optional = true, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Decodes `powermetrics --format plist` output for `measure --energy`.

@@ -1634,7 +1634,7 @@ mod front {
             |hash| blobs.get(hash).map(Vec::as_slice),
             |paint| front_paint(paint, resources, front),
         )?;
-        let fonts_of = |data: &cherenkov::parley::FontData| {
+        let fonts_of = |data: &parley::FontData| {
             resources
                 .resource(data)
                 .and_then(|hash| fonts.get(&(hash, data.index)))
@@ -1647,12 +1647,95 @@ mod front {
                     ))
                 })
         };
-        let layout = cherenkov::TextLayout::new(&layout, cherenkov::Paint::clone, fonts_of)
+        let layout = lower_parley_layout(&layout, cherenkov::Paint::clone, fonts_of)
             .map_err(|e| BenchError::Engine(format!("{}: text layout: {e}", front.engine)))?;
         Ok(Op::Text {
             layout: Box::new(layout),
             origin: source.origin,
         })
+    }
+
+    /// Lowers a `parley::Layout` into Cherenkov's shaper-agnostic
+    /// [`cherenkov::TextLayout`] contract, resolving each distinct font data
+    /// once through `font`.
+    fn lower_parley_layout<B: parley::Brush>(
+        layout: &parley::Layout<B>,
+        brush: impl Fn(&B) -> cherenkov::Paint,
+        mut font: impl FnMut(&parley::FontData) -> Result<cherenkov::Font, cherenkov::ResourceError>,
+    ) -> Result<cherenkov::TextLayout, cherenkov::ResourceError> {
+        let mut resolved: Vec<(u64, u32, cherenkov::Font)> = Vec::new();
+        let mut builder = cherenkov::TextLayout::builder();
+        for line in layout.lines() {
+            builder.try_line(|line_builder| {
+                for item in line.items() {
+                    let parley::PositionedLayoutItem::GlyphRun(run) = item else {
+                        continue;
+                    };
+                    let shaped = run.run();
+                    let data = shaped.font();
+                    let key = (data.data.id(), data.index);
+                    let registered = if let Some((_, _, existing)) = resolved
+                        .iter()
+                        .find(|(blob, index, _)| (*blob, *index) == key)
+                    {
+                        existing.clone()
+                    } else {
+                        let created = font(data)?;
+                        resolved.push((key.0, key.1, created.clone()));
+                        created
+                    };
+                    let synthesis = shaped.synthesis();
+                    line_builder.glyph_run(cherenkov::TextRun {
+                        font: registered,
+                        size: shaped.font_size(),
+                        coords: shaped
+                            .normalized_coords()
+                            .iter()
+                            .map(|coord| coord.to_bits())
+                            .collect(),
+                        glyphs: run
+                            .positioned_glyphs()
+                            .map(|glyph| cherenkov::Glyph {
+                                id: glyph.id,
+                                x: glyph.x,
+                                y: glyph.y,
+                                transform: None,
+                            })
+                            .collect(),
+                        synthesis: cherenkov::TextSynthesis {
+                            skew: synthesis.skew(),
+                            embolden: synthesis.embolden(),
+                        },
+                        paint: brush(&run.style().brush),
+                    });
+                    let metrics = shaped.font_metrics();
+                    let start = run.offset();
+                    let end = start + run.advance();
+                    if let Some(underline) = &run.style().underline {
+                        line_builder.underline(cherenkov::TextDecoration {
+                            start,
+                            end,
+                            top: run.baseline()
+                                - underline.offset.unwrap_or(metrics.underline_offset),
+                            thickness: underline.size.unwrap_or(metrics.underline_size),
+                            paint: brush(&underline.brush),
+                        });
+                    }
+                    if let Some(strikethrough) = &run.style().strikethrough {
+                        line_builder.strikethrough(cherenkov::TextDecoration {
+                            start,
+                            end,
+                            top: run.baseline()
+                                - strikethrough.offset.unwrap_or(metrics.strikethrough_offset),
+                            thickness: strikethrough.size.unwrap_or(metrics.strikethrough_size),
+                            paint: brush(&strikethrough.brush),
+                        });
+                    }
+                }
+                Ok::<(), cherenkov::ResourceError>(())
+            })?;
+        }
+        Ok(builder.build())
     }
 
     /// A scene glyph run → a front-end run with the registered font and the
