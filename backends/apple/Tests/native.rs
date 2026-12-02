@@ -2346,7 +2346,7 @@ mod tabs {
     /// A `Binding` inside the accessory updates the mounted text in place
     /// — the same `UITabAccessory` keeps serving the capsule.
     pub fn binding_updates_preserve_the_accessory_mount() {
-        let track = binding(String::from("first"));
+        let track = Binding::container(String::from("first"));
         let (_pane, leaf) = tabs(text!("{track}"));
         let controller = tab_bar_controller(&leaf);
         let accessory = installed_accessory(&controller);
@@ -2395,7 +2395,7 @@ mod tabs {
     /// not by the leaf, so a retained handle stays valid but must report
     /// no accessory, and no later write may reach the old label.
     pub fn dropping_the_leaf_releases_accessory_watchers() {
-        let track = binding(String::from("first"));
+        let track = Binding::container(String::from("first"));
         let (label, controller) = {
             let (_pane, leaf) = tabs(text!("{track}"));
             let controller = tab_bar_controller(&leaf);
@@ -11500,7 +11500,7 @@ mod navigation {
     /// whose configuration carries no title, which the bar draws as an empty
     /// capsule. Plain text beside it stays a hosted view.
     fn a_text_toolbar_button_draws_its_title() {
-        let title = binding(Str::from("Edit"));
+        let title = Binding::container(Str::from("Edit"));
         let leaf = resolve::render(NavigationStack::new(
             NavigationView::new("Inbox", text("root")).navigation_toolbar(
                 NavigationToolbar::default()
