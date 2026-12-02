@@ -100,41 +100,27 @@ impl Plugin for ModalInteraction {}
 /// Motion policy for interactive widget chrome.
 #[derive(Debug, Clone, PartialEq)]
 pub struct InteractionMotion {
-    /// Hover state-layer opacity.
-    pub hover_opacity: f32,
-    /// Focus state-layer opacity.
-    pub focus_opacity: f32,
-    /// Pressed state-layer opacity.
-    pub pressed_opacity: f32,
-    /// Dragged state-layer opacity.
-    pub dragged_opacity: f32,
-    /// Animation used when hover appears.
-    pub hover_enter: Animation,
-    /// Animation used when hover disappears.
-    pub hover_exit: Animation,
-    /// Animation used when focus appears.
-    pub focus_enter: Animation,
-    /// Animation used when focus disappears.
-    pub focus_exit: Animation,
-    /// Animation used when the press layer fades in.
-    pub press_fade_in: Animation,
-    /// Animation used when the press layer fades out.
-    pub press_fade_out: Animation,
-    /// Animation used when the pressed ripple grows from origin to final size.
-    pub press_grow: Animation,
-    /// Animation used for physical-press shape morphs in both directions.
-    pub press_shape: Animation,
-    /// Minimum amount of time a press must remain visible.
-    pub minimum_press_duration: Duration,
-    /// Touch delay before showing a press ripple.
-    pub touch_delay: Duration,
+    hover_opacity: f32,
+    focus_opacity: f32,
+    pressed_opacity: f32,
+    dragged_opacity: f32,
+    hover_enter: Animation,
+    hover_exit: Animation,
+    focus_enter: Animation,
+    focus_exit: Animation,
+    press_fade_in: Animation,
+    press_fade_out: Animation,
+    press_grow: Animation,
+    press_shape: Animation,
+    minimum_press_duration: Duration,
+    touch_delay: Duration,
 }
 
 impl InteractionMotion {
-    /// Inert interaction motion for targets that carry no visual chrome.
-    #[doc(hidden)]
+    /// Creates an inert interaction motion with zero state-layer opacities,
+    /// zero-duration linear animations, and zero press/touch delays.
     #[must_use]
-    pub const fn none() -> Self {
+    pub const fn new() -> Self {
         Self {
             hover_opacity: 0.0,
             focus_opacity: 0.0,
@@ -152,32 +138,277 @@ impl InteractionMotion {
             touch_delay: Duration::ZERO,
         }
     }
+
+    /// Sets the hover state-layer opacity.
+    #[must_use]
+    pub const fn with_hover_opacity(mut self, opacity: f32) -> Self {
+        self.hover_opacity = opacity;
+        self
+    }
+
+    /// Sets the focus state-layer opacity.
+    #[must_use]
+    pub const fn with_focus_opacity(mut self, opacity: f32) -> Self {
+        self.focus_opacity = opacity;
+        self
+    }
+
+    /// Sets the pressed state-layer opacity.
+    #[must_use]
+    pub const fn with_pressed_opacity(mut self, opacity: f32) -> Self {
+        self.pressed_opacity = opacity;
+        self
+    }
+
+    /// Sets the dragged state-layer opacity.
+    #[must_use]
+    pub const fn with_dragged_opacity(mut self, opacity: f32) -> Self {
+        self.dragged_opacity = opacity;
+        self
+    }
+
+    /// Sets the animation used when hover appears.
+    #[must_use]
+    pub const fn with_hover_enter(mut self, animation: Animation) -> Self {
+        self.hover_enter = animation;
+        self
+    }
+
+    /// Sets the animation used when hover disappears.
+    #[must_use]
+    pub const fn with_hover_exit(mut self, animation: Animation) -> Self {
+        self.hover_exit = animation;
+        self
+    }
+
+    /// Sets the animation used when focus appears.
+    #[must_use]
+    pub const fn with_focus_enter(mut self, animation: Animation) -> Self {
+        self.focus_enter = animation;
+        self
+    }
+
+    /// Sets the animation used when focus disappears.
+    #[must_use]
+    pub const fn with_focus_exit(mut self, animation: Animation) -> Self {
+        self.focus_exit = animation;
+        self
+    }
+
+    /// Sets the animation used when the press layer fades in.
+    #[must_use]
+    pub const fn with_press_fade_in(mut self, animation: Animation) -> Self {
+        self.press_fade_in = animation;
+        self
+    }
+
+    /// Sets the animation used when the press layer fades out.
+    #[must_use]
+    pub const fn with_press_fade_out(mut self, animation: Animation) -> Self {
+        self.press_fade_out = animation;
+        self
+    }
+
+    /// Sets the animation used when the pressed ripple grows from origin to final size.
+    #[must_use]
+    pub const fn with_press_grow(mut self, animation: Animation) -> Self {
+        self.press_grow = animation;
+        self
+    }
+
+    /// Sets the animation used for physical-press shape morphs in both directions.
+    #[must_use]
+    pub const fn with_press_shape(mut self, animation: Animation) -> Self {
+        self.press_shape = animation;
+        self
+    }
+
+    /// Sets the minimum amount of time a press must remain visible.
+    #[must_use]
+    pub const fn with_minimum_press_duration(mut self, duration: Duration) -> Self {
+        self.minimum_press_duration = duration;
+        self
+    }
+
+    /// Sets the touch delay before showing a press ripple.
+    #[must_use]
+    pub const fn with_touch_delay(mut self, duration: Duration) -> Self {
+        self.touch_delay = duration;
+        self
+    }
+
+    /// Hover state-layer opacity.
+    #[must_use]
+    pub const fn hover_opacity(&self) -> f32 {
+        self.hover_opacity
+    }
+
+    /// Focus state-layer opacity.
+    #[must_use]
+    pub const fn focus_opacity(&self) -> f32 {
+        self.focus_opacity
+    }
+
+    /// Pressed state-layer opacity.
+    #[must_use]
+    pub const fn pressed_opacity(&self) -> f32 {
+        self.pressed_opacity
+    }
+
+    /// Dragged state-layer opacity.
+    #[must_use]
+    pub const fn dragged_opacity(&self) -> f32 {
+        self.dragged_opacity
+    }
+
+    /// Animation used when hover appears.
+    #[must_use]
+    pub const fn hover_enter(&self) -> &Animation {
+        &self.hover_enter
+    }
+
+    /// Animation used when hover disappears.
+    #[must_use]
+    pub const fn hover_exit(&self) -> &Animation {
+        &self.hover_exit
+    }
+
+    /// Animation used when focus appears.
+    #[must_use]
+    pub const fn focus_enter(&self) -> &Animation {
+        &self.focus_enter
+    }
+
+    /// Animation used when focus disappears.
+    #[must_use]
+    pub const fn focus_exit(&self) -> &Animation {
+        &self.focus_exit
+    }
+
+    /// Animation used when the press layer fades in.
+    #[must_use]
+    pub const fn press_fade_in(&self) -> &Animation {
+        &self.press_fade_in
+    }
+
+    /// Animation used when the press layer fades out.
+    #[must_use]
+    pub const fn press_fade_out(&self) -> &Animation {
+        &self.press_fade_out
+    }
+
+    /// Animation used when the pressed ripple grows from origin to final size.
+    #[must_use]
+    pub const fn press_grow(&self) -> &Animation {
+        &self.press_grow
+    }
+
+    /// Animation used for physical-press shape morphs in both directions.
+    #[must_use]
+    pub const fn press_shape(&self) -> &Animation {
+        &self.press_shape
+    }
+
+    /// Minimum amount of time a press must remain visible.
+    #[must_use]
+    pub const fn minimum_press_duration(&self) -> Duration {
+        self.minimum_press_duration
+    }
+
+    /// Touch delay before showing a press ripple.
+    #[must_use]
+    pub const fn touch_delay(&self) -> Duration {
+        self.touch_delay
+    }
+}
+
+impl Default for InteractionMotion {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Motion policy for text input carets.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TextCaretMotion {
+    fade_cycle_duration: Duration,
+    frame_interval: Duration,
+    min_opacity: f32,
+}
+
+impl TextCaretMotion {
+    /// Creates text caret blink motion settings.
+    #[must_use]
+    pub const fn new(
+        fade_cycle_duration: Duration,
+        frame_interval: Duration,
+        min_opacity: f32,
+    ) -> Self {
+        Self {
+            fade_cycle_duration,
+            frame_interval,
+            min_opacity,
+        }
+    }
+
+    /// Sets the full fade cycle duration.
+    #[must_use]
+    pub const fn with_fade_cycle_duration(mut self, duration: Duration) -> Self {
+        self.fade_cycle_duration = duration;
+        self
+    }
+
+    /// Sets the time between caret animation redraws.
+    #[must_use]
+    pub const fn with_frame_interval(mut self, interval: Duration) -> Self {
+        self.frame_interval = interval;
+        self
+    }
+
+    /// Sets the minimum opacity at the dimmest point of the fade cycle.
+    #[must_use]
+    pub const fn with_min_opacity(mut self, opacity: f32) -> Self {
+        self.min_opacity = opacity;
+        self
+    }
+
     /// Full fade cycle duration.
-    pub fade_cycle_duration: Duration,
+    #[must_use]
+    pub const fn fade_cycle_duration(&self) -> Duration {
+        self.fade_cycle_duration
+    }
+
     /// Time between caret animation redraws.
-    pub frame_interval: Duration,
+    #[must_use]
+    pub const fn frame_interval(&self) -> Duration {
+        self.frame_interval
+    }
+
     /// Minimum opacity at the dimmest point of the fade cycle.
-    pub min_opacity: f32,
+    #[must_use]
+    pub const fn min_opacity(&self) -> f32 {
+        self.min_opacity
+    }
+}
+
+impl Default for TextCaretMotion {
+    fn default() -> Self {
+        Self::new(
+            Duration::from_millis(1_060),
+            Duration::from_millis(530),
+            0.2,
+        )
+    }
 }
 
 /// Text input layout metrics.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct InputFieldMetrics {
-    /// Height reserved for the input label.
-    pub label_height: f32,
-    /// Minimum input field width.
-    pub min_width: f32,
-    /// Minimum input field height.
-    pub min_height: f32,
-    /// Horizontal text inset.
-    pub horizontal_inset: f32,
-    /// Vertical text inset.
-    pub vertical_inset: f32,
+    label_height: f32,
+    min_width: f32,
+    min_height: f32,
+    horizontal_inset: f32,
+    vertical_inset: f32,
 }
 
 impl InputFieldMetrics {
@@ -198,33 +429,93 @@ impl InputFieldMetrics {
             vertical_inset,
         }
     }
+
+    /// Sets the height reserved for the input label.
+    #[must_use]
+    pub const fn with_label_height(mut self, height: f32) -> Self {
+        self.label_height = height;
+        self
+    }
+
+    /// Sets the minimum input field width.
+    #[must_use]
+    pub const fn with_min_width(mut self, width: f32) -> Self {
+        self.min_width = width;
+        self
+    }
+
+    /// Sets the minimum input field height.
+    #[must_use]
+    pub const fn with_min_height(mut self, height: f32) -> Self {
+        self.min_height = height;
+        self
+    }
+
+    /// Sets the horizontal text inset.
+    #[must_use]
+    pub const fn with_horizontal_inset(mut self, inset: f32) -> Self {
+        self.horizontal_inset = inset;
+        self
+    }
+
+    /// Sets the vertical text inset.
+    #[must_use]
+    pub const fn with_vertical_inset(mut self, inset: f32) -> Self {
+        self.vertical_inset = inset;
+        self
+    }
+
+    /// Height reserved for the input label.
+    #[must_use]
+    pub const fn label_height(&self) -> f32 {
+        self.label_height
+    }
+
+    /// Minimum input field width.
+    #[must_use]
+    pub const fn min_width(&self) -> f32 {
+        self.min_width
+    }
+
+    /// Minimum input field height.
+    #[must_use]
+    pub const fn min_height(&self) -> f32 {
+        self.min_height
+    }
+
+    /// Horizontal text inset.
+    #[must_use]
+    pub const fn horizontal_inset(&self) -> f32 {
+        self.horizontal_inset
+    }
+
+    /// Vertical text inset.
+    #[must_use]
+    pub const fn vertical_inset(&self) -> f32 {
+        self.vertical_inset
+    }
+}
+
+impl Default for InputFieldMetrics {
+    fn default() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// Layout metrics for lists.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ListMetrics {
-    /// Minimum one-line row height.
-    pub one_line_row_height: f32,
-    /// Horizontal content inset.
-    pub horizontal_inset: f32,
-    /// Vertical content inset.
-    pub vertical_inset: f32,
-    /// Divider leading inset.
-    pub divider_leading_inset: f32,
-    /// Divider trailing inset.
-    pub divider_trailing_inset: f32,
-    /// Width of the row move affordance.
-    pub move_control_width: f32,
-    /// Width of the row delete affordance.
-    pub delete_control_width: f32,
-    /// Gap between trailing row affordances.
-    pub trailing_control_spacing: f32,
-    /// Vertical inset for trailing row affordances.
-    pub trailing_control_vertical_inset: f32,
-    /// Height reserved above a row that opens a titled section.
-    pub section_header_height: f32,
-    /// Height reserved below the last row of a section that has a footer.
-    pub section_footer_height: f32,
+    one_line_row_height: f32,
+    horizontal_inset: f32,
+    vertical_inset: f32,
+    divider_leading_inset: f32,
+    divider_trailing_inset: f32,
+    move_control_width: f32,
+    delete_control_width: f32,
+    trailing_control_spacing: f32,
+    trailing_control_vertical_inset: f32,
+    section_header_height: f32,
+    section_footer_height: f32,
 }
 
 /// Row metrics for lists.
@@ -324,6 +615,160 @@ impl ListMetrics {
             section_footer_height: sections.footer_height,
         }
     }
+
+    /// Sets the minimum one-line row height.
+    #[must_use]
+    pub const fn with_one_line_row_height(mut self, height: f32) -> Self {
+        self.one_line_row_height = height;
+        self
+    }
+
+    /// Sets the horizontal content inset.
+    #[must_use]
+    pub const fn with_horizontal_inset(mut self, inset: f32) -> Self {
+        self.horizontal_inset = inset;
+        self
+    }
+
+    /// Sets the vertical content inset.
+    #[must_use]
+    pub const fn with_vertical_inset(mut self, inset: f32) -> Self {
+        self.vertical_inset = inset;
+        self
+    }
+
+    /// Sets the divider leading inset.
+    #[must_use]
+    pub const fn with_divider_leading_inset(mut self, inset: f32) -> Self {
+        self.divider_leading_inset = inset;
+        self
+    }
+
+    /// Sets the divider trailing inset.
+    #[must_use]
+    pub const fn with_divider_trailing_inset(mut self, inset: f32) -> Self {
+        self.divider_trailing_inset = inset;
+        self
+    }
+
+    /// Sets the width of the row move affordance.
+    #[must_use]
+    pub const fn with_move_control_width(mut self, width: f32) -> Self {
+        self.move_control_width = width;
+        self
+    }
+
+    /// Sets the width of the row delete affordance.
+    #[must_use]
+    pub const fn with_delete_control_width(mut self, width: f32) -> Self {
+        self.delete_control_width = width;
+        self
+    }
+
+    /// Sets the gap between trailing row affordances.
+    #[must_use]
+    pub const fn with_trailing_control_spacing(mut self, spacing: f32) -> Self {
+        self.trailing_control_spacing = spacing;
+        self
+    }
+
+    /// Sets the vertical inset for trailing row affordances.
+    #[must_use]
+    pub const fn with_trailing_control_vertical_inset(mut self, inset: f32) -> Self {
+        self.trailing_control_vertical_inset = inset;
+        self
+    }
+
+    /// Sets the height reserved above a row that opens a titled section.
+    #[must_use]
+    pub const fn with_section_header_height(mut self, height: f32) -> Self {
+        self.section_header_height = height;
+        self
+    }
+
+    /// Sets the height reserved below the last row of a section that has a footer.
+    #[must_use]
+    pub const fn with_section_footer_height(mut self, height: f32) -> Self {
+        self.section_footer_height = height;
+        self
+    }
+
+    /// Minimum one-line row height.
+    #[must_use]
+    pub const fn one_line_row_height(&self) -> f32 {
+        self.one_line_row_height
+    }
+
+    /// Horizontal content inset.
+    #[must_use]
+    pub const fn horizontal_inset(&self) -> f32 {
+        self.horizontal_inset
+    }
+
+    /// Vertical content inset.
+    #[must_use]
+    pub const fn vertical_inset(&self) -> f32 {
+        self.vertical_inset
+    }
+
+    /// Divider leading inset.
+    #[must_use]
+    pub const fn divider_leading_inset(&self) -> f32 {
+        self.divider_leading_inset
+    }
+
+    /// Divider trailing inset.
+    #[must_use]
+    pub const fn divider_trailing_inset(&self) -> f32 {
+        self.divider_trailing_inset
+    }
+
+    /// Width of the row move affordance.
+    #[must_use]
+    pub const fn move_control_width(&self) -> f32 {
+        self.move_control_width
+    }
+
+    /// Width of the row delete affordance.
+    #[must_use]
+    pub const fn delete_control_width(&self) -> f32 {
+        self.delete_control_width
+    }
+
+    /// Gap between trailing row affordances.
+    #[must_use]
+    pub const fn trailing_control_spacing(&self) -> f32 {
+        self.trailing_control_spacing
+    }
+
+    /// Vertical inset for trailing row affordances.
+    #[must_use]
+    pub const fn trailing_control_vertical_inset(&self) -> f32 {
+        self.trailing_control_vertical_inset
+    }
+
+    /// Height reserved above a row that opens a titled section.
+    #[must_use]
+    pub const fn section_header_height(&self) -> f32 {
+        self.section_header_height
+    }
+
+    /// Height reserved below the last row of a section that has a footer.
+    #[must_use]
+    pub const fn section_footer_height(&self) -> f32 {
+        self.section_footer_height
+    }
+}
+
+impl Default for ListMetrics {
+    fn default() -> Self {
+        Self::new(
+            ListRowMetrics::new(0.0, 0.0, 0.0),
+            ListDividerMetrics::new(0.0, 0.0),
+            ListTrailingControlMetrics::new(0.0, 0.0, 0.0, 0.0),
+            ListSectionMetrics::new(0.0, 0.0),
+        )
+    }
 }
 
 /// Section chrome metrics for lists.
@@ -349,26 +794,13 @@ impl ListSectionMetrics {
 /// Layout metrics for badges.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BadgeMetrics {
-    /// Diameter of a small dot badge.
-    pub small_size: f32,
-    /// Height and minimum width of a large labeled badge.
-    pub large_size: f32,
-    /// Horizontal padding inside a large labeled badge.
-    pub large_horizontal_padding: f32,
-    /// Inset of the badge's leading edge from the content's trailing edge for
-    /// a small badge. Renderers place the badge's leading edge at
-    /// `trailing_edge - small_offset_x` in left-to-right layout and mirror it
-    /// to the leading edge in right-to-left layout.
-    pub small_offset_x: f32,
-    /// Downward overlap of the badge's bottom edge past the content's top edge
-    /// for a small badge: the badge's bottom sits at `top + small_offset_y`.
-    pub small_offset_y: f32,
-    /// Inset of the badge's leading edge from the content's trailing edge for
-    /// a large badge; mirrors to the leading edge in right-to-left layout.
-    pub large_offset_x: f32,
-    /// Downward overlap of the badge's bottom edge past the content's top edge
-    /// for a large badge: the badge's bottom sits at `top + large_offset_y`.
-    pub large_offset_y: f32,
+    small_size: f32,
+    large_size: f32,
+    large_horizontal_padding: f32,
+    small_offset_x: f32,
+    small_offset_y: f32,
+    large_offset_x: f32,
+    large_offset_y: f32,
 }
 
 impl BadgeMetrics {
@@ -393,23 +825,226 @@ impl BadgeMetrics {
             large_offset_y,
         }
     }
+
+    /// Sets the diameter of a small dot badge.
+    #[must_use]
+    pub const fn with_small_size(mut self, size: f32) -> Self {
+        self.small_size = size;
+        self
+    }
+
+    /// Sets the height and minimum width of a large labeled badge.
+    #[must_use]
+    pub const fn with_large_size(mut self, size: f32) -> Self {
+        self.large_size = size;
+        self
+    }
+
+    /// Sets the horizontal padding inside a large labeled badge.
+    #[must_use]
+    pub const fn with_large_horizontal_padding(mut self, padding: f32) -> Self {
+        self.large_horizontal_padding = padding;
+        self
+    }
+
+    /// Sets the horizontal edge offset for a small dot badge.
+    #[must_use]
+    pub const fn with_small_offset_x(mut self, offset: f32) -> Self {
+        self.small_offset_x = offset;
+        self
+    }
+
+    /// Sets the vertical edge offset for a small dot badge.
+    #[must_use]
+    pub const fn with_small_offset_y(mut self, offset: f32) -> Self {
+        self.small_offset_y = offset;
+        self
+    }
+
+    /// Sets the horizontal edge offset for a large labeled badge.
+    #[must_use]
+    pub const fn with_large_offset_x(mut self, offset: f32) -> Self {
+        self.large_offset_x = offset;
+        self
+    }
+
+    /// Sets the vertical edge offset for a large labeled badge.
+    #[must_use]
+    pub const fn with_large_offset_y(mut self, offset: f32) -> Self {
+        self.large_offset_y = offset;
+        self
+    }
+
+    /// Diameter of a small dot badge.
+    #[must_use]
+    pub const fn small_size(&self) -> f32 {
+        self.small_size
+    }
+
+    /// Height and minimum width of a large labeled badge.
+    #[must_use]
+    pub const fn large_size(&self) -> f32 {
+        self.large_size
+    }
+
+    /// Horizontal padding inside a large labeled badge.
+    #[must_use]
+    pub const fn large_horizontal_padding(&self) -> f32 {
+        self.large_horizontal_padding
+    }
+
+    /// Inset of the badge's leading edge from the content's trailing edge for
+    /// a small badge. Renderers place the badge's leading edge at
+    /// `trailing_edge - small_offset_x` in left-to-right layout and mirror it
+    /// to the leading edge in right-to-left layout.
+    #[must_use]
+    pub const fn small_offset_x(&self) -> f32 {
+        self.small_offset_x
+    }
+
+    /// Downward overlap of the badge's bottom edge past the content's top edge
+    /// for a small badge: the badge's bottom sits at `top + small_offset_y`.
+    #[must_use]
+    pub const fn small_offset_y(&self) -> f32 {
+        self.small_offset_y
+    }
+
+    /// Inset of the badge's leading edge from the content's trailing edge for
+    /// a large badge; mirrors to the leading edge in right-to-left layout.
+    #[must_use]
+    pub const fn large_offset_x(&self) -> f32 {
+        self.large_offset_x
+    }
+
+    /// Downward overlap of the badge's bottom edge past the content's top edge
+    /// for a large badge: the badge's bottom sits at `top + large_offset_y`.
+    #[must_use]
+    pub const fn large_offset_y(&self) -> f32 {
+        self.large_offset_y
+    }
+}
+
+impl Default for BadgeMetrics {
+    fn default() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// Layout metrics for backend-rendered tables.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct TableMetrics {
+    min_column_width: f32,
+    cell_horizontal_padding: f32,
+    cell_vertical_inset: f32,
+    header_height: f32,
+    row_height: f32,
+    outline_width: f32,
+}
+
+impl TableMetrics {
+    /// Creates table layout metrics.
+    #[must_use]
+    pub const fn new(
+        min_column_width: f32,
+        cell_horizontal_padding: f32,
+        cell_vertical_inset: f32,
+        header_height: f32,
+        row_height: f32,
+        outline_width: f32,
+    ) -> Self {
+        Self {
+            min_column_width,
+            cell_horizontal_padding,
+            cell_vertical_inset,
+            header_height,
+            row_height,
+            outline_width,
+        }
+    }
+
+    /// Sets the minimum table column width.
+    #[must_use]
+    pub const fn with_min_column_width(mut self, width: f32) -> Self {
+        self.min_column_width = width;
+        self
+    }
+
+    /// Sets the horizontal padding added to measured cell content.
+    #[must_use]
+    pub const fn with_cell_horizontal_padding(mut self, padding: f32) -> Self {
+        self.cell_horizontal_padding = padding;
+        self
+    }
+
+    /// Sets the vertical inset used when placing header and row cell content.
+    #[must_use]
+    pub const fn with_cell_vertical_inset(mut self, inset: f32) -> Self {
+        self.cell_vertical_inset = inset;
+        self
+    }
+
+    /// Sets the header row height.
+    #[must_use]
+    pub const fn with_header_height(mut self, height: f32) -> Self {
+        self.header_height = height;
+        self
+    }
+
+    /// Sets the data row height.
+    #[must_use]
+    pub const fn with_row_height(mut self, height: f32) -> Self {
+        self.row_height = height;
+        self
+    }
+
+    /// Sets the table outline width.
+    #[must_use]
+    pub const fn with_outline_width(mut self, width: f32) -> Self {
+        self.outline_width = width;
+        self
+    }
+
     /// Minimum table column width.
-    pub min_column_width: f32,
+    #[must_use]
+    pub const fn min_column_width(&self) -> f32 {
+        self.min_column_width
+    }
+
     /// Horizontal padding added to measured cell content.
-    pub cell_horizontal_padding: f32,
+    #[must_use]
+    pub const fn cell_horizontal_padding(&self) -> f32 {
+        self.cell_horizontal_padding
+    }
+
     /// Inset used when placing header and row cell content.
-    pub cell_vertical_inset: f32,
+    #[must_use]
+    pub const fn cell_vertical_inset(&self) -> f32 {
+        self.cell_vertical_inset
+    }
+
     /// Header row height.
-    pub header_height: f32,
+    #[must_use]
+    pub const fn header_height(&self) -> f32 {
+        self.header_height
+    }
+
     /// Data row height.
-    pub row_height: f32,
+    #[must_use]
+    pub const fn row_height(&self) -> f32 {
+        self.row_height
+    }
+
     /// Table outline width.
-    pub outline_width: f32,
+    #[must_use]
+    pub const fn outline_width(&self) -> f32 {
+        self.outline_width
+    }
+}
+
+impl Default for TableMetrics {
+    fn default() -> Self {
+        Self::new(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    }
 }
 
 /// The widget chrome a style package supplies to Hydrolysis.
@@ -753,4 +1388,141 @@ pub trait WidgetTheme {
 
     /// The look of a syntax-highlighted code block.
     fn code(&self, env: &Environment) -> super::CodeLook;
+}
+
+#[cfg(test)]
+mod tests {
+    use core::time::Duration;
+    use waterui_animation::animation::Animation;
+
+    use super::{
+        BadgeMetrics, InputFieldMetrics, InteractionMotion, ListDividerMetrics, ListMetrics,
+        ListRowMetrics, ListSectionMetrics, ListTrailingControlMetrics, TableMetrics,
+        TextCaretMotion,
+    };
+
+    #[test]
+    fn interaction_motion_default_builders_and_getters() {
+        let default_motion = InteractionMotion::default();
+        assert_eq!(default_motion, InteractionMotion::new());
+        assert!((default_motion.hover_opacity() - 0.0).abs() < f32::EPSILON);
+        assert_eq!(default_motion.minimum_press_duration(), Duration::ZERO);
+        assert_eq!(default_motion.touch_delay(), Duration::ZERO);
+
+        let fast = Animation::linear(Duration::from_millis(25));
+        let slow = Animation::linear(Duration::from_millis(120));
+        let built = InteractionMotion::new()
+            .with_hover_opacity(0.08)
+            .with_focus_opacity(0.12)
+            .with_pressed_opacity(0.16)
+            .with_dragged_opacity(0.20)
+            .with_hover_enter(fast.clone())
+            .with_hover_exit(slow.clone())
+            .with_focus_enter(fast.clone())
+            .with_focus_exit(slow.clone())
+            .with_press_fade_in(fast.clone())
+            .with_press_fade_out(slow.clone())
+            .with_press_grow(slow.clone())
+            .with_press_shape(fast.clone())
+            .with_minimum_press_duration(Duration::from_millis(90))
+            .with_touch_delay(Duration::from_millis(45));
+
+        assert!((built.hover_opacity() - 0.08).abs() < f32::EPSILON);
+        assert!((built.focus_opacity() - 0.12).abs() < f32::EPSILON);
+        assert!((built.pressed_opacity() - 0.16).abs() < f32::EPSILON);
+        assert!((built.dragged_opacity() - 0.20).abs() < f32::EPSILON);
+        assert_eq!(built.hover_enter(), &fast);
+        assert_eq!(built.hover_exit(), &slow);
+        assert_eq!(built.focus_enter(), &fast);
+        assert_eq!(built.focus_exit(), &slow);
+        assert_eq!(built.press_fade_in(), &fast);
+        assert_eq!(built.press_fade_out(), &slow);
+        assert_eq!(built.press_grow(), &slow);
+        assert_eq!(built.press_shape(), &fast);
+        assert_eq!(built.minimum_press_duration(), Duration::from_millis(90));
+        assert_eq!(built.touch_delay(), Duration::from_millis(45));
+    }
+
+    #[test]
+    fn metric_and_caret_builders_round_trip() {
+        let caret = TextCaretMotion::default()
+            .with_fade_cycle_duration(Duration::from_millis(900))
+            .with_frame_interval(Duration::from_millis(450))
+            .with_min_opacity(0.15);
+        assert_eq!(caret.fade_cycle_duration(), Duration::from_millis(900));
+        assert_eq!(caret.frame_interval(), Duration::from_millis(450));
+        assert!((caret.min_opacity() - 0.15).abs() < f32::EPSILON);
+
+        let input = InputFieldMetrics::default()
+            .with_label_height(16.0)
+            .with_min_width(120.0)
+            .with_min_height(44.0)
+            .with_horizontal_inset(10.0)
+            .with_vertical_inset(8.0);
+        assert!((input.label_height() - 16.0).abs() < f32::EPSILON);
+        assert!((input.min_width() - 120.0).abs() < f32::EPSILON);
+        assert!((input.min_height() - 44.0).abs() < f32::EPSILON);
+        assert!((input.horizontal_inset() - 10.0).abs() < f32::EPSILON);
+        assert!((input.vertical_inset() - 8.0).abs() < f32::EPSILON);
+
+        let list = ListMetrics::new(
+            ListRowMetrics::new(48.0, 16.0, 8.0),
+            ListDividerMetrics::new(12.0, 4.0),
+            ListTrailingControlMetrics::new(20.0, 24.0, 6.0, 5.0),
+            ListSectionMetrics::new(32.0, 28.0),
+        )
+        .with_one_line_row_height(52.0)
+        .with_horizontal_inset(18.0)
+        .with_vertical_inset(9.0)
+        .with_divider_leading_inset(14.0)
+        .with_divider_trailing_inset(6.0)
+        .with_move_control_width(22.0)
+        .with_delete_control_width(26.0)
+        .with_trailing_control_spacing(8.0)
+        .with_trailing_control_vertical_inset(7.0)
+        .with_section_header_height(36.0)
+        .with_section_footer_height(30.0);
+        assert!((list.one_line_row_height() - 52.0).abs() < f32::EPSILON);
+        assert!((list.horizontal_inset() - 18.0).abs() < f32::EPSILON);
+        assert!((list.vertical_inset() - 9.0).abs() < f32::EPSILON);
+        assert!((list.divider_leading_inset() - 14.0).abs() < f32::EPSILON);
+        assert!((list.divider_trailing_inset() - 6.0).abs() < f32::EPSILON);
+        assert!((list.move_control_width() - 22.0).abs() < f32::EPSILON);
+        assert!((list.delete_control_width() - 26.0).abs() < f32::EPSILON);
+        assert!((list.trailing_control_spacing() - 8.0).abs() < f32::EPSILON);
+        assert!((list.trailing_control_vertical_inset() - 7.0).abs() < f32::EPSILON);
+        assert!((list.section_header_height() - 36.0).abs() < f32::EPSILON);
+        assert!((list.section_footer_height() - 30.0).abs() < f32::EPSILON);
+        assert!((ListMetrics::default().one_line_row_height() - 0.0).abs() < f32::EPSILON);
+
+        let badge = BadgeMetrics::default()
+            .with_small_size(6.0)
+            .with_large_size(16.0)
+            .with_large_horizontal_padding(4.0)
+            .with_small_offset_x(5.0)
+            .with_small_offset_y(7.0)
+            .with_large_offset_x(11.0)
+            .with_large_offset_y(13.0);
+        assert!((badge.small_size() - 6.0).abs() < f32::EPSILON);
+        assert!((badge.large_size() - 16.0).abs() < f32::EPSILON);
+        assert!((badge.large_horizontal_padding() - 4.0).abs() < f32::EPSILON);
+        assert!((badge.small_offset_x() - 5.0).abs() < f32::EPSILON);
+        assert!((badge.small_offset_y() - 7.0).abs() < f32::EPSILON);
+        assert!((badge.large_offset_x() - 11.0).abs() < f32::EPSILON);
+        assert!((badge.large_offset_y() - 13.0).abs() < f32::EPSILON);
+
+        let table = TableMetrics::default()
+            .with_min_column_width(72.0)
+            .with_cell_horizontal_padding(32.0)
+            .with_cell_vertical_inset(16.0)
+            .with_header_height(56.0)
+            .with_row_height(52.0)
+            .with_outline_width(1.0);
+        assert!((table.min_column_width() - 72.0).abs() < f32::EPSILON);
+        assert!((table.cell_horizontal_padding() - 32.0).abs() < f32::EPSILON);
+        assert!((table.cell_vertical_inset() - 16.0).abs() < f32::EPSILON);
+        assert!((table.header_height() - 56.0).abs() < f32::EPSILON);
+        assert!((table.row_height() - 52.0).abs() < f32::EPSILON);
+        assert!((table.outline_width() - 1.0).abs() < f32::EPSILON);
+    }
 }

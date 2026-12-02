@@ -704,10 +704,9 @@ impl LiveSegmented {
     ) -> InteractionMotion {
         let control = LiveChrome::handle_motion(look.chrome());
         match chrome {
-            Some(chrome) => InteractionMotion {
-                touch_delay: control.touch_delay,
-                ..LiveChrome::handle_motion(chrome)
-            },
+            Some(chrome) => {
+                LiveChrome::handle_motion(chrome).with_touch_delay(control.touch_delay())
+            }
             None => control,
         }
     }

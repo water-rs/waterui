@@ -362,23 +362,9 @@ impl LiveToggle {
     /// the engine animates the parts, so the handles' scalars snap and only
     /// the hit region's press delay matters.
     pub(crate) fn handle_motion(control: &ToggleControl) -> InteractionMotion {
-        let snap = Animation::linear(core::time::Duration::ZERO);
-        InteractionMotion {
-            hover_opacity: 0.0,
-            focus_opacity: 0.0,
-            pressed_opacity: 0.0,
-            dragged_opacity: 0.0,
-            hover_enter: snap.clone(),
-            hover_exit: snap.clone(),
-            focus_enter: snap.clone(),
-            focus_exit: snap.clone(),
-            press_fade_in: snap.clone(),
-            press_fade_out: snap.clone(),
-            press_grow: snap,
-            press_shape: control.motion().press.enter.clone(),
-            minimum_press_duration: core::time::Duration::ZERO,
-            touch_delay: control.get_hit().get_press_delay(),
-        }
+        InteractionMotion::new()
+            .with_press_shape(control.motion().press.enter.clone())
+            .with_touch_delay(control.get_hit().get_press_delay())
     }
 
     /// Whether this toggle realizes `control` on `frame`.
