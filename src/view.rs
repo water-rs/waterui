@@ -186,7 +186,7 @@ pub trait ViewExt: View + Sized {
     /// ```rust
     /// use waterui::prelude::*;
     ///
-    /// let size = binding(Size::zero());
+    /// let size = Binding::container(Size::zero());
     /// let adaptive = when(size.map(|s| s.width > 600.0), || text("Wide"))
     ///     .otherwise(|| text("Narrow"))
     ///     .max_width(f32::INFINITY)
