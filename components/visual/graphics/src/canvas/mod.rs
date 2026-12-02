@@ -54,6 +54,7 @@
 //! [`TextPlacement`], and the target lays it out with the text stack every
 //! other `Text` on the screen uses. The canvas never measures it.
 
+pub(crate) mod accessibility;
 mod cell;
 mod cx;
 mod drawing;
@@ -87,6 +88,7 @@ use crate::input::SurfaceInputEvent;
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub(crate) use scene::lower_drawing;
 
+pub use accessibility::{AccessibilityActionCallback, AccessibilityElement, IntoAccessibilityText};
 pub use cx::Cx;
 pub use drawing::{Drawing, DrawingCx};
 pub use geometry::{Circle, Ellipse, FillRule, Line, Path, PathBuilder, RoundedRect, Shape};
