@@ -23,7 +23,9 @@ impl View for MarkerIcon {
     fn body(self, _env: &Environment) -> impl View {}
 }
 
-fn tab<I: IntoLabel>(label: I) -> Tab<impl ViewBuilder<Output = NavigationView<Text>>, I::Kind>
+fn tab<M, I: IntoLabel<M>>(
+    label: I,
+) -> Tab<impl ViewBuilder<Output = NavigationView<Text>>, I::Kind>
 where
     I::Kind: Clone,
 {

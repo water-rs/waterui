@@ -188,7 +188,7 @@ impl<L> Picker<L> {
     /// [the label module](mod@waterui_controls::label). Chain [`Self::hide_label`]
     /// when the surrounding chrome already names the picker; the label stays in
     /// the accessibility tree.
-    pub fn new<T: Ord + Clone + 'static, I: IntoLabel<Kind = L>>(
+    pub fn new<T: Ord + Clone + 'static, M, I: IntoLabel<M, Kind = L>>(
         label: I,
         items: impl IntoSignal<Vec<PickerItem<T>>>,
         selection: &Binding<T>,
@@ -316,7 +316,7 @@ impl_label_style_methods!(Picker<L>);
 
 /// Creates a new `Picker` with the given label, items, and selection binding.
 /// See [`Picker`] for more details.
-pub fn picker<T: Ord + Clone + 'static, L: IntoLabel>(
+pub fn picker<T: Ord + Clone + 'static, M, L: IntoLabel<M>>(
     label: L,
     items: impl IntoSignal<Vec<PickerItem<T>>>,
     selection: &Binding<T>,

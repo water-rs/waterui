@@ -532,7 +532,7 @@ impl<L, T: SliderValue> Slider<L, (), (), T> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<T>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<T>) -> Self {
         Self {
             label: label.into_label(),
             min_value_label: (),
@@ -569,7 +569,7 @@ impl<L, Min, Max, T> Slider<L, Min, Max, T> {
     }
 
     /// Sets the label rendered next to the minimum end of the track.
-    pub fn min_value_label<NewMin: IntoLabel>(
+    pub fn min_value_label<M, NewMin: IntoLabel<M>>(
         self,
         label: NewMin,
     ) -> Slider<L, Label<NewMin::Kind>, Max, T> {
@@ -587,7 +587,7 @@ impl<L, Min, Max, T> Slider<L, Min, Max, T> {
     }
 
     /// Sets the label rendered next to the maximum end of the track.
-    pub fn max_value_label<NewMax: IntoLabel>(
+    pub fn max_value_label<M, NewMax: IntoLabel<M>>(
         self,
         label: NewMax,
     ) -> Slider<L, Min, Label<NewMax::Kind>, T> {
@@ -699,7 +699,7 @@ impl_label_style_methods!(Slider<L, Min, Max, T>);
 
 /// Convenience constructor for a [`Slider`] with the given label and value
 /// binding, defaulting to the normalized range `0.0..=1.0`.
-pub fn slider<L: IntoLabel, T: SliderValue>(
+pub fn slider<M, L: IntoLabel<M>, T: SliderValue>(
     label: L,
     value: &Binding<T>,
 ) -> Slider<L::Kind, (), (), T> {

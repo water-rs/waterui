@@ -175,7 +175,10 @@ pub struct ProgressWithTotal<L, V>(Progress<L, V>);
 
 impl<L, V> ProgressWithTotal<L, V> {
     /// Sets a custom label for the progress indicator.
-    pub fn label<NewL: IntoLabel>(self, label: NewL) -> ProgressWithTotal<Label<NewL::Kind>, V> {
+    pub fn label<M, NewL: IntoLabel<M>>(
+        self,
+        label: NewL,
+    ) -> ProgressWithTotal<Label<NewL::Kind>, V> {
         ProgressWithTotal(self.0.label(label))
     }
 
@@ -243,7 +246,7 @@ impl<L, V> Progress<L, V> {
     }
 
     /// Sets a custom label for the progress indicator.
-    pub fn label<NewL: IntoLabel>(self, label: NewL) -> Progress<Label<NewL::Kind>, V> {
+    pub fn label<M, NewL: IntoLabel<M>>(self, label: NewL) -> Progress<Label<NewL::Kind>, V> {
         Progress {
             label: label.into_label(),
             value_label: self.value_label,

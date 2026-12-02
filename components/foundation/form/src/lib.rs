@@ -94,7 +94,7 @@ use waterui_core::{Binding, Environment, Str, View};
 ///         waterui_controls::Toggle<waterui_controls::TitleLabel>,
 ///     ),)>;
 ///
-///     fn view<L: waterui_controls::IntoLabel>(
+///     fn view<M, L: waterui_controls::IntoLabel<M>>(
 ///         binding: &Binding<Self>,
 ///         _label: L,
 ///     ) -> Self::View<L::Kind> {
@@ -119,7 +119,7 @@ pub trait FormBuilder: Sized + 'static {
     ///
     /// * `binding` - A reference to a binding that holds the form's data state
     /// * `label` - The label for this form control
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind>;
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind>;
 
     /// Creates a new binding with the default value for this form.
     ///
@@ -156,7 +156,7 @@ fn map_string_binding(binding: &Binding<String>) -> Binding<Str> {
 impl FormBuilder for Str {
     type View<L: LabelKind> = waterui_controls::TextField<L>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         waterui_controls::TextField::new(label, binding)
     }
 }
@@ -165,7 +165,7 @@ impl FormBuilder for Str {
 impl FormBuilder for String {
     type View<L: LabelKind> = waterui_controls::TextField<L>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         let str_binding = map_string_binding(binding);
         waterui_controls::TextField::new(label, &str_binding)
     }
@@ -175,7 +175,7 @@ impl FormBuilder for String {
 impl FormBuilder for secure::Secure {
     type View<L: LabelKind> = secure::SecureField<L>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         secure::SecureField::new(label, binding)
     }
 }
@@ -184,7 +184,7 @@ impl FormBuilder for secure::Secure {
 impl FormBuilder for i32 {
     type View<L: LabelKind> = waterui_controls::Stepper<L, Self>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         stepper(label, binding).range(Self::MIN..=Self::MAX)
     }
 }
@@ -193,7 +193,7 @@ impl FormBuilder for i32 {
 impl FormBuilder for bool {
     type View<L: LabelKind> = waterui_controls::Toggle<L>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         waterui_controls::Toggle::new(label, binding)
     }
 }
@@ -202,7 +202,7 @@ impl FormBuilder for bool {
 impl FormBuilder for Color {
     type View<L: LabelKind> = picker::ColorPicker<L>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         picker::ColorPicker::new(label, binding)
     }
 }
@@ -211,7 +211,7 @@ impl FormBuilder for Color {
 impl FormBuilder for f64 {
     type View<L: LabelKind> = waterui_controls::Slider<L, (), ()>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         slider(label, binding)
     }
 }
@@ -220,7 +220,7 @@ impl FormBuilder for f64 {
 impl FormBuilder for f32 {
     type View<L: LabelKind> = waterui_controls::Slider<L, (), (), Self>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         slider(label, binding)
     }
 }
@@ -229,7 +229,7 @@ impl FormBuilder for f32 {
 impl FormBuilder for picker::date::Date {
     type View<L: LabelKind> = picker::DatePicker<L, Self>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         picker::DatePicker::new(label, binding)
     }
 }
@@ -238,7 +238,7 @@ impl FormBuilder for picker::date::Date {
 impl FormBuilder for picker::date::Time {
     type View<L: LabelKind> = picker::DatePicker<L, Self>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         picker::DatePicker::new(label, binding)
     }
 }
@@ -247,7 +247,7 @@ impl FormBuilder for picker::date::Time {
 impl FormBuilder for picker::date::DateTime {
     type View<L: LabelKind> = picker::DatePicker<L, Self>;
 
-    fn view<L: IntoLabel>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         picker::DatePicker::new(label, binding)
     }
 }

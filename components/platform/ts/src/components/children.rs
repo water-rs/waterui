@@ -15,7 +15,7 @@ use suiteki::Str;
 use waterui_controls::label::{ErasedLabel, IntoLabel, Label, TitleLabel};
 use waterui_core::{AnyView, Dynamic, Metadata, Retain};
 use waterui_text::StyledStr;
-use waterui_text::text::{IntoText, Text, TextConfig};
+use waterui_text::text::{Text, TextConfig};
 use waterui_ts::engine::{JsError, JsValue};
 
 use crate::catalog::{ResolvedTextPart, TextContent};
@@ -167,10 +167,10 @@ pub fn texts(bridge: &Bridge, children: &[JsValue]) -> Result<Vec<Text>, JsError
 #[derive(Debug, Clone)]
 struct JoinedText(Vec<ResolvedTextPart>);
 
-impl IntoText for JoinedText {
-    fn into_text(self) -> Text {
-        let parts = self.0;
-        Text::localized_with(move |env, locale| {
+impl From<JoinedText> for Text {
+    fn from(value: JoinedText) -> Self {
+        let parts = value.0;
+        Self::localized_with(move |env, locale| {
             let mut combined = String::new();
             for part in &parts {
                 combined.push_str(part.render(env, locale).as_str());
@@ -210,7 +210,7 @@ pub fn text(bridge: &Bridge, children: &[JsValue]) -> Result<Option<Text>, JsErr
             })
             .computed();
     }
-    Ok(Some(Text::new(joined.map(JoinedText).computed())))
+    Ok(Some(Text::new(joined.map(JoinedText))))
 }
 
 /// Refuses children for a component that takes none.

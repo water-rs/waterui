@@ -96,7 +96,7 @@ impl<L> ColorPicker<L> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<Color>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<Color>) -> Self {
         Self {
             label: label.into_label(),
             value: value.clone(),

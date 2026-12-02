@@ -724,7 +724,7 @@ impl<T, L> ContentTags<T> for TaggedView<T, Row<L>> {
 /// [`Row::detail`] to switch to the multi-line layout used for free-form
 /// payloads such as truncating timestamps or backtraces.
 #[must_use]
-pub fn row<L: IntoLabel>(label: L, value: impl IntoText) -> Row<L::Kind> {
+pub fn row<M, L: IntoLabel<M>>(label: L, value: impl IntoText) -> Row<L::Kind> {
     Row {
         label: label.into_label(),
         value: value.into_text(),
@@ -738,6 +738,6 @@ pub fn row<L: IntoLabel>(label: L, value: impl IntoText) -> Row<L::Kind> {
 /// Builds a two-line [`Row`] with the value stacked below the label and
 /// stretched to the full row width. Equivalent to [`Row::detail`].
 #[must_use]
-pub fn detail_row<L: IntoLabel>(label: L, value: impl IntoText) -> Row<L::Kind> {
+pub fn detail_row<M, L: IntoLabel<M>>(label: L, value: impl IntoText) -> Row<L::Kind> {
     row(label, value).detail()
 }

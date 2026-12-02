@@ -143,7 +143,7 @@ where
     /// [`NavigationStack`]: crate::NavigationStack
     /// [`NavigationSplitView`]: crate::NavigationSplitView
     /// [`NavigationView`]: crate::NavigationView
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, content: C) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, content: C) -> Self {
         Self {
             label: label.into_label(),
             content: Rc::new(content),

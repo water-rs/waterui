@@ -224,7 +224,7 @@ impl<L> SecureField<L> {
     /// # Returns
     ///
     /// A new `SecureField` instance configured with the provided label and value binding.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<Secure>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<Secure>) -> Self {
         Self {
             label: label.into_label(),
             value: value.clone(),
@@ -318,7 +318,7 @@ impl_label_style_methods!(SecureField<L>);
 
 /// Creates a new `SecureField` instance.
 /// See [`SecureField::new`] for more details.
-pub fn secure<L: IntoLabel>(label: L, value: &Binding<Secure>) -> SecureField<L::Kind> {
+pub fn secure<M, L: IntoLabel<M>>(label: L, value: &Binding<Secure>) -> SecureField<L::Kind> {
     SecureField::new(label, value)
 }
 

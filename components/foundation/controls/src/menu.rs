@@ -26,8 +26,7 @@ pub use crate::shortcut::{
 use crate::{
     button::{Button, ButtonRole, ButtonStyle},
     label::{
-        ControlLabel, IntoAccessibilityLabel, IntoLabel, Label, LabelDisplayMode, LabelKind,
-        SemanticLabel,
+        ControlLabel, IntoLabel, Label, LabelDisplayMode, LabelKind, SemanticLabel, TextLabelMarker,
     },
     size::ControlSize,
     slot::{IconSlot, NoopSlot},
@@ -50,7 +49,7 @@ impl<L> Menu<L> {
     /// [`ControlSize`] or falling back to [`ControlSize::Small`], like a
     /// [`Button`].
     #[must_use]
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, items: impl MenuView) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, items: impl MenuView) -> Self {
         Self {
             label: label.into_label(),
             items: items.into_menu_items(),
@@ -97,7 +96,7 @@ impl<L> Menu<L> {
     /// Overrides the spoken accessibility text announced by assistive
     /// technology without changing the visual trigger label.
     #[must_use]
-    pub fn a11y_label<M>(mut self, label: impl IntoAccessibilityLabel<M>) -> Self {
+    pub fn a11y_label(mut self, label: impl IntoText) -> Self {
         self.label.set_accessibility_text(label);
         self
     }
@@ -233,7 +232,7 @@ impl_constant!(Command);
 impl Command {
     /// Creates a command builder with the given label.
     #[must_use]
-    pub fn builder(label: impl IntoLabel) -> CommandBuilder {
+    pub fn builder<M>(label: impl IntoLabel<M>) -> CommandBuilder {
         Self::from_semantic_label(label.into_label().into_semantic())
     }
 
@@ -328,7 +327,7 @@ impl Command {
 }
 
 /// Ergonomic extension for constructing commands from label-like values.
-pub trait CommandExt: IntoLabel + Sized {
+pub trait CommandExt<M = TextLabelMarker>: IntoLabel<M> + Sized {
     /// Starts building a command from this label.
     #[must_use]
     fn command(self) -> CommandBuilder {
@@ -342,7 +341,7 @@ pub trait CommandExt: IntoLabel + Sized {
     }
 }
 
-impl<T: IntoLabel> CommandExt for T {}
+impl<M, T: IntoLabel<M>> CommandExt<M> for T {}
 
 /// Builder for creating commands.
 #[derive(Debug, Clone)]

@@ -176,7 +176,7 @@ impl<L> MultiDatePicker<L> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, date: &Binding<BTreeSet<Date>>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, date: &Binding<BTreeSet<Date>>) -> Self {
         let initial_range = Date::MIN..=Date::MAX;
         let visible_month = Binding::container(
             initial_visible_month(date.snapshot().into_iter().next(), &initial_range).first_day(),

@@ -244,14 +244,14 @@ impl<F: ViewBuilder> Avatar<F> {
     /// # }
     /// ```
     #[must_use]
-    pub fn new(name: impl IntoLabel, fallback: F) -> Self {
+    pub fn new<M>(name: impl IntoLabel<M>, fallback: F) -> Self {
         Self::with_fallback(name, fallback)
     }
 }
 
 impl<F> Avatar<F> {
     /// The shared constructor: [`Monogram`] means "derive a monogram from the name".
-    fn with_fallback(name: impl IntoLabel, fallback: F) -> Self {
+    fn with_fallback<M>(name: impl IntoLabel<M>, fallback: F) -> Self {
         Self {
             label: name.into_label().into_semantic(),
             fallback,
@@ -400,7 +400,7 @@ impl<F: AvatarFallback> View for Avatar<F> {
 /// # }
 /// ```
 #[must_use]
-pub fn avatar(name: impl IntoLabel) -> Avatar {
+pub fn avatar<M>(name: impl IntoLabel<M>) -> Avatar {
     Avatar::with_fallback(name, Monogram)
 }
 

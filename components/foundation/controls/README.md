@@ -359,8 +359,9 @@ fn note(value: &Binding<Str>) -> impl View {
 - `label(impl IntoText)` — ergonomic constructor for a text label.
 - `Label::new(semantic_text, content_builder)` — arbitrary visual content with
   separate spoken text.
-- `IntoLabel` — implemented for `&'static str`, `String`, `Str`, `Text`,
-  `StyledStr`, `Binding<T>`, `Computed<T>`, and `Label`.
+- `IntoLabel` — implemented for `Label<K>` and any `IntoText` value (`&'static str`,
+  `String`, `Str`, `Text`, `StyledStr`, and arbitrary `Signal`s such as `Binding`,
+  `Computed`, `map`, `zip`, `select`, and `s!(..)`).
 - `LabelDisplayMode`, `IconPosition` — presentation attributes; `LabelDisplayMode`
   is also a `Plugin`, installable on a subtree.
 

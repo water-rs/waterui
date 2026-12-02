@@ -21,7 +21,7 @@ help: the following other types implement trait `waterui::Identifiable`
 ...
    |   impl<T: Ord + Clone> Identifiable for SelfId<T> {
    |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `SelfId<T>`
-   = note: required for `Vec<Row>` to implement `waterui::nami::collection::Collection`
+   = note: required for `Vec<Row>` to implement `Collection`
 
 error[E0277]: `waterui::component::VStack<ForEach<Vec<Row>, {closure@$DIR/tests/ui/first_contact/identifiable.rs:15:28: 15:33}, waterui::component::Text>>` is not a WaterUI view
   --> tests/ui/first_contact/identifiable.rs:13:16
