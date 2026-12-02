@@ -311,7 +311,7 @@ impl ShaderPaintScene {
         };
         let continuous = self.continuous.snapshot();
         let params = self.snapshot_params();
-        if recorded.matches(continuous, &params, frame.width, frame.height) {
+        if recorded.matches(continuous, &params, frame.width(), frame.height()) {
             SceneUpdate::Retained {
                 next: if continuous {
                     NextFrame::Perpetual
@@ -369,13 +369,18 @@ impl ShaderPaintScene {
             }
         }
 
-        if frame.width > 0.0
-            && frame.height > 0.0
+        if frame.width() > 0.0
+            && frame.height() > 0.0
             && let Some((_, handle)) = &session.registered
             && let Some(shader) = resources.name(handle)
         {
             recorder.fill(
-                Rect::new(0.0, 0.0, f64::from(frame.width), f64::from(frame.height)),
+                Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(frame.width()),
+                    f64::from(frame.height()),
+                ),
                 Paint::Shader(ShaderPaint {
                     shader,
                     uniforms: params,
@@ -386,8 +391,8 @@ impl ShaderPaintScene {
         session.recorded = Some(RecordedState {
             continuous,
             params_bits,
-            width_bits: frame.width.to_bits(),
-            height_bits: frame.height.to_bits(),
+            width_bits: frame.width().to_bits(),
+            height_bits: frame.height().to_bits(),
         });
         next
     }
@@ -905,11 +910,7 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let backend = Rc::new(DummyShaders { next: Cell::new(0) });
         let table = SceneResources::with_shaders(Rc::clone(&backend), backend);
         let mut session = ShaderPaintSession::new();
-        let frame = SceneFrame {
-            width: 40.0,
-            height: 20.0,
-            time: Instant::now(),
-        };
+        let frame = SceneFrame::new(40.0, 20.0, 1.0, Instant::now());
         assert_eq!(
             scene.prepare(&mut session, &table, frame),
             SceneUpdate::Record

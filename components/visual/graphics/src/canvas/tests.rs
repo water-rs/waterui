@@ -62,11 +62,7 @@ fn record_sized(
     height: f32,
     time: crate::draw::Instant,
 ) -> Content {
-    let frame = SceneFrame {
-        width,
-        height,
-        time,
-    };
+    let frame = SceneFrame::new(width, height, 1.0, time);
     Content::record(&LayoutSize::new(), |recorder| {
         scene
             .view
@@ -85,11 +81,7 @@ fn update_at(scene: &mut MountedCanvas, time: crate::draw::Instant) -> SceneUpda
     scene.view.prepare(
         &mut scene.session,
         &scene.resources,
-        SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time,
-        },
+        SceneFrame::new(100.0, 50.0, 1.0, time),
     )
 }
 
@@ -472,11 +464,7 @@ fn time_advances_only_while_observed() {
     let mut idle = mount(Canvas::new(|cx| {
         cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red());
     }));
-    let frame = SceneFrame {
-        width: 1.0,
-        height: 1.0,
-        time: crate::draw::Instant::now(),
-    };
+    let frame = SceneFrame::new(1.0, 1.0, 1.0, crate::draw::Instant::now());
     let mut animating = NextFrame::Perpetual;
     let _ = Content::record(&LayoutSize::new(), |recorder| {
         animating = idle
@@ -600,6 +588,35 @@ fn size_follows_the_box() {
     assert_eq!(seen.get(), Size::new(100.0, 50.0));
 }
 
+#[test]
+fn scale_factor_follows_host_frames() {
+    let seen = Rc::new(Cell::new(0.0_f32));
+    let mut scene = mount(Canvas::new({
+        let seen = Rc::clone(&seen);
+        move |cx| {
+            let scale = cx.scale_factor();
+            seen.set(scale.snapshot());
+            cx.keep(scale.watch(move |change| seen.set(*change.value())));
+        }
+    }));
+    let _ = Content::record(&LayoutSize::new(), |recorder| {
+        scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 2.0, crate::draw::Instant::now()),
+        );
+    });
+    assert!((seen.get() - 2.0).abs() < f32::EPSILON);
+
+    let _ = scene.view.prepare(
+        &mut scene.session,
+        &scene.resources,
+        SceneFrame::new(100.0, 50.0, 3.0, crate::draw::Instant::now()),
+    );
+    assert!((seen.get() - 3.0).abs() < f32::EPSILON);
+}
+
 #[cfg(feature = "text")]
 mod text {
     use alloc::rc::Rc;
@@ -669,11 +686,7 @@ mod text {
         let (resources, _events) = null_resources();
         let fake = Rc::new(Fake::default());
         resources.set_text(Rc::clone(&fake));
-        let frame = SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time: crate::draw::Instant::now(),
-        };
+        let frame = SceneFrame::new(100.0, 50.0, 1.0, crate::draw::Instant::now());
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
             scene
                 .view
@@ -706,11 +719,7 @@ mod text {
         let invalidations = counting_invalidator(&scene);
         let (resources, _events) = null_resources();
         let fake = Rc::new(Fake::default());
-        let frame = || SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time: crate::draw::Instant::now(),
-        };
+        let frame = || SceneFrame::new(100.0, 50.0, 1.0, crate::draw::Instant::now());
         resources.set_text(Rc::clone(&fake));
         let _content = Content::record(&LayoutSize::new(), |recorder| {
             scene
@@ -755,11 +764,7 @@ mod text {
             cx.text(text("hello"), TextPlacement::at(Point::new(0.0, 0.0)));
         }));
         let (resources, _events) = null_resources();
-        let frame = SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time: crate::draw::Instant::now(),
-        };
+        let frame = SceneFrame::new(100.0, 50.0, 1.0, crate::draw::Instant::now());
         let content = Content::record(&LayoutSize::new(), |recorder| {
             scene
                 .view
