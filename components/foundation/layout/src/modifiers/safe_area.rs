@@ -101,12 +101,28 @@ impl EdgeSet {
         trailing: false,
     };
 
+    /// Leading edge only.
+    pub const LEADING: Self = Self {
+        top: false,
+        leading: true,
+        bottom: false,
+        trailing: false,
+    };
+
     /// Bottom edge only.
     pub const BOTTOM: Self = Self {
         top: false,
         leading: false,
         bottom: true,
         trailing: false,
+    };
+
+    /// Trailing edge only.
+    pub const TRAILING: Self = Self {
+        top: false,
+        leading: false,
+        bottom: false,
+        trailing: true,
     };
 
     /// Creates a custom edge set.
@@ -131,6 +147,25 @@ impl EdgeSet {
     #[must_use]
     pub const fn all(&self) -> bool {
         self.top && self.leading && self.bottom && self.trailing
+    }
+}
+
+impl core::ops::BitOr for EdgeSet {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self {
+            top: self.top || rhs.top,
+            leading: self.leading || rhs.leading,
+            bottom: self.bottom || rhs.bottom,
+            trailing: self.trailing || rhs.trailing,
+        }
+    }
+}
+
+impl core::ops::BitOrAssign for EdgeSet {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = *self | rhs;
     }
 }
 
@@ -303,5 +338,26 @@ impl IgnoreSafeArea {
             regions: SafeAreaRegions::ALL,
             edges: EdgeSet::HORIZONTAL,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::EdgeSet;
+
+    #[test]
+    fn edge_set_single_edges_and_bitwise_or() {
+        assert_eq!(EdgeSet::LEADING, EdgeSet::new(false, true, false, false));
+        assert_eq!(EdgeSet::TRAILING, EdgeSet::new(false, false, false, true));
+        assert_eq!(
+            EdgeSet::LEADING | EdgeSet::TOP,
+            EdgeSet::new(true, true, false, false)
+        );
+        assert_eq!(EdgeSet::LEADING | EdgeSet::TRAILING, EdgeSet::HORIZONTAL);
+        assert_eq!(EdgeSet::HORIZONTAL | EdgeSet::VERTICAL, EdgeSet::ALL);
+
+        let mut edges = EdgeSet::TOP;
+        edges |= EdgeSet::TRAILING;
+        assert_eq!(edges, EdgeSet::new(true, false, false, true));
     }
 }
