@@ -1094,7 +1094,7 @@ mod tests {
     /// A focused single-line field bound to `value`, its editing session
     /// already synced.
     fn focused_field(initial: &str) -> (HeadlessRuntime, Binding<Str>, EditingSession, u64) {
-        let value = Binding::new(Str::from(initial.to_owned()));
+        let value = Binding::container(Str::from(initial.to_owned()));
         let view = AnyView::new(field("Name", &value).width(300.0).height(60.0));
         let mut runtime = runtime_with(view);
         let start = Instant::now();
@@ -1394,8 +1394,8 @@ mod tests {
 
     #[test]
     fn editor_action_submits_a_declared_field() {
-        let value = Binding::new(Str::default());
-        let submitted = Binding::new(false);
+        let value = Binding::container(Str::default());
+        let submitted = Binding::bool(false);
         let view = AnyView::new({
             let submitted_for_action = submitted.clone();
             field("Name", &value)
@@ -1430,7 +1430,7 @@ mod tests {
 
     #[test]
     fn secure_field_projects_through_the_same_session() {
-        let secret = Binding::new(Secure::new("hunter2".to_string()));
+        let secret = Binding::container(Secure::new("hunter2".to_string()));
         let view = AnyView::new(secure("Password", &secret).size(300.0, 60.0));
         let mut runtime = runtime_with(view);
         let start = Instant::now();
@@ -1487,9 +1487,9 @@ mod tests {
     fn editing_state_carries_resolved_input_options() {
         use waterui_controls::input::{Capitalization, ContentType, KeyboardType, SubmitLabel};
 
-        let email_val = Binding::new(Str::default());
-        let price_val = Binding::new(Str::default());
-        let name_val = Binding::new(Str::default());
+        let email_val = Binding::container(Str::default());
+        let price_val = Binding::container(Str::default());
+        let name_val = Binding::container(Str::default());
         let view = AnyView::new(waterui_layout::stack::vstack((
             field("Email", &email_val)
                 .content_type(ContentType::EmailAddress)
@@ -1548,8 +1548,8 @@ mod tests {
     fn secure_field_carries_content_type_submit_label_and_submits() {
         use waterui_controls::input::{ContentType, SubmitLabel};
 
-        let secret = Binding::new(Secure::default());
-        let submitted = Binding::new(false);
+        let secret = Binding::container(Secure::default());
+        let submitted = Binding::bool(false);
         let view = AnyView::new(
             secure("Password", &secret)
                 .prompt("At least 12 characters")

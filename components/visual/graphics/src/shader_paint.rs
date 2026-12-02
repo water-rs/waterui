@@ -209,7 +209,13 @@ impl NativeView for ShaderPaintView {
 }
 
 impl View for ShaderPaintView {
-    fn body(self, _env: &Environment) -> impl View {
+    fn body(mut self, env: &Environment) -> impl View {
+        let reduce_motion = crate::host::reduce_motion(env);
+        let continuous = self.continuous;
+        self.continuous = continuous
+            .zip(&reduce_motion)
+            .map(|(continuous, reduced)| continuous && !reduced)
+            .computed();
         Native::new(self)
     }
 }
@@ -311,7 +317,7 @@ impl ShaderPaintScene {
         };
         let continuous = self.continuous.snapshot();
         let params = self.snapshot_params();
-        if recorded.matches(continuous, &params, frame.width, frame.height) {
+        if recorded.matches(continuous, &params, frame.width(), frame.height()) {
             SceneUpdate::Retained {
                 next: if continuous {
                     NextFrame::Perpetual
@@ -369,13 +375,18 @@ impl ShaderPaintScene {
             }
         }
 
-        if frame.width > 0.0
-            && frame.height > 0.0
+        if frame.width() > 0.0
+            && frame.height() > 0.0
             && let Some((_, handle)) = &session.registered
             && let Some(shader) = resources.name(handle)
         {
             recorder.fill(
-                Rect::new(0.0, 0.0, f64::from(frame.width), f64::from(frame.height)),
+                Rect::new(
+                    0.0,
+                    0.0,
+                    f64::from(frame.width()),
+                    f64::from(frame.height()),
+                ),
                 Paint::Shader(ShaderPaint {
                     shader,
                     uniforms: params,
@@ -386,8 +397,8 @@ impl ShaderPaintScene {
         session.recorded = Some(RecordedState {
             continuous,
             params_bits,
-            width_bits: frame.width.to_bits(),
-            height_bits: frame.height.to_bits(),
+            width_bits: frame.width().to_bits(),
+            height_bits: frame.height().to_bits(),
         });
         next
     }
@@ -683,7 +694,11 @@ impl GpuContent for ShaderContent {
         };
         #[expect(clippy::cast_precision_loss, reason = "texture sides fit f32 exactly")]
         let globals = [
-            frame.elapsed().as_secs_f32(),
+            if self.params.continuous {
+                frame.elapsed().as_secs_f32()
+            } else {
+                0.0
+            },
             0.0,
             frame.width() as f32,
             frame.height() as f32,
@@ -885,8 +900,8 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn shader_paint_scene_retains_static_recordings_and_recovers_on_new_target() {
-        let continuous = Binding::new(false);
-        let param0 = Binding::new(1.0_f32);
+        let continuous = Binding::bool(false);
+        let param0 = Binding::f32(1.0);
         let mut scene = ShaderPaintScene::new(
             ShaderPaintView::new(FRAGMENT)
                 .expect("valid fragment shader")
@@ -905,11 +920,7 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         let backend = Rc::new(DummyShaders { next: Cell::new(0) });
         let table = SceneResources::with_shaders(Rc::clone(&backend), backend);
         let mut session = ShaderPaintSession::new();
-        let frame = SceneFrame {
-            width: 40.0,
-            height: 20.0,
-            time: Instant::now(),
-        };
+        let frame = SceneFrame::new(40.0, 20.0, 1.0, Instant::now());
         assert_eq!(
             scene.prepare(&mut session, &table, frame),
             SceneUpdate::Record
@@ -966,6 +977,56 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         assert_eq!(wakes.load(core::sync::atomic::Ordering::Relaxed), 3);
     }
 
+    #[test]
+    fn continuous_shader_paint_holds_still_under_reduce_motion() {
+        use waterui_structural_transition::ReduceMotion;
+
+        let reduced = Binding::bool(true);
+        let mut env = Environment::new();
+        env.insert(ReduceMotion::new(reduced.clone()));
+
+        let view = ShaderPaintView::new(FRAGMENT)
+            .expect("valid fragment shader")
+            .continuous(true);
+        let native = AnyView::new(view.body(&env))
+            .downcast::<Native<ShaderPaintView>>()
+            .expect("ShaderPaintView::body returns Native<ShaderPaintView>")
+            .into_inner();
+        let scene = ShaderPaintScene::new(native);
+
+        let backend = Rc::new(DummyShaders { next: Cell::new(0) });
+        let table = SceneResources::with_shaders(Rc::clone(&backend), backend);
+        let mut session = ShaderPaintSession::new();
+        let size = LayoutSize::new();
+        let frame = SceneFrame::new(40.0, 20.0, 1.0, Instant::now());
+
+        let _ = crate::draw::Content::record(&size, |recorder| {
+            let mut recording = table.recording();
+            assert_eq!(
+                scene.record(&mut session, recorder, &mut recording, frame),
+                NextFrame::Idle,
+                "ReduceMotion(true) must hold continuous ShaderPaintView idle"
+            );
+            let _held = recording.finish();
+        });
+
+        reduced.set(false);
+        assert_eq!(
+            scene.prepare(&mut session, &table, frame),
+            SceneUpdate::Record,
+            "toggling ReduceMotion off must invalidate to re-register time-dependent shader"
+        );
+        let _ = crate::draw::Content::record(&size, |recorder| {
+            let mut recording = table.recording();
+            assert_eq!(
+                scene.record(&mut session, recorder, &mut recording, frame),
+                NextFrame::Perpetual,
+                "disabling ReduceMotion must restore perpetual ShaderPaintView animation"
+            );
+            let _held = recording.finish();
+        });
+    }
+
     #[cfg(feature = "gpu")]
     #[test]
     fn signals_reach_the_render_side_and_wake_the_host() {
@@ -973,9 +1034,9 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         use core::cell::RefCell;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
-        let continuous = Binding::new(false);
-        let param0 = Binding::new(1.0_f32);
-        let param1 = Binding::new(2.0_f32);
+        let continuous = Binding::bool(false);
+        let param0 = Binding::f32(1.0);
+        let param1 = Binding::f32(2.0);
         let signal = ShaderParamsSignal::new(
             continuous.computed(),
             vec![param0.computed(), param1.computed()],

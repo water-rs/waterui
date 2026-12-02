@@ -985,7 +985,7 @@ impl Win32HostWindow {
             shared,
             surface,
             surface_size: physical,
-            safe_area: nami::Binding::new(EdgeInsets::all(0.0)),
+            safe_area: nami::Binding::container(EdgeInsets::all(0.0)),
             poster,
             nonactivating,
             applying_frame: Rc::new(Cell::new(false)),

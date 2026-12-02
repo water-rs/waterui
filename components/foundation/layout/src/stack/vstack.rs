@@ -689,7 +689,7 @@ mod tests {
         use crate::Leading;
         use nami::Binding;
 
-        let spacing = Binding::new(6.0_f32);
+        let spacing = Binding::f32(6.0);
         let stack = VStack::new(Leading, spacing.clone(), ((), ()));
         assert_eq!(stack.layout.alignment, HorizontalAlignment::Leading);
         assert_eq!(stack.layout.spacing.snapshot(), 6.0);

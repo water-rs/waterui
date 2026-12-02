@@ -172,7 +172,7 @@ impl Signal for SwitchOptionalStr {
 fn resolve_text(text: &Text, env: &Environment) -> Computed<Option<Str>> {
     text.resolve(env)
         .content()
-        .map(|styled| Some(styled.to_plain()))
+        .map(|styled| Some(styled.to_semantic()))
         .computed()
 }
 
@@ -205,7 +205,7 @@ impl IntoAccessibilityText<OptionalTextElementText> for Option<Text> {
 
 impl IntoAccessibilityText<StyledElementText> for StyledStr {
     fn into_element_text(self) -> ElementText {
-        ElementText::signal(Computed::constant(Some(self.to_plain())))
+        ElementText::signal(Computed::constant(Some(self.to_semantic())))
     }
 }
 

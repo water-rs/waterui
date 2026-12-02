@@ -87,7 +87,7 @@ where
         Self {
             header: header.into_label(),
             content,
-            expanded: Binding::new(false),
+            expanded: Binding::bool(false),
         }
     }
 

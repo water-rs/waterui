@@ -420,11 +420,11 @@ mod tests {
 
     #[test]
     fn glyph_icon_reacts_to_binding_auto_mirror_and_layout_direction() {
-        let direction = Binding::new(LayoutDirection::LeftToRight);
+        let direction = Binding::container(LayoutDirection::LeftToRight);
         let mut env = Environment::new();
         env.insert(direction.clone());
 
-        let mirror = Binding::new(true);
+        let mirror = Binding::bool(true);
         let icon =
             Icon::from_glyph(IconGlyph::new('\u{e5c4}', "TestIcons")).auto_mirror(mirror.clone());
 
@@ -448,12 +448,12 @@ mod tests {
     #[cfg(feature = "svg")]
     #[test]
     fn svg_icon_mirrors_horizontally_in_rtl_and_tracks_reactive_override() {
-        let direction = Binding::new(LayoutDirection::LeftToRight);
+        let direction = Binding::container(LayoutDirection::LeftToRight);
         let mut env = Environment::new();
         env.insert(direction.clone());
         IconSize::new(24.0).install(&mut env);
 
-        let mirror = Binding::new(true);
+        let mirror = Binding::bool(true);
         let icon = Icon::from_path("M4 4L20 12L4 20Z", 24.0, 24.0).auto_mirror(mirror.clone());
 
         let mut backend = StaticOnlyBackend::new();

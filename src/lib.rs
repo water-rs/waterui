@@ -68,7 +68,7 @@ pub mod prelude {
     };
     #[cfg(feature = "locale-datetime")]
     pub use super::locale::LocalizedDateTimeExt;
-    #[cfg(feature = "image")]
+    #[cfg(any(feature = "image", feature = "camera"))]
     pub use super::media;
     #[cfg(feature = "video")]
     pub use super::video;
@@ -260,7 +260,7 @@ pub use waterui_markdown as markdown;
 pub use waterui_markdown::include_markdown;
 #[cfg(feature = "math")]
 pub use waterui_math as math;
-#[cfg(feature = "image")]
+#[cfg(any(feature = "image", feature = "camera"))]
 pub use waterui_media as media;
 #[cfg(feature = "navigation")]
 pub use waterui_navigation as navigation;

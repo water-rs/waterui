@@ -51,6 +51,8 @@ impl Role {
     pub const SWITCH: Self = Self(AccessibilityRole::Switch);
     /// Slider role.
     pub const SLIDER: Self = Self(AccessibilityRole::Slider);
+    /// Draggable split divider role.
+    pub const SPLITTER: Self = Self(AccessibilityRole::Splitter);
     /// Image role.
     pub const IMAGE: Self = Self(AccessibilityRole::Image);
     /// Scroll view role.

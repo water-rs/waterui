@@ -1121,7 +1121,7 @@ mod tests {
 
     #[test]
     fn stroked_shape_accepts_color_gradient_and_reactive_width() {
-        let width = nami::Binding::new(2.5_f32);
+        let width = nami::Binding::f32(2.5);
         let stroked = Capsule.stroke(Color::srgb(10, 20, 30), width.clone());
         assert!(matches!(stroked.kind(), ShapeKind::Capsule));
         assert!((nami::Signal::snapshot(stroked.width()) - 2.5).abs() < f32::EPSILON);

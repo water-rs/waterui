@@ -123,9 +123,9 @@ const INNER_ROW_B: [u8; 3] = [0x60, 0x40, 0x60];
     reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
 )]
 fn mid_flush_dynamic_apply_in_retained_subview_relayouts() {
-    let open = Binding::new(false);
-    let inner_items: Binding<Vec<SelfId<u64>>> = Binding::new(vec![SelfId::new(7_u64)]);
-    let messages = SignalCollection::new(Binding::new(
+    let open = Binding::bool(false);
+    let inner_items: Binding<Vec<SelfId<u64>>> = Binding::container(vec![SelfId::new(7_u64)]);
+    let messages = SignalCollection::new(Binding::container(
         (0..3_u64).map(SelfId::new).collect::<Vec<_>>(),
     ));
 
@@ -183,7 +183,7 @@ fn mid_flush_dynamic_apply_in_retained_subview_relayouts() {
                             }),
                             when(open, || {
                                 VStack::for_each(
-                                    SignalCollection::new(Binding::new(
+                                    SignalCollection::new(Binding::container(
                                         (1..=2_u64).map(SelfId::new).collect::<Vec<_>>(),
                                     )),
                                     move |id: SelfId<u64>| {
@@ -330,8 +330,8 @@ fn mid_flush_when_materializing_custom_label_button_prepares_before_layout() {
     use waterui_controls::button::Button;
     use waterui_controls::label::Label;
 
-    let open = Binding::new(false);
-    let hits = Binding::new(0_i32);
+    let open = Binding::bool(false);
+    let hits = Binding::i32(0);
     let open_for_appear = open.clone();
     let hits_for_view = hits.clone();
 

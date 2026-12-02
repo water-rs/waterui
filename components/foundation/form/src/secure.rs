@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn defaults_to_password_content_type_and_return_submit_label() {
-        let secret = Binding::new(Secure::default());
+        let secret = Binding::container(Secure::default());
         let config = secure("Password", &secret).into_config::<AnyView>(&Environment::new());
         assert_eq!(config.content_type(), Some(ContentType::Password));
         assert_eq!(config.submit_label(), SubmitLabel::Return);
@@ -374,8 +374,8 @@ mod tests {
 
     #[test]
     fn modifiers_configure_prompt_content_type_submit_label_and_on_submit() {
-        let secret = Binding::new(Secure::default());
-        let submitted = Binding::new(false);
+        let secret = Binding::container(Secure::default());
+        let submitted = Binding::bool(false);
         let env = Environment::new();
         let config = SecureField::new("Password", &secret)
             .prompt("At least 12 characters")

@@ -194,9 +194,9 @@ mod real {
             view: NSView::new(MainThreadMarker::new().expect("main thread")),
             mounts: Rc::clone(&mounts),
             unmounts: Rc::clone(&unmounts),
-            focus: Binding::new(false),
+            focus: Binding::bool(false),
         };
-        let shown = Binding::new(true);
+        let shown = Binding::bool(true);
         let watched = shown.clone();
         let mut runtime = SemanticRuntime::new(
             Environment::new(),

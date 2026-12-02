@@ -1117,7 +1117,7 @@ mod tests {
     /// win, its unset fields inherit, and the merge follows both signals.
     #[test]
     fn nested_state_scopes_merge_field_by_field() {
-        let outer = nami::Binding::new(AccessibilityState::new().hidden(true).selected(true));
+        let outer = nami::Binding::container(AccessibilityState::new().hidden(true).selected(true));
         let mut env = Environment::new();
         AccessibilityStateSignal::install(&mut env, outer.clone());
         AccessibilityStateSignal::install(
@@ -1150,7 +1150,7 @@ mod tests {
 
     #[test]
     fn accessibility_hidden_tracks_reactive_signal() {
-        let hidden = nami::Binding::new(true);
+        let hidden = nami::Binding::bool(true);
         let metadata = super::AccessibilityHidden::new(hidden.clone());
         assert!(metadata.is_hidden());
         assert!(metadata.signal().snapshot());
@@ -1172,7 +1172,7 @@ mod tests {
 
     #[test]
     fn accessibility_hint_tracks_reactive_signal() {
-        let hint = nami::Binding::new(suiteki::Str::from_static("Opens thread"));
+        let hint = nami::Binding::container(suiteki::Str::from_static("Opens thread"));
         let metadata = super::AccessibilityHint::new(hint.clone());
         let env = Environment::new();
         let resolved = metadata.resolve(&env);
@@ -1234,7 +1234,7 @@ mod tests {
 
     #[test]
     fn adjustable_actions_invoke_increment_and_decrement_with_extractors() {
-        let counter = nami::Binding::new(3_i32);
+        let counter = nami::Binding::i32(3);
         let adjustable = super::AccessibilityAdjustable::new(
             |waterui_core::extract::State(c): waterui_core::extract::State<nami::Binding<i32>>| {
                 c.set(c.snapshot() + 1);
@@ -1295,7 +1295,7 @@ mod tests {
 
     #[test]
     fn live_region_metadata_tracks_reactive_signal() {
-        let region = nami::Binding::new(super::LiveRegion::Polite);
+        let region = nami::Binding::container(super::LiveRegion::Polite);
         let metadata = super::AccessibilityLiveRegion::new(region.clone());
         assert_eq!(metadata.region().snapshot(), super::LiveRegion::Polite);
 

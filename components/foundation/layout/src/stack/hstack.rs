@@ -756,7 +756,7 @@ mod tests {
         use crate::FirstBaseline;
         use nami::Binding;
 
-        let spacing = Binding::new(4.0_f32);
+        let spacing = Binding::f32(4.0);
         let stack = HStack::new(FirstBaseline, spacing.clone(), ((), ()));
         assert_eq!(stack.layout.alignment, VerticalAlignment::FirstBaseline);
         assert_eq!(stack.layout.spacing.snapshot(), 4.0);
