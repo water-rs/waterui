@@ -180,9 +180,9 @@ and place children with `PositionExt` / `.pin(..)`.
 not from unit-space path commands, which scale with the aspect ratio. Test shape code
 against a deliberately non-square rectangle.
 
-**A map renders nothing on a self-drawn backend.** Hydrolysis draws a map only with
-`waterui-map-gpu`: the app must depend on it and install the `MapGpu` plugin into the
-environment in `app(env)`. See [media.md](media.md).
+**A map renders nothing on a self-drawn backend.** Hydrolysis draws a map only when
+`waterui/map-gpu` (or `waterui-map-gpu`) is enabled and the `MapGpu` tile-source plugin is
+installed into the environment in `app(env)`. See [media.md](media.md).
 
 ## Build and run problems
 

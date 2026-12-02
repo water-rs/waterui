@@ -1978,6 +1978,105 @@ fn canvas_emits_an_image_leaf_with_its_offered_label() {
     assert_eq!(image_node.label(), Some("weekly chart"));
 }
 
+#[test]
+fn canvas_accessibility_children_emit_under_container_and_keep_stable_ids() {
+    use nami::{SignalExt as _, binding};
+    use waterui_accessibility::{AccessibilityChildren, AccessibilityRole, AccessibilityState};
+    use waterui_core::layout::{Point, Rect, Size};
+    use waterui_graphics::canvas::{AccessibilityElement, Canvas};
+
+    let order = binding(vec![(10_u64, "Alpha", "10"), (20_u64, "Beta", "20")]);
+    let mut runtime = mount(AnyViewBuilder::<AnyView>::new({
+        let order = order.clone();
+        move || {
+            let order = order.clone();
+            AnyView::new(
+                Canvas::new(move |cx| {
+                    cx.each(
+                        order,
+                        |item: &(u64, &'static str, &'static str)| item.0,
+                        |cx, item| {
+                            let id = item.snapshot().0;
+                            cx.accessibility(
+                                AccessibilityElement::new(
+                                    id,
+                                    Rect::new(Point::new(0.0, 0.0), Size::new(20.0, 20.0)),
+                                    AccessibilityRole::Button,
+                                )
+                                .label(item.map(|entry| Str::from_static(entry.1)))
+                                .value(item.map(|entry| Str::from_static(entry.2)))
+                                .state(AccessibilityState::new().selected(id == 20)),
+                            );
+                        },
+                    );
+                })
+                .offered_label(Str::from("Sales"))
+                .offered_value(Str::from("2 items")),
+            )
+        }
+    }));
+
+    let update = pumped(&mut runtime);
+    let (_, container) =
+        find_only(&update, Role::Group).expect("canvas with children defaults to Group container");
+    assert_eq!(container.label(), Some("Sales"));
+    assert_eq!(container.value(), Some("2 items"));
+    assert_eq!(container.children().len(), 2);
+
+    let alpha_id = container.children()[0];
+    let beta_id = container.children()[1];
+    let alpha = update
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == alpha_id).then_some(node))
+        .expect("Alpha child node present");
+    let beta = update
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == beta_id).then_some(node))
+        .expect("Beta child node present");
+    assert_eq!(alpha.label(), Some("Alpha"));
+    assert_eq!(alpha.value(), Some("10"));
+    assert_eq!(beta.label(), Some("Beta"));
+    assert_eq!(beta.value(), Some("20"));
+    assert_eq!(beta.is_selected(), Some(true));
+
+    // Reordering keeps each child's stable AccessKit NodeId intact.
+    order.set(vec![(20, "Beta", "25"), (10, "Alpha", "10")]);
+    let reordered = pumped(&mut runtime);
+    let (_, container) =
+        find_only(&reordered, Role::Group).expect("container remains present after reorder");
+    assert_eq!(container.children(), &[beta_id, alpha_id]);
+    let beta_updated = reordered
+        .nodes
+        .iter()
+        .find_map(|(id, node)| (*id == beta_id).then_some(node))
+        .expect("Beta retains its stable NodeId");
+    assert_eq!(beta_updated.value(), Some("25"));
+
+    // `.a11y_children(ExcludeDescendants)` suppresses child elements and keeps a single leaf.
+    let mut excluded_runtime = mount(AnyViewBuilder::<AnyView>::new(move || {
+        AnyView::new(
+            Canvas::new(|cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        1,
+                        Rect::from_size(Size::new(10.0, 10.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Hidden child"),
+                );
+            })
+            .offered_label(Str::from("Collapsed"))
+            .a11y_children(AccessibilityChildren::ExcludeDescendants),
+        )
+    }));
+    let excluded = pumped(&mut excluded_runtime);
+    let (_, leaf) = find_only(&excluded, Role::Image).expect("excluded canvas stays an Image leaf");
+    assert_eq!(leaf.label(), Some("Collapsed"));
+    assert_eq!(leaf.children(), []);
+}
+
 /// A GPU surface whose view names itself and reports its own semantic content —
 /// the pair of answers its `Image` node has to publish, since a surface reaches
 /// the tree as bare pixels. Only a build with the `gpu` feature realizes the

@@ -1856,7 +1856,7 @@ fn list_look_owns_style_metrics_and_container_parts() {
     assert!(((row_a.y1 - row_a.y0) - 44.0).abs() < 1.0);
     assert!(((row_b.y0 - row_a.y1) - 6.0).abs() < 1.0);
     let expected_section_gap =
-        6.0 + 20.0 + f64::from(plain_list_look().metrics().section_header_height);
+        6.0 + 20.0 + f64::from(plain_list_look().metrics().section_header_height());
     assert!(((row_c.y0 - row_b.y1) - expected_section_gap).abs() < 1.0);
 
     let guard = recorded.lock().unwrap();

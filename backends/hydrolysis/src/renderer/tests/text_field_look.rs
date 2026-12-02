@@ -32,13 +32,7 @@ use crate::theme::{Border, Driven, InputFieldMetrics, TextFieldLook, TextFieldSp
 
 const POINTER: u64 = 1;
 const WINDOW: u32 = 320;
-const METRICS: InputFieldMetrics = InputFieldMetrics {
-    label_height: 14.0,
-    min_width: 150.0,
-    min_height: 40.0,
-    horizontal_inset: 8.0,
-    vertical_inset: 6.0,
-};
+const METRICS: InputFieldMetrics = InputFieldMetrics::new(14.0, 150.0, 40.0, 8.0, 6.0);
 
 /// Each run that draws glyphs: the world transform of its first glyph run and
 /// how far its glyphs span along the run.
@@ -265,11 +259,11 @@ fn text_and_secure_fields_lay_out_by_the_look() {
     ];
     for rect in rects {
         assert!(
-            rect.height() >= f64::from(METRICS.min_height) - 1e-6,
+            rect.height() >= f64::from(METRICS.min_height()) - 1e-6,
             "the container is at least as tall as the look's metrics ask: {rect:?}"
         );
         assert!(
-            rect.width() >= f64::from(METRICS.min_width) - 1e-6,
+            rect.width() >= f64::from(METRICS.min_width()) - 1e-6,
             "the container is at least as wide as the look's metrics ask: {rect:?}"
         );
     }
@@ -574,7 +568,7 @@ fn a_label_view_sits_at_the_leading_inset() {
             visit(&fixture.runtime.renderer().mount_roots(), &mut extent);
             let [(first, last)] =
                 <[_; 1]>::try_from(extent.0).expect("an empty field draws only its label");
-            let inset = f64::from(METRICS.horizontal_inset);
+            let inset = f64::from(METRICS.horizontal_inset());
             match direction {
                 LayoutDirection::LeftToRight => assert!(
                     (first - (field.x0 + inset)).abs() < 3.0,

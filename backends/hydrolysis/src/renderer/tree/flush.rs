@@ -866,23 +866,31 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 };
                 renderer.push_render_owner(&node.accessibility_identity);
                 #[cfg(feature = "accessibility")]
-                let focus_node = emit_graphics_image_accessibility(
-                    renderer,
-                    Some(ctx),
-                    env,
-                    content_label,
-                    content_value,
-                    wants_input,
-                );
+                let focus_node = {
+                    let rt = node.runtime.borrow();
+                    emit_canvas_accessibility(
+                        renderer,
+                        Some(ctx),
+                        env,
+                        &rt.view,
+                        content_label,
+                        content_value,
+                        wants_input,
+                    )
+                };
                 #[cfg(not(feature = "accessibility"))]
-                emit_graphics_image_accessibility(
-                    renderer,
-                    Some(ctx),
-                    env,
-                    content_label,
-                    content_value,
-                    wants_input,
-                );
+                {
+                    let rt = node.runtime.borrow();
+                    emit_canvas_accessibility(
+                        renderer,
+                        Some(ctx),
+                        env,
+                        &rt.view,
+                        content_label,
+                        content_value,
+                        wants_input,
+                    );
+                }
                 renderer.pop_render_owner();
                 renderer.program().program_mut().producer =
                     Some(mount::ProducerContent::Canvas(mount::CanvasSource {
@@ -1412,14 +1420,18 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                     )
                 };
                 renderer.push_accessibility_owner(&node.accessibility_identity);
-                let focus_node = emit_graphics_image_accessibility(
-                    renderer,
-                    None,
-                    env,
-                    content_label,
-                    content_value,
-                    wants_input,
-                );
+                let focus_node = {
+                    let rt = node.runtime.borrow();
+                    emit_canvas_accessibility(
+                        renderer,
+                        None,
+                        env,
+                        &rt.view,
+                        content_label,
+                        content_value,
+                        wants_input,
+                    )
+                };
                 renderer.pop_accessibility_owner();
                 if wants_input {
                     renderer.register_surface_input_target(

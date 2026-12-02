@@ -100,7 +100,7 @@ fn name_geometry(leaf: &NativeLeaf, source: AccessibilityGeometry) {
 }
 
 /// The waterui checked state as a kit `Checked`.
-const fn checked(state: AccessibilityChecked) -> a11y::Checked {
+pub const fn checked(state: AccessibilityChecked) -> a11y::Checked {
     match state {
         AccessibilityChecked::False => a11y::Checked::Unchecked,
         AccessibilityChecked::True => a11y::Checked::Checked,
@@ -109,7 +109,7 @@ const fn checked(state: AccessibilityChecked) -> a11y::Checked {
 }
 
 /// The waterui role as a kit `Role` — the enums line up member for member.
-const fn role(role: &AccessibilityRole) -> Role {
+pub const fn role(role: &AccessibilityRole) -> Role {
     match role {
         AccessibilityRole::Button => Role::Button,
         AccessibilityRole::Link => Role::Link,

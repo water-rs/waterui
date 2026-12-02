@@ -149,13 +149,13 @@ statically, and Windows always links statically so `--all-features` works on eve
 The `waterui` crate's `default` features are `gpu`, `assets`, `dialog`, `snackbar`,
 `highlight`, `locale-datetime` and `locale-list`; a lean build sets
 `default-features = false` and names what it needs. `all` enables every capability feature
-except `ts` / `ts-ota`, `markdown-math` and `widgets`; it includes
-`video-gpu` (so `video`), `inspector` and `inspector-signals`. The inspector's reactive-graph
+except `ts` / `ts-ota`, `math`, `markdown-math` and `widgets`; it includes
+`video-gpu` (so `video`), `map-gpu` (so `map`), `inspector` and `inspector-signals`. The inspector's reactive-graph
 view needs `inspector-signals` (implies `inspector`).
 
-Component features (`webview`, `flow-markdown`, `canvas`, `chart`, `barcode`, `particle`, …)
-re-export their crate as a `waterui` module (`waterui::chart`, `waterui::barcode`, …) and are
-covered in `references/components.md`; `map` re-exports `waterui-map` as `waterui::map`.
+Component features (`webview`, `flow-markdown`, `canvas`, `chart`, `barcode`, `particle`, `math`, `map`, …)
+re-export their crate as a `waterui` module (`waterui::chart`, `waterui::barcode`, `waterui::math`, `waterui::map`, …) and are
+covered in `references/components.md`; `map-gpu` forwards `hydrolysis/map-gpu` for Hydrolysis host builds.
 
 ## `Water.toml`
 

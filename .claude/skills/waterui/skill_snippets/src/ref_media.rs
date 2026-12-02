@@ -523,9 +523,10 @@ pub fn media_block_08() {
 // as a rust block.
 // ---------------------------------------------------------------------------
 pub fn media_canvas_prose(image: waterui::canvas::ImageSource) -> impl View {
+    use waterui::accessibility::{AccessibilityRole, AccessibilityState};
     use waterui::canvas::{
-        Canvas, Circle, Drawing, ImageDecodeError, ImageSource, ImageStatus, Layer, Sampling,
-        Shadow, TextPlacement,
+        AccessibilityElement, Canvas, Circle, Drawing, ImageDecodeError, ImageSource, ImageStatus,
+        Layer, Sampling, Shadow, TextPlacement,
     };
     use waterui::layout::{Affine2, Point, Rect, Size};
     use waterui::text::styled::StyledStr;
@@ -554,10 +555,22 @@ pub fn media_canvas_prose(image: waterui::canvas::ImageSource) -> impl View {
             dots,
             |dot: &Dot| dot.id,
             |cx, dot| {
+                let id = u64::from(dot.snapshot().id);
                 cx.fill(
                     dot.map(|dot| Circle::new(dot.at, 3.0)),
                     Color::srgb(0, 0, 0),
-                )
+                );
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        id,
+                        dot.map(|dot| Rect::new(dot.at, Size::new(6.0, 6.0))),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Dot")
+                    .value("Active")
+                    .state(AccessibilityState::new().selected(false))
+                    .on_activate(|| {}),
+                );
             },
         );
         cx.scope(detail, |cx, detail: &u32| {

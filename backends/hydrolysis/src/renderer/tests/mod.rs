@@ -2847,22 +2847,27 @@ fn interaction_state_does_not_migrate_between_semantic_identities() {
 }
 
 fn test_interaction_motion() -> InteractionMotion {
-    InteractionMotion {
-        hover_opacity: 0.08,
-        focus_opacity: 0.12,
-        pressed_opacity: 0.12,
-        dragged_opacity: 0.16,
-        hover_enter: Animation::linear(Duration::from_millis(15)),
-        hover_exit: Animation::linear(Duration::from_millis(15)),
-        focus_enter: Animation::linear(Duration::from_millis(15)),
-        focus_exit: Animation::linear(Duration::from_millis(15)),
-        press_fade_in: Animation::linear(Duration::from_millis(105)),
-        press_fade_out: Animation::linear(Duration::from_millis(375)),
-        press_grow: Animation::bezier(Duration::from_millis(450), 0.2, 0.0, 0.0, 1.0),
-        press_shape: Animation::linear(Duration::from_millis(15)),
-        minimum_press_duration: Duration::from_millis(225),
-        touch_delay: Duration::from_millis(150),
-    }
+    InteractionMotion::new()
+        .with_hover_opacity(0.08)
+        .with_focus_opacity(0.12)
+        .with_pressed_opacity(0.12)
+        .with_dragged_opacity(0.16)
+        .with_hover_enter(Animation::linear(Duration::from_millis(15)))
+        .with_hover_exit(Animation::linear(Duration::from_millis(15)))
+        .with_focus_enter(Animation::linear(Duration::from_millis(15)))
+        .with_focus_exit(Animation::linear(Duration::from_millis(15)))
+        .with_press_fade_in(Animation::linear(Duration::from_millis(105)))
+        .with_press_fade_out(Animation::linear(Duration::from_millis(375)))
+        .with_press_grow(Animation::bezier(
+            Duration::from_millis(450),
+            0.2,
+            0.0,
+            0.0,
+            1.0,
+        ))
+        .with_press_shape(Animation::linear(Duration::from_millis(15)))
+        .with_minimum_press_duration(Duration::from_millis(225))
+        .with_touch_delay(Duration::from_millis(150))
 }
 
 /// Regression guard for the retained-path state-layer loss: a began press must
