@@ -245,7 +245,7 @@ pub fn i18n_formatting_siblings_prose() {
     let date = civil::date(2026, 3, 20);
     let dt = date.at(13, 5, 0, 0);
     let zoned = dt
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .expect("UTC conversion must succeed");
     let _ = format_date(&l, date, DateStyle::Long);
     let _ = format_time(&l, time, TimeStyle::Short);

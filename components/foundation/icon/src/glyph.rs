@@ -34,6 +34,8 @@ pub struct IconGlyph {
     font_family: &'static str,
     /// The fallback font size in points when no [`IconSize`] is installed. Default is 24.0.
     size: f32,
+    /// Whether this glyph mirrors horizontally under right-to-left layout.
+    auto_mirror: bool,
 }
 
 impl IconGlyph {
@@ -55,12 +57,19 @@ impl IconGlyph {
         self.size
     }
 
+    /// Returns whether this glyph mirrors automatically under right-to-left layout.
+    #[must_use]
+    pub const fn auto_mirror(&self) -> bool {
+        self.auto_mirror
+    }
+
     /// Creates a new icon glyph with the default size (24.0).
     pub const fn new(codepoint: char, font_family: &'static str) -> Self {
         Self {
             codepoint,
             font_family,
             size: crate::DEFAULT_ICON_SIZE,
+            auto_mirror: false,
         }
     }
 
@@ -68,16 +77,33 @@ impl IconGlyph {
     pub const fn with_font_size(self, size: f32) -> Self {
         Self { size, ..self }
     }
-}
 
-impl View for IconGlyph {
-    fn body(self, env: &Environment) -> impl View {
+    /// Returns a new glyph with RTL horizontal auto-mirroring enabled or disabled.
+    pub const fn with_auto_mirror(self, auto_mirror: bool) -> Self {
+        Self {
+            auto_mirror,
+            ..self
+        }
+    }
+
+    /// Builds the font-configured text view for this glyph before mirroring or accessibility wrapping.
+    pub fn into_styled_str(self, env: &Environment) -> impl View {
         let size = env.get::<IconSize>().map_or_else(
             || Computed::constant(self.size),
             |icon_size| icon_size.size().clone(),
         );
         let font = Font::default().font_size(size).family(self.font_family);
-        let glyph = StyledStr::plain(codepoint_to_string(self.codepoint)).font(font);
-        crate::icon::wrap_icon_accessibility(glyph, env)
+        StyledStr::plain(codepoint_to_string(self.codepoint)).font(font)
+    }
+}
+
+impl View for IconGlyph {
+    fn body(self, env: &Environment) -> impl View {
+        let auto_mirror = self.auto_mirror;
+        crate::icon::wrap_icon_with_mirror(
+            self.into_styled_str(env),
+            crate::icon::AutoMirror::Static(auto_mirror),
+            env,
+        )
     }
 }

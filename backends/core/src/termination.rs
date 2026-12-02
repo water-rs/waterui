@@ -50,8 +50,8 @@ pub enum TerminationKind {
     /// The process is ending on the system's terms — a termination signal,
     /// the last window closing under
     /// [`LastWindowPolicy::Quit`](crate::app::LastWindowPolicy), a session
-    /// ending whatever the application answered. The question is skipped;
-    /// only `on_terminate` runs.
+    /// ending whatever the application answered — or by [`Quit::terminate`].
+    /// The question is skipped; only `on_terminate` runs.
     Required,
 }
 
@@ -331,20 +331,23 @@ impl fmt::Debug for Termination {
     }
 }
 
-/// Requests that the application quit.
+/// Requests or forces application termination.
 ///
 /// A runner that hosts a desktop application installs `Quit` into the
 /// application environment when it starts the termination machine, so
 /// anything that extracts from the environment — a handler's `Quit`
-/// parameter, a menu command's action — can file a quit:
+/// parameter, a menu command's action — can quit the application:
 ///
 /// ```ignore
 /// "Close Shop".action(|quit: Quit| quit.request())
 /// ```
 ///
-/// The request is a [`Cancellable`](TerminationKind::Cancellable)
-/// termination: [`App::on_quit_request`](crate::app::App::on_quit_request)
-/// still gets its say before `on_terminate` runs. iOS, Android, web and the
+/// [`Quit::request`] files a [`Cancellable`](TerminationKind::Cancellable)
+/// termination, so [`App::on_quit_request`](crate::app::App::on_quit_request)
+/// still gets its say before `on_terminate` runs. [`Quit::terminate`] files a
+/// [`Required`](TerminationKind::Required) termination that skips
+/// `on_quit_request` (superseding an open question) and runs `on_terminate`,
+/// for a confirmation dialog's destructive action. iOS, Android, web and the
 /// headless hosts never install `Quit` — those hosts end the process on
 /// their own terms — so extracting it there fails.
 #[waterui_macros::state]
@@ -367,13 +370,36 @@ impl Quit {
     /// contract: a debug build panics, and a release build logs the error and
     /// ignores the request.
     pub fn request(&self) {
+        self.send(TerminationKind::Cancellable, "Quit::request");
+    }
+
+    /// Terminates the application without asking [`App::on_quit_request`](crate::app::App::on_quit_request).
+    ///
+    /// Files a [`Required`](TerminationKind::Required) termination with the
+    /// runner: any open `on_quit_request` question is superseded, `on_terminate`
+    /// runs (when set), and the runner tears down. Use this from a
+    /// confirmation dialog's destructive action after `on_quit_request` asked
+    /// the user, where calling [`Quit::request`] would loop back into
+    /// `on_quit_request`.
+    ///
+    /// # Contract
+    ///
+    /// A runner that has already dropped its termination machine — the
+    /// application is gone, and nothing is left to quit — breaks the
+    /// contract: a debug build panics, and a release build logs the error and
+    /// ignores the request.
+    pub fn terminate(&self) {
+        self.send(TerminationKind::Required, "Quit::terminate");
+    }
+
+    fn send(&self, kind: TerminationKind, method: &str) {
         let Some(inner) = self.0.upgrade() else {
             waterui_core::contract_violation!(
-                "Quit::request called after the runner's termination machine ended, so it is ignored"
+                "{method} called after the runner's termination machine ended, so it is ignored"
             );
             return;
         };
-        TerminationHandle { inner }.request(TerminationKind::Cancellable);
+        TerminationHandle { inner }.request(kind);
     }
 
     /// The command a declared `MenuItem::Quit` stands for — how a backend
@@ -423,6 +449,12 @@ mod tests {
     #[cfg_attr(debug_assertions, should_panic(expected = "termination machine ended"))]
     fn a_quit_request_after_the_machine_ended_is_ignored() {
         Quit(Weak::new()).request();
+    }
+
+    #[test]
+    #[cfg_attr(debug_assertions, should_panic(expected = "Quit::terminate"))]
+    fn a_quit_terminate_after_the_machine_ended_is_ignored() {
+        Quit(Weak::new()).terminate();
     }
 
     /// A `TerminationHost` that records the machine's decisions.
@@ -623,5 +655,101 @@ mod tests {
         handle.request(TerminationKind::Cancellable);
         // Synchronous — nothing was parked on the executor at all.
         assert_eq!(log.calls(), ["terminate"]);
+    }
+
+    #[test]
+    fn quit_terminate_skips_on_quit_request_and_runs_on_terminate() {
+        install_executor();
+        let log = Log::default();
+        let asked = log.clone();
+        let shutdown = log.clone();
+        let app = App::new(Environment::new())
+            .on_quit_request(move || {
+                asked.calls.borrow_mut().push("asked".into());
+                async { QuitReply::Cancel }
+            })
+            .on_terminate(move || {
+                let shutdown = shutdown.clone();
+                async move {
+                    shutdown.calls.borrow_mut().push("shutdown".into());
+                }
+            });
+        let (_handle, env) = start(app, &log);
+
+        env.extract::<Quit>()
+            .expect("start installs Quit into the runner's environment")
+            .terminate();
+        drain();
+        assert_eq!(log.calls(), ["shutdown", "terminate"]);
+    }
+
+    #[test]
+    fn quit_terminate_after_cancel_quits_without_reasking() {
+        use core::cell::Cell;
+
+        install_executor();
+        let log = Log::default();
+        let asked = log.clone();
+        let shutdown = log.clone();
+        let confirm = Rc::new(Cell::new(false));
+        let confirm_hook = Rc::clone(&confirm);
+        let app = App::new(Environment::new())
+            .on_quit_request(move || {
+                asked.calls.borrow_mut().push("asked".into());
+                confirm_hook.set(true);
+                async { QuitReply::Cancel }
+            })
+            .on_terminate(move || {
+                let shutdown = shutdown.clone();
+                async move {
+                    shutdown.calls.borrow_mut().push("shutdown".into());
+                }
+            });
+        let (_handle, env) = start(app, &log);
+        let quit = env
+            .extract::<Quit>()
+            .expect("start installs Quit into the runner's environment");
+
+        quit.request();
+        drain();
+        assert!(confirm.get());
+        assert_eq!(log.calls(), ["asked", "refuse"]);
+
+        // The confirmation dialog's destructive action calls `terminate()` and
+        // must not re-enter `on_quit_request`.
+        quit.terminate();
+        drain();
+        assert_eq!(log.calls(), ["asked", "refuse", "shutdown", "terminate"]);
+    }
+
+    #[test]
+    fn quit_terminate_supersedes_an_open_question() {
+        install_executor();
+        let log = Log::default();
+        let asked = log.clone();
+        let shutdown = log.clone();
+        let app = App::new(Environment::new())
+            .on_quit_request(move || {
+                asked.calls.borrow_mut().push("asked".into());
+                core::future::pending::<QuitReply>()
+            })
+            .on_terminate(move || {
+                let shutdown = shutdown.clone();
+                async move {
+                    shutdown.calls.borrow_mut().push("shutdown".into());
+                }
+            });
+        let (_handle, env) = start(app, &log);
+        let quit = env
+            .extract::<Quit>()
+            .expect("start installs Quit into the runner's environment");
+
+        quit.request();
+        drain();
+        assert_eq!(log.calls(), ["asked"]);
+
+        quit.terminate();
+        drain();
+        assert_eq!(log.calls(), ["asked", "shutdown", "terminate"]);
     }
 }
