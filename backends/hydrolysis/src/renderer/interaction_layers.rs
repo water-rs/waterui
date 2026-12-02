@@ -375,7 +375,7 @@ impl InteractionLayerHandles {
         }
         self.waves
             .iter()
-            .filter_map(|wave| wave.release_due(self.motion.minimum_press_duration))
+            .filter_map(|wave| wave.release_due(self.motion.minimum_press_duration()))
             .min()
     }
 
@@ -399,7 +399,7 @@ impl InteractionLayerHandles {
     }
 
     pub(crate) const fn touch_delay(&self) -> Duration {
-        self.motion.touch_delay
+        self.motion.touch_delay()
     }
 
     /// Whether any wave's press layer should currently read as pressed: an
@@ -410,7 +410,7 @@ impl InteractionLayerHandles {
     pub(crate) fn visually_pressed(&self, now: Instant) -> bool {
         self.waves
             .iter()
-            .any(|wave| wave.visually_pressed(self.motion.minimum_press_duration, now))
+            .any(|wave| wave.visually_pressed(self.motion.minimum_press_duration(), now))
     }
 
     /// Seeds the hover flag for a freshly created handle bundle.
@@ -444,9 +444,12 @@ impl InteractionLayerHandles {
             return false;
         }
         let (target, animation) = if hovering {
-            (self.motion.hover_opacity, self.motion.hover_enter.clone())
+            (
+                self.motion.hover_opacity(),
+                self.motion.hover_enter().clone(),
+            )
         } else {
-            (0.0, self.motion.hover_exit.clone())
+            (0.0, self.motion.hover_exit().clone())
         };
         self.hover_alpha
             .apply_target(target, self.scalar(&animation), now);
@@ -481,16 +484,16 @@ impl InteractionLayerHandles {
         wave.progress
             .apply_target(0.0, Some(Animation::linear(Duration::ZERO)), now);
         wave.progress
-            .apply_target(1.0, self.scalar(&self.motion.press_grow), now);
+            .apply_target(1.0, self.scalar(self.motion.press_grow()), now);
         wave.alpha.apply_target(
-            self.motion.pressed_opacity,
-            self.scalar(&self.motion.press_fade_in),
+            self.motion.pressed_opacity(),
+            self.scalar(self.motion.press_fade_in()),
             now,
         );
         // The shape morph tracks the physical press directly — unlike the
         // ripple's fade it is not gated by the minimum press duration.
         self.press_progress
-            .apply_target(1.0, self.scalar(&self.motion.press_shape), now);
+            .apply_target(1.0, self.scalar(self.motion.press_shape()), now);
         self.with_live(|live| live.begin_press(index, local_origin, now));
     }
 
@@ -528,7 +531,7 @@ impl InteractionLayerHandles {
             // The morph plays `press_shape` backwards from the release
             // instant, not from the next bind.
             self.press_progress
-                .apply_target(0.0, self.scalar(&self.motion.press_shape), now);
+                .apply_target(0.0, self.scalar(self.motion.press_shape()), now);
             self.with_live(|live| live.set_flag(InteractionState::PRESSED, false));
             self.flush_release(now);
         }
@@ -547,7 +550,7 @@ impl InteractionLayerHandles {
                 continue;
             }
             let minimum_elapsed = wave.pressed_at.get().is_none_or(|pressed_at| {
-                now.duration_since(pressed_at) >= self.motion.minimum_press_duration
+                now.duration_since(pressed_at) >= self.motion.minimum_press_duration()
             });
             if !minimum_elapsed {
                 pending |= !self.is_live();
@@ -556,10 +559,10 @@ impl InteractionLayerHandles {
             wave.released_at.set(None);
             wave.pressed_at.set(None);
             wave.alpha
-                .apply_target(0.0, self.scalar(&self.motion.press_fade_out), now);
+                .apply_target(0.0, self.scalar(self.motion.press_fade_out()), now);
             if self.is_live() {
                 wave.fading_until
-                    .set(Some(now + self.motion.press_fade_out.duration()));
+                    .set(Some(now + self.motion.press_fade_out().duration()));
             }
             self.with_live(|live| live.fade_wave(index));
         }
@@ -583,7 +586,7 @@ impl InteractionLayerHandles {
                 !wave.pressing.get()
                     && wave.released_at.get().is_some()
                     && wave.pressed_at.get().is_some_and(|pressed_at| {
-                        now.duration_since(pressed_at) < self.motion.minimum_press_duration
+                        now.duration_since(pressed_at) < self.motion.minimum_press_duration()
                     })
             })
     }

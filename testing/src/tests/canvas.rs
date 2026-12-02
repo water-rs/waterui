@@ -553,3 +553,98 @@ fn animated_mesh_gradient_flows_with_the_canvas_clock() {
         .save_png(output("animated_mesh_late.png"))
         .expect("the late snapshot is writable");
 }
+
+#[test]
+fn canvas_child_accessibility_elements_expose_bounds_and_activate_offscreen() {
+    use waterui::accessibility::{AccessibilityRole, AccessibilityState};
+    use waterui::graphics::canvas::AccessibilityElement;
+
+    let active = binding(0_u64);
+    let mut app = ui()
+        .viewport(200, 100)
+        .theme(Material3::defaults())
+        .mount_offscreen({
+            let active = active.clone();
+            move || {
+                let active = active.clone();
+                Canvas::new(move |cx| {
+                    let size = cx.size();
+                    cx.fill(size.map(Rect::from_size), rgb(0.1, 0.1, 0.12));
+                    let left_bounds = size.map(|s| {
+                        Rect::new(
+                            Point::new(10.0, 10.0),
+                            Size::new(s.width * 0.4, s.height - 20.0),
+                        )
+                    });
+                    let right_bounds = size.map(|s| {
+                        Rect::new(
+                            Point::new(s.width * 0.5, 10.0),
+                            Size::new(s.width * 0.4, s.height - 20.0),
+                        )
+                    });
+                    cx.fill(left_bounds.clone(), rgb(0.2, 0.6, 0.9));
+                    cx.fill(right_bounds.clone(), rgb(0.9, 0.4, 0.2));
+
+                    let active_left = active.clone();
+                    let active_right = active.clone();
+                    cx.accessibility(
+                        AccessibilityElement::new(1, left_bounds, AccessibilityRole::Button)
+                            .label("First bar")
+                            .value("40%")
+                            .state(active.map(|id| AccessibilityState::new().selected(id == 1)))
+                            .on_activate(move || active_left.set(1)),
+                    );
+                    cx.accessibility(
+                        AccessibilityElement::new(2, right_bounds, AccessibilityRole::Button)
+                            .label("Second bar")
+                            .value("60%")
+                            .state(active.map(|id| AccessibilityState::new().selected(id == 2)))
+                            .on_activate(move || active_right.set(2)),
+                    );
+                })
+                .offered_label(waterui::Str::from("Split chart"))
+            }
+        });
+
+    app.query()
+        .role(Role::GROUP)
+        .label("Split chart")
+        .assert_exists();
+    let first = app.query().role(Role::BUTTON).label("First bar").single();
+    let first_bounds = first.bounds();
+    assert!(
+        (first_bounds.x() - 10.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+    assert!(
+        (first_bounds.y() - 10.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+    assert!(
+        (first_bounds.width() - 80.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+    assert!(
+        (first_bounds.height() - 80.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+
+    let second = app.query().role(Role::BUTTON).label("Second bar").single();
+    let second_bounds = second.bounds();
+    assert!(
+        (second_bounds.x() - 100.0).abs() < 1.0,
+        "got {second_bounds:?}"
+    );
+    assert!(
+        (second_bounds.width() - 80.0).abs() < 1.0,
+        "got {second_bounds:?}"
+    );
+
+    app.query().role(Role::BUTTON).label("Second bar").tap();
+    assert_eq!(active.snapshot(), 2);
+    app.query()
+        .role(Role::BUTTON)
+        .label("Second bar")
+        .selected(true)
+        .assert_exists();
+}

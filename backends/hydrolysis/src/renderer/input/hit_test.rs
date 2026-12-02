@@ -5383,7 +5383,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             self.hit_test.interaction.set_hovering(&hover_slot, false);
         }
         let live = live_motion.is_some();
-        let motion = live_motion.unwrap_or_else(InteractionMotion::none);
+        let motion = live_motion.unwrap_or_default();
         let now = self.frame_instant();
         let (mut flags, mut press_slot, handles) =
             self.core.hit_test.interaction.bind_widget_state(

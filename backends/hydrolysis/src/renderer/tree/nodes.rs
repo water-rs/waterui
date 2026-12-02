@@ -1758,7 +1758,7 @@ pub struct CanvasRuntime {
     pub(crate) view: waterui_graphics::backend::CanvasView,
     pub(crate) session: waterui_graphics::backend::CanvasSession,
     pub(crate) resize: crate::renderer::ResizeTracker,
-    pub(super) _watchers: [nami::watcher::BoxWatcherGuard; 3],
+    pub(super) _watchers: [nami::watcher::BoxWatcherGuard; 4],
 }
 
 #[cfg(hydrolysis_canvas)]
@@ -2525,6 +2525,165 @@ pub(super) fn emit_graphics_image_accessibility<E: crate::text::TextEngine>(
         node.set_value(value);
     }
     renderer.register_accessibility_leaf(ctx, node, env, None)
+}
+
+/// Emits accessibility nodes for a [`CanvasView`]: preserves the single-leaf
+/// `Image` behavior when no child elements are declared, or emits a container
+/// node (defaulting to `Group`, honoring any explicit `.a11y_role(...)`) with
+/// stable-keyed child nodes when `children` is non-empty.
+#[cfg(all(feature = "accessibility", hydrolysis_canvas))]
+pub(super) fn emit_canvas_accessibility<E: crate::text::TextEngine>(
+    renderer: &mut crate::renderer::SemanticCore<E>,
+    ctx: Option<RenderContext>,
+    env: &Environment,
+    view: &waterui_graphics::backend::CanvasView,
+    default_label: Option<String>,
+    default_value: Option<String>,
+    focusable: bool,
+) -> Option<AccessibilityNodeId> {
+    if let Some(ctx) = ctx {
+        let bounds = ctx.bounds();
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "canvas layout bounds are logical f32 points"
+        )]
+        view.set_size(Size::new(bounds.width() as f32, bounds.height() as f32));
+    }
+    let children = view.accessibility_children();
+    if children.is_empty() {
+        return emit_graphics_image_accessibility(
+            renderer,
+            ctx,
+            env,
+            default_label,
+            default_value,
+            focusable,
+        );
+    }
+    if renderer.is_accessibility_hidden(env) {
+        return None;
+    }
+    let excludes_descendants = env
+        .get::<waterui_accessibility::AccessibilityChildren>()
+        .is_some_and(waterui_accessibility::AccessibilityChildren::excludes_descendants);
+    if excludes_descendants {
+        return emit_graphics_image_accessibility(
+            renderer,
+            ctx,
+            env,
+            default_label,
+            default_value,
+            focusable,
+        );
+    }
+    let label = renderer.resolve_accessibility_label(env, default_label);
+    let value = renderer.resolve_accessibility_value(env, default_value);
+    let mut parent = AccessibilityNode::new(SemanticCore::<E>::resolve_accessibility_role(
+        env,
+        AccessibilityNodeRole::Group,
+    ));
+    if focusable {
+        parent.add_action(AccessibilityAction::Focus);
+    }
+    if let Some(label) = label {
+        parent.set_label(label);
+    }
+    if let Some(value) = value {
+        parent.set_value(value);
+    }
+    let parent_id = renderer.register_accessibility_leaf(ctx, parent, env, None)?;
+
+    let parent_disabled = env
+        .get::<waterui_interaction::interaction::Disabled>()
+        .is_some_and(|disabled| renderer.read_signal(disabled.signal()));
+    let mut base_child_env = crate::renderer::strip_control_accessibility_env(env);
+    base_child_env.remove::<crate::renderer::ScopedAccessibilitySemantics<E>>();
+    let origin = ctx.map(|ctx| ctx.bounds().origin().to_vec2());
+
+    renderer.push_accessibility_parent(parent_id);
+    for child in &children {
+        emit_canvas_accessibility_child(renderer, child, parent_disabled, &base_child_env, origin);
+    }
+    renderer.pop_accessibility_parent();
+    Some(parent_id)
+}
+
+#[cfg(all(feature = "accessibility", hydrolysis_canvas))]
+fn emit_canvas_accessibility_child<E: crate::text::TextEngine>(
+    renderer: &mut crate::renderer::SemanticCore<E>,
+    child: &waterui_graphics::backend::CanvasAccessibilityElement,
+    parent_disabled: bool,
+    base_child_env: &Environment,
+    origin: Option<kurbo::Vec2>,
+) {
+    let role = child.role().clone();
+    let mut node = AccessibilityNode::new(
+        crate::renderer::accessibility::accessibility_role_to_accesskit_role(role.clone()),
+    );
+    if let AccessibilityRole::Heading(level) = role
+        && level > 0
+    {
+        node.set_level(usize::from(level));
+    }
+    if let Some(label) = child.label() {
+        node.set_label(label.as_str().to_owned());
+    }
+    if let Some(value) = child.value() {
+        node.set_value(value.as_str().to_owned());
+    }
+    let mut state = child.state().clone();
+    if parent_disabled {
+        state = state.disabled(true);
+    }
+    let disabled = state.is_disabled();
+    let action_target = if disabled {
+        None
+    } else {
+        child.action().cloned().map(|action| {
+            node.add_action(AccessibilityAction::Focus);
+            node.add_action(AccessibilityAction::Click);
+            AccessibilityActionTarget::Activate {
+                action: Rc::new(RefCell::new(
+                    move |_renderer: &mut crate::renderer::SemanticCore<E>,
+                          _runtime_env: &Environment| {
+                        action();
+                        true
+                    },
+                )),
+            }
+        })
+    };
+    let mut child_env = base_child_env.clone();
+    child_env.insert(waterui_accessibility::AccessibilityStateSignal::new(state));
+    let child_bounds = origin.map(|origin| {
+        let rect = child.bounds();
+        kurbo::Rect::new(
+            f64::from(rect.x()) + origin.x,
+            f64::from(rect.y()) + origin.y,
+            f64::from(rect.max_x()) + origin.x,
+            f64::from(rect.max_y()) + origin.y,
+        )
+    });
+    let semantic_key = i64::from_ne_bytes(child.id().to_ne_bytes());
+    let _ = renderer.register_accessibility_node_keyed(
+        node,
+        child_bounds,
+        &child_env,
+        action_target,
+        semantic_key,
+    );
+}
+
+#[cfg(all(not(feature = "accessibility"), hydrolysis_canvas))]
+pub(super) fn emit_canvas_accessibility<E: crate::text::TextEngine>(
+    _renderer: &mut crate::renderer::SemanticCore<E>,
+    _ctx: Option<RenderContext>,
+    _env: &Environment,
+    _view: &waterui_graphics::backend::CanvasView,
+    _default_label: Option<String>,
+    _default_value: Option<String>,
+    _focusable: bool,
+) {
 }
 
 #[cfg(all(

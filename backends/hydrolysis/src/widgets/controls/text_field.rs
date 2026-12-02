@@ -259,7 +259,7 @@ pub fn render_text_field_parts<E: crate::text::TextEngine>(
         env,
     );
     let label_size = state.label_view.measure_intrinsic(ctx.renderer_mut(), env);
-    let label_height = material_input_label_height(label_size, input_metrics.label_height);
+    let label_height = material_input_label_height(label_size, input_metrics.label_height());
     let line_limit = ctx
         .renderer_mut()
         .read_signal(&line_limit_signal)
@@ -414,7 +414,7 @@ pub fn render_text_field_parts<E: crate::text::TextEngine>(
         (styled, size)
     });
     let prompt_label_height = prompt_label.as_ref().map_or(0.0, |(_, size)| {
-        material_input_label_height(*size, input_metrics.label_height)
+        material_input_label_height(*size, input_metrics.label_height())
     });
     let has_label = label_height > 0.0 || prompt_as_label;
     // The label floats while the field is focused or holds content. Its
@@ -481,8 +481,8 @@ pub fn render_text_field_parts<E: crate::text::TextEngine>(
     };
     let text_bounds = material_input_text_rect(
         field_rect,
-        f64::from(input_metrics.horizontal_inset),
-        f64::from(input_metrics.vertical_inset),
+        f64::from(input_metrics.horizontal_inset()),
+        f64::from(input_metrics.vertical_inset()),
         effective_label_height,
     );
     let committed_layout = HydrolysisRenderer::build_text_layout(
@@ -516,7 +516,7 @@ pub fn render_text_field_parts<E: crate::text::TextEngine>(
                 committed_layout
                     .height()
                     .max(display_layout_height)
-                    .max(input_metrics.label_height),
+                    .max(input_metrics.label_height()),
             ),
         )
     } else {
@@ -683,7 +683,7 @@ pub fn render_secure_field_parts<E: crate::text::TextEngine>(
         env,
     );
     let label_size = state.label_view.measure_intrinsic(ctx.renderer_mut(), env);
-    let label_height = material_input_label_height(label_size, input_metrics.label_height);
+    let label_height = material_input_label_height(label_size, input_metrics.label_height());
     #[cfg(feature = "accessibility")]
     {
         let prompt = ctx
@@ -797,7 +797,7 @@ pub fn render_secure_field_parts<E: crate::text::TextEngine>(
         (styled, size)
     });
     let prompt_label_height = prompt_label.as_ref().map_or(0.0, |(_, size)| {
-        material_input_label_height(*size, input_metrics.label_height)
+        material_input_label_height(*size, input_metrics.label_height())
     });
     let has_label = label_height > 0.0 || prompt_as_label;
     // The label floats while the field is focused or holds content; see
@@ -849,8 +849,8 @@ pub fn render_secure_field_parts<E: crate::text::TextEngine>(
     };
     let text_bounds = material_input_text_rect(
         field_rect,
-        f64::from(input_metrics.horizontal_inset),
-        f64::from(input_metrics.vertical_inset),
+        f64::from(input_metrics.horizontal_inset()),
+        f64::from(input_metrics.vertical_inset()),
         effective_label_height,
     );
     let committed_layout = HydrolysisRenderer::build_text_layout(
@@ -883,7 +883,7 @@ pub fn render_secure_field_parts<E: crate::text::TextEngine>(
                 committed_layout
                     .height()
                     .max(display_layout_height)
-                    .max(input_metrics.label_height),
+                    .max(input_metrics.label_height()),
             ),
         )
     } else {
@@ -1082,7 +1082,7 @@ impl LabelPlace {
         env: &Environment,
     ) -> Self {
         let direction = waterui_layout::layout_direction(env).snapshot();
-        let inset = f64::from(look.metrics().horizontal_inset);
+        let inset = f64::from(look.metrics().horizontal_inset());
         let floating = look.floating_label();
         let resting = material_input_resting_label_rect(field_rect, inset, measured_label_height);
         let band = material_input_label_rect(

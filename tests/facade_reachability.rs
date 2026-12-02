@@ -81,6 +81,10 @@ use waterui::graphics::gpu::{
     Display, FrameTime, Gpu, Offscreen, OffscreenFormat, Readback, bytemuck, interop, wgpu,
 };
 
+// Standalone math formulas answer at `waterui::math` behind the `math` feature.
+#[cfg(feature = "math")]
+use waterui::math::view::Math;
+
 #[test]
 fn public_capabilities_are_reachable_through_the_facade() {
     // Reaching this point means every import above resolved.
