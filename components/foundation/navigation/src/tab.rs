@@ -244,14 +244,14 @@ impl<C, L, Tag> Tab<C, L, Tag> {
 
     /// Sets a reactive badge value (`u32`, [`BadgeValue`], or signal; `0` hides).
     #[must_use]
-    pub fn badge(mut self, value: impl IntoSignal<BadgeValue> + 'static) -> Self {
+    pub fn badge(mut self, value: impl IntoSignal<BadgeValue>) -> Self {
         self.badge = Some(value.into_signal().computed());
         self
     }
 
     /// Controls whether this tab can be selected.
     #[must_use]
-    pub fn enabled(mut self, enabled: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn enabled(mut self, enabled: impl IntoSignal<bool>) -> Self {
         self.enabled = enabled.into_signal().computed();
         self
     }

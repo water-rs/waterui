@@ -182,7 +182,7 @@ impl Icon {
     /// Directional icon-pack constructors default this to `true`; non-directional
     /// icons default to `false`. Accepts either a plain `bool` or a reactive
     /// boolean signal.
-    pub fn auto_mirror(self, auto_mirror: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn auto_mirror(self, auto_mirror: impl IntoSignal<bool>) -> Self {
         Self {
             backing: self.backing,
             auto_mirror: AutoMirror::Reactive(auto_mirror.into_signal().computed()),

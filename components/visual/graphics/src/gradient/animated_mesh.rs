@@ -7,7 +7,7 @@ use core::fmt;
 
 use nami::{Computed, SignalExt};
 use waterui_core::layout::{Point, Rect, Size};
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{Environment, View, contract_violation};
 
 use crate::canvas::{Canvas, MeshGradient};
@@ -394,7 +394,7 @@ impl fmt::Debug for AnimatedMeshGradient {
 impl AnimatedMeshGradient {
     /// An animated mesh gradient whose configuration follows `config`.
     #[must_use]
-    pub fn new(config: impl IntoComputed<AnimatedMeshGradientConfig>) -> Self {
+    pub fn new(config: impl IntoSignal<AnimatedMeshGradientConfig>) -> Self {
         Self {
             config: config.into_computed(),
         }

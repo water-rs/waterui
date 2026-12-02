@@ -54,7 +54,7 @@ impl Default for Paint {
 impl Paint {
     /// Creates a solid-colour paint from any colour, theme token, or colour signal.
     #[must_use]
-    pub fn color(color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn color(color: impl IntoSignal<Color>) -> Self {
         Self {
             kind: PaintKind::Color(Color::from_signal(color)),
         }
@@ -70,7 +70,7 @@ impl Paint {
 
     /// Creates a reactive gradient paint from a signal of [`Gradient`] values.
     #[must_use]
-    pub fn from_gradient_signal(signal: impl IntoSignal<Gradient> + 'static) -> Self {
+    pub fn from_gradient_signal(signal: impl IntoSignal<Gradient>) -> Self {
         Self {
             kind: PaintKind::GradientSignal(signal.into_signal().computed()),
         }
@@ -132,13 +132,13 @@ pub trait IntoPaint<Marker = ColorPaint> {
     fn into_paint(self) -> Paint;
 }
 
-impl<T: IntoSignal<Color> + 'static> IntoPaint<ColorPaint> for T {
+impl<T: IntoSignal<Color>> IntoPaint<ColorPaint> for T {
     fn into_paint(self) -> Paint {
         Paint::color(self)
     }
 }
 
-impl<T: IntoSignal<Gradient> + 'static> IntoPaint<GradientPaint> for T {
+impl<T: IntoSignal<Gradient>> IntoPaint<GradientPaint> for T {
     fn into_paint(self) -> Paint {
         Paint::from_gradient_signal(self)
     }

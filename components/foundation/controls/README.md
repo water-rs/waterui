@@ -6,7 +6,7 @@ The interactive controls every WaterUI app is built from: buttons, toggles, slid
 
 `waterui-controls` supplies WaterUI's foundational control set. Each control is bound
 to reactive state — a `Binding<T>` the control reads and writes, or an
-`impl IntoComputed<T>` for the values that only flow inward — so a control and the
+`impl IntoSignal<T>` for the values that only flow inward — so a control and the
 state behind it never drift apart and never need a manual refresh.
 
 Two rules shape the whole API surface. **Every control takes a semantic label at
@@ -246,7 +246,7 @@ fn quantity(value: &Binding<i32>) -> impl View {
 ```
 
 `range` accepts any `RangeBounds<i32>`, and `step` accepts any
-`impl IntoComputed<i32>`, so the step size can itself follow app state. The
+`impl IntoSignal<i32>`, so the step size can itself follow app state. The
 formatter styles the inline value only — the semantic label is untouched.
 
 ### Text fields

@@ -6,11 +6,7 @@ use core::fmt;
 use core::marker::PhantomData;
 use std::rc::Rc;
 
-use nami::{
-    Computed, Signal, SignalExt,
-    signal::{IntoComputed, IntoSignal},
-    watcher::Context as WatcherContext,
-};
+use nami::{Computed, Signal, SignalExt, signal::IntoSignal, watcher::Context as WatcherContext};
 use waterui_core::{
     Environment, Error, contract_violation, env::Store, extract::Extractor, resolve::Resolvable,
 };
@@ -59,8 +55,8 @@ impl ColorDerivation {
     /// the scheme (an accent or contrast setting) feeds them through these.
     #[must_use]
     pub fn per_scheme(
-        light: impl IntoComputed<WorkingColor>,
-        dark: impl IntoComputed<WorkingColor>,
+        light: impl IntoSignal<WorkingColor>,
+        dark: impl IntoSignal<WorkingColor>,
     ) -> Self {
         let light = light.into_computed();
         let dark = dark.into_computed();
@@ -154,7 +150,7 @@ pub struct SystemColorScheme(Computed<ColorScheme>);
 impl SystemColorScheme {
     /// Creates a system color-scheme signal from a constant or reactive signal.
     #[must_use]
-    pub fn new(scheme: impl IntoComputed<ColorScheme>) -> Self {
+    pub fn new(scheme: impl IntoSignal<ColorScheme>) -> Self {
         Self(scheme.into_computed())
     }
 
@@ -285,7 +281,7 @@ pub struct Tint(Rc<Color>);
 
 impl Tint {
     /// A tint of `color`.
-    pub fn new(color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn new(color: impl IntoSignal<Color>) -> Self {
         Self(Rc::new(Color::from_signal(color)))
     }
 

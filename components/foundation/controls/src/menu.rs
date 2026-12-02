@@ -4,7 +4,7 @@ use alloc::{rc::Rc, vec, vec::Vec};
 
 use nami::{
     Computed, Signal, SignalExt, SignalIdentity, impl_constant,
-    signal::IntoComputed,
+    signal::IntoSignal,
     watcher::{BoxWatcherGuard, Context, WatcherGuard},
 };
 use waterui_core::Str;
@@ -277,14 +277,14 @@ impl Command {
 
     /// Marks the command as disabled according to the provided signal.
     #[must_use]
-    pub fn disabled(mut self, disabled: impl IntoComputed<bool>) -> Self {
+    pub fn disabled(mut self, disabled: impl IntoSignal<bool>) -> Self {
         self.disabled = disabled.into_computed();
         self
     }
 
     /// Marks the command as selected according to the provided signal.
     #[must_use]
-    pub fn selected(mut self, selected: impl IntoComputed<bool>) -> Self {
+    pub fn selected(mut self, selected: impl IntoSignal<bool>) -> Self {
         self.selected = selected.into_computed();
         self
     }

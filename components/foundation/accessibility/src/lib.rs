@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
 
-use nami::{Computed, Signal, SignalExt, impl_constant, signal::IntoComputed, zip::zip};
+use nami::{Computed, Signal, SignalExt, impl_constant, signal::IntoSignal, zip::zip};
 use suiteki::Str;
 
 use waterui_core::extract::{ExtractionState, Extractor, State};
@@ -76,7 +76,7 @@ impl AccessibilityLabel {
     /// # use waterui_accessibility::AccessibilityLabel;
     /// let label = AccessibilityLabel::new("Delete draft");
     /// ```
-    pub fn new(label: impl IntoComputed<Str>) -> Self {
+    pub fn new(label: impl IntoSignal<Str>) -> Self {
         Self(TextResolver::Signal(label.into_computed()))
     }
 
@@ -118,7 +118,7 @@ impl AccessibilityValue {
     /// # use waterui_accessibility::AccessibilityValue;
     /// let value = AccessibilityValue::new("e raised to i pi plus one equals zero");
     /// ```
-    pub fn new(value: impl IntoComputed<Str>) -> Self {
+    pub fn new(value: impl IntoSignal<Str>) -> Self {
         Self(TextResolver::Signal(value.into_computed()))
     }
 
@@ -157,7 +157,7 @@ impl AccessibilityHint {
     /// # use waterui_accessibility::AccessibilityHint;
     /// let hint = AccessibilityHint::new("Opens the thread");
     /// ```
-    pub fn new(hint: impl IntoComputed<Str>) -> Self {
+    pub fn new(hint: impl IntoSignal<Str>) -> Self {
         Self(TextResolver::Signal(hint.into_computed()))
     }
 
@@ -195,7 +195,7 @@ impl fmt::Debug for AccessibilityCustomAction {
 
 impl AccessibilityCustomAction {
     /// Creates a custom action with a static or reactive [`Str`] name.
-    pub fn new<H, Args>(name: impl IntoComputed<Str>, action: H) -> Self
+    pub fn new<H, Args>(name: impl IntoSignal<Str>, action: H) -> Self
     where
         H: Handler<Args, ()>,
     {
@@ -491,7 +491,7 @@ impl MetadataKey for AccessibilityLiveRegion {}
 impl AccessibilityLiveRegion {
     /// Creates a live-region metadata wrapper from a static or reactive [`LiveRegion`].
     #[must_use]
-    pub fn new(region: impl IntoComputed<LiveRegion>) -> Self {
+    pub fn new(region: impl IntoSignal<LiveRegion>) -> Self {
         Self(region.into_computed())
     }
 
@@ -724,7 +724,7 @@ impl MetadataKey for AccessibilityHidden {}
 impl AccessibilityHidden {
     /// Creates a hidden flag for accessibility.
     #[must_use]
-    pub fn new(hidden: impl IntoComputed<bool>) -> Self {
+    pub fn new(hidden: impl IntoSignal<bool>) -> Self {
         Self(hidden.into_computed())
     }
 
@@ -1048,7 +1048,7 @@ impl MetadataKey for AccessibilityStateSignal {}
 impl AccessibilityStateSignal {
     /// Creates a new reactive accessibility state wrapper.
     #[must_use]
-    pub fn new(state: impl IntoComputed<AccessibilityState>) -> Self {
+    pub fn new(state: impl IntoSignal<AccessibilityState>) -> Self {
         Self(state.into_computed())
     }
 
@@ -1062,7 +1062,7 @@ impl AccessibilityStateSignal {
     /// result follows both signals, and each field `local` leaves unset takes
     /// the enclosing scope's value ([`AccessibilityState::inheriting`]).
     #[must_use]
-    pub fn resolve(env: &Environment, local: impl IntoComputed<AccessibilityState>) -> Self {
+    pub fn resolve(env: &Environment, local: impl IntoSignal<AccessibilityState>) -> Self {
         let local = local.into_computed();
         match env.get::<Self>() {
             Some(inherited) => Self(
@@ -1076,7 +1076,7 @@ impl AccessibilityStateSignal {
 
     /// Installs a state scope into `env`, merged over any scope already
     /// inherited from an enclosing state modifier.
-    pub fn install(env: &mut Environment, local: impl IntoComputed<AccessibilityState>) {
+    pub fn install(env: &mut Environment, local: impl IntoSignal<AccessibilityState>) {
         let merged = Self::resolve(env, local);
         env.insert(merged);
     }

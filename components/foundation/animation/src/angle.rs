@@ -293,7 +293,7 @@ mod tests {
 
     use super::Angle;
     use crate::easing::Interpolatable;
-    use nami::signal::IntoComputed;
+    use nami::signal::IntoSignal;
 
     #[test]
     fn unit_constructors_and_constants() {
@@ -325,8 +325,8 @@ mod tests {
     }
 
     #[test]
-    fn signal_and_into_computed() {
-        fn accept(angle: impl IntoComputed<Angle>) -> Computed<Angle> {
+    fn signal_and_into_signal() {
+        fn accept(angle: impl IntoSignal<Angle>) -> Computed<Angle> {
             angle.into_computed()
         }
 

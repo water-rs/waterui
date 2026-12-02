@@ -13,7 +13,7 @@
 
 use alloc::vec::Vec;
 
-use nami::{Computed, SignalExt, signal::IntoComputed, zip::zip};
+use nami::{Computed, SignalExt, signal::IntoSignal, zip::zip};
 
 use waterui_core::{Environment, metadata::MetadataKey, plugin::Plugin};
 
@@ -140,7 +140,7 @@ pub struct Disabled(Computed<bool>);
 impl Disabled {
     /// Creates a disabled state from a reactive signal.
     #[must_use]
-    pub fn new(disabled: impl IntoComputed<bool>) -> Self {
+    pub fn new(disabled: impl IntoSignal<bool>) -> Self {
         Self(disabled.into_computed())
     }
 
@@ -156,7 +156,7 @@ impl Disabled {
     /// per-control disabled signal and an enclosing `.disabled(...)` scope
     /// both take effect.
     #[must_use]
-    pub fn resolve(env: &Environment, local: impl IntoComputed<bool>) -> Computed<bool> {
+    pub fn resolve(env: &Environment, local: impl IntoSignal<bool>) -> Computed<bool> {
         let local = local.into_computed();
         match env.get::<Self>() {
             Some(inherited) => zip(inherited.0.clone(), local)
@@ -168,7 +168,7 @@ impl Disabled {
 
     /// Installs a disabled scope into `env`, OR-combined with any scope
     /// already inherited from an enclosing `.disabled(...)`.
-    pub fn install(env: &mut Environment, disabled: impl IntoComputed<bool>) {
+    pub fn install(env: &mut Environment, disabled: impl IntoSignal<bool>) {
         let merged = Self::resolve(env, disabled);
         env.insert(Self(merged));
     }
@@ -198,7 +198,7 @@ impl Hittable {
 
     /// Creates a new `Hittable` modifier.
     #[must_use]
-    pub fn new(enabled: impl IntoComputed<bool>) -> Self {
+    pub fn new(enabled: impl IntoSignal<bool>) -> Self {
         Self {
             enabled: enabled.into_computed(),
         }

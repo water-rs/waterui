@@ -810,7 +810,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn declared_semantics_are_reachable_through_waterui_testing() {
-        use nami::{binding, signal::IntoComputed as _};
+        use nami::{binding, signal::IntoSignal as _};
         use waterui::ViewExt as _;
         use waterui_testing::{Role, ui};
 

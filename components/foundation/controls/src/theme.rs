@@ -633,7 +633,7 @@ pub struct ForegroundOverride {
 
 impl ForegroundOverride {
     /// Creates a new foreground override with the specified color.
-    pub fn new(color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn new(color: impl IntoSignal<Color>) -> Self {
         Self {
             color: Color::from_signal(color),
         }

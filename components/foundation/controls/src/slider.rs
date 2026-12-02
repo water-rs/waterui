@@ -12,7 +12,7 @@ use core::ops::RangeInclusive;
 
 use crate::label::{ControlLabel, IntoLabel, Label, LabelKind, impl_label_style_methods};
 use crate::size::ControlSize;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::watcher::BoxWatcherGuard;
 use nami::{Binding, Computed, Signal, SignalExt};
 use waterui_core::Str;
@@ -613,7 +613,7 @@ impl<L, Min, Max, T: SliderValue> Slider<L, Min, Max, T> {
     ///
     /// A `step` that is not positive and finite is reported: a debug build
     /// panics, a release build logs it and the slider keeps its current step.
-    pub fn step(mut self, step: impl IntoComputed<T>) -> Self {
+    pub fn step(mut self, step: impl IntoSignal<T>) -> Self {
         let step_signal = step.into_computed();
         let previous = self.step;
         let combined = step_signal
@@ -632,7 +632,7 @@ impl<L, Min, Max, T: SliderValue> Slider<L, Min, Max, T> {
     ///
     /// A reversed or non-finite range panics in debug builds and logs and
     /// clamps in release builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<T>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<T>>) -> Self {
         let mapped = range
             .into_computed()
             .map(|range| sanitize_range(T::to_f64(*range.start())..=T::to_f64(*range.end())))

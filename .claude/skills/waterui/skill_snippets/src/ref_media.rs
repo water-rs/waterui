@@ -22,7 +22,7 @@ pub fn media_block_01() {
     use waterui::media::{Image, Photo, PhotoCache, PhotoEvent, PhotoStatus, Url, photo};
 
     let _ = {
-        photo("https://waterui.dev/logo.png") // impl IntoComputed<Url>; Url: From<&'static str>
+        photo("https://waterui.dev/logo.png") // impl IntoSignal<Url>; Url: From<&'static str>
             .resizable()
             .placeholder(loading) // static generic slot shown while Loading
             .on_failure(|err: &str| text!("{err}")) // static generic slot shown on Failed(reason)
@@ -936,7 +936,7 @@ pub fn media_block_14() -> impl View {
 
     Map::new(&region) // &Binding<Region>: two-way camera
         .style(MapStyle::Standard) // Standard | Satellite | Hybrid
-        .annotations(pins.clone()) // impl IntoComputed<Vec<Annotation<T>>>
+        .annotations(pins.clone()) // impl IntoSignal<Vec<Annotation<T>>>
         .selection(&selected) // &Binding<Option<T>>: two-way pin selection
         .optional_user_location(loc.clone()) // starts None while permission is pending
         .shows_compass(true)

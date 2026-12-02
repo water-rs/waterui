@@ -134,7 +134,7 @@ pub use state::{FieldEntry, JsField, StateDeclarations, StateWriteError};
 use suiteki::Str;
 use waterui_core::{
     Binding, Computed, Environment, Native, Signal, State, View, binding, env::with,
-    layout::StretchAxis, reactive::signal::IntoComputed,
+    layout::StretchAxis, reactive::signal::IntoSignal,
 };
 
 /// Something that happened in a `WebView`.
@@ -310,7 +310,7 @@ impl WebView {
     /// let webview = controller.open().redirects_enabled(allow_redirects.clone());
     /// ```
     #[must_use]
-    pub fn redirects_enabled(self, enabled: impl IntoComputed<bool>) -> Self {
+    pub fn redirects_enabled(self, enabled: impl IntoSignal<bool>) -> Self {
         self.handle.set_redirects_enabled(enabled);
         self
     }
@@ -331,7 +331,7 @@ impl WebView {
     /// let webview = WebView::open(url.clone());
     /// url.set(Url::new("https://waterui.dev/docs"));
     /// ```
-    pub fn open(url: impl IntoComputed<Url>) -> WebViewOpen {
+    pub fn open(url: impl IntoSignal<Url>) -> WebViewOpen {
         WebViewOpen {
             target: WebViewTarget::Url(url.into_computed()),
             #[cfg(not(target_arch = "wasm32"))]
@@ -704,7 +704,7 @@ impl WebView {
     #[cfg(not(target_arch = "wasm32"))]
     /// Enables or disables following redirects.
     ///
-    pub fn set_redirects_enabled(&self, enabled: impl IntoComputed<bool>) {
+    pub fn set_redirects_enabled(&self, enabled: impl IntoSignal<bool>) {
         self.handle.set_redirects_enabled(enabled);
     }
 
@@ -901,14 +901,14 @@ impl fmt::Debug for WebViewOpen {
 impl WebViewOpen {
     #[cfg(not(target_arch = "wasm32"))]
     /// Sets the reactive redirect policy applied when the web view is created.
-    pub fn redirects_enabled(mut self, enabled: impl IntoComputed<bool>) -> Self {
+    pub fn redirects_enabled(mut self, enabled: impl IntoSignal<bool>) -> Self {
         self.redirects_enabled = Some(enabled.into_computed());
         self
     }
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Sets the user agent, reactively.
-    pub fn user_agent(mut self, user_agent: impl IntoComputed<Str>) -> Self {
+    pub fn user_agent(mut self, user_agent: impl IntoSignal<Str>) -> Self {
         self.user_agent = Some(user_agent.into_computed());
         self
     }

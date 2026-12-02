@@ -6,7 +6,7 @@ pub use crate::input::{Capitalization, ContentType, KeyboardType, SubmitLabel};
 use core::num::NonZeroUsize;
 
 use alloc::vec::Vec;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::{Binding, Computed, SignalExt as _};
 use waterui_core::Str;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
@@ -294,7 +294,7 @@ impl<L> TextField<L> {
     /// limit, `NonZeroUsize::new(n)` or a `NonZeroUsize` for a fixed cap, or a
     /// reactive signal producing `Option<NonZeroUsize>` to change the limit in
     /// place.
-    pub fn line_limit(mut self, line_limit: impl IntoComputed<Option<NonZeroUsize>>) -> Self {
+    pub fn line_limit(mut self, line_limit: impl IntoSignal<Option<NonZeroUsize>>) -> Self {
         self.line_limit = line_limit.into_computed();
         self
     }

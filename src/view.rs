@@ -15,10 +15,7 @@ use crate::sheet::{Sheet, SheetView};
 #[cfg(feature = "snackbar")]
 use crate::snackbar::SnackbarHost;
 use core::future::Future;
-use nami::{
-    Binding, Computed, Signal, SignalExt as _,
-    signal::{IntoComputed, IntoSignal},
-};
+use nami::{Binding, Computed, Signal, SignalExt as _, signal::IntoSignal};
 use waterui_animation::Angle;
 pub use waterui_core::view::*;
 use waterui_core::{
@@ -122,7 +119,7 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn dynamic_range(
         self,
-        range: impl IntoComputed<DynamicRange>,
+        range: impl IntoSignal<DynamicRange>,
     ) -> Metadata<DynamicRangeMetadata, Self> {
         Metadata::new(self, DynamicRangeMetadata::new(range))
     }
@@ -160,7 +157,7 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `ratio` - Width divided by height. Must be positive and finite.
-    fn aspect_ratio(self, ratio: impl IntoSignalF32 + 'static) -> AspectRatio<Self> {
+    fn aspect_ratio(self, ratio: impl IntoSignalF32) -> AspectRatio<Self> {
         AspectRatio::new(self, ratio, ContentMode::Fit)
     }
 
@@ -201,10 +198,7 @@ pub trait ViewExt: View + Sized {
     /// Multiple active votes combine field-wise by maximum (`combine`), so an app
     /// vote can raise the window's refresh rate without lowering running animations
     /// below their classified floor, and requests no frames on its own.
-    fn frame_rate(
-        self,
-        rate: impl IntoComputed<Option<FrameRate>>,
-    ) -> Metadata<FrameRateVote, Self> {
+    fn frame_rate(self, rate: impl IntoSignal<Option<FrameRate>>) -> Metadata<FrameRateVote, Self> {
         Metadata::new(self, FrameRateVote::new(rate))
     }
 
@@ -212,7 +206,7 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `visible` - A reactive boolean indicating whether the view should be visible
-    fn visible(self, visible: impl IntoComputed<bool>) -> impl View {
+    fn visible(self, visible: impl IntoSignal<bool>) -> impl View {
         let visible = visible.into_computed();
         // A visible scope says nothing about hiding: like the opacity it
         // multiplies, `.visible(true)` never reveals what an enclosing
@@ -451,7 +445,7 @@ pub trait ViewExt: View + Sized {
     ///     text!("World"),
     /// )).foreground(Color::red());
     /// ```
-    fn foreground(self, color: impl IntoSignal<Color> + 'static) -> impl View {
+    fn foreground(self, color: impl IntoSignal<Color>) -> impl View {
         self.install(theme::ForegroundOverride::new(color))
     }
 
@@ -478,7 +472,7 @@ pub trait ViewExt: View + Sized {
     /// ))
     /// .font(font::Caption);
     /// ```
-    fn font(self, font: impl IntoSignal<Font> + 'static) -> Installed<Self, DefaultFont> {
+    fn font(self, font: impl IntoSignal<Font>) -> Installed<Self, DefaultFont> {
         Installed::new(self, DefaultFont::new(font))
     }
 
@@ -520,7 +514,7 @@ pub trait ViewExt: View + Sized {
     ///     button("Save").action(|| {}),
     /// ));
     /// ```
-    fn tint(self, color: impl IntoSignal<Color> + 'static) -> impl View {
+    fn tint(self, color: impl IntoSignal<Color>) -> impl View {
         self.with(theme::Tint::new(color))
     }
 
@@ -764,7 +758,7 @@ pub trait ViewExt: View + Sized {
     /// * `style` - The cursor style to display (can be reactive)
     fn cursor(
         self,
-        style: impl IntoComputed<crate::cursor::CursorStyle>,
+        style: impl IntoSignal<crate::cursor::CursorStyle>,
     ) -> Metadata<crate::cursor::Cursor, Self> {
         Metadata::new(self, crate::cursor::Cursor::new(style))
     }
@@ -788,74 +782,62 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `value` - The badge indicator to display (`u32`, [`BadgeValue`](crate::component::badge::BadgeValue), or reactive signal; `0` hides)
-    fn badge(self, value: impl IntoComputed<BadgeValue>) -> Badge<Self> {
+    fn badge(self, value: impl IntoSignal<BadgeValue>) -> Badge<Self> {
         Badge::new(value, self)
     }
 
     /// Fixes this view's width to the provided value or signal.
-    fn width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).width(width)
     }
 
     /// Fixes this view's height to the provided value or signal.
-    fn height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).height(height)
     }
 
     /// Sets the width this view asks for when its parent proposes nothing.
-    fn ideal_width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn ideal_width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).ideal_width(width)
     }
 
     /// Sets the height this view asks for when its parent proposes nothing.
-    fn ideal_height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn ideal_height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).ideal_height(height)
     }
 
     /// Applies a minimum width constraint.
-    fn min_width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn min_width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).min_width(width)
     }
 
     /// Applies a maximum width constraint.
-    fn max_width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn max_width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).max_width(width)
     }
 
     /// Applies a minimum height constraint.
-    fn min_height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn min_height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).min_height(height)
     }
 
     /// Applies a maximum height constraint.
-    fn max_height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn max_height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).max_height(height)
     }
 
     /// Fixes both width and height simultaneously.
-    fn size(
-        self,
-        width: impl IntoSignalF32 + 'static,
-        height: impl IntoSignalF32 + 'static,
-    ) -> Frame<Self> {
+    fn size(self, width: impl IntoSignalF32, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).width(width).height(height)
     }
 
     /// Applies minimum constraints on both axes.
-    fn min_size(
-        self,
-        width: impl IntoSignalF32 + 'static,
-        height: impl IntoSignalF32 + 'static,
-    ) -> Frame<Self> {
+    fn min_size(self, width: impl IntoSignalF32, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).min_width(width).min_height(height)
     }
 
     /// Applies maximum constraints on both axes.
-    fn max_size(
-        self,
-        width: impl IntoSignalF32 + 'static,
-        height: impl IntoSignalF32 + 'static,
-    ) -> Frame<Self> {
+    fn max_size(self, width: impl IntoSignalF32, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).max_width(width).max_height(height)
     }
 
@@ -904,7 +886,7 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `edge` - The edge insets to apply as padding
-    fn padding_with(self, edge: impl IntoComputed<EdgeInsets>) -> Padding<Self> {
+    fn padding_with(self, edge: impl IntoSignal<EdgeInsets>) -> Padding<Self> {
         Padding::new(edge, self)
     }
 
@@ -1044,7 +1026,7 @@ pub trait ViewExt: View + Sized {
     /// Overrides whether this view is hidden from assistive technologies.
     ///
     /// Accepts a constant `bool` or any reactive boolean signal.
-    fn a11y_hidden(self, hidden: impl IntoComputed<bool>) -> Metadata<AccessibilityHidden, Self> {
+    fn a11y_hidden(self, hidden: impl IntoSignal<bool>) -> Metadata<AccessibilityHidden, Self> {
         Metadata::new(self, accessibility::AccessibilityHidden::new(hidden))
     }
 
@@ -1074,7 +1056,7 @@ pub trait ViewExt: View + Sized {
     /// Applies static or reactive accessibility state metadata.
     fn a11y_state(
         self,
-        state: impl IntoComputed<accessibility::AccessibilityState>,
+        state: impl IntoSignal<accessibility::AccessibilityState>,
     ) -> Metadata<accessibility::AccessibilityStateSignal, Self> {
         Metadata::new(self, accessibility::AccessibilityStateSignal::new(state))
     }
@@ -1087,7 +1069,7 @@ pub trait ViewExt: View + Sized {
     /// assistive technologies announce the update without moving focus.
     fn a11y_live(
         self,
-        region: impl IntoComputed<accessibility::LiveRegion>,
+        region: impl IntoSignal<accessibility::LiveRegion>,
     ) -> Metadata<accessibility::AccessibilityLiveRegion, Self> {
         Metadata::new(self, accessibility::AccessibilityLiveRegion::new(region))
     }
@@ -1285,7 +1267,7 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn border(
         self,
-        color: impl IntoSignal<Color> + 'static,
+        color: impl IntoSignal<Color>,
         width: impl IntoSignalF32,
     ) -> Metadata<Border, Self> {
         Metadata::new(self, Border::new(color, width))
@@ -1331,7 +1313,7 @@ pub trait ViewExt: View + Sized {
     fn border_shape(
         self,
         shape: impl Shape,
-        color: impl IntoSignal<Color> + 'static,
+        color: impl IntoSignal<Color>,
         width: impl IntoSignalF32,
     ) -> Metadata<Border, Self> {
         Metadata::new(self, Border::new(color, width).shape(shape))
@@ -1443,7 +1425,7 @@ pub trait ViewExt: View + Sized {
     /// let angle = binding::<Angle>(Angle::ZERO).animated();
     /// let spinning = text!("Hello").rotation(angle);
     /// ```
-    fn rotation(self, angle: impl IntoComputed<Angle>) -> Metadata<Rotation, Self> {
+    fn rotation(self, angle: impl IntoSignal<Angle>) -> Metadata<Rotation, Self> {
         Metadata::new(self, Rotation::new(angle))
     }
 
@@ -1464,7 +1446,7 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn rotation_from(
         self,
-        angle: impl IntoComputed<Angle>,
+        angle: impl IntoSignal<Angle>,
         anchor: Anchor,
     ) -> Metadata<Rotation, Self> {
         Metadata::new(self, Rotation::from_anchor(angle, anchor))
@@ -1746,10 +1728,7 @@ pub trait ViewExt: View + Sized {
     /// row. Rows are deletable by default when the enclosing list provides
     /// `on_delete`.
     #[cfg(feature = "list")]
-    fn list_row_deletable(
-        self,
-        deletable: impl IntoComputed<bool>,
-    ) -> With<Self, ListRowDeletable> {
+    fn list_row_deletable(self, deletable: impl IntoSignal<bool>) -> With<Self, ListRowDeletable> {
         self.with(ListRowDeletable(deletable.into_computed()))
     }
 
@@ -1917,7 +1896,7 @@ pub trait ViewExt: View + Sized {
     /// button("Click me").action(|| {})
     ///     .hittable(can_interact);
     /// ```
-    fn hittable(self, enabled: impl IntoComputed<bool>) -> Metadata<Hittable, Self> {
+    fn hittable(self, enabled: impl IntoSignal<bool>) -> Metadata<Hittable, Self> {
         Metadata::new(self, Hittable::new(enabled))
     }
 
@@ -1930,10 +1909,7 @@ pub trait ViewExt: View + Sized {
     /// overrides this scope, and a nested `.text_selectable(...)` replaces the
     /// outer scope for its descendants. Default when no scope or leaf override
     /// is present is `false`.
-    fn text_selectable(
-        self,
-        selectable: impl IntoComputed<bool>,
-    ) -> Installed<Self, TextSelectable> {
+    fn text_selectable(self, selectable: impl IntoSignal<bool>) -> Installed<Self, TextSelectable> {
         Installed::new(self, TextSelectable::new(selectable))
     }
 
@@ -1967,7 +1943,7 @@ pub trait ViewExt: View + Sized {
     ///     button("Submit").action(|| {}),
     /// )).disabled(is_submitting);
     /// ```
-    fn disabled(self, is_disabled: impl IntoComputed<bool>) -> impl View {
+    fn disabled(self, is_disabled: impl IntoSignal<bool>) -> impl View {
         let is_disabled = is_disabled.into_computed();
 
         // Disabled scopes OR-combine (`Disabled::install`), so an enabled
@@ -2012,7 +1988,7 @@ pub trait ViewExt: View + Sized {
     /// controls nested inside that control.
     ///
     /// [`InteractionState::SELECTED`]: waterui_interaction::interaction::InteractionState::SELECTED
-    fn selected(self, is_selected: impl IntoComputed<bool>) -> Metadata<Selected, Self> {
+    fn selected(self, is_selected: impl IntoSignal<bool>) -> Metadata<Selected, Self> {
         Metadata::new(self, Selected(is_selected.into_computed()))
     }
 

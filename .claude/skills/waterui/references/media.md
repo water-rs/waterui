@@ -31,7 +31,7 @@ behind the `image` feature, which is not on by default: add `features = ["image"
 ```rust
 use waterui::media::{Image, Photo, PhotoCache, PhotoEvent, PhotoStatus, Url, photo};
 
-photo("https://waterui.dev/logo.png")        // impl IntoComputed<Url>; Url: From<&'static str>
+photo("https://waterui.dev/logo.png")        // impl IntoSignal<Url>; Url: From<&'static str>
     .resizable()
     .placeholder(loading)                    // static generic slot shown while Loading
     .on_failure(|err: &str| text!("{err}"))  // static generic slot shown on Failed(reason)
@@ -362,7 +362,7 @@ next `render` (omitting `.params(..)` on parameterized content fails to compile)
 `.on_frame(..)` for UI-thread-only work such as pumping non-`Send` producers; it composes with
 `.params(..)` in any order. `waterui::graphics` re-exports
 `bytemuck`. Verify GPU components with offscreen rendering, never by reasoning about the code.
-Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoComputed<Option<Str>>`). For multi-item canvases (charts, diagrams, interactive scenes), declare per-item child accessibility elements inside `Canvas::new(|cx| ..)` with `cx.accessibility(AccessibilityElement::new(id, bounds, role).label(..).value(..).state(..).on_activate(..))`; elements follow enclosing `cx.transform`, `cx.scope`, and `cx.each` scopes, while canvases with no children keep single-leaf behavior.
+Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoSignal<Option<Str>>`). For multi-item canvases (charts, diagrams, interactive scenes), declare per-item child accessibility elements inside `Canvas::new(|cx| ..)` with `cx.accessibility(AccessibilityElement::new(id, bounds, role).label(..).value(..).state(..).on_activate(..))`; elements follow enclosing `cx.transform`, `cx.scope`, and `cx.each` scopes, while canvases with no children keep single-leaf behavior.
 
 Input for self-drawn views (a terminal, an editor, a game board) arrives through
 `Canvas::on_input(|event: &SurfaceInputEvent| ..)` (for 2D vector and shaped-glyph drawing) or
@@ -412,11 +412,11 @@ row, `guided_smooth`, `depth_aware_blur`, `temporal_denoise` and `displacement_w
 
 | Family | Methods |
 |---|---|
-| Color and tone | `brightness` `contrast` `saturation` `vibrance` `exposure` `gamma` `grayscale` `sepia` `hue_rotation` `invert()` `temperature_tint(t, tint)` `highlights_shadows(h, s)` `white_point(r, g, b)` `tone_curve(shadows, mids, highlights, gamma, amount)` `color_matrix(matrix)` (`IntoComputed<[[f32; 4]; 3]>`) `lut_color_grade(LutImage, intensity)` |
+| Color and tone | `brightness` `contrast` `saturation` `vibrance` `exposure` `gamma` `grayscale` `sepia` `hue_rotation` `invert()` `temperature_tint(t, tint)` `highlights_shadows(h, s)` `white_point(r, g, b)` `tone_curve(shadows, mids, highlights, gamma, amount)` `color_matrix(matrix)` (`IntoSignal<[[f32; 4]; 3]>`) `lut_color_grade(LutImage, intensity)` |
 | Blur, sharpen, denoise | `blur(radius)` `gaussian_blur(sigma)` `motion_blur(radius, angle)` `zoom_blur(amount, x, y)` `sharpen` `unsharp_mask(..)` `bloom(..)` `gloom(..)` `guided_smooth(..)` `depth_aware_blur(..)` `temporal_denoise(..)` `median3x3()` |
 | Edges, kernels | `sobel()` `prewitt()` `edge_work(..)` `convolution3x3([p; 9])` `convolution5x5([p; 25])` `morphology_min()` `morphology_max()` `morphology_gradient()` |
 | Stylize | `pixellate` `crystallize` `vignette(radius, softness)` `dot_halftone(..)` `line_halftone(..)` `kaleidoscope(..)` `mirror_tile(..)` `photo_effect_{mono,noir,chrome,instant,fade,process,tonal,transfer}()` |
-| Geometry | `bump_distortion(..)` `pinch_distortion(..)` `twirl_distortion(..)` `vortex_distortion(..)` `displacement_warp(..)` `perspective_transform(quad)` `perspective_correction(quad)` (`IntoComputed<[[f32; 2]; 4]>`) |
+| Geometry | `bump_distortion(..)` `pinch_distortion(..)` `twirl_distortion(..)` `vortex_distortion(..)` `displacement_warp(..)` `perspective_transform(quad)` `perspective_correction(quad)` (`IntoSignal<[[f32; 2]; 4]>`) |
 | Composite with an image (`FilterImage`) | `blend_with_image(image, amount, BlendMode)` `masked_blur(mask, ..)` `replace_background(matte, background, softness)` and the `{,swipe_,radial_,zoom_,displacement_}transition_to_image(..)` family |
 
 `.effect(..)` post-processes a view's rendered output with a fragment shader the app writes —
@@ -479,12 +479,12 @@ for `RoundedRectangle`.
 Charts (facade feature `chart`, `waterui::chart`; also usable as the `waterui-chart` crate).
 Two facts govern the whole family:
 
-- Every constructor takes a **`Signal` of the data**, not `impl IntoComputed`. `Vec<T>`
+- Every constructor takes a **`Signal` of the data**, not `impl IntoSignal`. `Vec<T>`
   of the point types is a constant signal already (`BarChart::new(vec![..])` compiles);
   the composite data structs (`DepthData`, `HeatmapData`, `RadarData`, `AreaData`,
   `GaugeData`, `ContourData`) are not — wrap them: `HeatmapChart::new(binding(data))`.
 - Every chart, series, region, tooltip, and legend color setter takes
-  **`impl IntoComputed<Color>`** and defaults to semantic theme tokens (`Accent`, `Tertiary`,
+  **`impl IntoSignal<Color>`** and defaults to semantic theme tokens (`Accent`, `Tertiary`,
   `Error`, `SurfaceVariant`, `Foreground`, `MutedForeground`, `Border`) so charts re-theme
   live in light and dark. Pass theme tokens (`waterui::theme::color::Accent`), color values,
   or reactive `Binding<Color>` / `Computed<Color>` signals.
@@ -536,7 +536,7 @@ let selected: Binding<Option<&'static str>> = binding(None);
 
 Map::new(&region)                            // &Binding<Region>: two-way camera
     .style(MapStyle::Standard)               // Standard | Satellite | Hybrid
-    .annotations(pins.clone())               // impl IntoComputed<Vec<Annotation<T>>>
+    .annotations(pins.clone())               // impl IntoSignal<Vec<Annotation<T>>>
     .selection(&selected)                    // &Binding<Option<T>>: two-way pin selection
     .optional_user_location(loc.clone())     // starts None while permission is pending
     .shows_compass(true).shows_scale(true)   // plain bools

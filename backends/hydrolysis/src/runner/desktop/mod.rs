@@ -23,7 +23,7 @@ use std::mem;
 use std::rc::Rc;
 
 use nami::Signal as _;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use waterui_backend_core::app::{
     AppMenuBar, AppPhase, LastWindowPolicy, Phase, PhaseHandle, Termination, TerminationHandle,
     TerminationHost, TerminationKind,
@@ -480,7 +480,7 @@ pub struct PreparedDesktopEnvironment {
 
 /// Assembles platform signals, host services, framework baseline derivations,
 /// `style`'s tokens, and `caller_env` overlays BEFORE invoking `app(env)`.
-pub fn prepare_desktop_environment<A: IntoComputed<ColorScheme>>(
+pub fn prepare_desktop_environment<A: IntoSignal<ColorScheme>>(
     caller_env: &Environment,
     style: &impl crate::Style,
     appearance: A,

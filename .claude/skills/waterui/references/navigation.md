@@ -262,7 +262,7 @@ Toolbar items carry a *semantic* placement. Each platform decides where that lan
 the semantic form — its name and icon reach each platform's native item — while
 `NavigationToolbarItem::new(placement, view)` places an arbitrary view as given.
 Chain `.disabled(signal)` and `.visible(signal)` directly on `NavigationToolbarItem` (both take
-`impl IntoComputed<bool>`) to disable or hide an item reactively while keeping its semantic title
+`impl IntoSignal<bool>`) to disable or hide an item reactively while keeping its semantic title
 and icon:
 
 ```rust
@@ -406,13 +406,13 @@ The `Window` builder, precisely:
   the open window. Only platforms with a per-window icon show it (X11 and Windows);
   Wayland, macOS, iOS and Android always show the application icon.
 - `.resizable(bool)` — plain bool, default `true`. `.min_size(..)`/`.max_size(..)` each
-  take one `impl IntoComputed<Size>` (a `Size` or a signal of one, not two floats);
+  take one `impl IntoSignal<Size>` (a `Size` or a signal of one, not two floats);
   without a min, the backend derives one by measuring content at a zero proposal.
 - `.toolbar(..)` — window-level chrome; it installs `LabelDisplayMode::IconOnly` for its
   items automatically.
-- `.level(..)` — one `impl IntoComputed<WindowLevel>`; `WindowLevel::Normal` (default)
+- `.level(..)` — one `impl IntoSignal<WindowLevel>`; `WindowLevel::Normal` (default)
   or `AlwaysOnTop` to float above other applications' windows.
-- `.resize_increments(..)` — one `impl IntoComputed<Size>`; the window's content size
+- `.resize_increments(..)` — one `impl IntoSignal<Size>`; the window's content size
   then snaps to those steps while the user resizes.
 - `.placement(MonitorSelector, |monitor: &Monitor| -> Rect)` — each time the window is
   shown the backend resolves the monitor (`Primary` default, `Pointer`, `Focused`), calls

@@ -6,7 +6,7 @@
 use alloc::format;
 use alloc::string::String;
 
-use nami::{Computed, SignalExt as _, signal::IntoComputed};
+use nami::{Computed, SignalExt as _, signal::IntoSignal};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::layout::StretchAxis;
 use waterui_core::{AnyView, Environment, Native, NativeView, View};
@@ -208,7 +208,7 @@ impl<L: View, V: View> View for ProgressWithTotal<L, V> {
 
 impl Progress<Text, Text> {
     /// Creates a new progress indicator with the specified value.
-    pub fn new(value: impl IntoComputed<f64>) -> Self {
+    pub fn new(value: impl IntoSignal<f64>) -> Self {
         let value = value.into_signal().computed();
         let value_label = progress_value_label(&value);
         Self {
@@ -229,7 +229,7 @@ impl Progress<Text, Text> {
 
 impl<L, V> Progress<L, V> {
     /// Creates a progress indicator that calculates its value as a fraction of the total.
-    pub fn total(self, total: impl IntoComputed<f64>) -> ProgressWithTotal<L, Text> {
+    pub fn total(self, total: impl IntoSignal<f64>) -> ProgressWithTotal<L, Text> {
         let total = total.into_signal();
         let value = total.zip(&self.value).map(|(t, v)| v / t).computed();
         let value_label = progress_value_label(&value);
@@ -335,7 +335,7 @@ impl<L: View, V: View> View for Progress<L, V> {
 }
 
 /// Creates a new progress indicator with the specified value.
-pub fn progress(value: impl IntoComputed<f64>) -> Progress<Text, Text> {
+pub fn progress(value: impl IntoSignal<f64>) -> Progress<Text, Text> {
     Progress::new(value)
 }
 

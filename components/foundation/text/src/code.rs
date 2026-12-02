@@ -13,7 +13,7 @@ use alloc::{
 };
 use core::fmt;
 
-use nami::{Computed, Signal, SignalExt, signal::IntoComputed};
+use nami::{Computed, Signal, SignalExt, signal::IntoSignal};
 use suiteki::Str;
 use waterui_color::CurrentColorScheme;
 use waterui_core::layout::StretchAxis;
@@ -216,7 +216,7 @@ impl Code {
     /// `content` accepts static strings as well as reactive signals
     /// (`Binding<Str>`, `Computed<Str>`, etc.) and re-highlights in place when
     /// the signal updates.
-    pub fn new(language: impl Into<CodeLanguage>, content: impl IntoComputed<Str>) -> Self {
+    pub fn new(language: impl Into<CodeLanguage>, content: impl IntoSignal<Str>) -> Self {
         let CodeLanguage { language, info } = language.into();
         Self {
             info,
@@ -376,7 +376,7 @@ fn header_label(language: &Language, info: Option<&str>) -> String {
 }
 
 /// Convenience constructor for creating a [`Code`] view inline.
-pub fn code(language: impl Into<CodeLanguage>, content: impl IntoComputed<Str>) -> Code {
+pub fn code(language: impl Into<CodeLanguage>, content: impl IntoSignal<Str>) -> Code {
     Code::new(language, content)
 }
 

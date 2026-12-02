@@ -3,7 +3,7 @@
 
 use cherenkov_record::{BlendSpace, MaterialRegistry};
 use core::time::Duration;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use waterui_animation::animation::Animation;
 use waterui_controls::card::CardStyle;
 use waterui_core::handler::SharedAction;
@@ -71,7 +71,7 @@ impl ModalInteraction {
 
     /// Controls whether the modal scope currently traps interaction.
     #[must_use]
-    pub fn active(mut self, active: impl IntoComputed<bool>) -> Self {
+    pub fn active(mut self, active: impl IntoSignal<bool>) -> Self {
         self.active = active.into_computed();
         self
     }

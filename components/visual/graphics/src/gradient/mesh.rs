@@ -10,7 +10,7 @@ use nami::map::map;
 use nami::{Computed, Signal, SignalExt};
 use waterui_color::{Color, WorkingColor};
 use waterui_core::layout::{Point, Rect, UnitPoint};
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{Environment, View, contract_violation};
 
 use super::paint::resolve_colors;
@@ -100,7 +100,7 @@ impl MeshGradient {
     /// both patch coordinates) rather than blended bilinearly. On by default:
     /// easing hides the grid's seams.
     #[must_use]
-    pub fn smooths_colors(mut self, smooths: impl IntoComputed<bool>) -> Self {
+    pub fn smooths_colors(mut self, smooths: impl IntoSignal<bool>) -> Self {
         self.smooths_colors = smooths.into_computed();
         self
     }

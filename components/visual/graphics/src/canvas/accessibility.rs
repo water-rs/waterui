@@ -4,7 +4,7 @@ use alloc::rc::{Rc, Weak};
 use core::cell::RefCell;
 use core::fmt;
 
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::watcher::{BoxWatcherGuard, Context};
 use nami::{Computed, Signal, SignalExt as _};
 use waterui_accessibility::{
@@ -209,7 +209,7 @@ impl IntoAccessibilityText<StyledElementText> for StyledStr {
     }
 }
 
-impl<T: IntoComputed<Str>> IntoAccessibilityText<StrSignalElementText> for T {
+impl<T: IntoSignal<Str>> IntoAccessibilityText<StrSignalElementText> for T {
     fn into_element_text(self) -> ElementText {
         ElementText::signal(self.into_computed().map(Some).computed())
     }

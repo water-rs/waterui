@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use nami::SignalExt;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::{Binding, Computed};
 use waterui_controls::label::{ControlLabel, Label, LabelKind};
 use waterui_controls::{ControlSize, IntoLabel, impl_label_style_methods};
@@ -190,7 +190,7 @@ impl<L> Picker<L> {
     /// the accessibility tree.
     pub fn new<T: Ord + Clone + 'static, I: IntoLabel<Kind = L>>(
         label: I,
-        items: impl IntoComputed<Vec<PickerItem<T>>>,
+        items: impl IntoSignal<Vec<PickerItem<T>>>,
         selection: &Binding<T>,
     ) -> Self {
         let mapping: Mapping<T> = Mapping::new();
@@ -318,7 +318,7 @@ impl_label_style_methods!(Picker<L>);
 /// See [`Picker`] for more details.
 pub fn picker<T: Ord + Clone + 'static, L: IntoLabel>(
     label: L,
-    items: impl IntoComputed<Vec<PickerItem<T>>>,
+    items: impl IntoSignal<Vec<PickerItem<T>>>,
     selection: &Binding<T>,
 ) -> Picker<L::Kind> {
     Picker::new(label, items, selection)

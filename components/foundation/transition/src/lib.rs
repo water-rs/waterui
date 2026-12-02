@@ -22,7 +22,7 @@ use waterui_core::layout::{
     ViewDimensions,
 };
 use waterui_core::metadata::MetadataKey;
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::reactive::watcher::Context as WatcherContext;
 use waterui_core::view::hook::{HookList, HookableView};
 use waterui_core::{
@@ -96,7 +96,7 @@ impl Default for ReduceMotion {
 impl ReduceMotion {
     /// Creates a reduce-motion setting from a constant or reactive boolean signal.
     #[must_use]
-    pub fn new(reduced: impl IntoComputed<bool>) -> Self {
+    pub fn new(reduced: impl IntoSignal<bool>) -> Self {
         Self(reduced.into_computed())
     }
 

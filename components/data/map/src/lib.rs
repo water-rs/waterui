@@ -31,7 +31,7 @@ extern crate alloc;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use nami::watcher::{BoxWatcherGuard, Context, WatcherGuard};
-use nami::{Binding, Signal, impl_constant, signal::IntoComputed};
+use nami::{Binding, Signal, impl_constant, signal::IntoSignal};
 use suiteki::Str;
 use waterui_core::id::{Id, Mapping};
 use waterui_core::{
@@ -687,7 +687,7 @@ impl Map<NoAnnotations> {
     /// Sets the annotations (pins) to display on the map.
     pub fn annotations<T: Ord + Clone + 'static>(
         self,
-        annotations: impl IntoComputed<Vec<Annotation<T>>>,
+        annotations: impl IntoSignal<Vec<Annotation<T>>>,
     ) -> Map<T> {
         Map {
             camera: self.camera,
@@ -724,7 +724,7 @@ impl Map<NoAnnotations> {
 
 impl<T: Ord + Clone + 'static> Map<T> {
     /// Sets the annotations (pins) to display on the map.
-    pub fn annotations(mut self, annotations: impl IntoComputed<Vec<Annotation<T>>>) -> Self {
+    pub fn annotations(mut self, annotations: impl IntoSignal<Vec<Annotation<T>>>) -> Self {
         self.annotations = Some(annotations.into_computed());
         self
     }
@@ -750,7 +750,7 @@ impl<T: 'static> Map<T> {
     }
 
     /// Displays reactive `WaterKit` location values and their horizontal accuracy.
-    pub fn user_location(mut self, location: impl IntoComputed<Location>) -> Self {
+    pub fn user_location(mut self, location: impl IntoSignal<Location>) -> Self {
         self.user_location = Some(location.into_computed().map(Some).computed());
         self.user_location_visibility = MapVisibility::Visible;
         self
@@ -761,14 +761,14 @@ impl<T: 'static> Map<T> {
     /// This is useful while an asynchronous location permission/request flow is
     /// pending: `None` draws no location marker and the first `Some` value
     /// updates the existing map without replacing its view identity.
-    pub fn optional_user_location(mut self, location: impl IntoComputed<Option<Location>>) -> Self {
+    pub fn optional_user_location(mut self, location: impl IntoSignal<Option<Location>>) -> Self {
         self.user_location = Some(location.into_computed());
         self.user_location_visibility = MapVisibility::Visible;
         self
     }
 
     /// Binds the map center to reactive `Location` updates and enables user-location display.
-    pub fn follows_location(mut self, location: impl IntoComputed<Location>) -> Self {
+    pub fn follows_location(mut self, location: impl IntoSignal<Location>) -> Self {
         let location_signal = location.into_computed();
         let region_signal = location_signal
             .map(|location| Region::from_coordinate(Coordinate::from(location)))

@@ -30,7 +30,7 @@ use core::{
     marker::PhantomData,
 };
 
-use nami::{Binding, Computed, Signal as _, SignalExt as _, signal::IntoComputed, zip::zip};
+use nami::{Binding, Computed, Signal as _, SignalExt as _, zip::zip};
 #[cfg(feature = "serde")]
 use serde::{Serialize, de::DeserializeOwned};
 use waterui_controls::{Button, ButtonStyle, IconSlot, IntoLabel, LabelKind, button};
@@ -1196,7 +1196,7 @@ impl<C, Kind> NavigationToolbarItem<C, Kind> {
     ///
     /// Chaining `.disabled(...)` combines with any previous disabled signal on
     /// this item by logical OR.
-    pub fn disabled(mut self, disabled: impl IntoComputed<bool>) -> Self {
+    pub fn disabled(mut self, disabled: impl IntoSignal<bool>) -> Self {
         let disabled = disabled.into_computed();
         self.disabled = Some(match self.disabled {
             Some(existing) => zip(existing, disabled)
@@ -1213,7 +1213,7 @@ impl<C, Kind> NavigationToolbarItem<C, Kind> {
     /// Hidden items are excluded from bar layout, interaction, and
     /// accessibility. Chaining `.visible(...)` combines with any previous
     /// visibility signal on this item by logical AND.
-    pub fn visible(mut self, visible: impl IntoComputed<bool>) -> Self {
+    pub fn visible(mut self, visible: impl IntoSignal<bool>) -> Self {
         let visible = visible.into_computed();
         self.visible = Some(match self.visible {
             Some(existing) => zip(existing, visible)
@@ -2646,7 +2646,7 @@ impl<C, T> NavigationView<C, T> {
     }
 
     /// Controls native navigation bar visibility (`true` means visible).
-    pub fn navigation_bar_visibility(mut self, visible: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn navigation_bar_visibility(mut self, visible: impl IntoSignal<bool>) -> Self {
         self.bar.hidden = visible.into_signal().map(|visible| !visible).computed();
         self
     }
@@ -2719,13 +2719,13 @@ impl<C, T> NavigationView<C, T> {
     ///
     /// Without this modifier, each backend uses the surrounding `Surface`
     /// theme token and its native material treatment.
-    pub fn navigation_bar_color(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn navigation_bar_color(mut self, color: impl IntoSignal<Color>) -> Self {
         self.bar.color = Some(BarColor::Unresolved(color.into_signal().computed()));
         self
     }
 
     /// Controls whether user and system initiated pop may begin.
-    pub fn navigation_pop_enabled(mut self, enabled: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn navigation_pop_enabled(mut self, enabled: impl IntoSignal<bool>) -> Self {
         self.state.pop_enabled = enabled.into_signal().computed();
         self
     }

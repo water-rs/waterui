@@ -40,7 +40,7 @@
 
 use alloc::rc::Rc;
 use core::fmt;
-use nami::{Binding, Computed, SignalExt, signal::IntoComputed};
+use nami::{Binding, Computed, SignalExt, signal::IntoSignal};
 use waterui_core::{
     AnyView, Environment, Str, View,
     backend::{Backend, ChildSlot},
@@ -1344,7 +1344,7 @@ impl IntoAccessibilityLabel<TextAccessibilityLabel> for StyledStr {
     }
 }
 
-impl<T: IntoComputed<Str>> IntoAccessibilityLabel<ComputedAccessibilityLabel> for T {
+impl<T: IntoSignal<Str>> IntoAccessibilityLabel<ComputedAccessibilityLabel> for T {
     fn into_accessibility_text(self) -> Text {
         Text::new(self.into_computed())
     }
@@ -1728,7 +1728,7 @@ impl<K: LabelKind> Label<K> {
     /// a contract violation: a debug build panics, a release build logs it
     /// and ignores the call.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl IntoSignalF32 + 'static) -> Self {
+    pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
         self.content
             .set_spacing(spacing.into_signal_f32().computed());
         self

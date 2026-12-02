@@ -11,7 +11,7 @@ use crate::label::{
 };
 use crate::size::ControlSize;
 use nami::watcher::BoxWatcherGuard;
-use nami::{Binding, Computed, Signal, SignalExt, signal::IntoComputed};
+use nami::{Binding, Computed, Signal, SignalExt, signal::IntoSignal};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::layout::StretchAxis;
 use waterui_core::{AnyView, Environment, Native, NativeView, View, contract_violation};
@@ -456,7 +456,7 @@ impl<L, T: StepperValue> Stepper<L, T> {
     ///
     /// A non-positive step panics in debug builds and logs and keeps the
     /// current step in release builds.
-    pub fn step(mut self, step: impl IntoComputed<T>) -> Self {
+    pub fn step(mut self, step: impl IntoSignal<T>) -> Self {
         let previous = self.step;
         let combined = step
             .into_computed()
@@ -490,7 +490,7 @@ impl<L, T: StepperValue> Stepper<L, T> {
     ///
     /// A reversed range panics in debug builds and logs and clamps in release
     /// builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<T>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<T>>) -> Self {
         let mapped = range
             .into_computed()
             .map(|range| sanitize_range(T::to_i64(*range.start())..=T::to_i64(*range.end())))

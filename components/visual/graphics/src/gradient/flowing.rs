@@ -2,7 +2,7 @@
 
 use nami::{Computed, SignalExt as _};
 use waterui_color::{Color, Working, WorkingColor, working::from_linear_srgb};
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{Environment, Str, View};
 use waterui_signal::IntoSignalF32;
 
@@ -77,7 +77,7 @@ impl FlowingGradient {
     /// The accessible name the gradient offers. An app's own `.a11y_label(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_label(mut self, label: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_label(mut self, label: impl IntoSignal<Option<Str>>) -> Self {
         self.label = label.into_computed();
         self
     }
@@ -85,7 +85,7 @@ impl FlowingGradient {
     /// The accessible value the gradient offers. An app's own `.a11y_value(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_value(mut self, value: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_value(mut self, value: impl IntoSignal<Option<Str>>) -> Self {
         self.value = value.into_computed();
         self
     }

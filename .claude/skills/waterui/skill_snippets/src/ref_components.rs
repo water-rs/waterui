@@ -510,7 +510,7 @@ pub fn components_block_14() {
     let _ = {
         let all = Binding::bool(false);
         let some_selected = Binding::bool(true);
-        // impl IntoComputed<bool>; dash indicator + mixed a11y, tap sets true
+        // impl IntoSignal<bool>; dash indicator + mixed a11y, tap sets true
         toggle("Select all", &all).checkbox().mixed(some_selected)
     };
     let _ = {
@@ -581,7 +581,7 @@ pub fn components_block_14() {
         }),))
     };
     let _ = {
-        progress(fraction) // impl IntoComputed<f64>
+        progress(fraction) // impl IntoSignal<f64>
     };
     let _ = {
         progress(fraction).label("Downloading") // its label is a modifier — the one exception
@@ -919,7 +919,7 @@ pub fn components_block_22() {
     let _ = text("t").font(font::Footnote);
     let _ = vstack((text("a"), text("b"))).font(font::Caption);
 
-    // `.line_limit(impl IntoComputed<Option<NonZeroUsize>>)` named in the prose.
+    // `.line_limit(impl IntoSignal<Option<NonZeroUsize>>)` named in the prose.
     use core::num::NonZeroUsize;
     let expanded = Binding::bool(false);
     let _ = text("t").line_limit(NonZeroUsize::new(2));
@@ -1105,7 +1105,7 @@ pub mod components_block_27 {
 
         let _ = {
             List::for_each(records.clone(), |r| text(r.title))
-                .editing(is_editing.clone()) // impl IntoComputed<bool>
+                .editing(is_editing.clone()) // impl IntoSignal<bool>
                 .on_delete(|ListDelete(id): ListDelete<u64>, mut s: AppState| {
                     if let Some(i) = s.rows.snapshot().iter().position(|r| r.id == id) {
                         let _ = s.rows.remove(i);
@@ -1393,7 +1393,7 @@ pub fn components_block_33() {
     let _ = {
         Calendar::new("Trip Date", &date) // month owned by config; `.visible_month(&shown)` optional
             .range(start..=end)
-            .decorated(marked_days.clone()) // impl IntoComputed<BTreeSet<Date>> — passive dots
+            .decorated(marked_days.clone()) // impl IntoSignal<BTreeSet<Date>> — passive dots
     };
 
     let _ = {

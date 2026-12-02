@@ -16,7 +16,7 @@ use waterkit_camera::{
     FrameConverter, MatrixCoefficients, TransferFunction, VideoColorInfo,
 };
 use waterui_core::layout::{ProposalSize, Size, StretchAxis, ViewDimensions};
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::reactive::{
     Binding, Computed, Signal as _, SignalExt as _, binding, impl_constant,
 };
@@ -478,7 +478,7 @@ impl CameraPreview {
     /// Controls whether the preview image is mirrored horizontally (typical for
     /// front-facing selfie cameras).
     #[must_use]
-    pub fn mirrored(mut self, mirrored: impl IntoComputed<bool>) -> Self {
+    pub fn mirrored(mut self, mirrored: impl IntoSignal<bool>) -> Self {
         self.mirrored = mirrored.into_computed();
         self
     }
@@ -486,7 +486,7 @@ impl CameraPreview {
     /// Applies an explicit [`CameraOrientation`] override on top of the
     /// camera's natural upright orientation.
     #[must_use]
-    pub fn orientation(mut self, orientation: impl IntoComputed<CameraOrientation>) -> Self {
+    pub fn orientation(mut self, orientation: impl IntoSignal<CameraOrientation>) -> Self {
         self.orientation = orientation.into_computed();
         self
     }

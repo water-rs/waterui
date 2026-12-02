@@ -7,7 +7,7 @@ use core::num::NonZeroUsize;
 use core::ops::{Add, AddAssign};
 use fmt::Display;
 
-use nami::signal::{IntoComputed, IntoSignal};
+use nami::signal::IntoSignal;
 use nami::{Binding, Computed, Signal, SignalExt};
 use suiteki::Str;
 use waterui_color::Color;
@@ -37,7 +37,7 @@ pub struct TextSelectable(Computed<bool>);
 impl TextSelectable {
     /// Creates a text-selectability scope from a reactive boolean signal.
     #[must_use]
-    pub fn new(selectable: impl IntoComputed<bool>) -> Self {
+    pub fn new(selectable: impl IntoSignal<bool>) -> Self {
         Self(selectable.into_computed())
     }
 
@@ -193,7 +193,7 @@ impl TextConfig {
     /// Creates a raw text config from styled content, set in the font it
     /// inherits ([`Font::default`]).
     #[must_use]
-    pub fn new(content: impl IntoComputed<StyledStr>) -> Self {
+    pub fn new(content: impl IntoSignal<StyledStr>) -> Self {
         Self {
             content: content.into_signal().map(StyledStr::from).computed(),
             font: Computed::constant(Font::default()),
@@ -411,7 +411,7 @@ impl Text {
     }
 
     /// Creates raw text from a computed styled string.
-    pub fn computed(content: impl IntoComputed<StyledStr>) -> Self {
+    pub fn computed(content: impl IntoSignal<StyledStr>) -> Self {
         Self::from_raw(TextConfig::new(content))
     }
 
@@ -561,7 +561,10 @@ impl Text {
     }
 
     /// Creates locale-formatted text.
-    pub fn format<T>(value: impl IntoComputed<T>, formatter: impl Formatter<T> + 'static) -> Self {
+    pub fn format<T: 'static>(
+        value: impl IntoSignal<T>,
+        formatter: impl Formatter<T> + 'static,
+    ) -> Self {
         Self::computed(
             value
                 .into_signal()
@@ -639,7 +642,7 @@ impl Text {
     /// the text and on each of its runs, so `.bold(true).body()` and
     /// `.body().bold(true)` are the same text. See
     /// [`Font::inherit`](crate::font::Font::inherit).
-    pub fn font(self, font: impl IntoSignal<Font> + 'static) -> Self {
+    pub fn font(self, font: impl IntoSignal<Font>) -> Self {
         self.map_font(font.into_signal().computed(), |base, font| {
             font.inherit(&base)
         })
@@ -647,7 +650,7 @@ impl Text {
 
     /// Sets the font size, keeping the font's slot; see
     /// [`Font::font_size`](crate::font::Font::font_size).
-    pub fn font_size(self, size: impl IntoSignal<f64> + 'static) -> Self {
+    pub fn font_size(self, size: impl IntoSignal<f64>) -> Self {
         #[allow(clippy::cast_possible_truncation)]
         let size = size.into_signal().map(|s| s as f32).computed();
         self.map_font(size, Font::font_size)
@@ -655,14 +658,14 @@ impl Text {
 
     /// Sets the font weight, keeping the font's slot; see
     /// [`Font::weight`](crate::font::Font::weight).
-    pub fn weight(self, weight: impl IntoSignal<FontWeight> + 'static) -> Self {
+    pub fn weight(self, weight: impl IntoSignal<FontWeight>) -> Self {
         self.map_font(weight.into_signal().computed(), |font, weight| {
             font.weight(weight)
         })
     }
 
     /// Applies a strikethrough to the text.
-    pub fn strikethrough(self, strikethrough: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn strikethrough(self, strikethrough: impl IntoSignal<bool>) -> Self {
         let strikethrough = strikethrough.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -675,7 +678,7 @@ impl Text {
     }
 
     /// Applies an underline to the text.
-    pub fn underline(self, underline: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn underline(self, underline: impl IntoSignal<bool>) -> Self {
         let underline = underline.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -693,7 +696,7 @@ impl Text {
     /// `Computed<Color>`, `Binding<Color>`, or any other `Signal<Output =
     /// Color>`. The styled-content pipeline subscribes to the signal so a
     /// changing binding re-emits the colored content automatically.
-    pub fn color(self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn color(self, color: impl IntoSignal<Color>) -> Self {
         let color = color.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -706,7 +709,7 @@ impl Text {
     }
 
     /// Sets the background color for the text.
-    pub fn background_color(self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn background_color(self, color: impl IntoSignal<Color>) -> Self {
         let color = color.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -719,7 +722,7 @@ impl Text {
     }
 
     /// Sets the paragraph alignment for multiline text layout.
-    pub fn text_align(self, alignment: impl IntoSignal<HorizontalAlignment> + 'static) -> Self {
+    pub fn text_align(self, alignment: impl IntoSignal<HorizontalAlignment>) -> Self {
         let alignment = alignment.into_signal().computed();
         self.map_config(move |mut config| {
             config.paragraph_alignment = alignment.clone();
@@ -735,7 +738,7 @@ impl Text {
     /// the view. Text past the limit is truncated at the last visible line,
     /// with a trailing ellipsis where the backend's native text machinery
     /// provides one.
-    pub fn line_limit(self, limit: impl IntoComputed<Option<NonZeroUsize>>) -> Self {
+    pub fn line_limit(self, limit: impl IntoSignal<Option<NonZeroUsize>>) -> Self {
         let limit = limit.into_computed();
         self.map_config(move |mut config| {
             config.line_limit = limit.clone();
@@ -765,18 +768,18 @@ impl Text {
     /// instead. Text with no font or text style takes the platform's plain
     /// bold (Bold on macOS), while a text style takes its own bold (`.body()`
     /// is Semibold on macOS). See [`Font::bold`](crate::font::Font::bold).
-    pub fn bold(self, bold: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn bold(self, bold: impl IntoSignal<bool>) -> Self {
         self.map_font(bold.into_signal().computed(), Font::bold)
     }
 
     /// Asks for the platform's fixed-pitch face when `monospaced` is `true`,
     /// keeping the font's slot, size and weight.
-    pub fn monospaced(self, monospaced: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn monospaced(self, monospaced: impl IntoSignal<bool>) -> Self {
         self.map_font(monospaced.into_signal().computed(), Font::monospaced)
     }
 
     /// Sets the italic style.
-    pub fn italic(self, is_italic: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn italic(self, is_italic: impl IntoSignal<bool>) -> Self {
         let is_italic = is_italic.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -792,7 +795,7 @@ impl Text {
     ///
     /// An explicit leaf call overrides any enclosing [`TextSelectable`] scope.
     /// Defaults to `false` when neither a scope nor a leaf override is present.
-    pub fn selectable(mut self, selectable: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn selectable(mut self, selectable: impl IntoSignal<bool>) -> Self {
         self.selectable = Some(selectable.into_signal().computed());
         self
     }
