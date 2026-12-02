@@ -8,7 +8,7 @@
 
 use alloc::collections::BTreeSet;
 use nami::collection::Collection;
-use nami::{Binding, Computed, signal::IntoComputed};
+use nami::{Binding, Computed, signal::IntoSignal};
 
 use crate::selection_support::{SelectionThemed, WithId};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
@@ -379,7 +379,7 @@ where
     ///
     /// When edit mode is enabled, delete buttons and drag handles are shown.
     #[must_use]
-    pub fn editing(self, editing: impl IntoComputed<bool>) -> ListBuilder<V> {
+    pub fn editing(self, editing: impl IntoSignal<bool>) -> ListBuilder<V> {
         self.builder().editing(editing)
     }
 
@@ -699,7 +699,7 @@ where
 
     /// Enables edit mode with the given reactive signal.
     #[must_use]
-    pub fn editing(mut self, editing: impl IntoComputed<bool>) -> Self {
+    pub fn editing(mut self, editing: impl IntoSignal<bool>) -> Self {
         self.editing = editing.into_computed();
         self
     }

@@ -16,7 +16,7 @@ use std::path::Path;
 use futures::stream::{self, StreamExt};
 use waterkit_dialog::{DialogError, LoadedMedia, MediaType, PhotoPicker as KitPhotoPicker};
 use waterui_controls::{IntoLabel, button};
-use waterui_core::reactive::{impl_constant, signal::IntoComputed};
+use waterui_core::reactive::{impl_constant, signal::IntoSignal};
 use waterui_core::{Binding, Computed, Environment, Signal, Str, View, contract_violation};
 
 use crate::Media;
@@ -163,7 +163,7 @@ where
 {
     /// Sets the media filter for this picker.
     #[must_use]
-    pub fn filter(mut self, filter: impl IntoComputed<MediaFilter>) -> Self {
+    pub fn filter(mut self, filter: impl IntoSignal<MediaFilter>) -> Self {
         self.filter = filter.into_computed();
         self
     }

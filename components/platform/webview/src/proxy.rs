@@ -20,7 +20,7 @@ use std::{future::ready, pin::Pin};
 use suiteki::Str;
 use waterui_core::extract::{ExtractionState, Extractor, State};
 #[cfg(not(target_arch = "wasm32"))]
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{
     Binding, Computed, Environment, Error, binding, contract_violation, impl_debug,
 };
@@ -387,7 +387,7 @@ impl WebViewProxy {
 
     #[cfg(not(target_arch = "wasm32"))]
     /// Enables or disables redirect following.
-    pub fn set_redirects_enabled(&self, enabled: impl IntoComputed<bool>) {
+    pub fn set_redirects_enabled(&self, enabled: impl IntoSignal<bool>) {
         if let Some(handle) = self.resolve() {
             handle.set_redirects_enabled(enabled);
         }

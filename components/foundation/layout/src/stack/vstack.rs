@@ -284,7 +284,7 @@ impl<C: ViewSequence> VStack<(C,)> {
     /// by [`VStack::spacing`].
     pub fn new(
         alignment: impl Into<HorizontalAlignment>,
-        spacing: impl IntoSignalF32 + 'static,
+        spacing: impl IntoSignalF32,
         contents: C,
     ) -> Self {
         Self {
@@ -321,7 +321,7 @@ impl<C> VStack<C> {
     /// Accepts any numeric literal or signal of `f32`. Signal changes invalidate
     /// only this stack's layout.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl IntoSignalF32 + 'static) -> Self {
+    pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
         self.layout.spacing = spacing.into_signal_f32().computed();
         self
     }

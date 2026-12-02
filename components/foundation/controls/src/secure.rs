@@ -1,6 +1,6 @@
 //! Secure and dynamic-range metadata.
 
-use nami::{Computed, signal::IntoComputed};
+use nami::{Computed, signal::IntoSignal};
 use waterui_core::metadata::MetadataKey;
 
 /// Secure metadata for secure fields.
@@ -59,7 +59,7 @@ impl MetadataKey for DynamicRangeMetadata {}
 impl DynamicRangeMetadata {
     /// Creates dynamic-range metadata from a constant or reactive value.
     #[must_use]
-    pub fn new(range: impl IntoComputed<DynamicRange>) -> Self {
+    pub fn new(range: impl IntoSignal<DynamicRange>) -> Self {
         Self {
             range: range.into_computed(),
         }

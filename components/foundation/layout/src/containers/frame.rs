@@ -430,7 +430,7 @@ impl<C: View> Frame<C> {
     /// `Computed<f32>`, `Binding<f32>`, …). Signal changes invalidate only this
     /// frame's native layout.
     #[must_use]
-    pub fn width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn width(mut self, width: impl IntoSignalF32) -> Self {
         let width = width.into_signal_f32().computed();
         self.layout.min_width = Some(width.clone());
         self.layout.ideal_width = Some(width.clone());
@@ -440,7 +440,7 @@ impl<C: View> Frame<C> {
 
     /// Sets the ideal height of the frame.
     #[must_use]
-    pub fn height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn height(mut self, height: impl IntoSignalF32) -> Self {
         let height = height.into_signal_f32().computed();
         self.layout.min_height = Some(height.clone());
         self.layout.ideal_height = Some(height.clone());
@@ -454,7 +454,7 @@ impl<C: View> Frame<C> {
     /// which pins all three constraints, it leaves the frame free to be smaller
     /// or larger when the parent does have a size in mind.
     #[must_use]
-    pub fn ideal_width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn ideal_width(mut self, width: impl IntoSignalF32) -> Self {
         self.layout.ideal_width = Some(width.into_signal_f32().computed());
         self
     }
@@ -463,35 +463,35 @@ impl<C: View> Frame<C> {
     ///
     /// This is `SwiftUI`'s `.frame(idealHeight:)`; see [`ideal_width`](Self::ideal_width).
     #[must_use]
-    pub fn ideal_height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn ideal_height(mut self, height: impl IntoSignalF32) -> Self {
         self.layout.ideal_height = Some(height.into_signal_f32().computed());
         self
     }
 
     /// Sets the minimum width of the frame.
     #[must_use]
-    pub fn min_width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn min_width(mut self, width: impl IntoSignalF32) -> Self {
         self.layout.min_width = Some(width.into_signal_f32().computed());
         self
     }
 
     /// Sets the maximum width of the frame.
     #[must_use]
-    pub fn max_width(mut self, width: impl IntoSignalF32 + 'static) -> Self {
+    pub fn max_width(mut self, width: impl IntoSignalF32) -> Self {
         self.layout.max_width = Some(width.into_signal_f32().computed());
         self
     }
 
     /// Sets the minimum height of the frame.
     #[must_use]
-    pub fn min_height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn min_height(mut self, height: impl IntoSignalF32) -> Self {
         self.layout.min_height = Some(height.into_signal_f32().computed());
         self
     }
 
     /// Sets the maximum height of the frame.
     #[must_use]
-    pub fn max_height(mut self, height: impl IntoSignalF32 + 'static) -> Self {
+    pub fn max_height(mut self, height: impl IntoSignalF32) -> Self {
         self.layout.max_height = Some(height.into_signal_f32().computed());
         self
     }

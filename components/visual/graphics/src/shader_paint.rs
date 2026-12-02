@@ -35,7 +35,7 @@ use nami::watcher::BoxWatcherGuard;
 use nami::watcher::{Context as WatchContext, WatcherGuard};
 use nami::{Computed, Signal, SignalExt};
 use waterui_core::layout::StretchAxis;
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{Environment, Native, NativeView, Str, View, contract_violation};
 use waterui_signal::IntoSignalF32;
 
@@ -106,7 +106,7 @@ impl ShaderPaintView {
     /// Whether the shader re-renders every frame so `uniforms.time` advances,
     /// following a signal.
     #[must_use]
-    pub fn continuous(mut self, continuous: impl IntoComputed<bool>) -> Self {
+    pub fn continuous(mut self, continuous: impl IntoSignal<bool>) -> Self {
         self.continuous = continuous.into_computed();
         self
     }
@@ -171,7 +171,7 @@ impl ShaderPaintView {
     /// The accessible name the shader offers. An app's own `.a11y_label(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_label(mut self, label: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_label(mut self, label: impl IntoSignal<Option<Str>>) -> Self {
         self.label = label.into_computed();
         self
     }
@@ -179,7 +179,7 @@ impl ShaderPaintView {
     /// The accessible value the shader offers. An app's own `.a11y_value(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_value(mut self, value: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_value(mut self, value: impl IntoSignal<Option<Str>>) -> Self {
         self.value = value.into_computed();
         self
     }

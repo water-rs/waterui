@@ -1,6 +1,6 @@
 //! Refresh-rate vote types shared across `WaterUI`, the Cherenkov engine, and backends.
 
-use nami::{Computed, signal::IntoComputed};
+use nami::{Computed, signal::IntoSignal};
 use waterui_core::metadata::MetadataKey;
 pub use waterui_frame_rate::FrameRate;
 
@@ -14,7 +14,7 @@ impl MetadataKey for FrameRateVote {}
 impl FrameRateVote {
     /// Creates a new frame-rate vote from a constant or reactive signal.
     #[must_use]
-    pub fn new(rate: impl IntoComputed<Option<FrameRate>>) -> Self {
+    pub fn new(rate: impl IntoSignal<Option<FrameRate>>) -> Self {
         Self(rate.into_computed())
     }
 

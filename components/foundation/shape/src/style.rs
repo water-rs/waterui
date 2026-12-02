@@ -1,9 +1,6 @@
 //! Visual shadow and transform metadata types (`Shadow`, `Scale`, `Rotation`, `Offset`).
 
-use nami::{
-    Computed, SignalExt,
-    signal::{IntoComputed, IntoSignal},
-};
+use nami::{Computed, SignalExt, signal::IntoSignal};
 use waterui_animation::Angle;
 use waterui_core::metadata::MetadataKey;
 use waterui_graphics::color::Color;
@@ -68,7 +65,7 @@ impl MetadataKey for Shadow {}
 impl Shadow {
     /// Sets the shadow color.
     #[must_use]
-    pub fn color(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn color(mut self, color: impl IntoSignal<Color>) -> Self {
         self.color = Color::from_signal(color);
         self
     }
@@ -332,7 +329,7 @@ impl MetadataKey for Rotation {}
 impl Rotation {
     /// Creates a rotation transform around center.
     #[must_use]
-    pub fn new(angle: impl IntoComputed<Angle>) -> Self {
+    pub fn new(angle: impl IntoSignal<Angle>) -> Self {
         Self {
             angle: angle.into_computed(),
             anchor: Anchor::CENTER,
@@ -341,7 +338,7 @@ impl Rotation {
 
     /// Creates a rotation transform around a specific anchor point.
     #[must_use]
-    pub fn from_anchor(angle: impl IntoComputed<Angle>, anchor: Anchor) -> Self {
+    pub fn from_anchor(angle: impl IntoSignal<Angle>, anchor: Anchor) -> Self {
         Self {
             angle: angle.into_computed(),
             anchor,

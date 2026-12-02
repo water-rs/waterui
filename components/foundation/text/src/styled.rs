@@ -7,7 +7,7 @@ use crate::{
 };
 use alloc::{string::String, vec::Vec};
 use core::ops::AddAssign;
-use nami::signal::{IntoComputed, IntoSignal};
+use nami::signal::IntoSignal;
 use nami::{Signal, impl_constant};
 #[cfg(feature = "markdown")]
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
@@ -95,14 +95,14 @@ impl Style {
 
     /// Sets the text color.
     #[must_use]
-    pub fn foreground(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn foreground(mut self, color: impl IntoSignal<Color>) -> Self {
         self.foreground = Some(Color::from_signal(color));
         self
     }
 
     /// Sets the background color.
     #[must_use]
-    pub fn background(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn background(mut self, color: impl IntoSignal<Color>) -> Self {
         self.background = Some(Color::from_signal(color));
         self
     }
@@ -428,7 +428,7 @@ impl StyledStr {
     #[must_use]
     pub fn on_tap<E, Args>(
         mut self,
-        payload: impl IntoComputed<E>,
+        payload: impl IntoSignal<E>,
         mut handler: impl EventHandler<E, Args>,
     ) -> Self
     where
@@ -503,14 +503,14 @@ impl StyledStr {
 
     /// Sets the foreground color for all chunks.
     #[must_use]
-    pub fn foreground(self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn foreground(self, color: impl IntoSignal<Color>) -> Self {
         let color = Color::from_signal(color);
         self.apply_style(|s| s.foreground = Some(color.clone()))
     }
 
     /// Sets the background color for all chunks.
     #[must_use]
-    pub fn background_color(self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn background_color(self, color: impl IntoSignal<Color>) -> Self {
         let color = Color::from_signal(color);
         self.apply_style(|s| s.background = Some(color.clone()))
     }

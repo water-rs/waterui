@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::{Binding, Computed, Signal as _, SignalExt as _};
 use waterui_accessibility::{
     AccessibilityRole, AccessibilityState, AccessibilityStateSignal, default_role,
@@ -836,7 +836,7 @@ impl<L, Style> Toggle<L, Style> {
     /// While mixed, a checkbox draws its indeterminate dash and announces a
     /// mixed state to assistive technology; activating it sets the binding to
     /// `true`.
-    pub fn mixed(mut self, mixed: impl IntoComputed<bool>) -> Self {
+    pub fn mixed(mut self, mixed: impl IntoSignal<bool>) -> Self {
         self.mixed = mixed.into_computed();
         self
     }

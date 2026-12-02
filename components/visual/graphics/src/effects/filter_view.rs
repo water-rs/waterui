@@ -78,7 +78,7 @@ pub use filtrate::{
 pub use filtrate::{Filter, FilterImage, LutImage, Reach};
 #[cfg(feature = "gpu")]
 use nami::SignalExt;
-use nami::{Signal, signal::IntoComputed, watcher::Metadata};
+use nami::{Signal, signal::IntoSignal, watcher::Metadata};
 use waterui_animation::Angle;
 use waterui_animation::animation::ChangeAnimation;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
@@ -277,7 +277,7 @@ impl OutputSizeState {
         self.watchers.subscribe(callback)
     }
 
-    fn bind(&self, value: impl IntoComputed<OutputSize>, guards: &mut ParamGuards) {
+    fn bind(&self, value: impl IntoSignal<OutputSize>, guards: &mut ParamGuards) {
         let value = value.into_computed();
         self.policy.store(Arc::new(Some(value.snapshot())));
         let policy = Arc::clone(&self.policy);
@@ -308,7 +308,7 @@ impl ParamGuards {
     }
 
     /// Binds an angle signal (converting to degrees for `filtrate` shaders) to a new [`Reactive`] slot.
-    pub fn bind_angle(&mut self, value: impl IntoComputed<Angle>) -> Reactive {
+    pub fn bind_angle(&mut self, value: impl IntoSignal<Angle>) -> Reactive {
         let signal = value.into_computed();
         let slot = Arc::new(Slot {
             value: AtomicU32::new(signal.snapshot().to_degrees().to_bits()),
@@ -325,7 +325,7 @@ impl ParamGuards {
 
     fn bind_slice<T: Clone + 'static, const N: usize>(
         &mut self,
-        value: impl IntoComputed<T>,
+        value: impl IntoSignal<T>,
         flatten: fn(&T) -> [f32; N],
     ) -> [Reactive; N] {
         let signal = value.into_computed();
@@ -912,7 +912,7 @@ impl AnyEffect {
         WatchGuard::new(self.output_size.watch(Arc::new(callback)))
     }
 
-    fn bind_output_size(&self, size: impl IntoComputed<OutputSize>, guards: &mut ParamGuards) {
+    fn bind_output_size(&self, size: impl IntoSignal<OutputSize>, guards: &mut ParamGuards) {
         self.output_size.bind(size, guards);
     }
 }
@@ -1011,7 +1011,7 @@ pub struct FilteredView<C> {
 impl<C> FilteredView<C> {
     /// Sets the output texture dimensions without changing layout.
     #[must_use]
-    pub fn output_size(mut self, size: impl IntoComputed<OutputSize>) -> Self {
+    pub fn output_size(mut self, size: impl IntoSignal<OutputSize>) -> Self {
         self.effect.bind_output_size(size, &mut self.guards);
         self
     }
@@ -1087,7 +1087,7 @@ impl<V: View, E: filtrate::Effect + RenderTransfer> WithEffect<V, E> {
 
     /// Sets the output texture dimensions without changing layout.
     #[must_use]
-    pub fn output_size(mut self, size: impl IntoComputed<OutputSize>) -> Self {
+    pub fn output_size(mut self, size: impl IntoSignal<OutputSize>) -> Self {
         self.output_size.bind(size, &mut self.guards);
         self
     }
@@ -1126,7 +1126,7 @@ impl<V: View> WithEffect<V, filtrate::ShaderEffect> {
     /// `true` the effect asks its host for another frame after each one it
     /// renders — the reactive form of [`filtrate::ShaderEffect::continuous`].
     #[must_use]
-    pub fn continuous(mut self, continuous: impl IntoComputed<bool>) -> Self {
+    pub fn continuous(mut self, continuous: impl IntoSignal<bool>) -> Self {
         let flag = self.guards.bind(continuous.into_computed().map(f32::from));
         let (effect, guard) = self.effect.watch_continuous(&flag);
         self.effect = effect;
@@ -1414,7 +1414,7 @@ define_filter_shortcuts! {
     }
 
     /// Apply a hue rotation filter.
-    fn hue_rotation<T: IntoComputed<Angle>>(angle: T) -> HueRotation {
+    fn hue_rotation<T: IntoSignal<Angle>>(angle: T) -> HueRotation {
         bound |guards| filtrate::filters::HueRotation(guards.bind_angle(angle))
     }
 
@@ -1532,7 +1532,7 @@ define_filter_shortcuts! {
     }
 
     /// Apply directional motion blur.
-    fn motion_blur<R: IntoSignalF32, A: IntoComputed<Angle>>(radius: R, angle: A) -> MotionBlur {
+    fn motion_blur<R: IntoSignalF32, A: IntoSignal<Angle>>(radius: R, angle: A) -> MotionBlur {
         bound |guards| filtrate::filters::MotionBlur(guards.bind(radius), guards.bind_angle(angle))
     }
 
@@ -1573,7 +1573,7 @@ define_filter_shortcuts! {
     }
 
     /// Apply a 3x4 color matrix transform.
-    fn color_matrix(matrix: impl IntoComputed<[[f32; 4]; 3]>) -> ColorMatrix {
+    fn color_matrix(matrix: impl IntoSignal<[[f32; 4]; 3]>) -> ColorMatrix {
         bound |guards| {
             let params = guards.bind_slice(matrix, flatten_color_matrix);
             filtrate::filters::ColorMatrix(params)
@@ -1649,7 +1649,7 @@ define_filter_shortcuts! {
         T: IntoSignalF32,
         U: IntoSignalF32,
         V: IntoSignalF32,
-        W: IntoComputed<Angle>,
+        W: IntoSignal<Angle>,
     >(
         center_x: T,
         center_y: U,
@@ -1669,7 +1669,7 @@ define_filter_shortcuts! {
         T: IntoSignalF32,
         U: IntoSignalF32,
         V: IntoSignalF32,
-        W: IntoComputed<Angle>,
+        W: IntoSignal<Angle>,
     >(
         center_x: T,
         center_y: U,
@@ -1685,7 +1685,7 @@ define_filter_shortcuts! {
     }
 
     /// Warp a source quadrilateral into the output rectangle.
-    fn perspective_transform(quad: impl IntoComputed<[[f32; 2]; 4]>) -> PerspectiveTransform {
+    fn perspective_transform(quad: impl IntoSignal<[[f32; 2]; 4]>) -> PerspectiveTransform {
         bound |guards| {
             let params = guards.bind_slice(quad, flatten_quad);
             filtrate::filters::PerspectiveTransform(params)
@@ -1693,7 +1693,7 @@ define_filter_shortcuts! {
     }
 
     /// Correct a perspective-skewed quadrilateral back to a rectangle.
-    fn perspective_correction(quad: impl IntoComputed<[[f32; 2]; 4]>) -> PerspectiveCorrection {
+    fn perspective_correction(quad: impl IntoSignal<[[f32; 2]; 4]>) -> PerspectiveCorrection {
         bound |guards| {
             let params = guards.bind_slice(quad, flatten_quad);
             filtrate::filters::PerspectiveCorrection(params)
@@ -1716,7 +1716,7 @@ define_filter_shortcuts! {
     }
 
     /// Apply a dot halftone effect.
-    fn dot_halftone<T: IntoSignalF32, U: IntoComputed<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
+    fn dot_halftone<T: IntoSignalF32, U: IntoSignal<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
         scale: T,
         angle: U,
         center_x: V,
@@ -1731,7 +1731,7 @@ define_filter_shortcuts! {
     }
 
     /// Apply a line halftone effect.
-    fn line_halftone<T: IntoSignalF32, U: IntoComputed<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
+    fn line_halftone<T: IntoSignalF32, U: IntoSignal<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
         scale: T,
         angle: U,
         center_x: V,
@@ -1746,7 +1746,7 @@ define_filter_shortcuts! {
     }
 
     /// Apply a kaleidoscope effect.
-    fn kaleidoscope<T: IntoSignalF32, U: IntoComputed<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
+    fn kaleidoscope<T: IntoSignalF32, U: IntoSignal<Angle>, V: IntoSignalF32, W: IntoSignalF32>(
         segments: T,
         angle: U,
         center_x: V,

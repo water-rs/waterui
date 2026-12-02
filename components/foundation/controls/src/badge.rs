@@ -1,9 +1,6 @@
 //! Shared badge value vocabulary and badge overlay component.
 
-use nami::{
-    Computed, SignalExt as _, impl_constant,
-    signal::{IntoComputed, IntoSignal},
-};
+use nami::{Computed, SignalExt as _, impl_constant, signal::IntoSignal};
 use waterui_color::{Color, token::Error as ErrorColor};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::{AnyView, Environment, Native, NativeView, View};
@@ -121,7 +118,7 @@ impl<C: View> Badge<C> {
     ///
     /// The badge color defaults to the theme's `Error` slot; backends render
     /// the platform error color unless `.color(..)` overrides it.
-    pub fn new(value: impl IntoComputed<BadgeValue>, content: C) -> Self {
+    pub fn new(value: impl IntoSignal<BadgeValue>, content: C) -> Self {
         Self(BadgeConfig {
             value: value.into_computed(),
             content,
@@ -130,7 +127,7 @@ impl<C: View> Badge<C> {
     }
 
     /// Sets the color of the badge.
-    pub fn color(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn color(mut self, color: impl IntoSignal<Color>) -> Self {
         self.0.color = color.into_signal().computed();
         self
     }

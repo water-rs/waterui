@@ -3,7 +3,7 @@
 //! This module provides cursor style customization for views on platforms
 //! that support pointer cursors (macOS, iPadOS with trackpad, Android API 24+).
 
-use nami::{Computed, impl_constant, signal::IntoComputed};
+use nami::{Computed, impl_constant, signal::IntoSignal};
 use waterui_core::metadata::MetadataKey;
 
 /// Cursor styles that can be displayed when hovering over a view.
@@ -81,7 +81,7 @@ impl Cursor {
 
     /// Creates a new cursor metadata with the given style.
     #[must_use]
-    pub fn new(style: impl IntoComputed<CursorStyle>) -> Self {
+    pub fn new(style: impl IntoSignal<CursorStyle>) -> Self {
         Self {
             style: style.into_computed(),
         }

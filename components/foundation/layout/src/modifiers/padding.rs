@@ -1,7 +1,7 @@
 //! Padding layouts that inset a child by fixed edge distances.
 
 use alloc::{vec, vec::Vec};
-use nami::{Computed, Signal, signal::IntoComputed, watcher::BoxWatcherGuard};
+use nami::{Computed, Signal, signal::IntoSignal, watcher::BoxWatcherGuard};
 use waterui_core::{View, layout::LayoutInvalidationCallback};
 
 use crate::{
@@ -374,7 +374,7 @@ pub struct Padding<C> {
 
 impl<C: View> Padding<C> {
     /// Wraps a view with custom `edges`.
-    pub fn new(edges: impl IntoComputed<EdgeInsets>, content: C) -> Self {
+    pub fn new(edges: impl IntoSignal<EdgeInsets>, content: C) -> Self {
         Self {
             layout: PaddingLayout {
                 edges: edges.into_computed(),

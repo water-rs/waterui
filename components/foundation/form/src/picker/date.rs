@@ -4,7 +4,7 @@ use alloc::string::{String, ToString};
 use core::{marker::PhantomData, ops::RangeInclusive};
 
 pub use jiff::civil::{Date, DateTime, Time};
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::watcher::BoxWatcherGuard;
 use nami::{Binding, Computed, Signal, SignalExt};
 use waterui_controls::label::{ControlLabel, Label, LabelKind};
@@ -408,7 +408,7 @@ impl<L, T: DatePickable> DatePicker<L, T> {
     ///
     /// A reversed range panics in debug builds and logs and clamps in release
     /// builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<T>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<T>>) -> Self {
         let mapped = range
             .into_computed()
             .map(|range| sanitize_range(T::into_picker_range(range)))

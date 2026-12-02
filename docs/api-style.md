@@ -214,8 +214,8 @@ for the list of currently-registered value types.
 ## 8. `impl_constant!` over manual wrappers
 
 If you find yourself writing `Computed::constant(value)` or
-`Binding::container(static_value)` to satisfy an `impl IntoSignal<T>` /
-`impl IntoComputed<T>` parameter, the type probably wants
+`Binding::container(static_value)` to satisfy an `impl IntoSignal<T>`
+parameter, the type probably wants
 `impl_constant!`. Add it to the type's defining module instead of forcing
 every call site to wrap.
 
@@ -270,7 +270,7 @@ while keeping the declaration armed.
 
 ## 11. Dynamic range → `.dynamic_range(DynamicRange)`
 
-For HDR/SDR control on a subtree, use `ViewExt::dynamic_range(impl IntoComputed<DynamicRange>)`
+For HDR/SDR control on a subtree, use `ViewExt::dynamic_range(impl IntoSignal<DynamicRange>)`
 (or `Avatar::dynamic_range` on an avatar), attaching `DynamicRangeMetadata`.
 `DynamicRange { Standard, High }` is `impl_constant!`-registered and accepts both
 plain constants and reactive signals.

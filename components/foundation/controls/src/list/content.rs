@@ -32,7 +32,7 @@
 use alloc::vec::Vec;
 
 use nami::collection::Collection;
-use nami::signal::{IntoComputed, IntoSignal};
+use nami::signal::IntoSignal;
 use waterui_color::Color;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::env::with;
@@ -513,7 +513,7 @@ impl<L> Row<L> {
     /// Accepts any [`IntoSignal<Color>`]: a constant colour, a theme token such
     /// as `Accent` or `MutedForeground`, or a reactive colour signal.
     #[must_use]
-    pub fn value_color(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn value_color(mut self, color: impl IntoSignal<Color>) -> Self {
         self.value_color = Some(Color::from_signal(color));
         self
     }

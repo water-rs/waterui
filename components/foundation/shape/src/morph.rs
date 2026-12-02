@@ -9,7 +9,7 @@
 
 use core::time::Duration;
 
-use nami::{Computed, SignalExt as _, signal::IntoComputed};
+use nami::{Computed, SignalExt as _, signal::IntoSignal};
 use waterui_animation::Angle;
 use waterui_animation::animation::{Animation, Repeat};
 use waterui_core::layout::{Point, Size};
@@ -214,7 +214,7 @@ impl MorphShape {
     ///
     /// When set, this takes precedence over the time-based animation config.
     #[must_use]
-    pub fn progress(mut self, progress: impl IntoComputed<f32>) -> Self {
+    pub fn progress(mut self, progress: impl IntoSignal<f32>) -> Self {
         self.progress = Some(progress.into_computed());
         self
     }

@@ -88,7 +88,7 @@ Common modifiers on stacks:
 .padding()  /  .padding_with(16.0)  /  .padding_with(EdgeInsets::vertical(10.0).with_horizontal(16.0))
 ```
 
-`.padding()` is 14 pt on every edge. `.padding_with` takes `impl IntoComputed<EdgeInsets>`: a
+`.padding()` is 14 pt on every edge. `.padding_with` takes `impl IntoSignal<EdgeInsets>`: a
 bare number (every edge), a `[top, leading, bottom, trailing]` array, an `EdgeInsets` (using
 `EdgeInsets::vertical(v)` / `EdgeInsets::horizontal(h)` and `.with_horizontal(h)` /
 `.with_vertical(v)` / `.with_top(..)` for named axes), or a signal of one.
@@ -375,7 +375,7 @@ hstack((
 
 toggle("Wi-Fi", &enabled)                   // &Binding<bool>
 Toggle::new("Wi-Fi", &enabled).style(ToggleStyle::Switch)     // Automatic | Switch | Checkbox; .switch() / .checkbox()
-toggle("Select all", &all).checkbox().mixed(some_selected)    // impl IntoComputed<bool>; dash indicator + mixed a11y, tap sets true
+toggle("Select all", &all).checkbox().mixed(some_selected)    // impl IntoSignal<bool>; dash indicator + mixed a11y, tap sets true
 slider("Volume", &level).range(0.0..=1.0)   // &Binding<T: SliderValue> (f32, f64, ints); range/step accept signals
 slider("Volume", &level).size(ControlSize::Large)      // sliders default ExtraSmall
     .value_formatter(|v| Str::from(format!("{v:.0}"))) // shown above the thumb while dragging
@@ -409,7 +409,7 @@ TextField::new("Note", &note).selection_menu((
         selection.replace(&marked);
     }),
 ))
-progress(fraction)                          // impl IntoComputed<f64>
+progress(fraction)                          // impl IntoSignal<f64>
 progress(fraction).label("Downloading")     // its label is a modifier — the one exception
 progress(fraction).style(ProgressStyle::Circular)  // or Linear / Loading (shorthands: .circular(), .linear())
 loading()                                   // indeterminate progress
@@ -424,14 +424,14 @@ pointing-hand cursor on pointer platforms. `.size(ControlSize)` is available on
 `DatePicker`; omitting it inherits the nearest ambient `.control_size(ControlSize)`
 from the surrounding subtree (`ControlSize` is a `Plugin` with concrete variants
 `ExtraSmall`..=`ExtraLarge`) before falling back to each control's default (`ExtraSmall`
-for `Slider`, `Small` for the other seven). `TextField::line_limit(impl IntoComputed<Option<NonZeroUsize>>)` caps the
+for `Slider`, `Small` for the other seven). `TextField::line_limit(impl IntoSignal<Option<NonZeroUsize>>)` caps the
 lines (pass `None` for unlimited multi-line input, or a signal to toggle it); `TextField::new(label, &value)` accepts both `&Binding<Str>` and `&Binding<StyledStr>` via `TextFieldValue`. `Switch` and `checkbox` map to different accessibility roles (`SWITCH` vs `CHECKBOX`), which matters to
 tests. `ToggleStyle::Automatic` reads the ambient `ToggleStyle` installed in the environment
 (`.with(ToggleStyle::...)`) first, then the backend's platform default (`Switch` on
 Hydrolysis and iOS, `Checkbox` on macOS AppKit). On Hydrolysis, `Role::toggle(ToggleStyle::Automatic)`
 maps to `Role::SWITCH`. A switch with a visible label fills the
 width it is offered (label leading, switch trailing); a checkbox and a toggle with a
-hidden label are content-sized. Chaining `.mixed(signal)` (`impl IntoComputed<bool>`) on a
+hidden label are content-sized. Chaining `.mixed(signal)` (`impl IntoSignal<bool>`) on a
 checkbox renders the indeterminate dash and reports `CheckedState::Mixed` while the signal
 is `true`, and activating it resolves the binding to `true`.
 
@@ -667,20 +667,20 @@ Both carry the full font API:
 ```
 
 `.bold(..)`, `.monospaced(..)`, `.italic(..)`, `.underline(..)`, and `.strikethrough(..)` all take `impl IntoSignal<bool>` — a `bool` literal or a reactive signal of one.
-`.line_limit(impl IntoComputed<Option<NonZeroUsize>>)` truncates past that many lines (pass `None` or a signal to expand/collapse). `.text_align(HorizontalAlignment::Center)`
+`.line_limit(impl IntoSignal<Option<NonZeroUsize>>)` truncates past that many lines (pass `None` or a signal to expand/collapse). `.text_align(HorizontalAlignment::Center)`
 sets the paragraph alignment of multiline text (a signal works too) and
 `.background_color(color)` paints behind the text run.
 
 Static text is non-selectable by default so it stays transparent to surrounding button,
 row, and gesture hit-testing. Opt in per leaf with `text(..).selectable(impl IntoSignal<bool>)`
-or across a subtree with `view.text_selectable(impl IntoComputed<bool>)` (which installs
+or across a subtree with `view.text_selectable(impl IntoSignal<bool>)` (which installs
 the `TextSelectable` environment plugin). An explicit leaf `.selectable(..)` overrides an
 enclosing `.text_selectable(..)` scope, and reactive `Binding<bool>` / `Computed<bool>`
 signals toggle read-only selection and copy in place.
 
 `StyledStr` (`waterui::text::StyledStr`; what `TextField::new` and `text(..)` also accept) takes
 `.strikethrough(bool)` beside `.underline(bool)`, and `.on_tap(payload, handler)` makes the
-whole string a tappable span: the handler receives the payload (`impl IntoComputed<E>`,
+whole string a tappable span: the handler receives the payload (`impl IntoSignal<E>`,
 read at tap time, so a `Binding` reports its latest value); a second `.on_tap` replaces the
 first: `text(StyledStr::plain("Terms").on_tap("terms", |page: &'static str| open(page)))`.
 
@@ -710,7 +710,7 @@ resolves to. Changing the signal re-resolves the font in place; the text is not 
 Code blocks (feature `highlight`, on by default) are a syntax-highlighted block with a
 header naming the language and a copy button. `code(language, content)` and `Code::new`
 accept any `impl Into<CodeLanguage>` — a typed `Language` or any string token such as
-`"rust"` or `"mermaid"` — and any `impl IntoComputed<Str>` for `content` (static text or a
+`"rust"` or `"mermaid"` — and any `impl IntoSignal<Str>` for `content` (static text or a
 reactive `Binding<Str>` / `Computed<Str>` that re-highlights in place without `watch`).
 Unrecognized language tokens render as `Language::Plaintext` without panicking, keep the
 original token as `CodeConfig::info`, and display it in the header. `Code` owns the copy;
@@ -741,7 +741,7 @@ RichText::from_markdown(runtime_str)        // runtime markdown -> RichText
 
 `FlowMarkdown` (feature `flow-markdown`) renders *streaming* markdown with per-element
 animation — built for LLM output. `flow_markdown(source)` takes
-`impl IntoComputed<Str>`, so pass the `Binding<Str>` itself and keep appending to it;
+`impl IntoSignal<Str>`, so pass the `Binding<Str>` itself and keep appending to it;
 `.configuration(..)` also takes a signal, so animation settings retune live:
 
 ```rust
@@ -783,7 +783,7 @@ scroll(VStack::for_each(records.clone(), |r| text(r.title)))
 scroll_horizontal(HStack::for_each(records.clone(), record_card)) // record_card: fn(Record) -> impl View
 
 List::for_each(records.clone(), |r| text(r.title))
-    .editing(is_editing.clone())          // impl IntoComputed<bool>
+    .editing(is_editing.clone())          // impl IntoSignal<bool>
     .on_delete(|ListDelete(id): ListDelete<u64>, mut s: AppState| {
         if let Some(i) = s.rows.snapshot().iter().position(|r| r.id == id) {
             let _ = s.rows.remove(i);
@@ -972,7 +972,7 @@ DatePicker::new("Due", &dt).components(DateTimePickerComponents::DateHourMinuteA
 
 Calendar::new("Trip Date", &date)                        // month owned by config; `.visible_month(&shown)` optional
     .range(start..=end)
-    .decorated(marked_days.clone())                    // impl IntoComputed<BTreeSet<Date>> — passive dots
+    .decorated(marked_days.clone())                    // impl IntoSignal<BTreeSet<Date>> — passive dots
 
 MultiDatePicker::new("Available", &date_set)             // Binding<BTreeSet<Date>>; `.visible_month(&shown)` optional
 

@@ -116,7 +116,7 @@ pub mod prelude {
 
     pub use super::animation::Animation;
     pub use super::key::{Key, KeyHandling, KeyPress, Modifiers, NamedKey};
-    pub use super::reactive::signal::{IntoComputed, IntoSignal};
+    pub use super::reactive::signal::IntoSignal;
     pub use super::shape::{Capsule, Circle, Rectangle, RoundedRectangle, ShapeExt};
     pub use waterui_signal::IntoSignalF32;
 
@@ -665,7 +665,6 @@ mod prelude_tests {
 
     fn takes_identifiable<T: Identifiable>(_value: &T) {}
     fn takes_into_text(_value: impl IntoText) {}
-    fn takes_into_computed(_value: impl IntoComputed<bool>) {}
     fn takes_into_signal(_value: impl IntoSignal<bool>) {}
     fn takes_into_signal_f32(_value: impl IntoSignalF32) {}
 
@@ -678,7 +677,6 @@ mod prelude_tests {
         assert_eq!(item.id(), 1);
         assert_eq!(manual.id(), 2);
         takes_into_text("hello");
-        takes_into_computed(true);
         takes_into_signal(false);
         takes_into_signal_f32(1.0);
 

@@ -111,10 +111,10 @@ impl Color {
     /// Wraps a reactive signal of colors as a [`Color`].
     ///
     /// Prefer passing signals directly to colour-taking modifiers; this constructor
-    /// exists for modifiers and components that accept `impl IntoSignal<Color> + 'static`
+    /// exists for modifiers and components that accept `impl IntoSignal<Color>`
     /// and store a [`Color`].
     #[must_use]
-    pub fn from_signal(source: impl IntoSignal<Self> + 'static) -> Self {
+    pub fn from_signal(source: impl IntoSignal<Self>) -> Self {
         #[derive(Debug, Clone)]
         struct ReactiveColor(Computed<Color>);
 

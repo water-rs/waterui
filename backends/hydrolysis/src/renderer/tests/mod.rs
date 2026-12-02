@@ -408,7 +408,7 @@ fn themed_test_environment() -> Environment {
 /// point is that a scheme flip re-resolves them, the way a platform
 /// appearance flip does on a live runner.
 pub fn test_environment_with_scheme(
-    scheme: impl nami::signal::IntoComputed<waterui::theme::ColorScheme>,
+    scheme: impl nami::signal::IntoSignal<waterui::theme::ColorScheme>,
 ) -> Environment {
     let _ = executor_core::try_init_global_executor(native_executor::NativeExecutor::new());
     let mut env = Environment::new();

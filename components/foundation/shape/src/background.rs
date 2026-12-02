@@ -249,7 +249,7 @@ impl Glass {
 
     /// Washes the glass with a color.
     #[must_use]
-    pub fn tint(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn tint(mut self, color: impl IntoSignal<Color>) -> Self {
         self.tint = Some(Color::from_signal(color));
         self
     }
@@ -350,7 +350,7 @@ macro_rules! impl_color_signal_background {
         $(
             impl<$($generics),*> IntoBackground<ColorSignalBackground> for $ty
             where
-                Self: IntoSignal<Color> + 'static,
+                Self: IntoSignal<Color>,
             {
                 type Output<Content: View> = BackgroundView<Content, Color>;
 
@@ -377,7 +377,7 @@ impl<C> IntoBackground<ColorSignalBackground> for Cached<C>
 where
     C: Signal,
     C::Output: Clone,
-    Self: IntoSignal<Color> + 'static,
+    Self: IntoSignal<Color>,
 {
     type Output<Content: View> = BackgroundView<Content, Color>;
 
@@ -390,7 +390,7 @@ impl<S> IntoBackground<ColorSignalBackground> for Distinct<S>
 where
     S: Signal,
     S::Output: PartialEq,
-    Self: IntoSignal<Color> + 'static,
+    Self: IntoSignal<Color>,
 {
     type Output<Content: View> = BackgroundView<Content, Color>;
 

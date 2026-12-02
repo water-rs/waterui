@@ -99,7 +99,7 @@ impl DefaultFont {
     /// Creates a subtree default-font plugin from a font, font slot, or
     /// reactive font signal.
     #[must_use]
-    pub fn new(font: impl IntoSignal<Font> + 'static) -> Self {
+    pub fn new(font: impl IntoSignal<Font>) -> Self {
         Self {
             font: font.into_signal().computed(),
         }
@@ -535,7 +535,7 @@ impl Font {
     /// the font is no longer [`ResolvedFont::unstyled`]; a [`Self::bold`]
     /// trait stays and applies to the new weight.
     #[must_use]
-    pub fn weight(self, weight: impl IntoSignal<FontWeight> + 'static) -> Self {
+    pub fn weight(self, weight: impl IntoSignal<FontWeight>) -> Self {
         self.modified(weight.into_signal().computed(), |font, weight| {
             font.weight = weight;
             font.select_face();
@@ -577,7 +577,7 @@ impl Font {
     /// declared [`ResolvedFont::bold_weight`] and the
     /// [`ResolvedFont::unstyled`] mark.
     #[must_use]
-    pub fn family(self, family: impl IntoSignal<FontFamily> + 'static) -> Self {
+    pub fn family(self, family: impl IntoSignal<FontFamily>) -> Self {
         self.modified(family.into_signal().computed(), |font, family| {
             if let FontFamily::Named(family) = family {
                 font.family = Some(family);
@@ -591,7 +591,7 @@ impl Font {
     ///
     /// Accepts a static [`FontDesign`] or any signal of one.
     #[must_use]
-    pub fn design(self, design: impl IntoSignal<FontDesign> + 'static) -> Self {
+    pub fn design(self, design: impl IntoSignal<FontDesign>) -> Self {
         self.modified(design.into_signal().computed(), |font, design| {
             font.design = design;
         })
@@ -602,7 +602,7 @@ impl Font {
     ///
     /// Accepts a `bool` literal or any signal of one.
     #[must_use]
-    pub fn monospaced(self, monospaced: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn monospaced(self, monospaced: impl IntoSignal<bool>) -> Self {
         self.design(monospaced.into_signal().map(|enabled| {
             if enabled {
                 FontDesign::Monospaced
@@ -647,7 +647,7 @@ impl Font {
     /// The trait is independent of the weight, so it applies to whatever
     /// weight the font has, in either order.
     #[must_use]
-    pub fn bold(self, bold: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn bold(self, bold: impl IntoSignal<bool>) -> Self {
         self.modified(bold.into_signal().computed(), |font, bold| font.bold = bold)
     }
 

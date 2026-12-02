@@ -728,7 +728,7 @@ mod tests {
     use alloc::string::ToString as _;
     use alloc::{rc::Rc, string::String, vec, vec::Vec};
     use core::cell::{Cell, RefCell};
-    use nami::{Signal as _, SignalExt as _, signal::IntoComputed as _};
+    use nami::{Signal as _, SignalExt as _, signal::IntoSignal as _};
     #[cfg(feature = "serde")]
     use serde::de::DeserializeSeed as _;
     #[cfg(feature = "serde")]
@@ -962,7 +962,7 @@ mod tests {
         assert_eq!(path.snapshot(), Vec::<u32>::new());
         assert!(path.identity().is_some());
 
-        // Verify `IntoSignal` / `IntoComputed` / `SignalExt::map` blanket impls.
+        // Verify `IntoSignal` / `SignalExt::map` blanket impls.
         let computed: nami::Computed<Vec<u32>> = path.clone().into_computed();
         let mapped = path.map(|routes| routes.len());
         let into_signal =

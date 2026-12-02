@@ -7,7 +7,7 @@ use core::fmt;
 
 use crate::{ControlLabel, IntoLabel};
 use nami::Computed;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::layout::StretchAxis;
 use waterui_core::{AnyView, Environment, Native, NativeView, View};
@@ -93,7 +93,7 @@ where
     Label: IntoLabel + 'static,
 {
     /// Creates a new `Link` view with the specified label and URL.
-    pub fn new(label: Label, url: impl IntoComputed<Url>) -> Self {
+    pub fn new(label: Label, url: impl IntoSignal<Url>) -> Self {
         Self {
             label,
             url: url.into_computed(),
@@ -127,7 +127,7 @@ where
 ///
 /// * `label` - The text or view to display as the link
 /// * `url` - The URL to navigate to when the link is tapped
-pub fn link<Label>(label: Label, url: impl IntoComputed<Url>) -> Link<Label>
+pub fn link<Label>(label: Label, url: impl IntoSignal<Url>) -> Link<Label>
 where
     Label: IntoLabel + 'static,
 {

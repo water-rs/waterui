@@ -155,7 +155,7 @@ card()
 
 ## Pointer cursor
 
-`.cursor(style)` takes `impl IntoComputed<CursorStyle>` — a plain style or a signal of
+`.cursor(style)` takes `impl IntoSignal<CursorStyle>` — a plain style or a signal of
 one. The style applies within the view's bounds and reverts automatically on exit.
 
 ```rust
@@ -324,7 +324,7 @@ like `:focus-visible`: keyboard focus, never a click), `PRESSED`, `DRAGGED`,
 
 ## Selected controls
 
-`.selected(..)` takes `impl IntoComputed<bool>` and marks the interactive control
+`.selected(..)` takes `impl IntoSignal<bool>` and marks the interactive control
 it modifies as selected: the control gains `InteractionState::SELECTED` (so its
 style's selected values apply) and assistive technology announces it as selected.
 It applies to the control it modifies — unlike `.disabled(..)` it is *not*

@@ -551,7 +551,7 @@ impl<Sidebar, Placeholder, Content, Detail>
     /// Sets reactive native column visibility.
     pub fn column_visibility(
         mut self,
-        visibility: impl IntoSignal<NavigationSplitColumnVisibility> + 'static,
+        visibility: impl IntoSignal<NavigationSplitColumnVisibility>,
     ) -> Self {
         self.column_visibility = visibility.into_signal().computed();
         self

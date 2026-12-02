@@ -31,7 +31,7 @@ APIs take the loosest thing that works, in three flavors:
 
 | Parameter type | Accepts |
 |---|---|
-| `impl IntoComputed<T>` | a plain `T`, a `Binding<T>`, a `Computed<T>`, any signal of `T` |
+| `impl IntoSignal<T>` | a plain `T`, a `Binding<T>`, a `Computed<T>`, any signal of `T` |
 | `impl IntoSignalF32` | any primitive number (`f32`, `f64`, integers) and signals of one |
 | `&Binding<T>` | a binding specifically — the API writes back to it |
 
@@ -158,7 +158,7 @@ what replaces a hand-written `.map(|..| format!(..))` over zipped signals.
 
 ## Constants as signals
 
-`impl IntoComputed<T>` accepts a plain `T`, and nami pre-declares the primitives,
+`impl IntoSignal<T>` accepts a plain `T`, and nami pre-declares the primitives,
 `String`, `Duration`, `Vec<T>`, `BTreeMap`, and `BTreeSet` as constant signals. Two
 pieces close the gaps:
 
@@ -169,7 +169,7 @@ impl_constant!(ChartMode);              // your own Clone type as a constant sig
 let dates = Computed::constant(decorated_dates());   // a nameable, shareable constant Computed<T>
 ```
 
-Without `impl_constant!`, passing a custom enum where `impl IntoComputed<T>` is expected
+Without `impl_constant!`, passing a custom enum where `impl IntoSignal<T>` is expected
 fails to compile; without `Computed::constant`, there is no way to *name* a constant one.
 
 ## Projecting struct fields

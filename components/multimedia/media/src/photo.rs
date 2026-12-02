@@ -40,7 +40,7 @@ use waterui_core::dynamic::{Dynamic, DynamicHandler};
 use waterui_core::handler::{
     BoxedEventAction, EventHandler, ReportExtraction as _, boxed_event_handler,
 };
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::reactive::watcher::BoxWatcherGuard;
 use waterui_core::{
     Binding, Computed, Environment, Metadata, OneOf2, OneOf3, Retain, Signal, SignalExt as _, Str,
@@ -309,7 +309,7 @@ impl fmt::Debug for PhotoSource {
 impl PhotoSource {
     /// Creates a photo source from a URL or reactive signal of URLs.
     #[must_use]
-    pub fn url(source: impl IntoComputed<Url>) -> Self {
+    pub fn url(source: impl IntoSignal<Url>) -> Self {
         Self(PhotoSourceInner::Url(source.into_computed()))
     }
 

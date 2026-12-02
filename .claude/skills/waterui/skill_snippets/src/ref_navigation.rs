@@ -563,7 +563,7 @@ pub fn navigation_block_12(env: Environment) -> App<impl Windows> {
 // with a colour and a material, `.background(..)` with a Color or a Material,
 // the three `WindowBackground` variants, `.icon(..)` with a `WindowIcon` or a
 // `Binding<Option<WindowIcon>>`, `set_icon(..)`, `.resizable(bool)`,
-// `.min_size(..)` / `.max_size(..)` (one `impl IntoComputed<Size>` each),
+// `.min_size(..)` / `.max_size(..)` (one `impl IntoSignal<Size>` each),
 // `.level(..)` / `.resize_increments(..)`, `.title(..)`, `.placement(..)`,
 // `.activation(..)`, `.app_id(..)` / `.instance_name(..)`, `.closable(..)`,
 // `.default_size(..)`, `.frame(..)`, `.attention(..)`, the `WindowState`

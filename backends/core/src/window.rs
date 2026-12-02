@@ -37,7 +37,7 @@ use std::{
     sync::Arc,
 };
 
-use nami::{Binding, Computed, Signal, SignalExt as _, impl_constant, signal::IntoComputed};
+use nami::{Binding, Computed, Signal, SignalExt as _, impl_constant, signal::IntoSignal};
 use suiteki::Str;
 use waterui_core::backend::Backend;
 use waterui_core::env::Installed;
@@ -1480,7 +1480,7 @@ impl<C, T> Window<C, T> {
     /// by measuring each axis independently at a zero proposal. See
     /// [`WindowParts::min_size`] for platform support notes.
     #[must_use]
-    pub fn min_size(mut self, size: impl IntoComputed<Size>) -> Self {
+    pub fn min_size(mut self, size: impl IntoSignal<Size>) -> Self {
         self.min_size = Some(size.into_computed());
         self
     }
@@ -1489,7 +1489,7 @@ impl<C, T> Window<C, T> {
     ///
     /// See [`WindowParts::max_size`] for platform support notes.
     #[must_use]
-    pub fn max_size(mut self, size: impl IntoComputed<Size>) -> Self {
+    pub fn max_size(mut self, size: impl IntoSignal<Size>) -> Self {
         self.max_size = Some(size.into_computed());
         self
     }
@@ -1518,7 +1518,7 @@ impl<C, T> Window<C, T> {
     ///
     /// See [`WindowParts::level`] for platform support notes.
     #[must_use]
-    pub fn level(mut self, level: impl IntoComputed<WindowLevel>) -> Self {
+    pub fn level(mut self, level: impl IntoSignal<WindowLevel>) -> Self {
         self.level = level.into_computed();
         self
     }
@@ -1528,7 +1528,7 @@ impl<C, T> Window<C, T> {
     ///
     /// See [`WindowParts::resize_increments`] for platform support notes.
     #[must_use]
-    pub fn resize_increments(mut self, increments: impl IntoComputed<Size>) -> Self {
+    pub fn resize_increments(mut self, increments: impl IntoSignal<Size>) -> Self {
         self.resize_increments = Some(increments.into_computed());
         self
     }

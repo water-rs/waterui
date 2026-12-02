@@ -779,7 +779,7 @@ impl From<Url> for Str {
 }
 
 // Implement Signal for Url as a constant value
-// This allows Url to be used directly with `IntoComputed<Url>`
+// This allows Url to be used directly with `IntoSignal<Url>`
 nami_core::impl_constant!(Url);
 
 #[cfg(feature = "remote")]

@@ -46,7 +46,7 @@ depend on before copying from it.
 
 ### 1. Pass the signal, never a snapshot of it
 
-Reactive APIs take `impl IntoComputed<T>`, `impl IntoSignalF32`, or `&Binding<T>`.
+Reactive APIs take `impl IntoSignal<T>`, `impl IntoSignalF32`, or `&Binding<T>`.
 Handing them `.snapshot()` reads the value once and freezes it — the UI then never updates,
 and nothing fails at compile time, so this bug is silent.
 
@@ -198,7 +198,7 @@ pub fn app(env: Environment) -> App<impl Windows> {
 `use waterui::prelude::*;` brings in views, layout, colors, text (`IntoText`), controls,
 navigation, menus, `App`, `AppPhase`, `Window`, `Binding`, `Computed`, `binding` (the general constructor), `StateList`,
 `SignalCollection`, `State`, `Str`, `AnyView`, `Identifiable` (derive and trait),
-`IntoComputed`, `IntoSignal`, `IntoSignalF32`, `SignalExt`, `Animation`, `AnimationExt`,
+`IntoSignal`, `IntoSignalF32`, `SignalExt`, `Animation`, `AnimationExt`,
 built-in shapes (`Circle`, `Capsule`, `Rectangle`, `RoundedRectangle`, `ShapeExt`), keyboard
 types (`Key`, `KeyHandling`, `KeyPress`, `Modifiers`, `NamedKey`), and, with their features,
 `Dialog` and `Snackbar`. Several everyday names live outside it:

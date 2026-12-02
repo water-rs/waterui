@@ -10,7 +10,7 @@ use executor_core::spawn_local;
 use nami::{
     Computed, Signal,
     collection::StateList,
-    signal::IntoComputed,
+    signal::IntoSignal,
     watcher::{Context, Metadata as WatcherMetadata},
 };
 use native_executor::sleep;
@@ -37,14 +37,14 @@ pub struct FlowMarkdown {
 
 /// Convenience constructor for [`FlowMarkdown`].
 #[must_use]
-pub fn flow_markdown(source: impl IntoComputed<Str>) -> FlowMarkdown {
+pub fn flow_markdown(source: impl IntoSignal<Str>) -> FlowMarkdown {
     FlowMarkdown::new(source)
 }
 
 impl FlowMarkdown {
     /// Creates a new [`FlowMarkdown`] view.
     #[must_use]
-    pub fn new(source: impl IntoComputed<Str>) -> Self {
+    pub fn new(source: impl IntoSignal<Str>) -> Self {
         Self {
             source: source.into_computed(),
             config: Computed::constant(FlowMarkdownConfig::default()),
@@ -53,7 +53,7 @@ impl FlowMarkdown {
 
     /// Sets the dynamic configuration for this markdown view.
     #[must_use]
-    pub fn configuration(mut self, config: impl IntoComputed<FlowMarkdownConfig>) -> Self {
+    pub fn configuration(mut self, config: impl IntoSignal<FlowMarkdownConfig>) -> Self {
         self.config = config.into_computed();
         self
     }
@@ -254,7 +254,7 @@ pub struct FlowMarkdownConfig {
 }
 
 // A configuration value is a signal that never changes, so a bare
-// `FlowMarkdownConfig` satisfies `IntoComputed<FlowMarkdownConfig>` and callers
+// `FlowMarkdownConfig` satisfies `IntoSignal<FlowMarkdownConfig>` and callers
 // of `FlowMarkdown::configuration` need no `Computed::constant` wrapper.
 nami::impl_constant!(FlowMarkdownConfig);
 

@@ -163,7 +163,7 @@ pub use widget::{
     ListTrailingControlMetrics, ModalInteraction, TableMetrics, TextCaretMotion, WidgetTheme,
 };
 
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use waterui_controls::theme::{ColorSettings, FontSettings, Theme};
 #[cfg(waterui_feature = "toggle")]
 use waterui_controls::toggle::ToggleStyle;
@@ -323,7 +323,7 @@ pub fn sync_color_scheme(scheme: &nami::Binding<ColorScheme>, resolved: ColorSch
 /// (such as Android's `register_app`) install this baseline layer before the
 /// style's `install_tokens` runs.
 #[doc(hidden)]
-pub fn install_baseline_tokens(env: &mut Environment, appearance: impl IntoComputed<ColorScheme>) {
+pub fn install_baseline_tokens(env: &mut Environment, appearance: impl IntoSignal<ColorScheme>) {
     let appearance = appearance.into_computed();
     env.insert(SystemColorScheme::new(appearance.clone()));
     install_baseline_with_scheme(env, appearance);
@@ -361,7 +361,7 @@ pub fn assemble_app_environment(
     mut host_env: Environment,
     caller_env: &Environment,
     style: Option<&dyn crate::Style>,
-    appearance: impl IntoComputed<ColorScheme>,
+    appearance: impl IntoSignal<ColorScheme>,
 ) -> Environment {
     let appearance = appearance.into_computed();
     let caller_scheme = installed_color_scheme(caller_env);
@@ -390,7 +390,7 @@ pub fn assemble_app_environment(
 pub fn install_theme_tokens(
     env: &mut Environment,
     style: Option<&dyn crate::Style>,
-    appearance: impl IntoComputed<ColorScheme>,
+    appearance: impl IntoSignal<ColorScheme>,
 ) {
     *env = assemble_app_environment(Environment::new(), env, style, appearance);
 }
