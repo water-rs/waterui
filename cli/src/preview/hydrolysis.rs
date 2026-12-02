@@ -16,11 +16,12 @@ use crate::platform::{TargetBackend, TargetPlatform};
 use crate::preview::run::{self, absolute_output_path, expect_nonempty_output, write_run_config};
 use crate::preview::{
     PreviewScenario, PreviewSource, PreviewTargetTemplate, PreviewVideoOptions,
-    encode_raw_frame_stream_to_mp4,
+    effective_preview_frame, encode_raw_frame_stream_to_mp4,
 };
 use crate::project::Project;
 use crate::project_model::assets;
 use waterui_assets_planner::{FontDeclaration, FontSource};
+use waterui_meta::PreviewMeta;
 
 const HYDROLYSIS_PREVIEW_FEATURE: &str = "waterui-preview-mode";
 const HYDROLYSIS_PREVIEW_TEST_FEATURE: &str = "waterui-preview-test-mode";
@@ -92,6 +93,9 @@ pub struct HydrolysisPreviewRequest<'a> {
     pub width: f32,
     /// Viewport height in logical units.
     pub height: f32,
+    /// Whether the caller explicitly set `--frame` (overriding any frame size
+    /// declared on `#[preview(width = ..., height = ...)]`).
+    pub explicit_frame: bool,
     /// How long a capture waits for the content its views owe — a decoding
     /// image, a `Suspense` future — before the preview fails naming them.
     pub content_deadline: Duration,
@@ -145,13 +149,18 @@ pub async fn render_preview_with_hydrolysis(
     }
     let theme = request.theme;
     let (project, built) = build_preview_session(&request, None, false).await?;
-    stage_hydrolysis_resources(
-        &project,
-        request.platform,
-        theme,
-        &built.app_symbols().await?,
-    )
-    .await?;
+    let symbols = built.app_symbols().await?;
+    let (width, height) = effective_preview_frame(
+        &symbols,
+        request.source,
+        request.explicit_frame,
+        request.width,
+        request.height,
+    )?;
+    let mut request = request;
+    request.width = width;
+    request.height = height;
+    stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
     stage_hydrolysis_shared_runtime(&project, &built, request.platform).await?;
     run_preview_binary(
         &project,
@@ -175,13 +184,18 @@ pub async fn test_preview_with_hydrolysis(
     let theme = request.theme;
     let (project, built) =
         build_preview_session(&request, Some(automation_body), video.is_some()).await?;
-    stage_hydrolysis_resources(
-        &project,
-        request.platform,
-        theme,
-        &built.app_symbols().await?,
-    )
-    .await?;
+    let symbols = built.app_symbols().await?;
+    let (width, height) = effective_preview_frame(
+        &symbols,
+        request.source,
+        request.explicit_frame,
+        request.width,
+        request.height,
+    )?;
+    let mut request = request;
+    request.width = width;
+    request.height = height;
+    stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
     stage_hydrolysis_shared_runtime(&project, &built, request.platform).await?;
     run_preview_test_binary(&project, built.executable()?, &request, video).await
 }
@@ -262,24 +276,24 @@ async fn build_preview_session(
     Ok((project, built))
 }
 
-/// Enumerate the `waterui_preview_*` exports the project crate carries.
+/// Enumerate the `#[preview]` `.wmeta` records the project crate carries.
 ///
-/// The names are read from the library artifact of a preview-mode build of
-/// the project's managed backend — `preview test --all` discovers its
-/// targets this way, and the probe compiles the same crate graph the
-/// per-target builds then reuse warm.
+/// The records are read from the `.wmeta` metadata directory of the library
+/// artifact produced by a preview-mode build of the project's managed backend
+/// — `preview test --all` discovers its targets this way, and the probe
+/// compiles the same crate graph the per-target builds then reuse warm.
 ///
 /// # Errors
 /// Returns an error when the preview build fails or its artifact cannot be
 /// parsed.
-pub async fn discover_hydrolysis_preview_exports(
+pub async fn discover_hydrolysis_previews(
     host: &crate::toolchain::Host,
     project_path: &Path,
     theme: HydrolysisPreviewTheme,
     platform: TargetPlatform,
     sccache_path: Option<PathBuf>,
     progress: Option<BuildProgress>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<PreviewMeta>> {
     let request = HydrolysisPreviewRequest {
         host,
         project_path,
@@ -288,6 +302,7 @@ pub async fn discover_hydrolysis_preview_exports(
         platform,
         width: 0.0,
         height: 0.0,
+        explicit_frame: false,
         content_deadline: DEFAULT_CONTENT_DEADLINE,
         color_scheme: None,
         scale: DEFAULT_PREVIEW_SCALE,
@@ -296,10 +311,7 @@ pub async fn discover_hydrolysis_preview_exports(
         progress,
     };
     let (_project, built) = build_preview_session(&request, None, false).await?;
-    Ok(built
-        .app_symbols()
-        .await?
-        .leaves_with_prefix("waterui_preview_"))
+    built.app_symbols().await?.preview_records()
 }
 
 /// Stages the project's assets and the selected theme's fonts into the

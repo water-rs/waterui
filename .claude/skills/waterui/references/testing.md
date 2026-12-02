@@ -27,9 +27,11 @@ about whether a view works instead of checking.
 ## `#[preview]`
 
 Any free function returning `impl View` can be rendered to a PNG. A parameter needs a
-default in the attribute, `#[preview(count = 5)]`. A preview name is unique within its
-crate, because the symbol is `waterui_preview_<crate>_<fn>` and a macro cannot see the
-module path.
+default in the attribute, `#[preview(count = 5)]`, and optional default frame dimensions
+can be declared with `#[preview(width = 320, height = 240)]` (overridden by `--frame`).
+Export symbols are disambiguated by `module_path!()` (`waterui_preview_<module_path>::<fn>`),
+so sibling modules can both define `#[preview] fn card()` and be targeted as `alpha::card`
+and `beta::card`. Both exports and `.wmeta` preview records are omitted from release builds.
 
 ```rust
 use waterui::preview;

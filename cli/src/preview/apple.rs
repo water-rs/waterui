@@ -28,7 +28,8 @@ use crate::preview::hydrolysis::scenario_frame_path;
 use crate::preview::ios_sim::{IosSimPreviewLaunch, run_ios_sim_preview};
 use crate::preview::run::{self, absolute_output_path, expect_nonempty_output, write_run_config};
 use crate::preview::{
-    PreviewScenario, PreviewSource, PreviewTargetTemplate, encode_raw_frame_stream_to_mp4,
+    PreviewScenario, PreviewSource, PreviewTargetTemplate, effective_preview_frame,
+    encode_raw_frame_stream_to_mp4,
 };
 use crate::project::Project;
 use crate::project_model::assets;
@@ -54,6 +55,9 @@ pub struct ApplePreviewRequest<'a> {
     pub width: f32,
     /// Preview height in logical pixels.
     pub height: f32,
+    /// Whether the caller explicitly set `--frame` (overriding any frame size
+    /// declared on `#[preview(width = ..., height = ...)]`).
+    pub explicit_frame: bool,
     /// How long a capture waits for the content its views owe — a decoding
     /// image, a `Suspense` future — before the preview fails naming them.
     pub content_deadline: Duration,
@@ -121,6 +125,7 @@ pub struct ApplePreviewBinary {
     project: Project,
     platform: TargetPlatform,
     executable: PathBuf,
+    effective_frame: (f32, f32),
 }
 
 /// Options for executing a built [`ApplePreviewBinary`].
@@ -361,10 +366,19 @@ pub async fn build_preview_with_apple(
     let staging_started = Instant::now();
 
     let executable = built.executable()?.to_path_buf();
-    futures_util::try_join!(staging::prepare_runtime(&project, &built, &triple), async {
-        let symbols = built.app_symbols().await?;
-        stage_apple_preview_resources(&project, request.platform, &symbols).await
-    },)?;
+    let ((), effective_frame) =
+        futures_util::try_join!(staging::prepare_runtime(&project, &built, &triple), async {
+            let symbols = built.app_symbols().await?;
+            let frame = effective_preview_frame(
+                &symbols,
+                request.source,
+                request.explicit_frame,
+                request.width,
+                request.height,
+            )?;
+            stage_apple_preview_resources(&project, request.platform, &symbols).await?;
+            eyre::Ok(frame)
+        },)?;
     tracing::info!(
         phase = "staging",
         elapsed_ms = staging_started.elapsed().as_millis(),
@@ -374,6 +388,7 @@ pub async fn build_preview_with_apple(
         project,
         platform: request.platform,
         executable,
+        effective_frame,
     })
 }
 
@@ -389,16 +404,15 @@ pub async fn render_preview_with_apple(
     output_path: &Path,
     scenario: Option<&PreviewScenario>,
 ) -> Result<()> {
-    let (width, height, content_deadline, color_scheme, scale, hdr) = (
-        request.width,
-        request.height,
+    let (content_deadline, color_scheme, scale, hdr) = (
         request.content_deadline,
         request.color_scheme,
         request.scale,
         request.hdr,
     );
-    build_preview_with_apple(request)
-        .await?
+    let binary = build_preview_with_apple(request).await?;
+    let (width, height) = binary.effective_frame;
+    binary
         .render(ApplePreviewRenderOptions {
             width,
             height,
