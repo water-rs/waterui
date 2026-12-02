@@ -312,6 +312,18 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         }
     }
 
+    #[cfg(waterui_feature = "camera")]
+    fn camera_preview(
+        &mut self,
+        native: waterui_backend_core::media::camera::CameraPreviewConfig,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("camera_preview");
+        let renderer = &mut *self.renderer;
+        RenderNode::build_camera_preview(native, env, renderer)
+    }
+
     // Video is the page's `<video>` element on the web and the GPU player
     // (`video-gpu`) elsewhere; a build with neither draws no video.
     #[cfg(waterui_feature = "video")]

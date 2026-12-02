@@ -51,6 +51,7 @@ secure-field = ["form", "waterui-form/secure-field", "waterui-core/secure-field"
 validation = ["form", "text-field", "waterui-form/validation", "waterui-core/validation"]
 navigation = ["dep:waterui-navigation", "waterui-core/navigation"]
 video = ["dep:waterui-video", "waterui-core/video"]
+camera = ["gpu", "dep:waterui-media", "waterui-media/camera", "waterui-core/camera"]
 webview = ["dep:waterui-webview", "waterui-core/webview"]
 map = ["dep:waterui-map", "waterui-core/map"]
 avatar = ["waterui-controls/avatar", "waterui-core/avatar"]

@@ -99,6 +99,13 @@ impl_widget_behavior!(
     crate::renderer::measure_gradient_node
     ; a11y: crate::renderer::views::emit_graphics_leaf_accessibility
 );
+#[cfg(waterui_feature = "camera")]
+impl_widget_behavior!(
+    crate::widgets::platform::camera_preview::CameraPreviewRenderState<E>,
+    crate::widgets::platform::camera_preview::render_camera_preview_node,
+    crate::widgets::platform::camera_preview::measure_camera_preview_node
+    ; a11y: crate::widgets::platform::camera_preview::emit_camera_preview_accessibility
+);
 impl_widget_behavior!(
     ResolvedShape,
     crate::renderer::render_shape_node,
@@ -312,6 +319,25 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         let core = renderer.new_core();
         renderer.with_probe_reader(&core, ReaderPhase::Record, |renderer| {
             state.prebuild_contents(renderer, env);
+        });
+        let state = Rc::new(RefCell::new(state));
+        Self::build_widget_with_core(state, stretch, env, core)
+    }
+
+    /// Build a persistent camera preview node backed by zero-copy external frames.
+    #[cfg(waterui_feature = "camera")]
+    pub(super) fn build_camera_preview(
+        config: waterui_backend_core::media::camera::CameraPreviewConfig,
+        env: &Environment,
+        renderer: &mut SemanticCore<E>,
+    ) -> Self {
+        use crate::widgets::platform::camera_preview::CameraPreviewRenderState;
+        use waterui_core::NativeView as _;
+        let stretch = config.stretch_axis();
+        let mut state = CameraPreviewRenderState::from_config(config);
+        let core = renderer.new_core();
+        renderer.with_probe_reader(&core, ReaderPhase::Record, |renderer| {
+            state.prebuild_surface(renderer, env);
         });
         let state = Rc::new(RefCell::new(state));
         Self::build_widget_with_core(state, stretch, env, core)

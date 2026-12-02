@@ -16,6 +16,8 @@ pub mod button;
 mod button_chrome;
 #[cfg(any(feature = "calendar", feature = "multi_date_picker"))]
 pub mod calendar;
+#[cfg(waterui_feature = "camera")]
+pub mod camera_preview;
 #[cfg(feature = "canvas")]
 pub mod canvas;
 pub mod card;

@@ -593,6 +593,8 @@ mod tests {
             video: waterui_backend_core::video::video::NativeVideoConfig,
             #[cfg(waterui_feature = "video")]
             video_player: waterui_backend_core::video::video::NativeVideoPlayerConfig,
+            #[cfg(waterui_feature = "camera")]
+            camera_preview: waterui_backend_core::media::camera::CameraPreviewConfig,
             #[cfg(waterui_feature = "webview")]
             web_view: waterui_backend_core::webview::WebViewOpen,
             #[cfg(waterui_feature = "map")]

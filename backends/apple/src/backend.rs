@@ -651,6 +651,17 @@ impl NativeBackend for AppleBackend {
         crate::components::gpu_surface::realize_external_frame_view(native, &self.entry(env))
     }
 
+    #[cfg(waterui_feature = "camera")]
+    fn camera_preview(
+        &mut self,
+        native: waterui_backend_core::media::camera::CameraPreviewConfig,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("camera_preview");
+        crate::components::camera_preview::realize_camera_preview(native, &self.entry(env))
+    }
+
     #[cfg(waterui_feature = "video")]
     fn video(
         &mut self,
