@@ -374,7 +374,75 @@ pub use reactive::{Binding, Computed, Project, Signal, binding, signal};
 
 pub use waterui_core::plugin::Plugin;
 /// Graphics primitives including GPU rendering surface.
-pub use waterui_graphics as graphics;
+///
+/// Re-exports the public authoring and surface contracts from
+/// [`waterui_graphics`] without its internal backend-engine module
+/// (`waterui_graphics::backend`), so low-level engine majors (`cherenkov*`,
+/// `filtrate`) remain decoupled from the top-level `waterui` facade semver.
+pub mod graphics {
+    pub use waterui_graphics::animation;
+    pub use waterui_graphics::canvas;
+    pub use waterui_graphics::color;
+    #[cfg(feature = "effects")]
+    pub use waterui_graphics::filter_view;
+    #[cfg(feature = "gpu")]
+    pub use waterui_graphics::gpu;
+    pub use waterui_graphics::gradient;
+    #[cfg(any(feature = "canvas", feature = "gpu"))]
+    pub use waterui_graphics::input;
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::offscreen;
+    pub use waterui_graphics::paint;
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::shader_paint;
+
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::FlowingGradient;
+    #[cfg(feature = "image")]
+    pub use waterui_graphics::ImageDecodeError;
+    #[cfg(feature = "gpu")]
+    pub use waterui_graphics::WithEffect;
+    pub use waterui_graphics::{
+        ANIMATED_MESH_PALETTE_LEN, AnimatedMeshGradient, AnimatedMeshGradientConfig, Gradient,
+        GradientStops, GradientType, MeshGradient,
+    };
+    pub use waterui_graphics::{
+        Angle, Color, ColorScheme, Colorspace, CurrentColorScheme, WorkingColor,
+    };
+    #[cfg(feature = "effects")]
+    pub use waterui_graphics::{
+        AnyEffect, BackgroundReplace, BlendWithImage, Bloom, Blur, Brightness, BumpDistortion,
+        ColorMatrix, Contrast, Convolution3x3, Convolution5x5, Crystallize, DepthAwareBlur,
+        DisplacementTransitionToImage, DisplacementWarp, DotHalftone, EdgeWork, Exposure,
+        FilterDescription, FilterSignal, FilterViewExt, Filtered, FilteredView, Gamma,
+        GaussianBlur, Gloom, Grayscale, GuidedSmooth, HighlightsShadows, HueRotation, Invert,
+        Kaleidoscope, LineHalftone, LutColorGrade, MaskedBlur, Median3x3, MirrorTile,
+        MorphologyGradient, MorphologyMax, MorphologyMin, MotionBlur, OutputSize, ParamGuards,
+        PerspectiveCorrection, PerspectiveTransform, PhotoEffectChrome, PhotoEffectFade,
+        PhotoEffectInstant, PhotoEffectMono, PhotoEffectNoir, PhotoEffectProcess, PhotoEffectTonal,
+        PhotoEffectTransfer, PinchDistortion, Pixellate, Prewitt, RadialTransitionToImage,
+        Reactive, RenderTransfer, Saturation, Sepia, Sharpen, Sobel, SwipeTransitionToImage,
+        TemperatureTint, TemporalDenoise, ToneCurve, TransitionToImage, TwirlDistortion,
+        UnsharpMask, Vibrance, Vignette, VortexDistortion, WhitePoint, ZoomBlur,
+        ZoomTransitionToImage,
+    };
+    #[cfg(feature = "gpu")]
+    pub use waterui_graphics::{
+        CaretQuery, Context, DeviceLoss, ExternalFrameSource, ExternalFrameStream,
+        ExternalFrameView, Frame, FrameHook, FrameOutput, GpuContent, GpuContentHandle, GpuRuntime,
+        GpuView, InputHandler, RedrawHandle, SharedGpuContext,
+    };
+    #[cfg(any(feature = "canvas", feature = "gpu"))]
+    pub use waterui_graphics::{
+        Code, GesturePhase, Key, Modifiers, NamedKey, ScrollPhase, ScrollUnit, SurfaceInputEvent,
+        SurfacePointerButton,
+    };
+    pub use waterui_graphics::{ColorPaint, DirectPaint, GradientPaint, IntoPaint, Paint};
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::{OffscreenError, OffscreenImage, OffscreenRenderer, OffscreenSize};
+    #[cfg(any(feature = "gpu", feature = "cpu"))]
+    pub use waterui_graphics::{SHADER_MAX_PARAMS, ShaderError, ShaderPaintView, shader};
+}
 
 pub use tracing as log;
 

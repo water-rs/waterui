@@ -7,12 +7,12 @@ A comprehensive form building system for `WaterUI` applications with automatic c
 `waterui-form` provides an ergonomic, type-safe approach to building interactive forms in `WaterUI` applications. The crate centers around the `FormBuilder` trait, which enables automatic mapping from Rust data structures to platform-native UI components. It includes specialized pickers (color, date, multi-date), secure input handling with automatic memory zeroing, and a flexible validation system.
 
 Key features:
-- **Automatic form generation** via `#[derive(FormBuilder)]` macro
+- **Automatic form generation** via `#[derive(FormBuilder)]` / `#[form]` macro
 - **Type-to-component mapping** - primitives automatically map to appropriate controls
-- **Field labels from field names** - `user_name` becomes "User Name"
-- **Placeholder text from doc comments** - documentation becomes UI hints
+- **Field labels from field names** - `user_name` becomes "User Name", or override with `#[form(label = "...")]`
+- **Explicit field attributes** - `#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`
 - **Secure data handling** - password fields with bcrypt hashing and memory zeroing
-- **Validation system** - composable validators with error messages
+- **Validation system** - composable validators with error messages on controls and derived forms
 - **Specialized pickers** - color, date/time, and multi-date selection
 - **Reactive bindings** - forms automatically update when data changes
 
@@ -40,11 +40,10 @@ use waterui_form::{FormBuilder, form};
 
 #[derive(Default, Clone, Debug, FormBuilder, Project)]
 struct UserProfile {
-    /// Enter your full name
+    #[form(prompt = "Enter your full name")]
     name: String,
-    /// Your current age
+    #[form(range = 0..=120, step = 1)]
     age: i32,
-    /// Account is active
     active: bool,
 }
 
@@ -59,9 +58,9 @@ fn profile_form() -> impl View {
 ```
 
 This generates a vertical stack with:
-- A text field labeled "Name" with placeholder "Enter your full name"
-- A stepper labeled "Age" with placeholder "Your current age"
-- A toggle labeled "Active" with placeholder "Account is active"
+- A text field labeled "Name" with prompt "Enter your full name"
+- A stepper labeled "Age" bounded to `0..=120` with step `1`
+- A toggle labeled "Active"
 
 ## Core Concepts
 
@@ -85,10 +84,10 @@ The `FormBuilder` trait is the foundation of the form system. It maps Rust types
 
 The derive macro automatically implements `FormBuilder` by:
 
-1. **Converting field names to labels**: `user_name` → "User Name"
-2. **Extracting doc comments as placeholders**: `/// Enter email` becomes placeholder text
+1. **Converting field names to labels**: `user_name` → "User Name" (overridable with `#[form(label = "...")]`)
+2. **Applying explicit `#[form(...)]` field attributes**: `label`, `prompt`, `secure`, `range`, `step`, and `skip` (Rust `///` doc comments are ignored and never injected into UI)
 3. **Mapping field types to components**: Uses the table above
-4. **Arranging fields in a `VStack`**: Creates a vertical layout of all fields
+4. **Arranging non-skipped fields in a `VStack`**: Creates a vertical layout of all visible fields
 
 The macro requires the struct to have named fields and generates an implementation compatible with the `Project` trait for field-level reactive bindings.
 
@@ -229,7 +228,8 @@ fn validated_age() -> impl View {
 ```
 
 A control can be validated when it says which binding carries its value —
-the `Validatable` trait — which `TextField`, `Stepper` and `Slider` do.
+the `Validatable` trait — which `TextField`, `SecureField`, `Stepper`, `Slider`,
+`DatePicker`, and `Form` (`form(&binding)`) do.
 
 Validators can be combined:
 - `.and(other)` - both must succeed
@@ -354,7 +354,6 @@ impl FormBuilder for TwoColumnForm {
     fn view<L: IntoLabel>(
         binding: &Binding<Self>,
         _label: L,
-        _placeholder: Str,
     ) -> Self::View<L::Kind> {
         let projected = binding.project();
         hstack((

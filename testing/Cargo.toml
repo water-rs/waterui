@@ -84,6 +84,7 @@ async-io = "2.6"
 bitflags.workspace = true
 hydrolysis-m3.workspace = true
 kurbo.workspace = true
+waterui-graphics = { workspace = true, default-features = false }
 
 [[test]]
 name = "async_local_work"
