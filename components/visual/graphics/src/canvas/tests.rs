@@ -1,6 +1,8 @@
 use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use nami::{Signal, SignalExt as _, binding};
 use waterui_core::Environment;
@@ -17,7 +19,7 @@ use super::{
 use crate::Angle;
 use crate::color::WorkingColor;
 use crate::draw::{self, Content, ContentChange, LayoutSize, Operand};
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate};
 use crate::scene::resources::SceneResources;
 use crate::scene::resources::tests::{Mount, null_resources, removed_images};
 
@@ -37,11 +39,13 @@ fn mount(canvas: Canvas) -> MountedCanvas {
 }
 
 /// Counts the host passes the canvas asks for.
-fn counting_invalidator(scene: &MountedCanvas) -> Rc<Cell<u32>> {
-    let count = Rc::new(Cell::new(0));
-    let invalidator: SceneInvalidator = {
-        let count = Rc::clone(&count);
-        Rc::new(move || count.set(count.get() + 1))
+fn counting_invalidator(scene: &MountedCanvas) -> Arc<AtomicU32> {
+    let count = Arc::new(AtomicU32::new(0));
+    let invalidator = {
+        let count = Arc::clone(&count);
+        RedrawHandle::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })
     };
     scene.view.set_invalidator(Some(invalidator));
     count
@@ -142,7 +146,11 @@ fn a_signal_operand_updates_in_place_without_recording_again() {
     assert_eq!(updates[0].command, 1);
     assert!(matches!(updates[0].value, Operand::Shape(_)));
     assert_eq!(runs.get(), 1, "the closure runs once");
-    assert_eq!(invalidations.get(), 0, "an operand change records nothing");
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        0,
+        "an operand change records nothing"
+    );
 }
 
 #[test]
@@ -231,7 +239,11 @@ fn a_scope_records_again_alone() {
     count.set(4);
     assert_eq!(scope_runs.get(), 2, "the scope records again");
     assert_eq!(root_runs.get(), 1, "the closure does not");
-    assert_eq!(invalidations.get(), 1, "the host is asked for one pass");
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        1,
+        "the host is asked for one pass"
+    );
     assert_eq!(
         update(&mut scene),
         SceneUpdate::Retained {
@@ -301,7 +313,7 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
     // A changed item under the same key: an in-place slot update.
     dots.set(Vec::from([Dot { id: 1, x: 5.0 }, Dot { id: 2, x: 10.0 }]));
     assert_eq!(item_runs.get(), 2, "a changed item records nothing");
-    assert_eq!(invalidations.get(), 0);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 0);
     let Some(ContentChange::Update(updates)) = content.take_change() else {
         panic!("the moved dot updates its slot");
     };
@@ -315,14 +327,14 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
         Dot { id: 2, x: 10.0 },
     ]));
     assert_eq!(item_runs.get(), 3, "only the new key records");
-    assert_eq!(invalidations.get(), 1);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 1);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
     assert_eq!(edited(&mut content), 3);
 
     // A move reorders without recording; a removal drops.
     dots.set(Vec::from([Dot { id: 2, x: 10.0 }, Dot { id: 1, x: 5.0 }]));
     assert_eq!(item_runs.get(), 3, "a move and a removal record nothing");
-    assert_eq!(invalidations.get(), 2);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 2);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
     assert_eq!(edited(&mut content), 2);
 
@@ -597,7 +609,7 @@ mod text {
     use waterui_core::layout::{HorizontalAlignment, Point, Size};
     use waterui_text::styled::StyledStr;
 
-    use super::{Canvas, ContentChange, Operand, counting_invalidator, mount};
+    use super::{Canvas, ContentChange, Operand, Ordering, counting_invalidator, mount};
     use crate::backend::{Handle, ResourceHandle, TextBackend, TextRegistration, TextRequest};
     use crate::canvas::TextPlacement;
     use crate::draw::{Content, LayoutSize, ResourceError, TextLayoutId};
@@ -680,7 +692,7 @@ mod text {
         // Centre-aligned: the 40 point box's centre sits on the origin.
         assert_eq!((moved.translation().x, moved.translation().y), (50.0, 8.0));
         assert_eq!(fake.asked.borrow().len(), 1, "one layout, never redone");
-        assert_eq!(invalidations.get(), 0);
+        assert_eq!(invalidations.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -707,7 +719,11 @@ mod text {
         });
 
         placement.set(TextPlacement::at(Point::new(0.0, 0.0)).width(24.0));
-        assert_eq!(invalidations.get(), 1, "a new width asks for a pass");
+        assert_eq!(
+            invalidations.load(Ordering::Relaxed),
+            1,
+            "a new width asks for a pass"
+        );
         assert_eq!(
             scene.view.prepare(&mut scene.session, &resources, frame()),
             SceneUpdate::Retained {
@@ -715,7 +731,11 @@ mod text {
             }
         );
         words.set(text("two"));
-        assert_eq!(invalidations.get(), 2, "a new text asks for a pass");
+        assert_eq!(
+            invalidations.load(Ordering::Relaxed),
+            2,
+            "a new text asks for a pass"
+        );
         let _ = scene.view.prepare(&mut scene.session, &resources, frame());
 
         let asked = fake.asked.borrow();
@@ -986,7 +1006,7 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
 
     assert!(pressed_enter.snapshot());
     assert_eq!(
-        invalidations.get(),
+        invalidations.load(Ordering::Relaxed),
         1,
         "mutating a scoped signal inside on_input schedules a host pass"
     );
@@ -998,5 +1018,224 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
     assert_eq!(
         scene.view.ime_caret(),
         Some(draw::kurbo::Rect::new(28.0, 6.0, 30.0, 24.0))
+    );
+}
+
+#[test]
+fn canvas_without_accessibility_children_reports_none() {
+    let scene = mount(Canvas::new(|cx| {
+        cx.fill(Rect::from_size(Size::new(20.0, 20.0)), red());
+    }));
+    assert!(scene.view.accessibility_children().is_empty());
+    assert_eq!(scene.view.accessibility_revision().snapshot(), 0);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct A11yBar {
+    id: u64,
+    name: &'static str,
+    value: i32,
+    selected: bool,
+    x: f32,
+}
+
+fn bar(id: u64, name: &'static str, value: i32, selected: bool, x: f32) -> A11yBar {
+    A11yBar {
+        id,
+        name,
+        value,
+        selected,
+        x,
+    }
+}
+
+fn mount_bar_a11y_canvas(
+    bars: nami::Binding<Vec<A11yBar>>,
+    offset: nami::Binding<Affine2>,
+    show_extra: nami::Binding<bool>,
+    activated: Rc<Cell<u64>>,
+) -> MountedCanvas {
+    use waterui_accessibility::{AccessibilityRole, AccessibilityState};
+    use waterui_core::Str;
+    use waterui_text::Text;
+
+    mount(Canvas::new(move |cx| {
+        cx.transform(offset, |cx| {
+            cx.each(
+                bars,
+                |bar: &A11yBar| bar.id,
+                move |cx, bar| {
+                    let id = bar.snapshot().id;
+                    let activated = Rc::clone(&activated);
+                    cx.accessibility(
+                        super::AccessibilityElement::new(
+                            id,
+                            bar.map(|b| Rect::new(Point::new(b.x, 0.0), Size::new(30.0, 50.0))),
+                            AccessibilityRole::Button,
+                        )
+                        .label(bar.map(|b| Text::verbatim(b.name)))
+                        .value(bar.map(|b| Str::from(format!("${}", b.value))))
+                        .state(bar.map(|b| AccessibilityState::new().selected(b.selected)))
+                        .on_activate(move || activated.set(id)),
+                    );
+                },
+            );
+        });
+        cx.scope(show_extra, |cx, show: &bool| {
+            if *show {
+                cx.accessibility(
+                    super::AccessibilityElement::new(
+                        99,
+                        Rect::new(Point::new(0.0, 60.0), Size::new(80.0, 16.0)),
+                        AccessibilityRole::Text,
+                    )
+                    .label("Total")
+                    .state(AccessibilityState::new().disabled(true)),
+                );
+            }
+        });
+    }))
+}
+
+#[test]
+fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
+    use waterui_core::Str;
+
+    let bars = binding(vec![
+        bar(10, "Jan", 120, false, 0.0),
+        bar(20, "Feb", 180, true, 40.0),
+    ]);
+    let offset = binding(Affine2::translate(10.0, 5.0));
+    let show_extra = binding(false);
+    let activated = Rc::new(Cell::new(0_u64));
+    let scene = mount_bar_a11y_canvas(
+        bars.clone(),
+        offset.clone(),
+        show_extra.clone(),
+        Rc::clone(&activated),
+    );
+
+    let revision = scene.view.accessibility_revision();
+    let rev0 = revision.snapshot();
+    assert_initial_bar_children(&scene.view, &activated);
+
+    // Live transform change updates transformed bounds and bumps revision.
+    offset.set(Affine2::translate(20.0, 15.0));
+    let rev1 = revision.snapshot();
+    assert!(
+        rev1 > rev0,
+        "transform change must bump accessibility revision"
+    );
+    assert_eq!(
+        scene.view.accessibility_children()[0].bounds(),
+        Rect::new(Point::new(20.0, 15.0), Size::new(30.0, 50.0))
+    );
+
+    // Reorder + value update in `cx.each`.
+    bars.set(vec![
+        bar(20, "Feb", 200, false, 0.0),
+        bar(10, "Jan", 120, true, 40.0),
+    ]);
+    let rev2 = revision.snapshot();
+    assert!(rev2 > rev1, "collection reorder/update must bump revision");
+    let children = scene.view.accessibility_children();
+    assert_eq!(children[0].id(), 20);
+    assert_eq!(children[0].value().map(Str::as_str), Some("$200"));
+    assert_eq!(children[1].id(), 10);
+    assert!(children[1].state().is_selected());
+
+    // `cx.scope` adds a disabled element whose `activate` returns false.
+    show_extra.set(true);
+    let rev3 = revision.snapshot();
+    assert!(rev3 > rev2, "scope update must bump revision");
+    let children = scene.view.accessibility_children();
+    assert_eq!(children.len(), 3);
+    assert_eq!(children[2].id(), 99);
+    assert_eq!(children[2].label().map(Str::as_str), Some("Total"));
+    assert!(children[2].state().is_disabled());
+    assert!(!children[2].activate());
+}
+
+fn assert_initial_bar_children(view: &super::CanvasView, activated: &Cell<u64>) {
+    use waterui_accessibility::AccessibilityRole;
+    use waterui_core::Str;
+
+    let children = view.accessibility_children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].id(), 10);
+    assert_eq!(
+        children[0].bounds(),
+        Rect::new(Point::new(10.0, 5.0), Size::new(30.0, 50.0))
+    );
+    assert_eq!(children[0].role(), &AccessibilityRole::Button);
+    assert_eq!(children[0].label().map(Str::as_str), Some("Jan"));
+    assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
+    assert!(!children[0].state().is_selected());
+    assert!(children[0].activate());
+    assert_eq!(activated.get(), 10);
+
+    assert_eq!(children[1].id(), 20);
+    assert_eq!(
+        children[1].bounds(),
+        Rect::new(Point::new(50.0, 5.0), Size::new(30.0, 50.0))
+    );
+    assert!(children[1].state().is_selected());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "share id")]
+fn canvas_accessibility_duplicate_ids_report_contract_violation() {
+    use waterui_accessibility::AccessibilityRole;
+
+    let scene = mount(Canvas::new(|cx| {
+        cx.accessibility(super::AccessibilityElement::new(
+            7,
+            Rect::from_size(Size::new(10.0, 10.0)),
+            AccessibilityRole::Button,
+        ));
+        cx.accessibility(super::AccessibilityElement::new(
+            7,
+            Rect::from_size(Size::new(20.0, 20.0)),
+            AccessibilityRole::Button,
+        ));
+    }));
+    let _ = scene.view.accessibility_children();
+}
+
+#[test]
+fn canvas_redraw_handle_wakes_across_threads_and_stops_after_unmount() {
+    let captured = Rc::new(core::cell::RefCell::new(None));
+    let slot = Rc::clone(&captured);
+    let scene = mount(Canvas::new(move |cx| {
+        *slot.borrow_mut() = Some(cx.redraw_handle());
+    }));
+    let redraw = captured
+        .borrow_mut()
+        .take()
+        .expect("Cx::redraw_handle captured during mount");
+
+    // Captured before invalidator install; calling before install is a no-op.
+    redraw.request_redraw();
+
+    let count = counting_invalidator(&scene);
+    let worker_handle = redraw.clone();
+    std::thread::spawn(move || {
+        worker_handle.request_redraw();
+    })
+    .join()
+    .expect("worker thread completes");
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "background thread RedrawHandle request must wake mounted host"
+    );
+
+    scene.view.set_invalidator(None);
+    redraw.request_redraw();
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "RedrawHandle request after unmount must redraw nothing"
     );
 }

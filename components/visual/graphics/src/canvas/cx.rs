@@ -3,13 +3,15 @@
 
 use alloc::boxed::Box;
 use alloc::rc::{Rc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use arc_swap::ArcSwapOption;
 use core::any::Any;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use core::fmt;
 use core::hash::Hash;
 use core::time::Duration;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use nami::watcher::{BoxWatcherGuard, Context};
 use nami::{Computed, Signal, SignalExt as _};
@@ -19,22 +21,25 @@ use waterui_layout::Affine2;
 #[cfg(feature = "text")]
 use waterui_text::styled::StyledStr;
 
+use crate::canvas::accessibility::{
+    AccessibilityElement, CanvasAccessibilityElement, ResolvedAccessibilityElement,
+};
 use crate::canvas::cell::SignalCell;
 use crate::canvas::drawing::Drawing;
 use crate::canvas::geometry::Shape;
 use crate::canvas::operand::Operand;
-use crate::canvas::paint::{IntoPaint, Layer, Paint, Sampling, Shadow, StrokeStyle};
+use crate::canvas::paint::{IntoPaint, Layer, Paint, Sampling, Shadow, StrokeStyle, affine};
 use crate::canvas::resource::{GlyphRun, ImageSource};
 #[cfg(feature = "text")]
 use crate::canvas::text::TextPlacement;
 use crate::color::{Color, WorkingColor};
-use crate::draw::{Recorder, Region, ShapeData};
-use crate::host::{NextFrame, SceneInvalidator};
+use crate::draw::{Recorder, Region, ShapeData, kurbo};
+use crate::host::{NextFrame, RedrawHandle};
 
 /// What every context of one mounted canvas shares.
 pub struct Shared {
     pub(crate) env: Environment,
-    invalidator: RefCell<Option<SceneInvalidator>>,
+    invalidator: Arc<ArcSwapOption<RedrawHandle>>,
     pub(crate) size: SignalCell<Size>,
     pub(crate) clock: SignalCell<Duration>,
     /// The clocks [`Cx::time_until`] handed out, each with the time it holds
@@ -43,6 +48,11 @@ pub struct Shared {
     /// The installed regions whose structure changed, to record again at
     /// the host's next update, in the order they changed.
     stale: RefCell<Vec<Stale>>,
+    /// Number of mounted child accessibility elements in this canvas.
+    accessibility_count: Cell<usize>,
+    /// Monotonic revision bumped whenever child accessibility elements or
+    /// their bound signals change.
+    pub(crate) accessibility_revision: SignalCell<u64>,
 }
 
 /// An installed region whose structure changed.
@@ -59,23 +69,52 @@ impl Shared {
     pub(crate) fn new(env: Environment, size: SignalCell<Size>) -> Rc<Self> {
         Rc::new(Self {
             env,
-            invalidator: RefCell::new(None),
+            invalidator: Arc::new(ArcSwapOption::empty()),
             size,
             clock: SignalCell::new(Duration::ZERO),
             bounded_clocks: RefCell::new(Vec::new()),
             stale: RefCell::new(Vec::new()),
+            accessibility_count: Cell::new(0),
+            accessibility_revision: SignalCell::new(0),
         })
     }
 
-    pub(crate) fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
-        *self.invalidator.borrow_mut() = invalidator;
+    pub(crate) fn register_accessibility(&self) {
+        self.accessibility_count
+            .set(self.accessibility_count.get() + 1);
+    }
+
+    pub(crate) fn unregister_accessibility(&self) {
+        self.accessibility_count
+            .set(self.accessibility_count.get().saturating_sub(1));
+    }
+
+    pub(crate) const fn has_accessibility(&self) -> bool {
+        self.accessibility_count.get() > 0
+    }
+
+    pub(crate) fn mark_accessibility_dirty(&self) {
+        let next = self.accessibility_revision.snapshot().wrapping_add(1);
+        self.accessibility_revision.set(&Context::from(next));
+    }
+
+    pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
+        self.invalidator.store(invalidator.map(Arc::new));
+    }
+
+    pub(crate) fn redraw_handle(&self) -> RedrawHandle {
+        let slot = Arc::clone(&self.invalidator);
+        RedrawHandle::new(move || {
+            if let Some(invalidator) = slot.load_full() {
+                invalidator.request_redraw();
+            }
+        })
     }
 
     /// Asks the host for a pass: an attribute or the structure changed.
     pub(crate) fn invalidate(&self) {
-        let invalidator = self.invalidator.borrow().clone();
-        if let Some(invalidator) = invalidator {
-            invalidator();
+        if let Some(invalidator) = self.invalidator.load_full() {
+            invalidator.request_redraw();
         }
     }
 
@@ -178,6 +217,8 @@ pub trait Collection {
     /// Brings the installed regions in line with the items: removed items
     /// leave, new ones record, moved ones move — and nothing else records.
     fn apply(&mut self, record: &mut RecordPart<'_>);
+    /// Visits every active item's part in collection order.
+    fn visit_parts(&self, visit: &mut dyn FnMut(&Rc<Part>));
 }
 
 /// One retained command, holding its operands as signals.
@@ -229,6 +270,8 @@ pub enum Node {
     Part(Rc<Part>),
     /// A keyed collection of regions ([`Cx::each`]).
     Each(Rc<RefCell<dyn Collection>>),
+    /// A child accessibility element ([`Cx::accessibility`]).
+    Accessibility(ResolvedAccessibilityElement),
 }
 
 /// What one closure scope recorded: its commands, and the values it keeps
@@ -237,6 +280,68 @@ pub enum Node {
 pub struct Recording {
     pub(crate) nodes: Vec<Node>,
     kept: Vec<Box<dyn Any>>,
+}
+
+impl Recording {
+    /// Whether this recording or any dynamic scope inside it may publish child
+    /// accessibility elements.
+    pub(crate) fn may_contain_accessibility(&self) -> bool {
+        self.nodes.iter().any(|node| match node {
+            Node::Accessibility(_) | Node::Part(_) | Node::Each(_) => true,
+            Node::Clip { body, .. } | Node::Transform { body, .. } | Node::Layer { body, .. } => {
+                body.may_contain_accessibility()
+            }
+            _ => false,
+        })
+    }
+
+    /// Collects all active child accessibility elements in recording order,
+    /// applying enclosing transforms to their logical bounds.
+    pub(crate) fn collect_accessibility(
+        &self,
+        transform: kurbo::Affine,
+        seen: &mut HashSet<u64>,
+        out: &mut Vec<CanvasAccessibilityElement>,
+    ) {
+        for node in &self.nodes {
+            match node {
+                Node::Accessibility(element) => {
+                    let snapshot = element.snapshot(transform);
+                    if !seen.insert(snapshot.id()) {
+                        contract_violation!(
+                            "Cx::accessibility: two child accessibility elements share id {}; the later element is skipped",
+                            snapshot.id()
+                        );
+                        continue;
+                    }
+                    out.push(snapshot);
+                }
+                Node::Clip { body, .. } | Node::Layer { body, .. } => {
+                    body.collect_accessibility(transform, seen, out);
+                }
+                Node::Transform {
+                    transform: local,
+                    body,
+                } => {
+                    let combined = transform * affine(local.snapshot());
+                    body.collect_accessibility(combined, seen, out);
+                }
+                Node::Part(part) => {
+                    part.recording
+                        .borrow()
+                        .collect_accessibility(transform, seen, out);
+                }
+                Node::Each(list) => {
+                    list.borrow().visit_parts(&mut |part| {
+                        part.recording
+                            .borrow()
+                            .collect_accessibility(transform, seen, out);
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Recording {
@@ -334,6 +439,12 @@ impl Cx {
     #[must_use]
     pub fn time_until(&self, end: Duration) -> Computed<Duration> {
         Computed::new(self.shared.bounded_clock(end))
+    }
+
+    /// A thread-safe handle that asks the host for another frame from any thread.
+    #[must_use]
+    pub fn redraw_handle(&self) -> RedrawHandle {
+        self.shared.redraw_handle()
     }
 
     /// `color` resolved in the canvas's environment: a theme colour as a
@@ -484,6 +595,18 @@ impl Cx {
         });
     }
 
+    /// Publishes a child accessibility element in the current drawing scope.
+    ///
+    /// The element's bounds are transformed by any enclosing
+    /// [`transform`](Self::transform) scopes, and its lifetime follows the
+    /// enclosing [`scope`](Self::scope) or [`each`](Self::each) item.
+    /// A canvas that publishes no child elements keeps its single-leaf
+    /// accessibility behavior.
+    pub fn accessibility(&mut self, element: AccessibilityElement) {
+        let resolved = ResolvedAccessibilityElement::mount(element, &self.shared);
+        self.recording.nodes.push(Node::Accessibility(resolved));
+    }
+
     /// Draws `body` clipped to `shape`.
     pub fn clip<S: Shape>(&mut self, shape: impl Into<Operand<S>>, body: impl FnOnce(&mut Self)) {
         let shape = shape_signal(shape);
@@ -499,6 +622,17 @@ impl Cx {
     ) {
         let transform = transform.into().into_computed();
         let body = self.sub(body);
+        if body.may_contain_accessibility() {
+            let shared = Rc::downgrade(&self.shared);
+            let guard: BoxWatcherGuard = transform.watch(move |_| {
+                if let Some(shared) = shared.upgrade()
+                    && shared.has_accessibility()
+                {
+                    shared.mark_accessibility_dirty();
+                }
+            });
+            self.recording.kept.push(Box::new(guard));
+        }
         self.recording
             .nodes
             .push(Node::Transform { transform, body });
@@ -535,12 +669,16 @@ impl Cx {
             let (Some(shared), Some(part)) = (shared.upgrade(), weak.upgrade()) else {
                 return;
             };
+            let had_accessibility = shared.has_accessibility();
             let mut cx = Self::new(Rc::clone(&shared));
             body(&mut cx, context.value());
             // The replaced recording drops after the borrow ends: what it
             // kept may observe the canvas.
             let replaced = core::mem::replace(&mut *part.recording.borrow_mut(), cx.recording);
             drop(replaced);
+            if had_accessibility || shared.has_accessibility() {
+                shared.mark_accessibility_dirty();
+            }
             shared.mark(Stale::Part(Rc::downgrade(&part)));
         });
         self.recording.kept.push(Box::new(guard));
@@ -589,6 +727,7 @@ impl Cx {
                 let (Some(list), Some(shared)) = (list.upgrade(), shared.upgrade()) else {
                     return;
                 };
+                let had_accessibility = shared.has_accessibility();
                 let (structural, dropped) =
                     list.borrow_mut()
                         .update(&change, key.as_ref(), body.as_ref(), &shared);
@@ -596,6 +735,9 @@ impl Cx {
                 // observe the canvas.
                 drop(dropped);
                 if structural {
+                    if had_accessibility || shared.has_accessibility() {
+                        shared.mark_accessibility_dirty();
+                    }
                     let list: Rc<RefCell<dyn Collection>> = list;
                     shared.mark(Stale::Each(Rc::downgrade(&list)));
                 }
@@ -674,6 +816,12 @@ impl<T: Clone + PartialEq + 'static, K: Eq + Hash + Clone + fmt::Debug + 'static
                 }
                 Some(_) => {}
             }
+        }
+    }
+
+    fn visit_parts(&self, visit: &mut dyn FnMut(&Rc<Part>)) {
+        for entry in &self.entries {
+            visit(&entry.part);
         }
     }
 }

@@ -382,7 +382,7 @@ impl<E: crate::text::TextEngine> InteractionEngine<E> {
         };
         let focus_visible = !input.disabled && input.focus.is_some_and(|focus| focus.visible);
 
-        let hover_target = if hovered { motion.hover_opacity } else { 0.0 };
+        let hover_target = if hovered { motion.hover_opacity() } else { 0.0 };
         let hover_alpha = animation_controller.bind_scalar_target(
             AnimationKey::renderer_local_scalar_with_discriminator(
                 key.owner.address(),
@@ -407,7 +407,7 @@ impl<E: crate::text::TextEngine> InteractionEngine<E> {
                 key.animation_discriminator(INTERACTION_PRESS_PROGRESS_KEY),
             ),
             if pressed { 1.0 } else { 0.0 },
-            motion.press_shape.clone(),
+            motion.press_shape().clone(),
             FrameRate::FAST,
             now,
         );
@@ -415,7 +415,7 @@ impl<E: crate::text::TextEngine> InteractionEngine<E> {
             let wave_key_base = INTERACTION_WAVE_KEYS_BASE + INTERACTION_KEYS_PER_WAVE * index;
             let wave_visual = previous.as_ref().is_some_and(|prev| {
                 prev.wave(index)
-                    .visually_pressed(motion.minimum_press_duration, now)
+                    .visually_pressed(motion.minimum_press_duration(), now)
             });
             let alpha = animation_controller.bind_scalar_target(
                 AnimationKey::renderer_local_scalar_with_discriminator(
@@ -423,7 +423,7 @@ impl<E: crate::text::TextEngine> InteractionEngine<E> {
                     key.animation_discriminator(wave_key_base),
                 ),
                 if wave_visual {
-                    motion.pressed_opacity
+                    motion.pressed_opacity()
                 } else {
                     0.0
                 },
@@ -446,7 +446,7 @@ impl<E: crate::text::TextEngine> InteractionEngine<E> {
                 ),
                 if wave_visible { 1.0 } else { 0.0 },
                 if wave_visible {
-                    motion.press_grow.clone()
+                    motion.press_grow().clone()
                 } else {
                     Animation::linear(Duration::ZERO)
                 },
@@ -525,17 +525,17 @@ pub struct HoverSlot {
 
 fn state_layer_animation(target_opacity: f32, motion: &InteractionMotion) -> Animation {
     if target_opacity > 0.0 {
-        motion.hover_enter.clone()
+        motion.hover_enter().clone()
     } else {
-        motion.hover_exit.clone()
+        motion.hover_exit().clone()
     }
 }
 
 fn press_layer_opacity_animation(pressed: bool, motion: &InteractionMotion) -> Animation {
     if pressed {
-        motion.press_fade_in.clone()
+        motion.press_fade_in().clone()
     } else {
-        motion.press_fade_out.clone()
+        motion.press_fade_out().clone()
     }
 }
 
@@ -598,22 +598,21 @@ mod tests {
     use waterui_interaction::interaction::InteractionState;
 
     fn motion() -> InteractionMotion {
-        InteractionMotion {
-            hover_opacity: 0.08,
-            focus_opacity: 0.12,
-            pressed_opacity: 0.12,
-            dragged_opacity: 0.16,
-            hover_enter: Animation::linear(Duration::from_millis(15)),
-            hover_exit: Animation::linear(Duration::from_millis(15)),
-            focus_enter: Animation::linear(Duration::from_millis(15)),
-            focus_exit: Animation::linear(Duration::from_millis(15)),
-            press_fade_in: Animation::linear(Duration::from_millis(15)),
-            press_fade_out: Animation::linear(Duration::from_millis(120)),
-            press_grow: Animation::linear(Duration::from_millis(225)),
-            press_shape: Animation::linear(Duration::from_millis(15)),
-            minimum_press_duration: Duration::from_millis(75),
-            touch_delay: Duration::from_millis(0),
-        }
+        InteractionMotion::new()
+            .with_hover_opacity(0.08)
+            .with_focus_opacity(0.12)
+            .with_pressed_opacity(0.12)
+            .with_dragged_opacity(0.16)
+            .with_hover_enter(Animation::linear(Duration::from_millis(15)))
+            .with_hover_exit(Animation::linear(Duration::from_millis(15)))
+            .with_focus_enter(Animation::linear(Duration::from_millis(15)))
+            .with_focus_exit(Animation::linear(Duration::from_millis(15)))
+            .with_press_fade_in(Animation::linear(Duration::from_millis(15)))
+            .with_press_fade_out(Animation::linear(Duration::from_millis(120)))
+            .with_press_grow(Animation::linear(Duration::from_millis(225)))
+            .with_press_shape(Animation::linear(Duration::from_millis(15)))
+            .with_minimum_press_duration(Duration::from_millis(75))
+            .with_touch_delay(Duration::ZERO)
     }
 
     fn handles(now: Instant) -> InteractionLayerHandles {

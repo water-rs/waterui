@@ -463,12 +463,14 @@ fn trials() -> Vec<Trial> {
     tests.extend(dismiss::trials());
     tests.extend(owner_lifetimes::trials());
     tests.extend(scroll::trials());
+    tests.extend(pager::trials());
     tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
     tests.extend(apple_content::trials());
     tests.extend(disclosure::trials());
     #[cfg(feature = "avatar")]
     tests.extend(avatar::trials());
+    tests.extend(canvas_accessibility_children::trials());
     #[cfg(feature = "link")]
     tests.extend(link::trials());
     tests.extend(async_button_pending::trials());
@@ -22510,5 +22512,449 @@ mod control_size {
         );
         let sl = find_control::<NSSlider>(slider_leaf.view()).expect("Slider mounts NSSlider");
         assert_eq!(NSControl::controlSize(&sl), NSControlSize::Regular);
+    }
+}
+
+/// Native `Pager` trials covering identity-keyed selection, page snapping,
+/// dynamic insertions/removals, `.hide_page_indicator()`, and accessibility.
+mod pager {
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::text;
+    use waterui::id::SelfId;
+    use waterui::layout::Pager;
+    use waterui::reactive::{binding, collection::StateList};
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::PagerView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::PagerView;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        Welcome,
+        Sync,
+        Done,
+    }
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("pager::tagged_selection_snapping_and_accessibility", || {
+                assert_tagged_selection_snapping_and_accessibility();
+                Ok(())
+            }),
+            Trial::test("pager::for_each_insertions_and_removals", || {
+                assert_for_each_insertions_and_removals();
+                Ok(())
+            }),
+            Trial::test("pager::hide_page_indicator_hides_indicator", || {
+                assert_hide_page_indicator();
+                Ok(())
+            }),
+        ]
+    }
+
+    fn assert_tagged_selection_snapping_and_accessibility() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(Pager::new(
+            &selected,
+            (
+                text("Welcome").tag(Step::Welcome),
+                text("Sync").tag(Step::Sync),
+                text("Done").tag(Step::Done),
+            ),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders cocoa-ui PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 0);
+
+        // Programmatic binding update moves the native pager.
+        selected.set(Step::Done);
+        assert_eq!(pager.current_page(), 2);
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::msg_send;
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+            pager.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(300.0, 200.0)));
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+            let value: Option<cocoa_ui::Retained<NSString>> =
+                // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityValue`.
+                unsafe { msg_send![&*indicator, accessibilityValue] };
+            assert_eq!(
+                value.map(|s| s.to_string()),
+                Some(String::from("Page 3 of 3"))
+            );
+
+            // Accessibility decrement moves back to Sync and updates the binding.
+            // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityPerformDecrement`.
+            let decremented: bool =
+                unsafe { msg_send![&*indicator, accessibilityPerformDecrement] };
+            assert!(decremented);
+            assert_eq!(selected.snapshot(), Step::Sync);
+            assert_eq!(pager.current_page(), 1);
+
+            // Snapping from a scrolled offset past half a page advances to Done.
+            pager.snap_to_scroll_offset(560.0);
+            assert_eq!(selected.snapshot(), Step::Done);
+            assert_eq!(pager.current_page(), 2);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+        }
+    }
+
+    fn assert_for_each_insertions_and_removals() {
+        let selected = binding(2_i32);
+        let mut cards = StateList::from(vec![
+            SelfId::new(1_i32),
+            SelfId::new(2_i32),
+            SelfId::new(3_i32),
+        ]);
+        let leaf = resolve::render(Pager::for_each(
+            &selected,
+            cards.clone(),
+            |card: SelfId<i32>| text(format!("Card {}", *card)),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager::for_each renders PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 1);
+
+        // Prepending shifts index 1 -> 2 while preserving card 2 identity.
+        cards.insert(0, SelfId::new(0_i32));
+        assert_eq!(pager.page_count(), 4);
+        assert_eq!(pager.current_page(), 2);
+        assert_eq!(selected.snapshot(), 2);
+
+        // Removing the selected card relocates to the surviving neighbor (card 3).
+        let _ = cards.remove(2);
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(selected.snapshot(), 3);
+        assert_eq!(pager.current_page(), 2);
+    }
+
+    fn assert_hide_page_indicator() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(
+            Pager::new(
+                &selected,
+                (text("One").tag(Step::Welcome), text("Two").tag(Step::Sync)),
+            )
+            .hide_page_indicator(),
+        );
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders PagerView");
+        assert!(pager.indicator_view().isHidden());
+    }
+}
+
+/// Child accessibility elements declared on [`Canvas`] project into `AppKit`
+/// `accessibilityChildren` / `UIKit` `accessibilityElements`, preserve element
+/// identity across updates, report logical bounds, invoke activation callbacks,
+/// and keep single-leaf behavior when no children are declared.
+mod canvas_accessibility_children {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use libtest_mimic::Trial;
+    use objc2_foundation::NSString;
+    use waterui::accessibility::{AccessibilityChildren, AccessibilityRole, AccessibilityState};
+    use waterui::reactive::{SignalExt as _, binding};
+    use waterui::{Str, ViewExt as _};
+    use waterui_core::layout::{Point, Rect, Size};
+    use waterui_graphics::canvas::{AccessibilityElement, Canvas};
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::objc2_app_kit::NSAccessibility;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "canvas_accessibility_children::projects_updates_activates_and_preserves_leaf",
+            || {
+                assert_single_leaf_preserved();
+                assert_children_project_update_and_activate();
+                assert_excluded_descendants_hidden();
+                Ok(())
+            },
+        )]
+    }
+
+    fn assert_single_leaf_preserved() {
+        let single_leaf =
+            resolve::render(Canvas::new(|_cx| {}).offered_label(Str::from("Plain canvas")));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(single_leaf.view().isAccessibilityElement());
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityLabel()
+                    .map(|s| s.to_string()),
+                Some(String::from("Plain canvas"))
+            );
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(single_leaf.view().isAccessibilityElement(mtm));
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityLabel(mtm)
+                    .map(|s| s.to_string()),
+                Some(String::from("Plain canvas"))
+            );
+        }
+    }
+
+    fn assert_children_project_update_and_activate() {
+        let value = binding(Str::from("$120"));
+        let selected = binding(false);
+        let activated = Rc::new(Cell::new(0_usize));
+        let leaf = resolve::render({
+            let value = value.clone();
+            let selected = selected.clone();
+            let activated = Rc::clone(&activated);
+            Canvas::new(move |cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        101,
+                        Rect::new(Point::new(12.0, 20.0), Size::new(40.0, 60.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Jan")
+                    .value(value)
+                    .state(selected.map(|s| AccessibilityState::new().selected(s)))
+                    .on_activate(move || activated.set(activated.get() + 1)),
+                );
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        202,
+                        Rect::new(Point::new(60.0, 10.0), Size::new(40.0, 70.0)),
+                        AccessibilityRole::Text,
+                    )
+                    .label("Feb")
+                    .value("$180"),
+                );
+            })
+            .offered_label(Str::from("Revenue"))
+        });
+
+        #[cfg(target_os = "macos")]
+        assert_macos_children_projection(&leaf, &value, &selected, &activated);
+
+        #[cfg(target_os = "ios")]
+        assert_ios_children_projection(&leaf, &value, &selected, &activated);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_macos_children_projection(
+        leaf: &waterui_apple::contract::NativeLeaf,
+        value: &waterui::Binding<Str>,
+        selected: &waterui::Binding<bool>,
+        activated: &Cell<usize>,
+    ) {
+        use cocoa_ui::objc2::msg_send;
+        use cocoa_ui::objc2::runtime::AnyObject;
+        use cocoa_ui::objc2_foundation::NSRect;
+
+        assert_eq!(
+            leaf.view()
+                .accessibilityRole()
+                .as_deref()
+                .map(NSString::to_string),
+            Some(String::from("AXGroup"))
+        );
+        assert_eq!(
+            leaf.view().accessibilityLabel().map(|s| s.to_string()),
+            Some(String::from("Revenue"))
+        );
+        let children = leaf
+            .view()
+            .accessibilityChildren()
+            .expect("canvas with children exposes accessibilityChildren");
+        assert_eq!(children.len(), 2);
+
+        let first = children.objectAtIndex(0);
+        let first_ptr: *const AnyObject = &raw const *first;
+        // SAFETY: child element implements standard `NSAccessibility` getters and `accessibilityPerformPress`.
+        let (first_label, first_value, first_frame, first_selected): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            NSRect,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*first, accessibilityLabel],
+                msg_send![&*first, accessibilityValue],
+                msg_send![&*first, accessibilityFrameInParentSpace],
+                msg_send![&*first, isAccessibilitySelected],
+            )
+        };
+        assert_eq!(
+            first_label.map(|s| s.to_string()),
+            Some(String::from("Jan"))
+        );
+        assert_eq!(
+            first_value.map(|s| s.to_string()),
+            Some(String::from("$120"))
+        );
+        assert!((first_frame.origin.x - 12.0).abs() < 1e-3);
+        assert!((first_frame.origin.y - 20.0).abs() < 1e-3);
+        assert!((first_frame.size.width - 40.0).abs() < 1e-3);
+        assert!((first_frame.size.height - 60.0).abs() < 1e-3);
+        assert!(!first_selected);
+
+        // SAFETY: `accessibilityPerformPress` is implemented on `CocoaUiAccessibleChildElement`.
+        let pressed: bool = unsafe { msg_send![&*first, accessibilityPerformPress] };
+        assert!(pressed);
+        assert_eq!(activated.get(), 1);
+
+        value.set(Str::from("$250"));
+        selected.set(true);
+        let updated_children = leaf
+            .view()
+            .accessibilityChildren()
+            .expect("children remain exposed after update");
+        let updated_first = updated_children.objectAtIndex(0);
+        let updated_ptr: *const AnyObject = &raw const *updated_first;
+        assert_eq!(
+            first_ptr, updated_ptr,
+            "child accessibility element identity must survive reactive updates"
+        );
+        // SAFETY: standard `NSAccessibility` getters on `CocoaUiAccessibleChildElement`.
+        let (updated_value, updated_selected): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*updated_first, accessibilityValue],
+                msg_send![&*updated_first, isAccessibilitySelected],
+            )
+        };
+        assert_eq!(
+            updated_value.map(|s| s.to_string()),
+            Some(String::from("$250"))
+        );
+        assert!(updated_selected);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn assert_ios_children_projection(
+        leaf: &waterui_apple::contract::NativeLeaf,
+        value: &waterui::Binding<Str>,
+        selected: &waterui::Binding<bool>,
+        activated: &Cell<usize>,
+    ) {
+        use cocoa_ui::objc2::msg_send;
+        use cocoa_ui::objc2::runtime::AnyObject;
+
+        let mtm = mtm();
+        assert!(
+            !leaf.view().isAccessibilityElement(mtm),
+            "UIKit container with accessibilityElements must not be an accessibility element itself"
+        );
+        // SAFETY: `accessibilityElements` is a standard `UIAccessibilityContainer` selector on `UIView`.
+        let elements: Option<
+            cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
+        > = unsafe { msg_send![leaf.view(), accessibilityElements] };
+        let elements = elements.expect("canvas with children exposes accessibilityElements");
+        assert_eq!(elements.len(), 2);
+
+        let first = elements.objectAtIndex(0);
+        let first_ptr: *const AnyObject = &raw const *first;
+        // SAFETY: `UIAccessibilityElement` exposes `accessibilityLabel`, `accessibilityValue`, `accessibilityActivate`.
+        let (first_label, first_value, activated_ok): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*first, accessibilityLabel],
+                msg_send![&*first, accessibilityValue],
+                msg_send![&*first, accessibilityActivate],
+            )
+        };
+        assert_eq!(
+            first_label.map(|s| s.to_string()),
+            Some(String::from("Jan"))
+        );
+        assert_eq!(
+            first_value.map(|s| s.to_string()),
+            Some(String::from("$120"))
+        );
+        assert!(activated_ok);
+        assert_eq!(activated.get(), 1);
+
+        value.set(Str::from("$250"));
+        selected.set(true);
+        // SAFETY: standard `UIAccessibilityContainer` selector.
+        let updated: Option<
+            cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
+        > = unsafe { msg_send![leaf.view(), accessibilityElements] };
+        let updated_first = updated.expect("elements after update").objectAtIndex(0);
+        let updated_ptr: *const AnyObject = &raw const *updated_first;
+        assert_eq!(first_ptr, updated_ptr);
+    }
+
+    fn assert_excluded_descendants_hidden() {
+        let excluded = resolve::render(
+            Canvas::new(|cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        1,
+                        Rect::from_size(Size::new(20.0, 20.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Hidden"),
+                );
+            })
+            .offered_label(Str::from("Opaque"))
+            .a11y_children(AccessibilityChildren::ExcludeDescendants),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                excluded
+                    .view()
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(excluded.view().accessibilityElementsHidden(mtm));
+        }
     }
 }

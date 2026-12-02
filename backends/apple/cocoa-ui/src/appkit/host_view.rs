@@ -8,24 +8,28 @@
 //! `isFlipped` may be asked from any thread and answers a constant.
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::fmt;
 use std::ptr;
 use std::rc::Rc;
 
 use block2::RcBlock;
 use objc2::AnyThread;
-use objc2::rc::Retained;
-use objc2::runtime::{Bool, ProtocolObject, Sel};
+use objc2::rc::{Retained, Weak};
+use objc2::runtime::{AnyObject, Bool, ProtocolObject, Sel};
 use objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
 use objc2_app_kit::{
-    NSAccessibility, NSAccessibilityCustomAction, NSButton, NSControl, NSDragOperation,
-    NSDraggingInfo, NSEvent, NSScreen, NSTrackingArea, NSTrackingAreaOptions, NSView,
+    NSAccessibility, NSAccessibilityCustomAction, NSAccessibilityElement,
+    NSAccessibilityFrameInView, NSAccessibilityGroupRole, NSAccessibilityUnknownRole, NSButton,
+    NSControl, NSDragOperation, NSDraggingInfo, NSEvent, NSScreen, NSTrackingArea,
+    NSTrackingAreaOptions, NSView,
 };
 use objc2_foundation::{
     NSArray, NSEdgeInsets, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 
 use super::drag_drop::{DragInfo, DropHandlers};
+use crate::accessibility::ChildElement;
 use crate::callback::guarded;
 use crate::geometry::{EdgeInsets, MeasureProposal, Point, Rect, Size};
 use crate::keys::{self, KeyEvent};
@@ -143,6 +147,18 @@ pub struct HostViewIvars {
     /// `AccessibilityChildren::Combine` semantics for any role
     /// (water-rs/waterui#4385).
     combines_accessibility_children: Cell<bool>,
+    /// Whether `.a11y_children(ExcludeDescendants)` hides accessibility
+    /// children on this host.
+    excludes_accessibility_children: Cell<bool>,
+    /// Whether this host assigned the default `AXGroup` role to expose custom
+    /// child accessibility elements (cleared if children later become empty).
+    assigned_default_group_role: Cell<bool>,
+    /// Logical child accessibility elements published by self-drawn content
+    /// (such as a canvas), in navigation order.
+    custom_accessibility_children: RefCell<Vec<Retained<AccessibleChildElement>>>,
+    /// Stable child lookup by element id so updates reuse existing
+    /// `NSAccessibilityElement` instances and preserve assistive focus.
+    custom_accessibility_children_by_id: RefCell<HashMap<u64, Retained<AccessibleChildElement>>>,
 }
 
 impl fmt::Debug for HostViewIvars {
@@ -204,6 +220,22 @@ impl fmt::Debug for HostViewIvars {
             .field(
                 "combines_accessibility_children",
                 &self.combines_accessibility_children.get(),
+            )
+            .field(
+                "excludes_accessibility_children",
+                &self.excludes_accessibility_children.get(),
+            )
+            .field(
+                "assigned_default_group_role",
+                &self.assigned_default_group_role.get(),
+            )
+            .field(
+                "custom_accessibility_children",
+                &self.custom_accessibility_children.borrow().len(),
+            )
+            .field(
+                "custom_accessibility_children_by_id",
+                &self.custom_accessibility_children_by_id.borrow().len(),
             )
             .finish()
     }
@@ -760,20 +792,70 @@ define_class!(
         }
 
         // SAFETY: see the module safety note. A retired, accessibility-hidden,
-        // or child-combining host reports no standalone accessibility children.
+        // child-excluding, or child-combining host reports no standalone
+        // accessibility children; a host with custom logical children exposes
+        // those elements in order.
         #[unsafe(method_id(accessibilityChildren))]
         fn accessibility_children_override(
             &self,
-        ) -> Option<Retained<NSArray<objc2::runtime::AnyObject>>> {
+        ) -> Option<Retained<NSArray<AnyObject>>> {
             guarded("HostView accessibilityChildren", || {
                 if self.ivars().retired.get()
                     || self.ivars().accessibility_hidden.get()
                     || self.ivars().combines_accessibility_children.get()
+                    || self.ivars().excludes_accessibility_children.get()
                 {
                     return Some(NSArray::new());
                 }
+                let custom = self.ivars().custom_accessibility_children.borrow();
+                if !custom.is_empty() {
+                    let elements: Vec<Retained<AnyObject>> = custom
+                        .iter()
+                        .map(|child| {
+                            Retained::into_super(Retained::into_super(child.clone())).into()
+                        })
+                        .collect();
+                    return Some(NSArray::from_retained_slice(&elements));
+                }
+                drop(custom);
                 // SAFETY: see the module safety note.
                 unsafe { msg_send![super(self), accessibilityChildren] }
+            })
+        }
+
+        // SAFETY: see the module safety note. When custom child accessibility
+        // elements are active, hit-test against their logical bounds in reverse
+        // (topmost-first) order so assistive pointer tracking reaches individual
+        // canvas items.
+        #[unsafe(method_id(accessibilityHitTest:))]
+        fn accessibility_hit_test_override(&self, point: NSPoint) -> Option<Retained<AnyObject>> {
+            guarded("HostView accessibilityHitTest:", || {
+                if !self.ivars().retired.get()
+                    && !self.ivars().accessibility_hidden.get()
+                    && !self.ivars().combines_accessibility_children.get()
+                    && !self.ivars().excludes_accessibility_children.get()
+                {
+                    let custom = self.ivars().custom_accessibility_children.borrow();
+                    if !custom.is_empty()
+                        && let Some(window) = self.window()
+                    {
+                        let window_point = window.convertPointFromScreen(point);
+                        let local = self.convertPoint_fromView(window_point, None);
+                        if let Some(child) = custom.iter().rev().find(|child| {
+                            let rect = child.ivars().local_frame.get();
+                            local.x >= rect.origin.x
+                                && local.x <= rect.origin.x + rect.size.width
+                                && local.y >= rect.origin.y
+                                && local.y <= rect.origin.y + rect.size.height
+                        }) {
+                            return Some(
+                                Retained::into_super(Retained::into_super(child.clone())).into(),
+                            );
+                        }
+                    }
+                }
+                // SAFETY: see the module safety note.
+                unsafe { msg_send![super(self), accessibilityHitTest: point] }
             })
         }
 
@@ -1367,6 +1449,71 @@ impl HostView {
         self.ivars().combines_accessibility_children.set(combines);
     }
 
+    /// Excludes descendant and custom child accessibility elements from
+    /// `accessibilityChildren` (`AccessibilityChildren::ExcludeDescendants`).
+    pub(crate) fn set_excludes_accessibility_children(&self, excludes: bool) {
+        self.ivars().excludes_accessibility_children.set(excludes);
+    }
+
+    /// Whether this host currently exposes custom child accessibility elements.
+    #[must_use]
+    pub fn has_custom_accessibility_children(&self) -> bool {
+        !self
+            .ivars()
+            .custom_accessibility_children
+            .borrow()
+            .is_empty()
+    }
+
+    /// Updates the custom logical child accessibility elements published by
+    /// this host (such as marks inside a canvas).
+    ///
+    /// Existing elements whose `id` remains present are updated in place so
+    /// assistive focus is preserved across data and layout changes. Passing an
+    /// empty slice restores default single-view behavior.
+    pub fn set_custom_accessibility_children(&self, children: &[ChildElement]) {
+        let mut by_id = self
+            .ivars()
+            .custom_accessibility_children_by_id
+            .borrow_mut();
+        let mut next_by_id = HashMap::with_capacity(children.len());
+        let mut next_ordered = Vec::with_capacity(children.len());
+
+        for spec in children {
+            if spec.hidden {
+                continue;
+            }
+            let element = by_id
+                .remove(&spec.id)
+                .unwrap_or_else(|| AccessibleChildElement::new(self));
+            element.apply(spec);
+            next_by_id.insert(spec.id, element.clone());
+            next_ordered.push(element);
+        }
+        *by_id = next_by_id;
+        drop(by_id);
+
+        let has_children = !next_ordered.is_empty();
+        *self.ivars().custom_accessibility_children.borrow_mut() = next_ordered;
+
+        let this_view: &NSView = self;
+        let accessibility = ProtocolObject::<dyn NSAccessibility>::from_ref(this_view);
+        if has_children {
+            accessibility.setAccessibilityElement(true);
+            // SAFETY: reading immutable `NSAccessibilityRole` constants exported by AppKit.
+            let is_unset = accessibility
+                .accessibilityRole()
+                .is_none_or(|role| &*role == unsafe { NSAccessibilityUnknownRole });
+            if is_unset {
+                // SAFETY: reading an immutable `NSAccessibilityRole` constant exported by AppKit.
+                accessibility.setAccessibilityRole(Some(unsafe { NSAccessibilityGroupRole }));
+                self.ivars().assigned_default_group_role.set(true);
+            }
+        } else if self.ivars().assigned_default_group_role.replace(false) {
+            accessibility.setAccessibilityRole(None);
+        }
+    }
+
     fn has_accessibility_press_action(&self) -> bool {
         self.ivars().accessibility_press.borrow().is_some()
             || (self.ivars().combines_accessibility_children.get()
@@ -1573,5 +1720,149 @@ impl HostView {
             right,
         } = self.safeAreaInsets();
         EdgeInsets::new(top, left, bottom, right)
+    }
+}
+
+struct AccessibleChildElementIvars {
+    parent: Weak<HostView>,
+    local_frame: Cell<Rect>,
+    disabled: Cell<bool>,
+    activate: RefCell<Option<Rc<dyn Fn()>>>,
+}
+
+define_class!(
+    // SAFETY: `NSAccessibilityElement`'s designated initializer is `init`,
+    // which `AccessibleChildElement::new` calls, and the class does not
+    // implement `Drop`.
+    #[unsafe(super(NSAccessibilityElement))]
+    #[name = "CocoaUiAccessibleChildElement"]
+    #[ivars = AccessibleChildElementIvars]
+    struct AccessibleChildElement;
+
+    // SAFETY: `NSObjectProtocol` asks nothing of an `NSAccessibilityElement`
+    // subclass.
+    unsafe impl NSObjectProtocol for AccessibleChildElement {}
+
+    impl AccessibleChildElement {
+        // SAFETY: see the module safety note.
+        #[unsafe(method(accessibilityFrame))]
+        fn accessibility_frame(&self) -> NSRect {
+            guarded("AccessibleChildElement accessibilityFrame", || {
+                let Some(parent) = self.ivars().parent.load() else {
+                    return NSRect::ZERO;
+                };
+                NSAccessibilityFrameInView(&parent, self.ivars().local_frame.get().into())
+            })
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(accessibilityFrameInParentSpace))]
+        fn accessibility_frame_in_parent_space(&self) -> NSRect {
+            guarded(
+                "AccessibleChildElement accessibilityFrameInParentSpace",
+                || self.ivars().local_frame.get().into(),
+            )
+        }
+
+        // SAFETY: see the module safety note.
+        #[unsafe(method(accessibilityPerformPress))]
+        fn accessibility_perform_press(&self) -> bool {
+            guarded("AccessibleChildElement accessibilityPerformPress", || {
+                if self.ivars().disabled.get() {
+                    return false;
+                }
+                let handler = self.ivars().activate.borrow().clone();
+                handler.is_some_and(|handler| {
+                    handler();
+                    true
+                })
+            })
+        }
+
+        // SAFETY: see the module safety note. Advertise `AXPress` only when an
+        // enabled activation callback is attached.
+        #[unsafe(method(isAccessibilitySelectorAllowed:))]
+        fn is_accessibility_selector_allowed(&self, selector: Sel) -> bool {
+            guarded(
+                "AccessibleChildElement isAccessibilitySelectorAllowed:",
+                || {
+                    if selector == sel!(accessibilityPerformPress) {
+                        return !self.ivars().disabled.get()
+                            && self.ivars().activate.borrow().is_some();
+                    }
+                    // SAFETY: see the module safety note.
+                    unsafe { msg_send![super(self), isAccessibilitySelectorAllowed: selector] }
+                },
+            )
+        }
+    }
+);
+
+impl AccessibleChildElement {
+    fn new(parent: &HostView) -> Retained<Self> {
+        let mtm = MainThreadMarker::from(parent);
+        let this = mtm.alloc::<Self>().set_ivars(AccessibleChildElementIvars {
+            parent: Weak::new(parent),
+            local_frame: Cell::new(Rect::ZERO),
+            disabled: Cell::new(false),
+            activate: RefCell::new(None),
+        });
+        // SAFETY: `init` is `NSAccessibilityElement`'s designated initializer.
+        let this: Retained<Self> = unsafe { msg_send![super(this), init] };
+        let element: &NSAccessibilityElement = &this;
+        let accessibility = ProtocolObject::<dyn NSAccessibility>::from_ref(element);
+        accessibility.setAccessibilityElement(true);
+        // SAFETY: `parent` is a live `HostView` (`NSView`), which is a valid
+        // accessibility parent object.
+        unsafe {
+            accessibility.setAccessibilityParent(Some(AsRef::<AnyObject>::as_ref(parent)));
+        }
+        this
+    }
+
+    fn apply(&self, spec: &ChildElement) {
+        self.ivars().local_frame.set(spec.frame);
+        self.ivars().disabled.set(spec.disabled);
+        self.ivars().activate.replace(spec.activate.clone());
+
+        let element: &NSAccessibilityElement = self;
+        let accessibility = ProtocolObject::<dyn NSAccessibility>::from_ref(element);
+        accessibility.setAccessibilitySubrole(None);
+        crate::accessibility::set_role(accessibility, spec.role);
+        let label = spec.label.as_deref().map(NSString::from_str);
+        accessibility.setAccessibilityLabel(label.as_deref());
+
+        let role_owns_value =
+            matches!(spec.role, crate::accessibility::Role::Heading(level) if level > 0);
+        if spec.checked.is_none() && !role_owns_value {
+            let value = spec.value.as_deref().map(NSString::from_str);
+            // SAFETY: `NSString` is a valid property-list value for `accessibilityValue`.
+            unsafe {
+                accessibility
+                    .setAccessibilityValue(value.as_deref().map(AsRef::<AnyObject>::as_ref));
+            }
+            accessibility.setAccessibilityValueDescription(None);
+        }
+
+        crate::accessibility::apply_state(
+            accessibility,
+            spec.disabled,
+            spec.selected,
+            spec.checked,
+            spec.expanded,
+            spec.busy,
+            spec.invalid.as_deref(),
+            None,
+            true,
+        );
+    }
+}
+
+impl fmt::Debug for AccessibleChildElement {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AccessibleChildElement")
+            .field("local_frame", &self.ivars().local_frame.get())
+            .field("disabled", &self.ivars().disabled.get())
+            .finish_non_exhaustive()
     }
 }

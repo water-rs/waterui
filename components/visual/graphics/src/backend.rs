@@ -34,10 +34,11 @@ pub use cherenkov_cpu;
 #[cfg(feature = "effects")]
 pub use filtrate;
 
+pub use crate::canvas::accessibility::CanvasAccessibilityElement;
 pub use crate::canvas::view::{CanvasSession, CanvasView};
 pub use crate::scene::host::{
-    NextFrame, SceneFrame, SceneInvalidator, SceneUpdate, canvas_stretch_axis,
-    invalidate_on_change, resolve_canvas_proposal,
+    NextFrame, RedrawHandle, SceneFrame, SceneUpdate, canvas_stretch_axis, invalidate_on_change,
+    resolve_canvas_proposal,
 };
 #[cfg(feature = "cherenkov")]
 pub use crate::scene::resources::SceneCaps;

@@ -481,6 +481,10 @@ pub enum AccessibilityActionTarget<E: crate::text::TextEngine> {
         selection: nami::Binding<waterui_core::id::Id>,
         tags: Vec<waterui_core::id::Id>,
     },
+    PagerIndicator {
+        selection: nami::Binding<waterui_core::id::Id>,
+        pages: Vec<waterui_core::id::Id>,
+    },
     Scroll {
         handle: ScrollHandle,
         axis: ScrollAxis,
@@ -2450,6 +2454,64 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 AccessibilityAction::Focus => true,
                 _ => declined_action("wheel picker", action),
             },
+            AccessibilityActionTarget::PagerIndicator { selection, pages } => match action {
+                AccessibilityAction::Increment => {
+                    if pages.is_empty() {
+                        false
+                    } else {
+                        let current = pages
+                            .iter()
+                            .position(|id| *id == selection.snapshot())
+                            .unwrap_or(0);
+                        let next = (current + 1).min(pages.len() - 1);
+                        if pages[next] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[next]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::Decrement => {
+                    if pages.is_empty() {
+                        false
+                    } else {
+                        let current = pages
+                            .iter()
+                            .position(|id| *id == selection.snapshot())
+                            .unwrap_or(0);
+                        let prev = current.saturating_sub(1);
+                        if pages[prev] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[prev]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::SetValue => match action_data {
+                    Some(AccessibilityActionData::NumericValue(target)) if !pages.is_empty() => {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "target is clamped into 1..=pages.len() before converting to index"
+                        )]
+                        let index = (target.round() as i64)
+                            .clamp(1, i64::try_from(pages.len()).unwrap_or(i64::MAX))
+                            as usize
+                            - 1;
+                        if pages[index] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[index]);
+                            true
+                        }
+                    }
+                    _ => declined_action_data("pager indicator", action, "NumericValue"),
+                },
+                AccessibilityAction::Focus => true,
+                _ => declined_action("pager indicator", action),
+            },
             AccessibilityActionTarget::Scroll { handle, axis } => {
                 handle_accessibility_scroll_action(self, &handle, axis, action, target_node)
             }
@@ -3339,6 +3401,34 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         )
     }
 
+    /// Registers an accessibility node keyed by `semantic_key` under the
+    /// active owner, carrying `bounds` on the rendered walk or `None` on the
+    /// semantic walk.
+    #[cfg(all(feature = "accessibility", waterui_feature = "canvas"))]
+    pub(crate) fn register_accessibility_node_keyed(
+        &mut self,
+        node: AccessibilityNode,
+        bounds: Option<kurbo::Rect>,
+        env: &Environment,
+        action_target: Option<AccessibilityActionTarget<E>>,
+        semantic_key: i64,
+    ) -> Option<AccessibilityNodeId> {
+        let placement = bounds.map(|local| NodePlacement {
+            region: crate::renderer::mount::Region {
+                local,
+                placement: self.current_placement(),
+            },
+        });
+        self.register_accessibility_node_inner(
+            node,
+            placement,
+            env,
+            action_target,
+            true,
+            Some(semantic_key),
+        )
+    }
+
     /// Registers a leaf accessibility node in either runtime: bounds from
     /// `ctx` when a rendered frame supplies one, or none when the semantic
     /// walk emits the same node without layout.
@@ -4137,6 +4227,10 @@ impl<E: crate::text::TextEngine> Clone for AccessibilityActionTarget<E> {
             Self::PickerWheel { selection, tags } => Self::PickerWheel {
                 selection: selection.clone(),
                 tags: tags.clone(),
+            },
+            Self::PagerIndicator { selection, pages } => Self::PagerIndicator {
+                selection: selection.clone(),
+                pages: pages.clone(),
             },
             Self::Scroll { handle, axis } => Self::Scroll {
                 handle: handle.clone(),

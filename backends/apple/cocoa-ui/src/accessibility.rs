@@ -101,7 +101,11 @@ pub enum Checked {
 /// when neither `invalid` nor `busy` is active so callers restore the original
 /// string verbatim.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-fn state_announcement(invalid: Option<&str>, busy: bool, original: Option<&str>) -> Option<String> {
+pub(crate) fn state_announcement(
+    invalid: Option<&str>,
+    busy: bool,
+    original: Option<&str>,
+) -> Option<String> {
     if invalid.is_none() && !busy {
         return None;
     }
@@ -126,6 +130,63 @@ fn state_announcement(invalid: Option<&str>, busy: bool, original: Option<&str>)
 
 /// Callback invoked when an assistive client performs a custom action.
 pub type CustomActionHandler = std::rc::Rc<dyn Fn() -> bool>;
+
+/// Descriptor for one child accessibility element hosted inside a view
+/// (such as a mark inside a canvas).
+#[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors independent platform accessibility boolean state flags"
+)]
+pub struct ChildElement {
+    /// Stable child identifier used to preserve native accessibility element
+    /// identity across updates.
+    pub id: u64,
+    /// Bounds in the host view's local logical coordinate space.
+    pub frame: crate::Rect,
+    /// Semantic accessibility role.
+    pub role: Role,
+    /// Optional spoken label.
+    pub label: Option<String>,
+    /// Optional spoken value announced beside the label.
+    pub value: Option<String>,
+    /// Whether the child is disabled.
+    pub disabled: bool,
+    /// Whether the child is selected.
+    pub selected: bool,
+    /// Optional check state for toggleable children.
+    pub checked: Option<Checked>,
+    /// Optional expanded state for collapsible children.
+    pub expanded: Option<bool>,
+    /// Whether the child is busy.
+    pub busy: bool,
+    /// Whether the child is hidden from assistive technologies.
+    pub hidden: bool,
+    /// Optional validation error message (present when invalid).
+    pub invalid: Option<String>,
+    /// Optional activation callback invoked on assistive press/activate.
+    pub activate: Option<std::rc::Rc<dyn Fn()>>,
+}
+
+impl std::fmt::Debug for ChildElement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChildElement")
+            .field("id", &self.id)
+            .field("frame", &self.frame)
+            .field("role", &self.role)
+            .field("label", &self.label)
+            .field("value", &self.value)
+            .field("disabled", &self.disabled)
+            .field("selected", &self.selected)
+            .field("checked", &self.checked)
+            .field("expanded", &self.expanded)
+            .field("busy", &self.busy)
+            .field("hidden", &self.hidden)
+            .field("invalid", &self.invalid)
+            .field("has_activate", &self.activate.is_some())
+            .finish()
+    }
+}
 
 #[cfg(target_os = "ios")]
 mod imp {
@@ -641,6 +702,10 @@ mod imp {
     /// children.
     pub fn exclude_children(element: &ProtocolObject<dyn NSAccessibility>) {
         element.setAccessibilityElement(true);
+        let any: &AnyObject = element.as_ref();
+        if let Some(host) = any.downcast_ref::<crate::appkit::HostView>() {
+            host.set_excludes_accessibility_children(true);
+        }
         // SAFETY: an empty `NSArray` is a valid children list.
         unsafe { element.setAccessibilityChildren(Some(&NSArray::new())) };
     }
