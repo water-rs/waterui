@@ -440,11 +440,13 @@ impl From<cherenkov::Next> for Next {
 /// A cross-thread wake handle for a GPU or external-frame producer: posts
 /// its `ProducerKey` through the renderer's wake channel and wakes the
 /// host, so the next frame update marks exactly the owning cell `PRODUCER`.
+/// A wake posted by a producer (`GpuContent`, external frames, `Canvas`,
+/// `ShaderPaint`) to mark its owner dirty and schedule another host pass.
 #[cfg_attr(
-    not(hydrolysis_gpu),
+    not(any(hydrolysis_gpu, hydrolysis_recorded_leaf)),
     expect(
         dead_code,
-        reason = "only GPU and external-frame producers wake the host"
+        reason = "only GPU, external-frame, canvas, and shader-paint producers wake the host"
     )
 )]
 #[derive(Clone)]
@@ -453,6 +455,8 @@ pub struct ProducerWake {
     key: ProducerKey,
     /// The channel the frame update drains.
     tx: std::sync::mpsc::Sender<ProducerKey>,
+    /// Shared pending marker so `root_is_dirty` observes queued wakes before drain.
+    pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The host wake (an engine surface's redraw handle), when the host
     /// provides one.
     redraw: Option<HostRedraw>,
@@ -467,10 +471,10 @@ impl std::fmt::Debug for ProducerWake {
 impl ProducerWake {
     /// Posts the producer key and wakes the host for a frame.
     #[cfg_attr(
-        not(hydrolysis_gpu),
+        not(any(hydrolysis_gpu, hydrolysis_recorded_leaf)),
         expect(
             dead_code,
-            reason = "only GPU and external-frame producers wake the host"
+            reason = "only GPU, external-frame, canvas, and shader-paint producers wake the host"
         )
     )]
     pub(crate) fn request_redraw(&self) {
@@ -479,6 +483,8 @@ impl ProducerWake {
         if self.tx.send(self.key).is_err() {
             return;
         }
+        self.pending
+            .store(true, std::sync::atomic::Ordering::Release);
         if let Some(redraw) = &self.redraw {
             redraw.request_redraw();
         }
@@ -756,6 +762,12 @@ pub struct SemanticCore<E: crate::text::TextEngine> {
         std::sync::mpsc::Sender<ProducerKey>,
         std::sync::mpsc::Receiver<ProducerKey>,
     ),
+    /// Set by `ProducerWake::request_redraw` and cleared before draining.
+    pending_producer_wakes: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Wake target supplied when this renderer itself is hosted inside
+    /// another GPU host. Renderer-owned redraws use it to wake the parent host
+    /// without polling frames.
+    pub(crate) host_redraw_handle: Option<HostRedraw>,
     /// Key counter for producer registrations.
     next_producer_key: Cell<u64>,
     /// Which cell each producer key reports to.
@@ -828,10 +840,6 @@ pub struct HydrolysisRenderer<E: crate::text::TextEngine> {
     /// The window's display transform: the window layer's (§A), the only
     /// place the display scale is applied.
     window_display_transform: kurbo::Affine,
-    /// Wake target supplied when this renderer itself is hosted inside
-    /// another GPU host. Renderer-owned redraws use it to wake the parent host
-    /// without polling frames.
-    host_redraw_handle: Option<HostRedraw>,
     /// Engine window surfaces by GPU-context id: the `TextureTarget` surface,
     /// the stable mounts under it and the resource registrations its content
     /// names. Entries whose device was reported lost are pruned at the next
@@ -1110,6 +1118,8 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             outside_watch_generation: 1,
             outside_frame_retains: Vec::new(),
             producer_wakes: std::sync::mpsc::channel(),
+            pending_producer_wakes: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            host_redraw_handle: None,
             next_producer_key: Cell::new(1),
             producer_owners: rustc_hash::FxHashMap::default(),
             producer_keys_by_owner: rustc_hash::FxHashMap::default(),
@@ -1176,6 +1186,9 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// frame-work trigger.
     pub(crate) fn root_is_dirty(&self) -> bool {
         !self.root_marks().is_empty()
+            || self
+                .pending_producer_wakes
+                .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// The mark bits pending anywhere in the window — `own|below` on the
@@ -2097,6 +2110,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         ProducerWake {
             key,
             tx: self.producer_wakes.0.clone(),
+            pending: std::sync::Arc::clone(&self.pending_producer_wakes),
             redraw,
         }
     }
@@ -2104,6 +2118,8 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// Drains queued producer wakes, marking each live owner `PRODUCER`.
     /// Dead producers and dead owners are dropped from the map.
     pub(crate) fn drain_producer_wakes(&mut self) {
+        self.pending_producer_wakes
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         let wakes: Vec<ProducerKey> = self.producer_wakes.1.try_iter().collect();
         if wakes.is_empty() {
             return;
@@ -2378,7 +2394,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             theme,
             window_bounds: kurbo::Rect::ZERO,
             window_display_transform: kurbo::Affine::IDENTITY,
-            host_redraw_handle: None,
 
             #[cfg(hydrolysis_gpu_painter)]
             cherenkov_window: None,

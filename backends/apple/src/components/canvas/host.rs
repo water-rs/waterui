@@ -27,8 +27,8 @@ use waterui_graphics::backend::draw::{
     Content, ContentChange, Instant, LayoutSize, LiveOwner, SampleFlag,
 };
 use waterui_graphics::backend::{
-    CanvasSession, CanvasView, NextFrame, SceneFrame, SceneInvalidator, SceneResources,
-    SceneUpdate, canvas_stretch_axis, resolve_canvas_proposal,
+    CanvasSession, CanvasView, NextFrame, RedrawHandle, SceneFrame, SceneResources, SceneUpdate,
+    canvas_stretch_axis, resolve_canvas_proposal,
 };
 use waterui_graphics::input::SurfaceInputEvent;
 
@@ -439,12 +439,21 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             }),
         }
     });
-    let invalidator: SceneInvalidator = {
-        let weak = Rc::downgrade(&host);
-        Rc::new(move || {
-            if let Some(host) = weak.upgrade() {
-                host.request();
+    let invalidator: RedrawHandle = {
+        let owned = shared(Rc::downgrade(&host), mtm);
+        RedrawHandle::new(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                if let Some(host) = owned.get(mtm).upgrade() {
+                    host.request();
+                }
+                return;
             }
+            let owned = Arc::clone(&owned);
+            enqueue(move |mtm| {
+                if let Some(host) = owned.get(mtm).upgrade() {
+                    host.request();
+                }
+            });
         })
     };
     scene.borrow().set_invalidator(Some(invalidator));

@@ -793,7 +793,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         let window = self
             .mirror
             .get_or_insert_with(|| MirrorWindow::new(&registry));
-        let redraw = self.host_redraw_handle.clone();
+        let redraw = self.core.host_redraw_handle.clone();
         let mut scene_frames = std::mem::take(&mut self.core.scene_frames);
         let core = &mut self.core;
         let window_material = core.window_material;

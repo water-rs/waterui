@@ -273,12 +273,6 @@ impl<'a, E: crate::text::TextEngine> WidgetRenderContext<'a, E> {
     }
 
     /// [`Self::open_scope`] around `f`.
-    #[cfg(any(
-        feature = "text-field",
-        feature = "secure-field",
-        feature = "navigation",
-        feature = "picker"
-    ))]
     pub(crate) fn with_scope(
         &mut self,
         key: crate::renderer::mount::ScopeKey,
