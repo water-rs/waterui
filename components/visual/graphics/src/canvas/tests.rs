@@ -1239,3 +1239,36 @@ fn canvas_redraw_handle_wakes_across_threads_and_stops_after_unmount() {
         "RedrawHandle request after unmount must redraw nothing"
     );
 }
+
+#[test]
+fn canvas_accessibility_interpolated_text_strips_bidi_isolates() {
+    use waterui_accessibility::AccessibilityRole;
+    use waterui_core::Str;
+    use waterui_text::{StyledStr, Text};
+
+    let scene = mount(Canvas::new(move |cx| {
+        cx.accessibility(
+            super::AccessibilityElement::new(
+                1,
+                Rect::from_size(Size::new(30.0, 50.0)),
+                AccessibilityRole::Button,
+            )
+            .label(Text::verbatim("\u{2068}Jan\u{2069}"))
+            .value(Text::verbatim("$\u{2068}120\u{2069}")),
+        );
+        cx.accessibility(
+            super::AccessibilityElement::new(
+                2,
+                Rect::from_size(Size::new(30.0, 50.0)),
+                AccessibilityRole::Text,
+            )
+            .label(StyledStr::plain("\u{2068}Feb\u{2069}")),
+        );
+    }));
+
+    let children = scene.view.accessibility_children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].label().map(Str::as_str), Some("Jan"));
+    assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
+    assert_eq!(children[1].label().map(Str::as_str), Some("Feb"));
+}
