@@ -3401,6 +3401,34 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         )
     }
 
+    /// Registers an accessibility node keyed by `semantic_key` under the
+    /// active owner, carrying `bounds` on the rendered walk or `None` on the
+    /// semantic walk.
+    #[cfg(all(feature = "accessibility", waterui_feature = "canvas"))]
+    pub(crate) fn register_accessibility_node_keyed(
+        &mut self,
+        node: AccessibilityNode,
+        bounds: Option<kurbo::Rect>,
+        env: &Environment,
+        action_target: Option<AccessibilityActionTarget<E>>,
+        semantic_key: i64,
+    ) -> Option<AccessibilityNodeId> {
+        let placement = bounds.map(|local| NodePlacement {
+            region: crate::renderer::mount::Region {
+                local,
+                placement: self.current_placement(),
+            },
+        });
+        self.register_accessibility_node_inner(
+            node,
+            placement,
+            env,
+            action_target,
+            true,
+            Some(semantic_key),
+        )
+    }
+
     /// Registers a leaf accessibility node in either runtime: bounds from
     /// `ctx` when a rendered frame supplies one, or none when the semantic
     /// walk emits the same node without layout.

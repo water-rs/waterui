@@ -72,9 +72,9 @@ ts = ["harness", "waterui/ts"]
 # The GPU video player as Hydrolysis's realization of `Video`, as an
 # application selecting `waterui/video-gpu` gets it.
 video-gpu = ["harness", "hydrolysis/video-gpu", "waterui/video-gpu"]
-# The GPU map as Hydrolysis's realization of `Map`, as an application linking
-# `waterui-map-gpu` gets it.
-map-gpu = ["harness", "hydrolysis/map-gpu", "waterui/map"]
+# The GPU map as Hydrolysis's realization of `Map`, as an application selecting
+# `waterui/map-gpu` or linking `waterui-map-gpu` gets it.
+map-gpu = ["harness", "hydrolysis/map-gpu", "waterui/map-gpu"]
 # Build strategy: run tests through the erased-dispatch path.
 erased-dispatch = ["harness", "waterui/erased-dispatch", "waterui-core/erased-dispatch"]
 
@@ -84,6 +84,7 @@ async-io = "2.6"
 bitflags.workspace = true
 hydrolysis-m3.workspace = true
 kurbo.workspace = true
+waterui-graphics = { workspace = true, default-features = false }
 
 [[test]]
 name = "async_local_work"

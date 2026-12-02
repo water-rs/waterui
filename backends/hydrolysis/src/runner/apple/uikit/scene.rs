@@ -152,10 +152,10 @@ impl UiKitScene {
         assert!(!self.mounted.replace(true), "a scene mounts once");
         let declaration = process.take_window();
         assert_eq!(
-            declaration.present_mode,
+            declaration.present_mode(),
             waterui_backend_core::window::PresentMode::DisplaySynchronized,
             "unsatisfiable window present_mode {:?}: UIKit offers only DisplaySynchronized",
-            declaration.present_mode
+            declaration.present_mode()
         );
         let shared = &self.shared;
 
@@ -192,7 +192,7 @@ impl UiKitScene {
             ParleyEngine::from_collection(&process.fonts, FontFamilyResolution::Lenient),
         );
         renderer.set_window_id(process.identities.mint_window_id());
-        renderer.set_window_closable(declaration.closable);
+        renderer.set_window_closable(declaration.is_closable());
         install_core_window_openers(&mut renderer, Rc::clone(&process.opener));
         let mut runtime = crate::runner::window::RuntimeWindow::new_painted(
             declaration,

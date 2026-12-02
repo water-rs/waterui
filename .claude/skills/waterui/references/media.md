@@ -352,7 +352,7 @@ resources; `render(&mut self, frame: &mut Frame<'_>)` draws via accessors such a
 `frame.queue()`, `frame.view()`, `frame.width()`, `frame.height()`, `frame.elapsed()`, and
 `frame.delta()`, calling `frame.request_redraw()` at the end to keep animating) and wrap it in the
 authoring builder `GpuView::new(content).size(w, h)` (which lowers to the backend-only
-`waterui::graphics::backend::GpuContentLeaf`). The content is `Send`
+`waterui_graphics::backend::GpuContentLeaf`). The content is `Send`
 and lives on the render thread once installed — it must NOT hold `Binding`s or other UI-thread
 state. To feed reactive UI state into GPU content, set `type Params = MyParams;` (where
 `MyParams: Send + Clone + 'static`), override `update(&mut self, params: MyParams)`, and bind a
@@ -362,7 +362,7 @@ next `render` (omitting `.params(..)` on parameterized content fails to compile)
 `.on_frame(..)` for UI-thread-only work such as pumping non-`Send` producers; it composes with
 `.params(..)` in any order. `waterui::graphics` re-exports
 `bytemuck`. Verify GPU components with offscreen rendering, never by reasoning about the code.
-Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoComputed<Option<Str>>`).
+Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoComputed<Option<Str>>`). For multi-item canvases (charts, diagrams, interactive scenes), declare per-item child accessibility elements inside `Canvas::new(|cx| ..)` with `cx.accessibility(AccessibilityElement::new(id, bounds, role).label(..).value(..).state(..).on_activate(..))`; elements follow enclosing `cx.transform`, `cx.scope`, and `cx.each` scopes, while canvases with no children keep single-leaf behavior.
 
 Input for self-drawn views (a terminal, an editor, a game board) arrives through
 `Canvas::on_input(|event: &SurfaceInputEvent| ..)` (for 2D vector and shaped-glyph drawing) or
@@ -551,10 +551,11 @@ app can draw its own spinner or error over it.
 
 `waterui-map` is the semantic component; who *draws* it follows the backend and the app's
 dependencies. The Apple backend bridges MapKit and needs nothing. Hydrolysis — Android,
-Windows, Linux, the web — draws the map itself with `waterui-map-gpu`: depend on it
-(`waterui-map-gpu` + `waterui-url` as direct deps) and `water` builds Hydrolysis with the GPU
-map. It needs a tile source in `app(env)` — there is no built-in one, and a map without it,
-or a Hydrolysis build without `waterui-map-gpu`, draws nothing. `MapStyle::Satellite` and
+Windows, Linux, the web — draws the map itself with `waterui-map-gpu`: enable
+`waterui`'s `map-gpu` feature (or depend on `waterui-map-gpu` directly) and `water` builds
+Hydrolysis with the GPU map. It needs a tile source (`MapGpu` from `waterui-map-gpu`) in
+`app(env)` — there is no built-in one, and a map without it, or a Hydrolysis build without
+`map-gpu`, draws nothing. `MapStyle::Satellite` and
 `Hybrid` render there only when the options also carry `.satellite_style_url(url)` /
 `.hybrid_style_url(url)`; otherwise the map reports `MapStatus::Failed` instead of drawing
 the standard style. Tile limits, cache size, timeout and retry are further `MapGpu`

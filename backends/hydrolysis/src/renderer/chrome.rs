@@ -1887,23 +1887,27 @@ impl LiveChrome {
     pub(crate) fn handle_motion(spec: &Chrome) -> InteractionMotion {
         let snap = Animation::linear(core::time::Duration::ZERO);
         let ripple = spec.press().get_ripple();
-        InteractionMotion {
-            hover_opacity: spec.state_layer().hover,
-            focus_opacity: spec.state_layer().focus,
-            pressed_opacity: spec.state_layer().pressed,
-            dragged_opacity: spec.state_layer().dragged,
-            hover_enter: snap.clone(),
-            hover_exit: snap.clone(),
-            focus_enter: snap.clone(),
-            focus_exit: snap.clone(),
-            press_fade_in: ripple.map_or_else(|| snap.clone(), |ripple| ripple.fade_in.clone()),
-            press_fade_out: ripple.map_or_else(|| snap.clone(), |ripple| ripple.fade_out.clone()),
-            press_grow: ripple.map_or_else(|| snap.clone(), |ripple| ripple.grow.clone()),
-            press_shape: spec.motion().press.enter.clone(),
-            minimum_press_duration: ripple
-                .map_or(core::time::Duration::ZERO, |ripple| ripple.minimum_duration),
-            touch_delay: spec.get_hit().get_press_delay(),
-        }
+        InteractionMotion::new()
+            .with_hover_opacity(spec.state_layer().hover)
+            .with_focus_opacity(spec.state_layer().focus)
+            .with_pressed_opacity(spec.state_layer().pressed)
+            .with_dragged_opacity(spec.state_layer().dragged)
+            .with_hover_enter(snap.clone())
+            .with_hover_exit(snap.clone())
+            .with_focus_enter(snap.clone())
+            .with_focus_exit(snap.clone())
+            .with_press_fade_in(
+                ripple.map_or_else(|| snap.clone(), |ripple| ripple.fade_in.clone()),
+            )
+            .with_press_fade_out(
+                ripple.map_or_else(|| snap.clone(), |ripple| ripple.fade_out.clone()),
+            )
+            .with_press_grow(ripple.map_or(snap, |ripple| ripple.grow.clone()))
+            .with_press_shape(spec.motion().press.enter.clone())
+            .with_minimum_press_duration(
+                ripple.map_or(core::time::Duration::ZERO, |ripple| ripple.minimum_duration),
+            )
+            .with_touch_delay(spec.get_hit().get_press_delay())
     }
 
     /// The chrome `spec` on `bounds`, at rest in `state` and subscribed to

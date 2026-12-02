@@ -902,12 +902,13 @@ pub fn components_block_22() {
     let _ = { text("t").strikethrough(true) };
     let _ = { text("t").color(color) };
 
-    // The other font slots named in the prose.
+    // The other font slots and subtree `ViewExt::font` named in the prose.
     let _ = text("t").font(font::Title);
     let _ = text("t").font(font::Headline);
     let _ = text("t").font(font::Subheadline);
     let _ = text("t").font(font::Body);
     let _ = text("t").font(font::Footnote);
+    let _ = vstack((text("a"), text("b"))).font(font::Caption);
 
     // `.line_limit(impl IntoComputed<Option<NonZeroUsize>>)` named in the prose.
     use core::num::NonZeroUsize;
@@ -1237,10 +1238,15 @@ pub mod components_block_30 {
 
     #[form]
     struct Settings {
-        /// Doc comments become field labels. Text fields bind `Str` or `String`.
+        #[form(label = "Display Name", prompt = "Enter your name")]
         display_name: Str,
+        #[form(secure, prompt = "API token")]
+        api_token: Str,
+        #[form(range = 0.0..=1.0, step = 0.05)]
         volume: f64,
         notifications: bool,
+        #[form(skip)]
+        revision: u64,
     }
 
     pub fn body() {

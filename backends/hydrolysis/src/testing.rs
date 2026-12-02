@@ -223,21 +223,17 @@ pub fn plain_menu_look() -> crate::theme::MenuLook {
 #[must_use]
 #[cfg(waterui_feature = "list")]
 pub fn plain_list_look() -> crate::theme::ListLook {
-    use crate::theme::{Custom, ListControls, ListGestures, ListLook, ListMetrics};
+    use crate::theme::{
+        Custom, ListControls, ListDividerMetrics, ListGestures, ListLook, ListMetrics,
+        ListRowMetrics, ListSectionMetrics, ListTrailingControlMetrics,
+    };
     ListLook::new(
-        ListMetrics {
-            one_line_row_height: 56.0,
-            horizontal_inset: 16.0,
-            vertical_inset: 10.0,
-            divider_leading_inset: 16.0,
-            divider_trailing_inset: 16.0,
-            move_control_width: 20.0,
-            delete_control_width: 26.0,
-            trailing_control_spacing: 6.0,
-            trailing_control_vertical_inset: 6.0,
-            section_header_height: 48.0,
-            section_footer_height: 40.0,
-        },
+        ListMetrics::new(
+            ListRowMetrics::new(56.0, 16.0, 10.0),
+            ListDividerMetrics::new(16.0, 16.0),
+            ListTrailingControlMetrics::new(20.0, 26.0, 6.0, 6.0),
+            ListSectionMetrics::new(48.0, 40.0),
+        ),
         ListGestures {
             swipe_threshold: 0.5,
             reorder_threshold: 0.5,
@@ -265,14 +261,7 @@ pub fn plain_list_look() -> crate::theme::ListLook {
 pub fn plain_table_look() -> crate::theme::TableLook {
     use crate::theme::{Custom, TableLook, TableMetrics};
     TableLook::new(
-        TableMetrics {
-            min_column_width: 72.0,
-            cell_horizontal_padding: 32.0,
-            cell_vertical_inset: 16.0,
-            header_height: 56.0,
-            row_height: 52.0,
-            outline_width: 1.0,
-        },
+        TableMetrics::new(72.0, 32.0, 16.0, 56.0, 52.0, 1.0),
         Custom::new((), |_recorder, _frame, ()| {}),
         Custom::new((), |_recorder, _frame, ()| {}),
         Custom::new((), |_recorder, _frame, ()| {}),
@@ -286,15 +275,7 @@ pub fn plain_table_look() -> crate::theme::TableLook {
 pub fn plain_badge_look() -> crate::theme::BadgeLook {
     use crate::theme::{BadgeLook, BadgeMetrics, Custom};
     BadgeLook::new(
-        BadgeMetrics {
-            small_size: 6.0,
-            large_size: 16.0,
-            large_horizontal_padding: 4.0,
-            small_offset_x: 6.0,
-            small_offset_y: 6.0,
-            large_offset_x: 12.0,
-            large_offset_y: 14.0,
-        },
+        BadgeMetrics::new(6.0, 16.0, 4.0, 6.0, 6.0, 12.0, 14.0),
         waterui_text::font::Font::default(),
         waterui_graphics::Color::srgb(255, 255, 255),
         Custom::new((), |_recorder, _frame, ()| {}),
@@ -439,11 +420,11 @@ pub fn plain_text_field_look(
     .top(4.0);
     let caret = Caret::new(
         Paint::Solid(Srgb::new(0.12, 0.14, 0.18).resolve()),
-        TextCaretMotion {
-            fade_cycle_duration: Duration::from_millis(1_060),
-            frame_interval: Duration::from_millis(530),
-            min_opacity: 0.2,
-        },
+        TextCaretMotion::new(
+            Duration::from_millis(1_060),
+            Duration::from_millis(530),
+            0.2,
+        ),
     );
     let selection = Paint::Solid(Srgb::new(0.20, 0.45, 0.90).resolve().with_alpha(0.28));
     TextFieldLook::new(container, metrics, label, caret, selection)
@@ -453,13 +434,7 @@ pub fn plain_text_field_look(
 /// The metrics a test style's fields lay out by.
 #[must_use]
 pub const fn plain_input_metrics() -> crate::theme::InputFieldMetrics {
-    crate::theme::InputFieldMetrics {
-        label_height: 14.0,
-        min_width: 100.0,
-        min_height: 32.0,
-        horizontal_inset: 8.0,
-        vertical_inset: 6.0,
-    }
+    crate::theme::InputFieldMetrics::new(14.0, 100.0, 32.0, 8.0, 6.0)
 }
 
 mod test_style {

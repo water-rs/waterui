@@ -560,10 +560,19 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 }
             })
         };
+        let a11y_watch = {
+            let cell = Rc::downgrade(&core.cell);
+            view.accessibility_revision().watch(move |_| {
+                if let Some(cell) = cell.upgrade() {
+                    cell.mark(Dirty::PAINT);
+                }
+            })
+        };
         let watchers = [
             intrinsic_watch,
             watch_paint(view.label()),
             watch_paint(view.value()),
+            a11y_watch,
         ];
         let cell = Rc::downgrade(&core.cell);
         view.set_invalidator(Some(Rc::new(move || {

@@ -5,26 +5,25 @@ from `use waterui::prelude::*;` unless an explicit import is shown.
 
 **Feature gates.** `waterui`'s default features are `gpu`, `assets`, `dialog`, `snackbar`,
 `highlight`, `locale-datetime` and `locale-list`. Everything else is opt-in, chiefly `image`,
-`video`, `video-gpu`, `webview`, `flow-markdown` (also gates `RichText` and
-`include_markdown!`), `markdown-math`, `navigation-restoration`, `haptics`, `inspector`, `remote`, `ts`,
+`video`, `video-gpu`, `map`, `map-gpu`, `webview`, `flow-markdown` (also gates `RichText` and
+`include_markdown!`), `math`, `markdown-math`, `navigation-restoration`, `haptics`, `inspector`, `remote`, `ts`,
 `widgets`, and the component features `canvas`, `chart`, `barcode` and `particle`. `all`
-turns on the full set except `ts`, `markdown-math` and `widgets`. A missing module here is
+turns on the full set except `ts`, `math`, `markdown-math` and `widgets`. A missing module here is
 usually a missing feature in `Cargo.toml`, not a wrong path:
 
 ```toml
 waterui = { version = "…", features = ["webview"] }
 ```
 
-**Component crates.** Charts, barcodes and particles are independent crates that the
-facade re-exports behind features — `waterui::chart::LineChart`,
-`waterui::barcode::Barcode`, `waterui::particle::ParticleSystem`, and `waterui::canvas` for
-the drawing API. A direct dependency on the crate (`waterui-chart`) names the same types.
-Maps are not a facade feature: `waterui_map::Map` needs `waterui-map` in `Cargo.toml`, like
-the icon packs. "Could not find `chart` in `waterui`" therefore means the feature is off:
+**Component crates.** Charts, barcodes, particles, math formulas, and maps are re-exported behind
+facade features — `waterui::chart::LineChart`, `waterui::barcode::Barcode`,
+`waterui::particle::ParticleSystem`, `waterui::math::view::Math`, `waterui::map::Map`, and
+`waterui::canvas` for the drawing API. A direct dependency on the crate (`waterui-chart`,
+`waterui-math`, `waterui-map`) names the same types. "Could not find `chart` in `waterui`"
+therefore means the feature is off:
 
 ```toml
-waterui = { version = "…", features = ["chart", "barcode", "particle", "canvas"] }
-waterui-map = "…"
+waterui = { version = "…", features = ["chart", "barcode", "particle", "canvas", "math", "map"] }
 ```
 
 One more manifest fact worth knowing: `default-features = false` is a real pattern for
@@ -687,8 +686,11 @@ first: `text(StyledStr::plain("Terms").on_tap("terms", |page: &'static str| open
 
 `.font(..)` takes a slot struct from the prelude's `font` module — `font::Title`,
 `Headline`, `Subheadline` (note the spelling; the method is `.subheadline()`), `Body`,
-`Caption`, `Footnote` — the form to use when the style is chosen dynamically. On `Text`,
-`.font_size(..)` sets the font size and is reactive (`impl IntoSignal<f64>`), leaving the
+`Caption`, `Footnote` — or any `Font` / reactive font signal (`impl IntoSignal<Font>`).
+On a container (`ViewExt::font`, installing `DefaultFont`), `.font(..)` sets the default
+font for unstyled `Text` in that subtree while leaving explicitly styled text (`.body()`,
+`.title()`, `.caption()`, …) untouched: `vstack((text("a"), text("b"))).font(font::Caption)`.
+On `Text`, `.font_size(..)` sets the font size and is reactive (`impl IntoSignal<f64>`), leaving the
 two-argument frame `.size(w, h)` available directly on `Text`.
 
 A `font::Font` built from a slot carries the same overrides, and every one of them —
@@ -890,26 +892,36 @@ When the row set is *derived* — filtered or sorted from other state — do not
 `#[form]` on a struct derives `Default`, `Clone`, `Debug`, `FormBuilder`, and `Project` —
 so the struct gains a generated form UI, per-field bindings, and an inference-free
 constructor. Field types with a built-in control are `Str` and `String` (text field),
-`bool` (toggle), `i32` (stepper), `f32` / `f64` (slider), and `Color` (color picker); other
-widths have no `FormBuilder` and need a conversion or a hand-written impl:
+`Secure` (secure field), `bool` (toggle), `i32` (stepper), `f32` / `f64` (slider),
+`Color` (color picker), and `jiff::civil::{Date, Time, DateTime}` (date picker); other
+widths have no `FormBuilder` and need a conversion or a hand-written impl. Rust doc
+comments (`///`) are never turned into placeholders; configure individual fields with
+`#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`:
 
 ```rust
 #[form]
 struct Settings {
-    /// Doc comments become field labels. Text fields bind `Str` or `String`.
+    #[form(label = "Display Name", prompt = "Enter your name")]
     display_name: Str,
+    #[form(secure, prompt = "API token")]
+    api_token: Str,
+    #[form(range = 0.0..=1.0, step = 0.05)]
     volume: f64,
     notifications: bool,
+    #[form(skip)]
+    revision: u64,
 }
 
 let settings = Settings::binding();              // Binding<Settings>, no annotation needed
-form(&settings)                                  // whole generated form
+form(&settings)                                  // whole generated form (Form<Settings>, also Validatable)
 field("Name", &settings.project().display_name)  // or drive one field yourself
 ```
 
-Validation wraps a validatable control (`TextField`, `Stepper`, `Slider`): the binding
-accepts only values the validator passes, and the failure reason shows under the control.
-`Required` and a `Range` are validators; combine with `.and(..)` / `.or(..)`. A text field is backed by styled text, so lift a plain-text
+Validation wraps any validatable control (`TextField`, `SecureField`, `Stepper`, `Slider`,
+`DatePicker`) or a whole derived `Form<T>` (`form(&binding)`): invalid values mark the
+control or form via `AccessibilityState::invalid` and render the failure reason below it.
+`Required`, `Range<T>`, and closures `Fn(T) -> Result<(), E>` are validators; combine with
+`.and(..)` / `.or(..)`. A text field is backed by styled text, so lift a plain-text
 validator with `Plain(..)`. `SecureField` (`secure(label, &Binding<Secure>)`) edits a
 password without exposing it in `Debug`; it defaults to `ContentType::Password` and shares
 `.prompt(..)`, `.content_type(..)` (e.g. `ContentType::NewPassword`), `.submit_label(..)`,

@@ -25,7 +25,6 @@ use waterui::accessibility::AccessibilityGeometry;
 use waterui::app::App;
 use waterui::component::list::List;
 use waterui::component::{text, vstack};
-use waterui::graphics::backend::CanvasView;
 use waterui::graphics::canvas::Canvas;
 use waterui::graphics::color::Srgb;
 use waterui::layout::scroll::{Axis, ScrollView};
@@ -33,6 +32,7 @@ use waterui::text::Text;
 use waterui::window::Window;
 use waterui_core::layout::{Point, Rect, Size};
 use waterui_core::{AnyView, Native, Signal, View};
+use waterui_graphics::backend::CanvasView;
 
 #[derive(Debug)]
 struct NoopDriver;

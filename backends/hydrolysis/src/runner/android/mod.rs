@@ -106,7 +106,7 @@ pub fn register_app<W: Windows, M: AppMenuBar>(
     let factory: AppFactory = Box::new(move |env| {
         let (app, style) = factory(env);
         let parts = app.into_parts();
-        let env = parts.env.clone();
+        let env = parts.env().clone();
         let parts = parts.map_windows(|windows| RootWindows::collect(windows, &env));
         #[cfg(feature = "menu")]
         let parts =

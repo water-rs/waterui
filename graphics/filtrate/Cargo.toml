@@ -73,7 +73,7 @@ waterkit-video = ["gpu", "dep:waterkit-video-core", "dep:waterkit-video-processi
 [dependencies]
 bytemuck = "1"
 # The shared shader composer; only the GPU executor composes stages.
-cherenkov-shader = { version = "0.0.0", path = "../cherenkov/shader", optional = true }
+cherenkov-shader = { version = "0.1.0", path = "../cherenkov/shader", optional = true }
 filtrate-core = { version = "0.2.0", path = "core" }
 # f16 aux images and CPU-kernel texels; no_std-capable.
 half = { version = "2.7.1", default-features = false }
@@ -91,7 +91,7 @@ waterkit-video-core = { workspace = true, optional = true }
 waterkit-video-processing = { workspace = true, optional = true, features = ["wgpu"] }
 # Portable SIMD for the CPU kernels.
 fearless_simd = { version = "1.1", default-features = false, features = ["std"] }
-cherenkov-simd = { version = "0.0.0", path = "../cherenkov/simd", default-features = false, features = ["std"] }
+cherenkov-simd = { version = "0.1.0", path = "../cherenkov/simd", default-features = false, features = ["std"] }
 # `naga-ir`: pass modules reach wgpu as composed naga IR, never as text.
 wgpu = { workspace = true, features = ["naga-ir"], optional = true }
 
@@ -112,7 +112,7 @@ web-time = { version = "1", optional = true }
 cherenkov-oracle = { path = "../cherenkov/oracle" }
 # The evaluator runs snippets on the CPU to cross-check the CPU kernels and
 # the linearity of `LINEAR` filters.
-cherenkov-shader = { version = "0.0.0", path = "../cherenkov/shader", features = ["eval"] }
+cherenkov-shader = { version = "0.1.0", path = "../cherenkov/shader", features = ["eval"] }
 divan = "0.1"
 pollster = "1.0"
 

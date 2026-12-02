@@ -575,19 +575,19 @@ impl PlatformWindow for BrowserWindow {
     }
 
     fn apply_properties<C, T>(&mut self, window: &WuiWindow<C, T>) {
-        if window.present_mode != waterui_backend_core::window::PresentMode::DisplaySynchronized {
+        if window.present_mode() != waterui_backend_core::window::PresentMode::DisplaySynchronized {
             let message = format!(
                 "unsatisfiable window present_mode {:?}: browser canvas presentation offers only DisplaySynchronized",
-                window.present_mode
+                window.present_mode()
             );
             report_fatal_error(&message);
             panic!("{message}");
         }
-        self.surface.color_space = window.color_space;
+        self.surface.color_space = window.color_space();
         self.document
             .set_title(window.display_title().snapshot().as_str());
 
-        match window.state.snapshot() {
+        match window.state().snapshot() {
             WindowState::Normal => set_style(&self.root.style(), "display", "block"),
             WindowState::Minimized | WindowState::Closed => {
                 set_style(&self.root.style(), "display", "none");
@@ -608,7 +608,7 @@ impl PlatformWindow for BrowserWindow {
         }
 
         if self.root.client_width() == 0 || self.root.client_height() == 0 {
-            let frame = window.frame.snapshot();
+            let frame = window.frame().snapshot();
             let style = self.root.style();
             set_style(&style, "width", &format!("{}px", frame.width().max(1.0)));
             set_style(&style, "height", &format!("{}px", frame.height().max(1.0)));

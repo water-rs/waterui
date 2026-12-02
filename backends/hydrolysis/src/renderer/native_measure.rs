@@ -13,8 +13,9 @@ use waterui_core::contract_violation;
 #[cfg(all(waterui_feature = "map", not(feature = "map-gpu")))]
 pub fn unsupported_map() {
     contract_violation!(
-        "Map is unsupported on this Hydrolysis build because it has no map engine; link \
-         `waterui-map-gpu` so the backend draws a `Map` with it; the map is not drawn"
+        "Map is unsupported on this Hydrolysis build because it has no map engine; enable \
+         `waterui/map-gpu` (or link `waterui-map-gpu`) so the backend draws a `Map` with it; \
+         the map is not drawn"
     );
 }
 

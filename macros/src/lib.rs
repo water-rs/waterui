@@ -11,8 +11,9 @@ use quote::quote;
 #[cfg(feature = "widgets")]
 use sha2::Digest as _;
 use std::collections::HashMap;
-use syn::{Data, DeriveInput, Fields, ItemFn, Meta, parse_macro_input};
+use syn::{DeriveInput, ItemFn, parse_macro_input};
 mod apple_available;
+mod form;
 mod identifiable;
 mod locale;
 mod state;
@@ -428,152 +429,38 @@ pub fn derive_transferable(input: TokenStream) -> TokenStream {
 /// | Rust Type | Form Component | Description |
 /// |-----------|----------------|-------------|
 /// | `Str`, `alloc::string::String` | `TextField` | Single-line text input |
+/// | `Secure` | `SecureField` | Masked password input with memory zeroing |
 /// | `bool` | `Toggle` | Switch/checkbox for boolean values |
 /// | `i32` | `Stepper` | Numeric input with +/- buttons |
 /// | `f32`, `f64` | `Slider` | Slider with 0.0-1.0 range |
 /// | `Color` | `ColorPicker` | Color selection widget |
+/// | `Date`, `Time`, `DateTime` | `DatePicker` | Civil date/time picker (`jiff::civil`) |
 ///
 /// Other widths (`i8`/`u32`/`usize`/…) have no `FormBuilder` implementation:
 /// convert the field to one of the types above, or implement `FormBuilder`
 /// yourself for a newtype around it.
 ///
-/// # Panics
+/// # Field Attributes (`#[form(...)]`)
 ///
-/// This function will panic if the struct contains fields without identifiers,
-/// which should not happen with named fields in normal Rust structs.
-#[proc_macro_derive(FormBuilder)]
+/// Rust doc comments (`///`) are ignored and never injected as UI placeholder text.
+/// Configure field presentation explicitly with `#[form(...)]`:
+///
+/// - `#[form(label = "...")]` — custom field label (localized via `Text`)
+/// - `#[form(prompt = "...")]` — explicit input placeholder/prompt
+/// - `#[form(secure)]` — render `Str`, `String`, or `Secure` with `SecureField`
+/// - `#[form(range = min..=max)]` — set inclusive bounds on `Stepper`, `Slider`, or `DatePicker`
+/// - `#[form(step = s)]` — set increment step on `Stepper` or `Slider`
+/// - `#[form(skip)]` — omit non-UI state from the generated form view while keeping it in `Project`
+#[proc_macro_derive(FormBuilder, attributes(form))]
 pub fn derive_form_builder(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let waterui = match waterui_crate_path() {
         Ok(path) => path,
         Err(error) => return error.into_compile_error().into(),
     };
-    let name = &input.ident;
-
-    let fields = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(fields) => &fields.named,
-            _ => {
-                return syn::Error::new_spanned(
-                    input,
-                    "FormBuilder can only be derived for structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new_spanned(input, "FormBuilder can only be derived for structs")
-                .to_compile_error()
-                .into();
-        }
-    };
-
-    // Collect field information
-    let field_views = fields.iter().map(|field| {
-        let field_name = field
-            .ident
-            .as_ref()
-            .expect("field should have an identifier");
-        let field_type = &field.ty;
-
-        // Convert field name from snake_case to "Title Case" for label
-        let field_name_str = field_name.to_string();
-        let label_text = snake_to_title_case(&field_name_str);
-
-        // Extract doc comments as placeholder text
-        let placeholder = field
-            .attrs
-            .iter()
-            .filter_map(|attr| {
-                if attr.path().is_ident("doc")
-                    && let Meta::NameValue(meta) = &attr.meta
-                    && let syn::Expr::Lit(expr_lit) = &meta.value
-                    && let syn::Lit::Str(lit_str) = &expr_lit.lit
-                {
-                    let doc = lit_str.value();
-                    // Clean up the doc comment (remove leading/trailing whitespace)
-                    let cleaned = doc.trim();
-                    if !cleaned.is_empty() {
-                        return Some(cleaned.to_string());
-                    }
-                }
-                None
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        // Use FormBuilder trait for all types
-        // The FormBuilder::view method will handle whether to use the placeholder or not
-        quote! {
-            <#field_type as #waterui::FormBuilder>::view(
-                &projected.#field_name,
-                #label_text,
-                #waterui::Str::from(#placeholder)
-            )
-        }
-    });
-
-    // Check if we need to require Project trait
-    let requires_project = !fields.is_empty();
-
-    let view_body = if requires_project {
-        quote! {
-            // Use the Project trait to get individual field bindings
-            let projected = <Self as #waterui::reactive::project::Project>::project(binding);
-
-            // Create a vstack with all form fields
-            #waterui::component::stack::vstack((
-                #(#field_views,)*
-            ))
-        }
-    } else {
-        // Empty struct case
-        quote! {
-            #waterui::component::stack::vstack(())
-        }
-    };
-
-    let field_types = fields.iter().map(|field| &field.ty);
-
-    // Generate the implementation.
-    //
-    // The trailing comma inside the inner repetition matters: `#(T),*` over a
-    // single field emits `(V)`, which is a parenthesized type rather than a
-    // one-element tuple, so a single-field form declared `VStack<(V,)>` while
-    // `#view_body` built `VStack<((V,),)>`. Spelling the repetition the same
-    // way the body does keeps the two in step at every arity, including zero.
-    let expanded = quote! {
-        impl #waterui::FormBuilder for #name {
-            type View<L: #waterui::component::label::LabelKind> = #waterui::component::stack::VStack<((#(<#field_types as #waterui::FormBuilder>::View<#waterui::component::label::TitleLabel>,)*),)>;
-
-            fn view<L: #waterui::component::IntoLabel>(
-                binding: &#waterui::Binding<Self>,
-                _label: L,
-                _placeholder: #waterui::Str,
-            ) -> Self::View<L::Kind> {
-                #view_body
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
-}
-
-/// Converts `snake_case` to "Title Case"
-fn snake_to_title_case(s: &str) -> String {
-    s.split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first
-                    .to_uppercase()
-                    .chain(chars.as_str().to_lowercase().chars())
-                    .collect()
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    form::expand_derive(&input, &waterui)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// The `#[form]` attribute macro that automatically derives multiple traits commonly used for forms.
@@ -593,12 +480,13 @@ fn snake_to_title_case(s: &str) -> String {
 ///
 /// #[form]
 /// pub struct UserForm {
-///     /// User's full name
+///     #[form(label = "Full Name", prompt = "Enter your full name")]
 ///     pub name: String,
-///     /// User's age
+///     #[form(range = 0..=120, step = 1)]
 ///     pub age: i32,
-///     /// Email notifications enabled
 ///     pub notifications: bool,
+///     #[form(skip)]
+///     pub revision: u64,
 /// }
 ///
 /// fn create_form() -> impl View {
@@ -620,44 +508,16 @@ fn snake_to_title_case(s: &str) -> String {
 /// }
 /// ```
 #[proc_macro_attribute]
-pub fn form(_args: TokenStream, input: TokenStream) -> TokenStream {
+pub fn form(args: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let waterui = match waterui_crate_path() {
         Ok(path) => path,
         Err(error) => return error.into_compile_error().into(),
     };
-    let _name = &input.ident;
-    let (_impl_generics, _ty_generics, _where_clause) = input.generics.split_for_impl();
-
-    // Check if it's a struct with named fields
-    let _fields = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(fields) => fields,
-            _ => {
-                return syn::Error::new_spanned(
-                    input,
-                    "The #[form] macro can only be applied to structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new_spanned(
-                input,
-                "The #[form] macro can only be applied to structs",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
-
-    let expanded = quote! {
-        #[derive(Default, Clone, Debug, #waterui::FormBuilder, #waterui::Project)]
-        #input
-    };
-
-    TokenStream::from(expanded)
+    let args = TokenStream2::from(args);
+    form::expand_attr(&args, &input, &waterui)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 #[cfg(feature = "widgets")]
@@ -666,8 +526,11 @@ use syn::{Expr, Token, parse::Parse, punctuated::Punctuated};
 
 /// Attribute macro for enabling view preview functionality.
 ///
-/// This macro marks a function as previewable, generating a C-exported symbol that
-/// the preview system can load to render the view without running the full app.
+/// This macro marks a function as previewable, generating a module-unique C-exported
+/// entry symbol and a `.wmeta` directory record so `water preview` can discover and
+/// render the view without running the full app. Both the export and the `.wmeta`
+/// record are gated on `cfg(debug_assertions)`, so release builds carry zero preview
+/// symbols, metadata, or view code.
 ///
 /// # Example
 ///
@@ -684,6 +547,12 @@ use syn::{Expr, Token, parse::Parse, punctuated::Punctuated};
 ///     ))
 /// }
 ///
+/// // Explicit default preview frame size
+/// #[preview(width = 320, height = 240)]
+/// fn compact_card() -> impl View {
+///     text("Card")
+/// }
+///
 /// // Function with arguments - provide defaults in the macro
 /// #[preview(count = 5, name = "John")]
 /// fn user_card(count: i32, name: &str) -> impl View {
@@ -693,19 +562,14 @@ use syn::{Expr, Token, parse::Parse, punctuated::Punctuated};
 ///
 /// # How It Works
 ///
-/// The macro generates a C-exported symbol with the naming pattern:
-/// `waterui_preview_<crate_name>_<function_name>`
-///
-/// For example, `card` in `my-crate` becomes `waterui_preview_my_crate_card`.
-///
-/// This symbol is what a generated preview binary resolves to render the view.
-///
-/// # Symbol Naming
-///
-/// Preview function names must be unique within a crate because Rust procedural macros do not
-/// receive the surrounding module path. The CLI reports duplicate names during `--all` discovery.
-///
-/// This allows even private functions to be previewable since the symbol is always public.
+/// The macro emits:
+/// - a C-exported entry point named `waterui_preview_<module_path>::<function_name>`
+///   (disambiguated with `module_path!()`, so sibling modules may both define
+///   `#[preview] fn card()` without link collisions, including private functions);
+/// - a `waterui_meta_preview_<module_path>::<function_name>` record in `.wmeta`
+///   (`__DATA,__wmeta` on Apple debug builds) carrying the symbol name, function
+///   name, `module_path!()`, `file!()`, `line!()`, and optional `(width, height)`
+///   frame size.
 ///
 /// # Panics
 ///
@@ -753,49 +617,17 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         Err(error) => return error.to_compile_error().into(),
     };
 
-    // Build a map of parameter defaults from the macro arguments
-    let mut defaults = HashMap::<String, Expr>::with_capacity(args.len());
-    for arg in args {
-        let name = arg.name.to_string();
-        if !params.iter().any(|param| param == &arg.name) {
-            return syn::Error::new_spanned(
-                arg.name,
-                format!("unknown `#[preview]` parameter default `{name}`"),
-            )
-            .to_compile_error()
-            .into();
-        }
-        if defaults.insert(name.clone(), arg.value).is_some() {
-            return syn::Error::new_spanned(
-                arg.name,
-                format!("duplicate `#[preview]` parameter default `{name}`"),
-            )
-            .to_compile_error()
-            .into();
-        }
-    }
-
-    // Check that all parameters have defaults if the function has arguments
-    if !params.is_empty() {
-        for param_name in &params {
-            if !defaults.contains_key(&param_name.to_string()) {
-                return syn::Error::new_spanned(
-                    param_name,
-                    format!(
-                        "Function parameter `{param_name}` needs a default value in #[preview({param_name} = ...)]"
-                    ),
-                )
-                .to_compile_error()
-                .into();
-            }
-        }
-    }
+    let parsed = match parse_preview_args(&args, &params) {
+        Ok(parsed) => parsed,
+        Err(error) => return error.to_compile_error().into(),
+    };
 
     // Generate the call expression with defaults
     let call_args: Vec<_> = params
         .iter()
         .map(|name| {
-            defaults
+            parsed
+                .defaults
                 .get(&name.to_string())
                 .cloned()
                 .expect("checked above")
@@ -808,26 +640,147 @@ pub fn preview(args: TokenStream, input: TokenStream) -> TokenStream {
         quote! { #fn_name(#(#call_args),*) }
     };
 
-    // Generate the export function - we use a helper macro to construct the symbol name
-    // at compile time using CARGO_PKG_NAME
+    let fn_span = fn_name.span();
+    let file_expr = quote::quote_spanned!(fn_span => ::core::file!());
+    let line_expr = quote::quote_spanned!(fn_span => ::core::line!());
+    let frame_size_expr = if let Some((width, height)) = parsed.frame_size {
+        quote! { ::core::option::Option::Some((#width, #height)) }
+    } else {
+        quote! { ::core::option::Option::None }
+    };
+
     let expanded = quote! {
         #(#fn_attrs)*
-        // The preview export is gated on `debug_assertions` (the gate the
-        // `waterui_meta_*` records use); a release build has no preview host,
-        // so without the export the function is dead code there.
+        // The preview export and `.wmeta` record are gated on `debug_assertions`;
+        // a release build has no preview host, so without the export the function
+        // is dead code there.
         #[cfg_attr(not(debug_assertions), allow(dead_code))]
         #fn_vis #fn_sig #fn_block
 
-        // Generate C export symbol for preview
-        // Symbol name: waterui_preview_<crate_name>_<fn_name>
-        // Uses a helper that expands CARGO_PKG_NAME at compile time
-        #waterui::__export_preview!(#fn_name_str, {
+        #waterui::__export_preview!(#fn_name_str, #file_expr, #line_expr, #frame_size_expr, {
             let view = #call_expr;
-            Box::into_raw(Box::new(#waterui::AnyView::new(view))).cast()
+            #waterui::__private::box_preview_view(view)
         });
     };
 
     TokenStream::from(expanded)
+}
+
+struct ParsedPreviewArgs {
+    defaults: HashMap<String, Expr>,
+    frame_size: Option<(f32, f32)>,
+}
+
+fn parse_preview_dimension(name: &syn::Ident, expr: &Expr) -> syn::Result<f32> {
+    let value = match expr {
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Int(lit),
+            ..
+        }) => lit
+            .base10_digits()
+            .parse::<f32>()
+            .map_err(|err| syn::Error::new_spanned(lit, err))?,
+        Expr::Lit(syn::ExprLit {
+            lit: syn::Lit::Float(lit),
+            ..
+        }) => lit.base10_parse::<f32>()?,
+        _ => {
+            return Err(syn::Error::new_spanned(
+                expr,
+                format!("`#[preview]` `{name}` must be a positive numeric literal"),
+            ));
+        }
+    };
+    if !value.is_finite() || value <= 0.0 {
+        return Err(syn::Error::new_spanned(
+            expr,
+            format!("`#[preview]` `{name}` must be a positive finite number"),
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_preview_args(
+    args: &Punctuated<PreviewArg, Token![,]>,
+    params: &[syn::Ident],
+) -> syn::Result<ParsedPreviewArgs> {
+    let mut defaults = HashMap::<String, Expr>::with_capacity(args.len());
+    let mut width: Option<(syn::Ident, f32)> = None;
+    let mut height: Option<(syn::Ident, f32)> = None;
+
+    for arg in args {
+        let name = arg.name.to_string();
+        if params.iter().any(|param| param == &arg.name) {
+            if defaults.insert(name.clone(), arg.value.clone()).is_some() {
+                return Err(syn::Error::new_spanned(
+                    &arg.name,
+                    format!("duplicate `#[preview]` parameter default `{name}`"),
+                ));
+            }
+            continue;
+        }
+        match name.as_str() {
+            "width" => {
+                if width.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &arg.name,
+                        "duplicate `#[preview]` argument `width`",
+                    ));
+                }
+                width = Some((
+                    arg.name.clone(),
+                    parse_preview_dimension(&arg.name, &arg.value)?,
+                ));
+            }
+            "height" => {
+                if height.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &arg.name,
+                        "duplicate `#[preview]` argument `height`",
+                    ));
+                }
+                height = Some((
+                    arg.name.clone(),
+                    parse_preview_dimension(&arg.name, &arg.value)?,
+                ));
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &arg.name,
+                    format!(
+                        "unknown `#[preview]` argument `{name}` (expected `width`, `height`, or a function parameter name)"
+                    ),
+                ));
+            }
+        }
+    }
+
+    let frame_size = match (width, height) {
+        (Some((_, w)), Some((_, h))) => Some((w, h)),
+        (Some((ident, _)), None) | (None, Some((ident, _))) => {
+            return Err(syn::Error::new_spanned(
+                ident,
+                "`#[preview]` frame size requires both `width` and `height`",
+            ));
+        }
+        (None, None) => None,
+    };
+
+    for param_name in params {
+        if !defaults.contains_key(&param_name.to_string()) {
+            return Err(syn::Error::new_spanned(
+                param_name,
+                format!(
+                    "Function parameter `{param_name}` needs a default value in #[preview({param_name} = ...)]"
+                ),
+            ));
+        }
+    }
+
+    Ok(ParsedPreviewArgs {
+        defaults,
+        frame_size,
+    })
 }
 
 /// A single argument in the preview macro like `name = "value"`
@@ -2301,4 +2254,58 @@ pub fn tsx(input: TokenStream) -> TokenStream {
 #[proc_macro]
 pub fn shader(input: TokenStream) -> TokenStream {
     shader::shader(input)
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+    use syn::parse::Parser as _;
+
+    fn parse_args(source: &str) -> Punctuated<PreviewArg, Token![,]> {
+        Punctuated::<PreviewArg, Token![,]>::parse_terminated
+            .parse_str(source)
+            .expect("preview args parse")
+    }
+
+    #[test]
+    fn parses_optional_frame_size_ints_and_floats() {
+        let parsed = parse_preview_args(&parse_args("width = 320, height = 240"), &[])
+            .expect("integer dimensions parse");
+        assert_eq!(parsed.frame_size, Some((320.0, 240.0)));
+
+        let parsed = parse_preview_args(&parse_args("width = 390.5, height = 844.25"), &[])
+            .expect("float dimensions parse");
+        assert_eq!(parsed.frame_size, Some((390.5, 844.25)));
+    }
+
+    #[test]
+    fn rejects_partial_or_invalid_frame_size() {
+        assert!(parse_preview_args(&parse_args("width = 320"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = 0, height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = -10, height = 240"), &[]).is_err());
+        assert!(parse_preview_args(&parse_args("width = \"320\", height = 240"), &[]).is_err());
+        assert!(
+            parse_preview_args(&parse_args("width = 100, width = 200, height = 240"), &[]).is_err()
+        );
+    }
+
+    #[test]
+    fn combines_frame_size_with_parameter_defaults() {
+        let params = vec![syn::Ident::new("count", Span::call_site())];
+        let parsed =
+            parse_preview_args(&parse_args("width = 320, height = 240, count = 5"), &params)
+                .expect("frame size and param default combine");
+        assert_eq!(parsed.frame_size, Some((320.0, 240.0)));
+        assert!(parsed.defaults.contains_key("count"));
+    }
+
+    #[test]
+    fn binds_function_param_named_width_as_default() {
+        let params = vec![syn::Ident::new("width", Span::call_site())];
+        let parsed = parse_preview_args(&parse_args("width = 42"), &params)
+            .expect("parameter named width binds to default");
+        assert_eq!(parsed.frame_size, None);
+        assert!(parsed.defaults.contains_key("width"));
+    }
 }

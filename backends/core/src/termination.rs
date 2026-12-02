@@ -486,7 +486,10 @@ mod tests {
         log: &Log,
     ) -> (TerminationHandle, Environment) {
         let mut env = Environment::new();
-        let handle = app.into_parts().termination.start(&mut env, log.clone());
+        let handle = app
+            .into_parts()
+            .into_termination()
+            .start(&mut env, log.clone());
         (handle, env)
     }
 

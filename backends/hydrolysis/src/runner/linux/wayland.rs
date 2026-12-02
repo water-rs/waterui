@@ -462,7 +462,7 @@ impl WaylandConnection {
         popup: bool,
     ) -> WaylandWindow {
         let qh = self.queue.handle();
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         let logical = (frame.width(), frame.height());
         let role = if popup {
             let parent_id = self
@@ -508,7 +508,7 @@ impl WaylandConnection {
             WaylandWindowRole::Popup(native)
         } else {
             let surface = self.state.compositor.create_surface(&qh);
-            let decorations = if matches!(window.style.snapshot(), WindowStyle::Borderless) {
+            let decorations = if matches!(window.style().snapshot(), WindowStyle::Borderless) {
                 WindowDecorations::None
             } else {
                 WindowDecorations::RequestServer
@@ -741,12 +741,12 @@ impl WaylandWindow {
         {
             toplevel.set_app_id(class.as_str());
         }
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         self.logical_size = (frame.width(), frame.height());
         if let Some(viewport) = &self.viewport {
             viewport.set_destination(frame.width().round() as i32, frame.height().round() as i32);
         }
-        self.apply_state(window.state.snapshot());
+        self.apply_state(window.state().snapshot());
         self.role.commit();
     }
 

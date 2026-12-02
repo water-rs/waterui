@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use nami::{Binding, Signal as _};
-use waterui_backend_core::app::{App, AppMenuBar, AppParts, TerminationHost, Windows};
+use waterui_backend_core::app::{App, AppMenuBar, TerminationHost, Windows};
 use waterui_backend_core::window::{Activation, Monitor, MonitorSelector, WindowState};
 use waterui_core::Environment;
 use waterui_structural_transition::ReduceMotion;
@@ -295,7 +295,7 @@ impl DesktopHost for Win32Host<'_> {
             runtime.platform.hwnd().0 as isize,
             crate::renderer::WindowId::Runner(id),
         );
-        if runtime.window.state.snapshot() != WindowState::Closed {
+        if runtime.window.state().snapshot() != WindowState::Closed {
             runtime.platform.show_at_mount(activates, activation);
         }
         let occluded = runtime.platform.is_occluded();
@@ -759,7 +759,7 @@ impl FrameHost for Win32FrameHost<'_> {
     }
 
     fn should_close(&self) -> bool {
-        self.runtime.window.state.snapshot() == WindowState::Closed
+        self.runtime.window.state().snapshot() == WindowState::Closed
     }
 
     fn presentation_attached(&self) -> bool {
@@ -1402,18 +1402,13 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
         #[cfg(hydrolysis_inspector)]
         inspector,
     );
-    let app = app(prepared.env);
-    let AppParts {
-        windows,
-        #[cfg(feature = "menu")]
-        menu_bar,
-        #[cfg(not(feature = "menu"))]
-            menu_bar: _,
-        env,
-        last_window,
-        termination,
-        phase,
-    } = app.into_parts();
+    let (windows, mut parts) = app(prepared.env).into_parts().take_windows();
+    let env = parts.take_env();
+    let last_window = parts.last_window();
+    let termination = parts.take_termination();
+    let phase = parts.take_phase();
+    #[cfg(feature = "menu")]
+    let menu_bar = parts.into_menu_bar();
     let windows = RootWindows::collect(windows, &env);
     let quit = Arc::new(AtomicBool::new(false));
     let session_end = SessionEnd::new();

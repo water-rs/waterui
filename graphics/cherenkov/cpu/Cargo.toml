@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov-cpu"
-version = "0.0.0"
+version = "0.1.0"
 description = "CPU raster backend for the Cherenkov 2D rendering engine"
 edition.workspace = true
 license.workspace = true
@@ -22,11 +22,11 @@ bounded-bins = []
 shaders = ["dep:cherenkov-shader", "dep:filtrate"]
 
 [dependencies]
-cherenkov-shader = { version = "0.0.0", path = "../shader", features = ["lanes"], optional = true }
+cherenkov-shader = { version = "0.1.0", path = "../shader", features = ["lanes"], optional = true }
 filtrate = { version = "0.2.1", path = "../../filtrate", default-features = false, features = ["lanes"], optional = true }
 arrayvec = "0.7"
-cherenkov = { version = "0.0.0", path = "..", features = ["workers"] }
-cherenkov-stroke = { version = "0.0.0", path = "../stroke" }
+cherenkov = { version = "0.1.0", path = "..", features = ["workers"] }
+cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
 fearless_simd = { version = "1.1", default-features = false, features = ["std"] }
 filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
 kurbo = "0.13"
@@ -38,7 +38,7 @@ rustc-hash = "2"
 tracing = "0.1"
 waterui-contract.workspace = true
 waterui-frame-rate.workspace = true
-cherenkov-simd = { version = "0.0.0", path = "../simd", default-features = false, features = ["std"] }
+cherenkov-simd = { version = "0.1.0", path = "../simd", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 cherenkov = { path = "..", features = ["testing"] }

@@ -1607,7 +1607,7 @@ dependencies = [
 
 [[package]]
 name = "cherenkov"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "arc-swap",
  "async-channel",
@@ -1679,7 +1679,7 @@ dependencies = [
 
 [[package]]
 name = "cherenkov-cpu"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "arrayvec",
  "cherenkov",
@@ -1707,13 +1707,14 @@ dependencies = [
 
 [[package]]
 name = "cherenkov-gpu"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "ash",
  "block2 0.6.2",
  "bytemuck",
  "cherenkov",
  "cherenkov-oracle",
+ "cherenkov-record",
  "cherenkov-scene",
  "cherenkov-shader",
  "cherenkov-stroke",
@@ -1795,7 +1796,7 @@ dependencies = [
 
 [[package]]
 name = "cherenkov-record"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "cherenkov-shader",
  "color",
@@ -1836,7 +1837,7 @@ dependencies = [
 
 [[package]]
 name = "cherenkov-shader"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "cherenkov-shader",
  "half",
@@ -1846,7 +1847,7 @@ dependencies = [
 
 [[package]]
 name = "cherenkov-simd"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "fearless_simd 1.1.0",
  "libm",
@@ -1854,7 +1855,7 @@ dependencies = [
 
 [[package]]
 name = "cherenkov-stroke"
-version = "0.0.0"
+version = "0.1.0"
 dependencies = [
  "kurbo",
  "num-bigint",
@@ -4547,7 +4548,7 @@ dependencies = [
 [[package]]
 name = "hydrolysis-m3"
 version = "0.3.1"
-source = "git+https://github.com/water-rs/hydrolysis-m3?branch=main#9bbda1d9506e87befd7bae34395b001038e50b4f"
+source = "git+https://github.com/water-rs/hydrolysis-m3?branch=fix%2F5352-widget-theme-accessors#a72b37493b6c86d63558549585e329e023cb1724"
 dependencies = [
  "executor-core",
  "hydrolysis-style",
@@ -6201,7 +6202,6 @@ dependencies = [
  "waterkit-permission",
  "waterui",
  "waterui-icons-lucide",
- "waterui-map",
  "waterui-map-gpu",
  "waterui-url",
 ]
@@ -8431,7 +8431,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b570b25f7617e43d59005d0990ccb79e950a423952cea19671b7a876da390adf"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.13.0",
  "proc-macro2 1.0.107",
  "quote 1.0.47",
  "syn 2.0.119",
@@ -12874,6 +12874,7 @@ dependencies = [
  "tracing",
  "ttf-parser",
  "waterui",
+ "waterui-accessibility",
  "waterui-animation",
  "waterui-color",
  "waterui-core",
@@ -13041,7 +13042,6 @@ version = "0.5.1"
 dependencies = [
  "nami",
  "object 0.40.0",
- "pastey 0.2.3",
  "suiteki",
  "tracing",
  "waterui",
@@ -13066,6 +13066,7 @@ dependencies = [
  "waterui-macros",
  "waterui-map",
  "waterui-markdown",
+ "waterui-math",
  "waterui-media",
  "waterui-meta",
  "waterui-navigation",
@@ -13167,7 +13168,7 @@ dependencies = [
 [[package]]
 name = "waterui-map-gpu"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/map-gpu?branch=main#778d19094e5fd4687efffbe7b33f0b45897df499"
+source = "git+https://github.com/water-rs/map-gpu?branch=main#f07262c1148fc438ee66c8f5db1b6a1c92a86c84"
 dependencies = [
  "arc-swap",
  "blocking",
@@ -13305,6 +13306,7 @@ dependencies = [
  "waterui-capture",
  "waterui-controls",
  "waterui-core",
+ "waterui-graphics",
  "waterui-image",
  "waterui-interaction",
  "waterui-layout",
@@ -13445,6 +13447,7 @@ dependencies = [
  "waterui",
  "waterui-assets-planner",
  "waterui-core",
+ "waterui-graphics",
  "waterui-preview-protocol",
 ]
 

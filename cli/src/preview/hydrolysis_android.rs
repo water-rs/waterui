@@ -174,16 +174,12 @@ pub async fn render_preview_with_hydrolysis_android(
             }),
         },
     );
+    let (width, height) = payload.effective_frame();
     let run_config = run_config_json(
-        &PreviewRunConfig::new(
-            request.width,
-            request.height,
-            mode,
-            request.content_deadline,
-        )
-        .with_optional_color_scheme(request.color_scheme)
-        .with_scale(request.scale)
-        .with_hdr(request.hdr),
+        &PreviewRunConfig::new(width, height, mode, request.content_deadline)
+            .with_optional_color_scheme(request.color_scheme)
+            .with_scale(request.scale)
+            .with_hdr(request.hdr),
     )?;
 
     render_on_device(

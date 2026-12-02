@@ -90,21 +90,26 @@ mod imp {
             .expect("GPU completion must run exactly once");
         // SAFETY: `run` lent `env` for the process and never returned.
         let env = unsafe { &mut *launch.env };
-        let parts = app(env.clone()).into_parts();
+        let mut parts = app(env.clone()).into_parts();
         // Content renders under the environment `app` returned: its own
         // installs (`.state(..)` chains) landed as overlays on the clone it
         // was handed, which the host env cannot see — `insert` never
         // propagates between clones.
-        let mut app_env = parts.env;
+        let mut app_env = parts.take_env();
         // The machine installs the `Quit` service into `app_env` before the
         // menus and windows realize under it, so a `|quit: Quit|` action
         // finds it. A declared `MenuItem::Quit` does not use the service: it
         // renders as the standard Quit item, whose `terminate:` reaches the
         // machine through `applicationShouldTerminate:`.
-        let session = Session::start(parts.termination, &mut app_env, parts.last_window, mtm);
+        let session = Session::start(
+            parts.take_termination(),
+            &mut app_env,
+            parts.last_window(),
+            mtm,
+        );
         // Observe `NSApplication` lifecycle notifications and keep the guards
         // alive for the process.
-        core::mem::forget(crate::phase::start(parts.phase, &app_env, mtm));
+        core::mem::forget(crate::phase::start(parts.take_phase(), &app_env, mtm));
         assert!(
             launch.termination.set(session).is_ok(),
             "`prepared` consumes the one-shot `Launch`, so the termination slot is still empty"
@@ -118,7 +123,7 @@ mod imp {
         // for the process.
         #[cfg(waterui_feature = "menu")]
         if M::HAS_DECLARED
-            && let Some(menu_bar) = parts.menu_bar.declared()
+            && let Some(menu_bar) = parts.menu_bar().declared()
         {
             core::mem::forget(crate::menus::install_declared(
                 mtm,
@@ -127,7 +132,7 @@ mod imp {
                 &app_env,
             ));
         }
-        let initial = crate::windows::connect_windows(parts.windows, &app_env);
+        let initial = crate::windows::connect_windows(parts.into_windows(), &app_env);
         let mut open_count = 0usize;
         for window in initial {
             if crate::windows::declare_root(window, &app_env, mtm) {
@@ -279,21 +284,22 @@ mod imp {
             .expect("GPU completion must run exactly once");
         // SAFETY: `run` lent `env` for the process and never returned.
         let env = unsafe { &mut *launch.env };
-        let parts = app(env.clone()).into_parts();
+        let mut parts = app(env.clone()).into_parts();
         // iOS ends the process without notice, so `on_quit_request` and
         // `on_terminate` are never called: the machine is never started and
         // no `Quit` is installed, so extracting `Quit` fails here.
-        let _ = parts.termination;
+        let _ = parts.take_termination();
         // Same hand-off as macOS: content renders under the env `app`
         // returned — its installs are invisible to the host env.
-        let app_env = parts.env;
+        let app_env = parts.take_env();
         // Observe `UIApplication` lifecycle notifications (holding a
         // background task assertion around `Background` hooks) for the process.
-        core::mem::forget(crate::phase::start(parts.phase, &app_env, mtm));
-        let initial = crate::windows::connect_windows(parts.windows, &app_env);
+        core::mem::forget(crate::phase::start(parts.take_phase(), &app_env, mtm));
+        let (windows, parts) = parts.take_windows();
+        let initial = crate::windows::connect_windows(windows, &app_env);
         if initial
             .iter()
-            .all(|window| window.state.snapshot() == WindowState::Closed)
+            .all(|window| window.state().snapshot() == WindowState::Closed)
         {
             waterui_core::contract_violation!(
                 "an iOS application must declare at least one window; the app shows no window"
@@ -304,7 +310,7 @@ mod imp {
         // leave the system menu alone and never reach menu icon rendering.
         #[cfg(waterui_feature = "menu")]
         if M::HAS_DECLARED
-            && let Some(menu_bar) = parts.menu_bar.declared()
+            && let Some(menu_bar) = parts.menu_bar().declared()
         {
             core::mem::forget(waterui_apple_menu::ios::install_declared(
                 mtm,
