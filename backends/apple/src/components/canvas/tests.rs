@@ -1751,11 +1751,12 @@ mod render {
         resources.set_text(Rc::new(CoreText::new(mtm, Rc::clone(&registry))));
         let (width, height) = (360_u16, 300_u16);
         let mut session = CanvasSession::new();
-        let initial_frame = SceneFrame {
-            width: f32::from(width),
-            height: f32::from(height),
-            time: waterui_graphics::backend::draw::Instant::now(),
-        };
+        let initial_frame = SceneFrame::new(
+            f32::from(width),
+            f32::from(height),
+            1.0,
+            waterui_graphics::backend::draw::Instant::now(),
+        );
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
             let _ = view.record(&mut session, recorder, &resources, initial_frame);
         });
@@ -1777,11 +1778,7 @@ mod render {
         let update = view.prepare(
             &mut session,
             &resources,
-            SceneFrame {
-                width: f32::from(width),
-                height: f32::from(height),
-                time: now,
-            },
+            SceneFrame::new(f32::from(width), f32::from(height), 1.0, now),
         );
         assert!(
             matches!(update, SceneUpdate::Retained { .. }),
@@ -1953,11 +1950,12 @@ mod render {
         let mut session = waterui_graphics::backend::CanvasSession::new();
         let registry = Rc::new(Registry::default());
         let resources = SceneResources::new(Rc::new(Backend::new(Rc::clone(&registry), u64::MAX)));
-        let frame = waterui_graphics::backend::SceneFrame {
-            width: 360.0,
-            height: 240.0,
-            time: waterui_graphics::backend::draw::Instant::now(),
-        };
+        let frame = waterui_graphics::backend::SceneFrame::new(
+            360.0,
+            240.0,
+            1.0,
+            waterui_graphics::backend::draw::Instant::now(),
+        );
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
             let _ = scene.record(&mut session, recorder, &resources, frame);
         });
@@ -2016,11 +2014,12 @@ mod render {
                 for step in steps {
                     let mut scene = canvas_view(morph(Color::srgb_hex("#3B82F6")).progress(step));
                     let mut session = waterui_graphics::backend::CanvasSession::new();
-                    let frame = waterui_graphics::backend::SceneFrame {
+                    let frame = waterui_graphics::backend::SceneFrame::new(
                         width,
                         height,
-                        time: waterui_graphics::backend::draw::Instant::now(),
-                    };
+                        1.0,
+                        waterui_graphics::backend::draw::Instant::now(),
+                    );
                     let mut content = Content::record(&LayoutSize::new(), |recorder| {
                         let _ = scene.record(&mut session, recorder, &resources, frame);
                     });
@@ -2080,11 +2079,7 @@ mod render {
                 &mut session,
                 recorder,
                 &resources,
-                SceneFrame {
-                    width: WIDTH_PT,
-                    height: HEIGHT_PT,
-                    time: start,
-                },
+                SceneFrame::new(WIDTH_PT, HEIGHT_PT, 1.0, start),
             );
             assert_eq!(
                 next,
@@ -2108,11 +2103,7 @@ mod render {
             let update = scene.prepare(
                 &mut session,
                 &resources,
-                SceneFrame {
-                    width: WIDTH_PT,
-                    height: HEIGHT_PT,
-                    time,
-                },
+                SceneFrame::new(WIDTH_PT, HEIGHT_PT, 1.0, time),
             );
             assert_eq!(
                 update,

@@ -359,11 +359,7 @@ mod tests {
 
         let (table, _events) = null_resources();
         let mut session = CanvasSession::new();
-        let frame = SceneFrame {
-            width: 300.0,
-            height: 200.0,
-            time: Instant::now(),
-        };
+        let frame = SceneFrame::new(300.0, 200.0, 1.0, Instant::now());
         let mut content =
             crate::draw::Content::record(&crate::draw::LayoutSize::new(), |recorder| {
                 leaf.record(&mut session, recorder, &table, frame);

@@ -41,6 +41,7 @@ pub struct Shared {
     pub(crate) env: Environment,
     invalidator: Arc<ArcSwapOption<RedrawHandle>>,
     pub(crate) size: SignalCell<Size>,
+    pub(crate) scale_factor: SignalCell<f32>,
     pub(crate) clock: SignalCell<Duration>,
     /// The clocks [`Cx::time_until`] handed out, each with the time it holds
     /// at.
@@ -71,6 +72,7 @@ impl Shared {
             env,
             invalidator: Arc::new(ArcSwapOption::empty()),
             size,
+            scale_factor: SignalCell::new(1.0),
             clock: SignalCell::new(Duration::ZERO),
             bounded_clocks: RefCell::new(Vec::new()),
             stale: RefCell::new(Vec::new()),
@@ -416,6 +418,12 @@ impl Cx {
     #[must_use]
     pub fn size(&self) -> Computed<Size> {
         Computed::new(self.shared.size.clone())
+    }
+
+    /// The target surface's physical pixel scale factor.
+    #[must_use]
+    pub fn scale_factor(&self) -> Computed<f32> {
+        Computed::new(self.shared.scale_factor.clone())
     }
 
     /// The time since the canvas was mounted.
