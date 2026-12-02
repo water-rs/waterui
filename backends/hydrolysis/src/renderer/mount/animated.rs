@@ -28,6 +28,22 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         self.animation_owner_pins.finish_rebuild_frame();
     }
 
+    /// Binds a renderer-local animated scalar target on the active animation
+    /// controller and returns its sampled value at the current frame instant.
+    pub(crate) fn sample_scalar_animation(
+        &mut self,
+        key: crate::animation::AnimationKey,
+        target: f32,
+        animation: waterui_animation::animation::Animation,
+        rate: waterui_frame_rate::FrameRate,
+    ) -> f32 {
+        let now = self.frame_instant();
+        let handle = self
+            .animation_controller
+            .bind_scalar_target(key, target, animation, rate, now);
+        handle.sample(now)
+    }
+
     /// A wrapper property's engine-run motion following `signal` through
     /// `map`, on this window's frame clock and placement clock
     /// (water-rs/waterui#2203), re-recording `owner` when a record waits on

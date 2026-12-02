@@ -302,6 +302,36 @@ offset.scroll_to(Point::new(0.0, 2_400.0));
 offset.animate_to(Point::new(0.0, 2_400.0), Animation::ease_in_out(Duration::from_millis(400)));
 ```
 
+### Paging (`Pager`)
+
+`Pager` is a horizontal paging container with platform snapping physics and an
+accessible page indicator shown by default (opt out with `.hide_page_indicator()`).
+Pages are addressed by identity — `.tag(...)` on a fixed tuple/list of pages, or
+`Identifiable` item ids via `Pager::for_each`:
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Welcome,
+    Sync,
+    Done,
+}
+
+let step = binding(Step::Welcome);
+let onboarding = Pager::new(
+    &step,
+    (
+        text("Welcome").tag(Step::Welcome),
+        text("Sync").tag(Step::Sync),
+        text("Done").tag(Step::Done),
+    ),
+);
+
+let selected_card = binding(1_u64);
+let carousel = Pager::for_each(&selected_card, records, |r| text(r.title))
+    .hide_page_indicator();
+```
+
 ## Controls
 
 Every control's first argument is its accessibility label. That is a requirement of the

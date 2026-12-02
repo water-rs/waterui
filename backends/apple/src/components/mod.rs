@@ -89,6 +89,7 @@ pub mod offset;
 pub mod on_event;
 pub mod on_key_press;
 pub mod opacity;
+pub mod pager;
 pub mod passthrough;
 #[cfg(feature = "picker")]
 pub mod picker;
