@@ -362,7 +362,7 @@ next `render` (omitting `.params(..)` on parameterized content fails to compile)
 `.on_frame(..)` for UI-thread-only work such as pumping non-`Send` producers; it composes with
 `.params(..)` in any order. `waterui::graphics` re-exports
 `bytemuck`. Verify GPU components with offscreen rendering, never by reasoning about the code.
-Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoComputed<Option<Str>>`).
+Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoComputed<Option<Str>>`). For multi-item canvases (charts, diagrams, interactive scenes), declare per-item child accessibility elements inside `Canvas::new(|cx| ..)` with `cx.accessibility(AccessibilityElement::new(id, bounds, role).label(..).value(..).state(..).on_activate(..))`; elements follow enclosing `cx.transform`, `cx.scope`, and `cx.each` scopes, while canvases with no children keep single-leaf behavior.
 
 Input for self-drawn views (a terminal, an editor, a game board) arrives through
 `Canvas::on_input(|event: &SurfaceInputEvent| ..)` (for 2D vector and shaped-glyph drawing) or

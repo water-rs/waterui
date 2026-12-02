@@ -12824,6 +12824,7 @@ dependencies = [
  "tracing",
  "ttf-parser",
  "waterui",
+ "waterui-accessibility",
  "waterui-animation",
  "waterui-color",
  "waterui-core",

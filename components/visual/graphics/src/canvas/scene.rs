@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(feature = "text")]
 use nami::SignalExt as _;
@@ -23,6 +23,7 @@ use waterui_text::styled::StyledStr;
 
 use crate::animation::engine_animation;
 use crate::canvas::Canvas;
+use crate::canvas::accessibility::CanvasAccessibilityElement;
 use crate::canvas::cx::{Cx, Node, Part, Recording, Shared, Stale};
 use crate::canvas::drawing::{Drawing, WeakDrawing};
 use crate::canvas::geometry::lower_rect;
@@ -502,6 +503,7 @@ fn replay(recording: &Recording, recorder: &mut Recorder, cx: &mut Replay<'_, '_
                     session.record(part, recorder);
                 });
             }
+            Node::Accessibility(_) => {}
         }
     }
 }
@@ -699,6 +701,30 @@ impl CanvasScene {
 
     pub(crate) const fn value(&self) -> &Computed<Option<Str>> {
         &self.value
+    }
+
+    pub(crate) fn set_size(&self, size: Size) {
+        if self.shared.size.snapshot() != size {
+            self.shared.size.set(&Context::from(size));
+        }
+    }
+
+    pub(crate) fn accessibility_revision(&self) -> Computed<u64> {
+        Computed::new(self.shared.accessibility_revision.clone())
+    }
+
+    pub(crate) fn accessibility_children(&self) -> Vec<CanvasAccessibilityElement> {
+        if !self.shared.has_accessibility() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        self.root.recording.borrow().collect_accessibility(
+            kurbo::Affine::IDENTITY,
+            &mut seen,
+            &mut out,
+        );
+        out
     }
 
     #[cfg(feature = "input")]

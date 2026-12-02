@@ -1000,3 +1000,184 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
         Some(draw::kurbo::Rect::new(28.0, 6.0, 30.0, 24.0))
     );
 }
+
+#[test]
+fn canvas_without_accessibility_children_reports_none() {
+    let scene = mount(Canvas::new(|cx| {
+        cx.fill(Rect::from_size(Size::new(20.0, 20.0)), red());
+    }));
+    assert!(scene.view.accessibility_children().is_empty());
+    assert_eq!(scene.view.accessibility_revision().snapshot(), 0);
+}
+
+#[test]
+fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
+    use waterui_accessibility::{AccessibilityRole, AccessibilityState};
+    use waterui_core::Str;
+    use waterui_text::Text;
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct Bar {
+        id: u64,
+        name: &'static str,
+        value: i32,
+        selected: bool,
+        x: f32,
+    }
+
+    let bars = binding(vec![
+        Bar {
+            id: 10,
+            name: "Jan",
+            value: 120,
+            selected: false,
+            x: 0.0,
+        },
+        Bar {
+            id: 20,
+            name: "Feb",
+            value: 180,
+            selected: true,
+            x: 40.0,
+        },
+    ]);
+    let offset = binding(Affine2::translate(10.0, 5.0));
+    let show_extra = binding(false);
+    let activated = Rc::new(Cell::new(0_u64));
+
+    let scene = mount(Canvas::new({
+        let bars = bars.clone();
+        let offset = offset.clone();
+        let show_extra = show_extra.clone();
+        let activated = Rc::clone(&activated);
+        move |cx| {
+            cx.transform(offset, |cx| {
+                cx.each(
+                    bars,
+                    |bar: &Bar| bar.id,
+                    move |cx, bar| {
+                        let id = bar.snapshot().id;
+                        let activated = Rc::clone(&activated);
+                        cx.accessibility(
+                            super::AccessibilityElement::new(
+                                id,
+                                bar.map(|b| Rect::new(Point::new(b.x, 0.0), Size::new(30.0, 50.0))),
+                                AccessibilityRole::Button,
+                            )
+                            .label(bar.map(|b| Text::verbatim(b.name)))
+                            .value(bar.map(|b| Str::from(format!("${}", b.value))))
+                            .state(bar.map(|b| AccessibilityState::new().selected(b.selected)))
+                            .on_activate(move || activated.set(id)),
+                        );
+                    },
+                );
+            });
+            cx.scope(show_extra, |cx, show: &bool| {
+                if *show {
+                    cx.accessibility(
+                        super::AccessibilityElement::new(
+                            99,
+                            Rect::new(Point::new(0.0, 60.0), Size::new(80.0, 16.0)),
+                            AccessibilityRole::Text,
+                        )
+                        .label("Total")
+                        .state(AccessibilityState::new().disabled(true)),
+                    );
+                }
+            });
+        }
+    }));
+
+    let revision = scene.view.accessibility_revision();
+    let rev0 = revision.snapshot();
+    let children = scene.view.accessibility_children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].id(), 10);
+    assert_eq!(
+        children[0].bounds(),
+        Rect::new(Point::new(10.0, 5.0), Size::new(30.0, 50.0))
+    );
+    assert_eq!(children[0].role(), &AccessibilityRole::Button);
+    assert_eq!(children[0].label().map(Str::as_str), Some("Jan"));
+    assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
+    assert!(!children[0].state().is_selected());
+    assert!(children[0].activate());
+    assert_eq!(activated.get(), 10);
+
+    assert_eq!(children[1].id(), 20);
+    assert_eq!(
+        children[1].bounds(),
+        Rect::new(Point::new(50.0, 5.0), Size::new(30.0, 50.0))
+    );
+    assert!(children[1].state().is_selected());
+
+    // Live transform change updates transformed bounds and bumps revision.
+    offset.set(Affine2::translate(20.0, 15.0));
+    let rev1 = revision.snapshot();
+    assert!(
+        rev1 > rev0,
+        "transform change must bump accessibility revision"
+    );
+    let children = scene.view.accessibility_children();
+    assert_eq!(
+        children[0].bounds(),
+        Rect::new(Point::new(20.0, 15.0), Size::new(30.0, 50.0))
+    );
+
+    // Reorder + value update in `cx.each`.
+    bars.set(vec![
+        Bar {
+            id: 20,
+            name: "Feb",
+            value: 200,
+            selected: false,
+            x: 0.0,
+        },
+        Bar {
+            id: 10,
+            name: "Jan",
+            value: 120,
+            selected: true,
+            x: 40.0,
+        },
+    ]);
+    let rev2 = revision.snapshot();
+    assert!(rev2 > rev1, "collection reorder/update must bump revision");
+    let children = scene.view.accessibility_children();
+    assert_eq!(children[0].id(), 20);
+    assert_eq!(children[0].value().map(Str::as_str), Some("$200"));
+    assert_eq!(children[1].id(), 10);
+    assert!(children[1].state().is_selected());
+
+    // `cx.scope` adds a disabled element whose `activate` returns false.
+    show_extra.set(true);
+    let rev3 = revision.snapshot();
+    assert!(rev3 > rev2, "scope update must bump revision");
+    let children = scene.view.accessibility_children();
+    assert_eq!(children.len(), 3);
+    assert_eq!(children[2].id(), 99);
+    assert_eq!(children[2].label().map(Str::as_str), Some("Total"));
+    assert!(children[2].state().is_disabled());
+    assert!(!children[2].activate());
+}
+
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "share id")]
+fn canvas_accessibility_duplicate_ids_report_contract_violation() {
+    use waterui_accessibility::AccessibilityRole;
+
+    let scene = mount(Canvas::new(|cx| {
+        cx.accessibility(super::AccessibilityElement::new(
+            7,
+            Rect::from_size(Size::new(10.0, 10.0)),
+            AccessibilityRole::Button,
+        ));
+        cx.accessibility(super::AccessibilityElement::new(
+            7,
+            Rect::from_size(Size::new(20.0, 20.0)),
+            AccessibilityRole::Button,
+        ));
+    }));
+    let _ = scene.view.accessibility_children();
+}
