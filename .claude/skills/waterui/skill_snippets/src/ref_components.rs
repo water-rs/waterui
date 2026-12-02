@@ -53,6 +53,15 @@ pub fn components_block_02() {
     let _ = { stack.padding_with(16.0) };
     let stack = vstack((text("a"), text("b")));
     let _ = { stack.padding_with(EdgeInsets::vertical(10.0).with_horizontal(16.0)) };
+    let stack = vstack((text("a"), text("b")));
+    let _ = { stack.padding_on(waterui::layout::EdgeSet::TOP, 8.0) };
+    let stack = vstack((text("a"), text("b")));
+    let _ = {
+        stack.padding_on(
+            waterui::layout::EdgeSet::LEADING | waterui::layout::EdgeSet::TOP,
+            12.0,
+        )
+    };
 }
 
 // ---------------------------------------------------------------------------

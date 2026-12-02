@@ -444,7 +444,7 @@ pub fn reactivity_block_14() {
     use core::time::Duration;
 
     let scale = Binding::f32(1.0);
-    let animated = scale.with(Animation::spring(300.0, 15.0));
+    let animated = scale.with(Animation::snappy());
 
     let view = Divider;
     let _ = { view.scale(animated) };
@@ -455,6 +455,7 @@ pub fn reactivity_block_14() {
 // ---------------------------------------------------------------------------
 // reactivity.md § "## Animation" (prose curve list, not a fenced block):
 // `Animation::linear(d)`, `ease_in(d)`, `ease_out(d)`, `ease_in_out(d)`,
+// `smooth()`, `snappy()`, `bouncy()`, `spring_response(response, damping_ratio)`,
 // `spring(stiffness, damping)`, `bezier(d, x1, y1, x2, y2)`,
 // `Animation::default()`, `.delay(d)`, `.speed(factor)`, `.repeat(Repeat::...)`,
 // `.with(animation)` as the one attachment spelling,
@@ -471,6 +472,10 @@ pub fn reactivity_animation_prose() {
     let _ = Animation::ease_in(d);
     let _ = Animation::ease_out(d);
     let _ = Animation::ease_in_out(d);
+    let _ = Animation::smooth();
+    let _ = Animation::snappy();
+    let _ = Animation::bouncy();
+    let _ = Animation::spring_response(Duration::from_millis(350), 0.8);
     let _ = Animation::spring(300.0, 15.0);
     let _ = Animation::bezier(d, 0.2, 0.0, 0.2, 1.0);
     let _ = Animation::default();
@@ -480,7 +485,7 @@ pub fn reactivity_animation_prose() {
         .repeat(Repeat::Forever { autoreverse: true });
 
     let scale = Binding::f32(1.0);
-    let _ = scale.with(Animation::spring(300.0, 15.0)); // the one attachment spelling
+    let _ = scale.with(Animation::snappy()); // the one attachment spelling
     let _ = scale.animated(); // shorthand for `.with(Animation::default())`
 }
 
@@ -514,10 +519,8 @@ pub fn reactivity_block_15() {
     let hovered = Binding::bool(false);
     let bounce = Binding::f32(1.0);
 
-    let hover_scale = hovered
-        .select(1.05_f32, 1.0)
-        .with(Animation::spring(400.0, 15.0));
-    let drop_bounce = bounce.with(Animation::spring(500.0, 10.0));
+    let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::snappy());
+    let drop_bounce = bounce.with(Animation::bouncy());
     let combined = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b); // still animated
 
     let _ = combined;
@@ -770,7 +773,12 @@ pub fn reactivity_block_22() {
     }
     async fn warm_cache() {}
 
+    async fn search(_q: &str) -> Vec<Str> {
+        Vec::new()
+    }
+
     let result = Binding::container(Str::from(""));
+    let results: Binding<Vec<Str>> = Binding::container(Vec::new());
     let fetching = Binding::bool(false);
     let query = Binding::container(Str::from(""));
 
@@ -786,6 +794,16 @@ pub fn reactivity_block_22() {
     {
         let view = Divider;
         view.task(|| async { warm_cache().await }); // starts on appear, cancels on disappear; supports extractors
+    }
+    {
+        let view = Divider;
+        view.task_for(
+            &query,
+            |q: Str, State(out): State<Binding<Vec<Str>>>| async move {
+                out.set(search(&q).await);
+            },
+        )
+        .state(&results);
     }
     {
         let view = Divider;

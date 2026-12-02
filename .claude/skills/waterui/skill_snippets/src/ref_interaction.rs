@@ -377,9 +377,7 @@ pub async fn interaction_global_shortcut_prose() -> Result<(), HotkeyError> {
 pub fn interaction_block_10() -> impl View {
     let is_hovered = Binding::bool(false);
 
-    let scale = is_hovered
-        .select(1.05, 1.0)
-        .with(Animation::spring(400.0, 15.0));
+    let scale = is_hovered.select(1.05, 1.0).with(Animation::snappy());
 
     zstack((
         Blue.with_opacity(0.2).opacity(is_hovered.select(0.0, 1.0)),

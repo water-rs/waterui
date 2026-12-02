@@ -286,13 +286,15 @@ pass the animated signal wherever the plain one would go.
 use core::time::Duration;
 
 let scale = Binding::f32(1.0);
-let animated = scale.with(Animation::spring(300.0, 15.0));
+let animated = scale.with(Animation::snappy());
 
 view.scale(animated)
 ```
 
 Curves: `Animation::linear(d)`, `ease_in(d)`, `ease_out(d)`, `ease_in_out(d)`,
-`spring(stiffness, damping)`, `bezier(d, x1, y1, x2, y2)`, and `Animation::default()`
+`smooth()`, `snappy()`, `bouncy()`, `spring_response(response, damping_ratio)`,
+`spring(stiffness, damping)` (for physical specification), `bezier(d, x1, y1, x2, y2)`,
+and `Animation::default()`
 (the system default), modified with `.delay(d)`, `.speed(factor)`, and `.repeat(Repeat::Once | Count { count, autoreverse } | Forever { autoreverse })`. `.with(animation)` is the one attachment spelling to use.
 `.animated()` is shorthand for `.with(Animation::default())`; it comes from `AnimationExt`,
 which the prelude re-exports and `waterui::animation` also exports — one trait, one
@@ -308,8 +310,8 @@ Because the animation rides on the signal, any signal can be animated — includ
 ones — and independently-animated signals compose:
 
 ```rust
-let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::spring(400.0, 15.0));
-let drop_bounce = bounce.with(Animation::spring(500.0, 10.0));
+let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::snappy());
+let drop_bounce = bounce.with(Animation::bouncy());
 let combined = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b);   // still animated
 ```
 
@@ -482,6 +484,10 @@ button("Fetch")
     .state(&result);
 
 view.task(|| async { warm_cache().await }); // starts on appear, cancels on disappear; supports extractors
+view.task_for(&query, |q: Str, State(out): State<Binding<Vec<Str>>>| async move {
+    out.set(search(&q).await);
+})
+.state(&results); // restarts whenever key changes, cancelling the previous future first
 view.on_appear(|| debug!("shown"));
 view.on_disappear(|| ());
 view.lifecycle(LifeCycle::Appear, || ());   // what on_appear/on_disappear call

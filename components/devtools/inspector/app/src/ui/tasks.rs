@@ -78,7 +78,7 @@ fn task_row(row: TaskRow) -> impl View {
         })),
     ))
     .spacing(8.0)
-    .padding_with(EdgeInsets::new(6.0, 0.0, 6.0, 0.0))
+    .padding_vertical(6.0)
 }
 
 /// Fixed-width numeric column, so the table reads as a table.
@@ -104,7 +104,7 @@ fn stall_row(row: StallRow) -> impl View {
     ))
     .alignment(HorizontalAlignment::Leading)
     .spacing(4.0)
-    .padding_with(EdgeInsets::new(8.0, 0.0, 8.0, 0.0))
+    .padding_vertical(8.0)
 }
 
 /// The captured stack, or an explanation of why there isn't one.

@@ -460,6 +460,8 @@ pub fn skill_block_15() {
     let _ = { view.padding_with(EdgeInsets::vertical(8.0).with_horizontal(16.0)) };
     let view = Divider;
     let _ = { view.padding_horizontal(16.0) };
+    let view = Divider;
+    let _ = { view.padding_on(EdgeSet::TOP, 8.0) };
 
     let color = Color::srgb_hex("#3B82F6");
     let view = Divider;

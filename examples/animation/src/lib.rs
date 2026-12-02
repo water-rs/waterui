@@ -65,7 +65,7 @@ struct ScaleRotation {
 
 /// Demo: Scale animation - visual transform on colored boxes
 fn scale_animation_section(scale: &Binding<f32>) -> impl View + use<> {
-    let animated_scale = scale.with(Animation::spring(300.0, 15.0));
+    let animated_scale = scale.with(Animation::snappy());
 
     vstack((
         text("Scale Animation").headline(),
@@ -128,8 +128,8 @@ fn translation_animation_section(
     offset_x: &Binding<f32>,
     offset_y: &Binding<f32>,
 ) -> impl View + use<> {
-    let animated_x = offset_x.with(Animation::spring(200.0, 20.0));
-    let animated_y = offset_y.with(Animation::spring(200.0, 20.0));
+    let animated_x = offset_x.with(Animation::smooth());
+    let animated_y = offset_y.with(Animation::smooth());
     let axes = TranslationAxes {
         x: offset_x.clone(),
         y: offset_y.clone(),
@@ -169,7 +169,7 @@ fn combined_transform_section(
     combined_scale: &Binding<f32>,
     combined_rotation: &Binding<Angle>,
 ) -> impl View + use<> {
-    let animated_scale = combined_scale.with(Animation::spring(250.0, 18.0));
+    let animated_scale = combined_scale.with(Animation::snappy());
     let animated_rotation =
         combined_rotation.with(Animation::ease_in_out(Duration::from_millis(400)));
     let transform = ScaleRotation {
@@ -239,7 +239,7 @@ fn progress_animation_section(progress_value: &Binding<f64>) -> impl View + use<
 
 /// Demo: Progress with spring physics - bouncy feel
 fn spring_progress_section(spring_value: &Binding<f64>) -> impl View + use<> {
-    let animated_progress = spring_value.with(Animation::spring(200.0, 12.0));
+    let animated_progress = spring_value.with(Animation::bouncy());
     let status = spring_value.gt(0.5).select("High", "Low").animated();
 
     vstack((
@@ -271,7 +271,7 @@ fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View + use<> {
     let linear_scale = bar_scale.with(Animation::linear(Duration::from_millis(1000)));
     let ease_in_scale = bar_scale.with(Animation::ease_in(Duration::from_millis(1000)));
     let ease_out_scale = bar_scale.with(Animation::ease_out(Duration::from_millis(1000)));
-    let spring_scale = bar_scale.with(Animation::spring(150.0, 12.0));
+    let spring_scale = bar_scale.with(Animation::bouncy());
 
     vstack((
         text("Animation Curves Comparison").headline(),
@@ -320,9 +320,7 @@ fn animation_curves_section(bar_scale: &Binding<f32>) -> impl View + use<> {
 /// Demo: Toggle with animated indicator
 fn toggle_animation_section(toggle_state: &Binding<bool>) -> impl View + use<> {
     // Animated scale for the indicator
-    let indicator_scale = toggle_state
-        .select(1.0, 0.3)
-        .with(Animation::spring(300.0, 15.0));
+    let indicator_scale = toggle_state.select(1.0, 0.3).with(Animation::snappy());
 
     // Animated rotation
     let indicator_rotation = toggle_state
@@ -350,7 +348,7 @@ fn toggle_animation_section(toggle_state: &Binding<bool>) -> impl View + use<> {
 /// Demo: Staggered animations with bars
 fn staggered_section(expanded: &Binding<bool>) -> impl View + use<> {
     // Each bar uses the same spring staged with a progressive delay.
-    let base = Animation::spring(220.0, 16.0);
+    let base = Animation::spring_response(Duration::from_millis(350), 0.8);
     let bar1_scale = expanded.select(1.0, 0.2).with(base.clone());
     let bar2_scale = expanded
         .select(1.0, 0.2)
@@ -399,7 +397,7 @@ fn size_indicator_section(size_value: &Binding<f64>) -> impl View + use<> {
     let animated_scale = size_value
         .clone()
         .map(|s| s / 100.0 + 0.1)
-        .with(Animation::spring(200.0, 15.0));
+        .with(Animation::snappy());
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -413,7 +411,7 @@ fn size_indicator_section(size_value: &Binding<f64>) -> impl View + use<> {
     let animated_y_scale = size_value
         .clone()
         .map(|s| s / 100.0)
-        .with(Animation::spring(180.0, 14.0));
+        .with(Animation::smooth());
 
     vstack((
         text("Size Indicator").headline(),
