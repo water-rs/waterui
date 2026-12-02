@@ -3,7 +3,9 @@
 
 use alloc::boxed::Box;
 use alloc::rc::{Rc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use arc_swap::ArcSwapOption;
 use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -32,12 +34,12 @@ use crate::canvas::resource::{GlyphRun, ImageSource};
 use crate::canvas::text::TextPlacement;
 use crate::color::{Color, WorkingColor};
 use crate::draw::{Recorder, Region, ShapeData, kurbo};
-use crate::host::{NextFrame, SceneInvalidator};
+use crate::host::{NextFrame, RedrawHandle};
 
 /// What every context of one mounted canvas shares.
 pub struct Shared {
     pub(crate) env: Environment,
-    invalidator: RefCell<Option<SceneInvalidator>>,
+    invalidator: Arc<ArcSwapOption<RedrawHandle>>,
     pub(crate) size: SignalCell<Size>,
     pub(crate) clock: SignalCell<Duration>,
     /// The clocks [`Cx::time_until`] handed out, each with the time it holds
@@ -67,7 +69,7 @@ impl Shared {
     pub(crate) fn new(env: Environment, size: SignalCell<Size>) -> Rc<Self> {
         Rc::new(Self {
             env,
-            invalidator: RefCell::new(None),
+            invalidator: Arc::new(ArcSwapOption::empty()),
             size,
             clock: SignalCell::new(Duration::ZERO),
             bounded_clocks: RefCell::new(Vec::new()),
@@ -96,15 +98,23 @@ impl Shared {
         self.accessibility_revision.set(&Context::from(next));
     }
 
-    pub(crate) fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
-        *self.invalidator.borrow_mut() = invalidator;
+    pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
+        self.invalidator.store(invalidator.map(Arc::new));
+    }
+
+    pub(crate) fn redraw_handle(&self) -> RedrawHandle {
+        let slot = Arc::clone(&self.invalidator);
+        RedrawHandle::new(move || {
+            if let Some(invalidator) = slot.load_full() {
+                invalidator.request_redraw();
+            }
+        })
     }
 
     /// Asks the host for a pass: an attribute or the structure changed.
     pub(crate) fn invalidate(&self) {
-        let invalidator = self.invalidator.borrow().clone();
-        if let Some(invalidator) = invalidator {
-            invalidator();
+        if let Some(invalidator) = self.invalidator.load_full() {
+            invalidator.request_redraw();
         }
     }
 
@@ -429,6 +439,12 @@ impl Cx {
     #[must_use]
     pub fn time_until(&self, end: Duration) -> Computed<Duration> {
         Computed::new(self.shared.bounded_clock(end))
+    }
+
+    /// A thread-safe handle that asks the host for another frame from any thread.
+    #[must_use]
+    pub fn redraw_handle(&self) -> RedrawHandle {
+        self.shared.redraw_handle()
     }
 
     /// `color` resolved in the canvas's environment: a theme colour as a

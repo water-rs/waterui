@@ -185,6 +185,9 @@ remote = [
 # and the web the `<video>` element, so an application there would otherwise
 # link and pay for a player it never runs.
 video-gpu = ["video", "gpu", "waterui-core/video-gpu"]
+# Live camera preview (`waterui::component::CameraPreview`, `camera_preview`).
+# Opt-in so applications without camera capture carry none of `waterkit-camera`.
+camera = ["gpu", "dep:waterui-media", "waterui-media/camera", "waterui-core/camera", "waterui-backend-core/camera"]
 webview = ["dep:waterui-webview", "waterui-core/webview", "waterui-backend-core/webview"]
 # Maps (`waterui::map`).
 map = ["dep:waterui-map", "waterui-core/map", "waterui-backend-core/map"]

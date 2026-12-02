@@ -53,7 +53,7 @@ pub use filter_view::{
 pub use gpu::{
     CaretQuery, Context, DeviceLoss, ExternalFrameSource, ExternalFrameStream, ExternalFrameView,
     Frame, FrameHook, FrameOutput, GpuContent, GpuContentHandle, GpuRuntime, GpuView, InputHandler,
-    RedrawHandle, SharedGpuContext,
+    SharedGpuContext,
 };
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub use gradient::FlowingGradient;
@@ -69,6 +69,7 @@ pub use input::{
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub use offscreen::{OffscreenError, OffscreenImage, OffscreenRenderer, OffscreenSize};
 pub use paint::{ColorPaint, DirectPaint, GradientPaint, IntoPaint, Paint};
+pub use scene::host::RedrawHandle;
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub use shader_paint::{SHADER_MAX_PARAMS, ShaderError, ShaderPaintView};
 pub use waterui_animation::Angle;

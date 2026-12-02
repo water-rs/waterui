@@ -36,7 +36,7 @@ use crate::canvas::text::TextPlacement;
 use crate::draw::{
     self, Draw as _, FontId, ImageId, Instant, Recorder, ResourceError, ShapeData, kurbo,
 };
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate};
 #[cfg(feature = "text")]
 use crate::scene::resources::RegisteredText;
 use crate::scene::resources::{HeldResources, RecordingResources, SceneResources};
@@ -687,7 +687,7 @@ impl CanvasScene {
         self.shared.frame_request()
     }
 
-    pub(crate) fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
+    pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
         self.shared.set_invalidator(invalidator);
     }
 
