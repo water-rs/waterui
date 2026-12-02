@@ -27,7 +27,8 @@ use waterui_icons_codegen::icons::{
     FontFamily, GlyphConst, IconEntry, IconModule, SvgConst, write_icon_module,
 };
 use waterui_icons_codegen::{
-    is_http_url, load_cached_text, resolve_source, rust_const_name, rust_fn_name,
+    is_directional_icon, is_http_url, load_cached_text, resolve_source, rust_const_name,
+    rust_fn_name,
 };
 
 /// Material Design Icons version
@@ -161,9 +162,12 @@ fn generate_icons_rs(out_dir: &str, icons: &[IconMeta], paths: &HashMap<String, 
         );
 
         let ctor = format!("crate::Icon::from_path({path_const}, 24.0, 24.0)");
+        // MDI's `angle-right` is the geometric 90-degree right angle, not a chevron.
+        let auto_mirror = icon.name != "angle-right" && is_directional_icon(&icon.name);
         entries.push(IconEntry {
             source_name: icon.name.clone(),
             fn_name,
+            auto_mirror,
             glyph: Some(GlyphConst {
                 type_path: "crate::IconGlyph".to_owned(),
                 escape: format!("\\u{{{codepoint:04X}}}"),

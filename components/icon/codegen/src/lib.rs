@@ -121,8 +121,209 @@ pub fn rust_fn_name(name: &str) -> String {
     }
 }
 
+/// Returns whether a kebab-case icon name represents a directional icon that
+/// should mirror horizontally under right-to-left layout by default.
+#[must_use]
+pub fn is_directional_icon(name: &str) -> bool {
+    let has = |token: &str| name.split('-').any(|part| part == token);
+
+    if has("left") && has("right") {
+        return false;
+    }
+    if has("vertical") {
+        return false;
+    }
+
+    let excluded_tokens = [
+        "arrange", "bench", "border", "car", "decimals", "float", "hand", "moon", "mouse",
+        "picture", "queue", "resize", "rotate", "set", "slash", "weather",
+    ];
+    if excluded_tokens.iter().any(|token| has(token)) {
+        return false;
+    }
+    if has("to") && has("back") {
+        return false;
+    }
+    if has("source") && has("commit") {
+        return false;
+    }
+    if has("align") && (has("left") || has("right")) {
+        return false;
+    }
+    if (has("fast") || has("rewind"))
+        && name
+            .split('-')
+            .any(|part| part.parse::<u32>().is_ok_and(|value| value >= 5))
+    {
+        return false;
+    }
+    if has("send") && (has("check") || has("clock") || has("lock")) {
+        return false;
+    }
+    if has("screen") && has("share") {
+        return false;
+    }
+
+    if has("left") || has("right") {
+        return true;
+    }
+    if [
+        "undo", "redo", "reply", "indent", "outdent", "login", "logout", "rewind",
+    ]
+    .into_iter()
+    .any(has)
+    {
+        return true;
+    }
+    if has("log") && (has("in") || has("out")) {
+        return true;
+    }
+    if has("sign") && (has("in") || has("out")) {
+        return true;
+    }
+    if has("exit") && has("to") {
+        return true;
+    }
+    if has("back") || has("backward") || has("forward") || has("forwarded") {
+        return true;
+    }
+    if has("send") || has("share") {
+        return true;
+    }
+    if has("next") || has("prev") || has("previous") || has("first") || has("last") {
+        return true;
+    }
+    (has("start") || has("end"))
+        && (has("align") || has("list") || has("between") || has("horizontal"))
+}
+
 fn has_prefix_ignore_ascii_case(value: &str, prefix: &str) -> bool {
     value
         .get(..prefix.len())
         .is_some_and(|candidate| candidate.eq_ignore_ascii_case(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_directional_icon;
+
+    #[test]
+    fn classifies_directional_icons() {
+        for name in [
+            "arrow-left",
+            "arrow-right",
+            "arrow-up-left",
+            "arrow-down-right",
+            "chevron-left",
+            "chevron-right",
+            "chevrons-left",
+            "circle-chevron-right",
+            "corner-down-left",
+            "move-right",
+            "undo",
+            "undo-2",
+            "redo",
+            "redo-dot",
+            "reply",
+            "reply-all",
+            "send",
+            "send-horizontal",
+            "share-2",
+            "log-in",
+            "log-out",
+            "login",
+            "logout",
+            "fast-forward",
+            "rewind",
+            "skip-back",
+            "skip-forward",
+            "step-back",
+            "step-forward",
+            "backward-step",
+            "forward-step",
+            "list-indent-increase",
+            "list-indent-decrease",
+            "format-indent-increase",
+            "format-indent-decrease",
+            "text-align-start",
+            "text-align-end",
+            "align-start-horizontal",
+            "align-end-horizontal",
+            "page-first",
+            "page-last",
+            "page-next",
+            "page-previous",
+            "chevron-first",
+            "chevron-last",
+            "exit-to-app",
+            "toggle-left",
+            "toggle-right",
+            "arrow-right-from-bracket",
+            "arrow-right-to-bracket",
+            "angle-left",
+            "angles-right",
+            "caret-left",
+            "caret-right",
+        ] {
+            assert!(is_directional_icon(name), "expected directional: {name}");
+        }
+    }
+
+    #[test]
+    fn excludes_non_directional_and_ambiguous_icons() {
+        for name in [
+            "house",
+            "settings",
+            "trash",
+            "star",
+            "arrow-up",
+            "arrow-down",
+            "chevron-up",
+            "chevron-down",
+            "arrow-left-right",
+            "arrow-right-left",
+            "chevrons-left-right",
+            "backpack",
+            "copyright",
+            "copyleft",
+            "bright",
+            "flashlight",
+            "printer",
+            "rotate-left",
+            "rotate-right",
+            "rotate-ccw",
+            "rotate-cw",
+            "align-start-vertical",
+            "align-end-vertical",
+            "format-align-left",
+            "format-align-right",
+            "align-horizontal-left",
+            "border-left",
+            "decimals-arrow-left",
+            "decimals-arrow-right",
+            "fast-forward-10",
+            "rewind-30",
+            "send-to-back",
+            "arrange-send-backward",
+            "arrange-bring-forward",
+            "flip-to-back",
+            "hand-pointing-left",
+            "mouse-left-click",
+            "moon-first-quarter",
+            "moon-last-quarter",
+            "car-back",
+            "bench-back",
+            "slash-forward",
+            "source-commit-next-local",
+            "screen-share",
+            "send-check",
+            "send-lock",
+            "send-clock",
+        ] {
+            assert!(
+                !is_directional_icon(name),
+                "expected non-directional: {name}"
+            );
+        }
+    }
 }
