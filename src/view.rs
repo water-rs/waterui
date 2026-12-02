@@ -93,7 +93,10 @@ use waterui_interaction::event::{
 use waterui_interaction::interaction::{Disabled, InteractionReport, InteractionState, Selected};
 use waterui_interaction::key::{KeyHandling, KeyPress, OnKeyPress};
 use waterui_structural_transition::{Transition, Transitioned};
-use waterui_text::{IntoText, TextSelectable};
+use waterui_text::{
+    IntoText, TextSelectable,
+    font::{DefaultFont, Font},
+};
 
 pub use waterui_layout::padding::DEFAULT_PADDING;
 
@@ -433,6 +436,33 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn foreground(self, color: impl IntoSignal<Color> + 'static) -> impl View {
         self.install(theme::ForegroundOverride::new(color))
+    }
+
+    /// Sets the default font for unstyled text in this view's subtree.
+    ///
+    /// Installs a [`DefaultFont`] plugin into the subtree's environment without
+    /// erasing the view type. Descendant [`Text`](waterui_text::Text) views
+    /// whose font names no explicit slot inherit this default (including
+    /// relative modifiers such as `.bold(true)`), while text styled with an
+    /// explicit slot (`.body()`, `.title()`, `.caption()`, `.font(..)`) is
+    /// unaffected. Nested `.font(..)` scopes replace outer scopes for their
+    /// descendants, and a reactive font signal updates unstyled text in place.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use waterui::prelude::*;
+    /// use waterui::text::font;
+    ///
+    /// vstack((
+    ///     text("First"),
+    ///     text("Second"),
+    ///     text("Explicit body").body(),
+    /// ))
+    /// .font(font::Caption);
+    /// ```
+    fn font(self, font: impl IntoSignal<Font> + 'static) -> Installed<Self, DefaultFont> {
+        Installed::new(self, DefaultFont::new(font))
     }
 
     /// Renders this view and its subtree in the theme's muted foreground —
@@ -2424,5 +2454,82 @@ mod tests {
         TextSelectable::new(false).install(&mut inner);
         assert!(text("outer").resolve(&outer).selectable().snapshot());
         assert!(!text("inner").resolve(&inner).selectable().snapshot());
+    }
+
+    #[test]
+    fn subtree_font_sets_default_for_unstyled_text_and_preserves_explicit_fonts() {
+        use nami::{Computed, Signal as _};
+        use waterui_core::{Environment, env::Installed, plugin::Plugin as _};
+        use waterui_layout::stack::{VStack, vstack};
+        use waterui_text::{
+            font::{Body, Caption, DefaultFont, Font, FontSlot, ResolvedFont, Title},
+            text,
+        };
+
+        // Concrete return type preserves static dispatch without `AnyView` erasure.
+        let scoped: Installed<VStack<_>, DefaultFont> =
+            vstack((text("a"), text("b").body())).font(Caption);
+        let _ = scoped;
+
+        let mut env = Environment::new()
+            .store::<Body, Computed<ResolvedFont>>(Computed::constant(Body::DEFAULT))
+            .store::<Title, Computed<ResolvedFont>>(Computed::constant(Title::DEFAULT))
+            .store::<Caption, Computed<ResolvedFont>>(Computed::constant(Caption::DEFAULT));
+        let active = Binding::container(Font::from(Caption));
+        DefaultFont::new(active.clone()).install(&mut env);
+
+        let unstyled = text("a").resolve(&env);
+        let unstyled_bold = text("b").bold(true).resolve(&env);
+        let explicit_body = text("c").body().resolve(&env);
+        let explicit_title = text("d").title().resolve(&env);
+
+        assert!(
+            (unstyled.font().snapshot().resolve(&env).snapshot().size() - Caption::DEFAULT.size())
+                .abs()
+                < f32::EPSILON
+        );
+        let bold_resolved = unstyled_bold.font().snapshot().resolve(&env).snapshot();
+        assert!((bold_resolved.size() - Caption::DEFAULT.size()).abs() < f32::EPSILON);
+        assert!(bold_resolved.bold());
+        assert!(
+            (explicit_body
+                .font()
+                .snapshot()
+                .resolve(&env)
+                .snapshot()
+                .size()
+                - Body::DEFAULT.size())
+            .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (explicit_title
+                .font()
+                .snapshot()
+                .resolve(&env)
+                .snapshot()
+                .size()
+                - Title::DEFAULT.size())
+            .abs()
+                < f32::EPSILON
+        );
+
+        active.set(Font::from(Title));
+        assert!(
+            (unstyled.font().snapshot().resolve(&env).snapshot().size() - Title::DEFAULT.size())
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (explicit_body
+                .font()
+                .snapshot()
+                .resolve(&env)
+                .snapshot()
+                .size()
+                - Body::DEFAULT.size())
+            .abs()
+                < f32::EPSILON
+        );
     }
 }

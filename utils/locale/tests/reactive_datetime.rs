@@ -63,7 +63,7 @@ fn text_macro_formats_constant_zoned_and_relative_time_reactively() {
 
     let zoned = civil::date(2026, 3, 20)
         .at(9, 30, 0, 0)
-        .to_zoned(TimeZone::UTC)
+        .to_zoned_datetime(TimeZone::UTC)
         .expect("UTC conversion must succeed");
     let when = zoned.formatted((DateStyle::Long, TimeStyle::Long));
     let relative = RelativeTime::days(3);

@@ -19,7 +19,7 @@ use waterui_cli::preview::request::{
 use waterui_cli::preview::{
     ApplePreviewRequest, DEFAULT_VIDEO_FPS, HydrolysisPreviewRequest, HydrolysisPreviewTheme,
     PreviewEventKind, PreviewPointerButton, PreviewScenario, PreviewScenarioEvent,
-    PreviewVideoOptions, discover_hydrolysis_preview_exports, render_preview_with_apple,
+    PreviewVideoOptions, discover_hydrolysis_previews, render_preview_with_apple,
     render_preview_with_hydrolysis, test_preview_with_hydrolysis,
 };
 use waterui_cli::project::{Manifest, read_project_crate_name};
@@ -42,7 +42,9 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
         ResolvedPreviewBackend::Hydrolysis(target_platform),
     )
     .await?;
-    let (width, height) = request::parse_frame(&args.frame)?;
+    let explicit_frame = args.frame.is_some();
+    let (default_width, default_height) =
+        request::parse_frame(args.frame.as_deref().unwrap_or(request::DEFAULT_FRAME))?;
     let scale = request::parse_scale(args.scale)?;
     let color_scheme = args.color_scheme.map(Into::into);
     let crate_name = read_project_crate_name(&project_path).await?;
@@ -64,7 +66,12 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
         "`water preview test`",
     )
     .await?;
-    for target in targets {
+    for (target, declared_frame) in targets {
+        let (width, height) = if explicit_frame {
+            (default_width, default_height)
+        } else {
+            declared_frame.unwrap_or((default_width, default_height))
+        };
         header!(shell, "Preview test: {}", target.display_name());
         let spinner = shell.spinner("Building and testing with hydrolysis...");
         let output = Box::pin(test_preview_with_hydrolysis(
@@ -76,6 +83,7 @@ async fn run_preview_test(shell: &Shell, args: PreviewTestArgs) -> Result<()> {
                 platform: target_platform,
                 width,
                 height,
+                explicit_frame,
                 content_deadline: request::DEFAULT_CONTENT_DEADLINE,
                 color_scheme,
                 scale,
@@ -143,9 +151,9 @@ pub struct Args {
     #[arg(long)]
     scale: Option<f32>,
 
-    /// Frame size `WIDTHxHEIGHT` (default: `375x667`).
-    #[arg(short, long, default_value = request::DEFAULT_FRAME)]
-    frame: String,
+    /// Frame size `WIDTHxHEIGHT` (default: `#[preview]` frame or `375x667`).
+    #[arg(short, long)]
+    frame: Option<String>,
 
     /// Output file (default: preview.png).
     #[arg(short, long, default_value = "preview.png")]
@@ -216,7 +224,7 @@ impl Args {
         PreviewArgs {
             target: target.to_string(),
             expr: self.expr,
-            frame: Some(self.frame.clone()),
+            frame: self.frame.clone(),
             backend: self.backend,
             theme: self.theme,
             color_scheme: self.color_scheme,
@@ -268,9 +276,9 @@ struct PreviewTestArgs {
     #[arg(long)]
     scale: Option<f32>,
 
-    /// Frame size `WIDTHxHEIGHT` (default: `375x667`).
-    #[arg(short, long, default_value = "375x667")]
-    frame: String,
+    /// Frame size `WIDTHxHEIGHT` (default: `#[preview]` frame or `375x667`).
+    #[arg(short, long)]
+    frame: Option<String>,
 
     /// Rust automation body. Receives `app: &mut waterui_testing::SemanticApp`.
     #[arg(long)]
@@ -392,6 +400,7 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 platform,
                 width: request.width(),
                 height: request.height(),
+                explicit_frame: request.explicit_frame(),
                 content_deadline: request.content_deadline(),
                 color_scheme: request.color_scheme(),
                 scale: request.scale(),
@@ -422,6 +431,7 @@ pub async fn run(shell: &Shell, args: Args) -> Result<()> {
                 source: request.target().source(),
                 width: request.width(),
                 height: request.height(),
+                explicit_frame: request.explicit_frame(),
                 content_deadline: request.content_deadline(),
                 color_scheme: request.color_scheme(),
                 scale: request.scale(),
@@ -617,7 +627,7 @@ async fn resolve_test_targets(
     target_platform: waterui_cli::platform::TargetPlatform,
     sccache_path: Option<&Path>,
     progress: Option<&BuildProgress>,
-) -> Result<Vec<PreviewTarget>> {
+) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
     match (args.all, args.target.as_deref()) {
         (true, Some(_)) => {
             bail!("`--all` cannot be combined with an explicit preview target.");
@@ -639,12 +649,16 @@ async fn resolve_test_targets(
         }
         (false, Some(target)) => {
             if args.expr {
-                Ok(vec![PreviewTarget::Expression {
-                    expression: target.to_string(),
-                }])
+                Ok(vec![(
+                    PreviewTarget::Expression {
+                        expression: target.to_string(),
+                    },
+                    None,
+                )])
             } else {
-                Ok(vec![request::resolve_preview_target(
-                    crate_name, target, false,
+                Ok(vec![(
+                    request::resolve_preview_target(crate_name, target, false),
+                    None,
                 )])
             }
         }
@@ -655,9 +669,9 @@ async fn resolve_test_targets(
 }
 
 /// Probe-build the project through its hydrolysis backend and read the
-/// `waterui_preview_*` exports off the app library the build produced. The
-/// probe shares its Cargo profile with the per-target builds `run_preview_test`
-/// then performs, so discovery costs one warm build.
+/// `waterui_meta_preview_*` `.wmeta` records off the app library the build
+/// produced. The probe shares its Cargo profile with the per-target builds
+/// `run_preview_test` then performs, so discovery costs one warm build.
 async fn discover_preview_targets(
     host: &waterui_cli::toolchain::Host,
     project_path: &Path,
@@ -666,8 +680,8 @@ async fn discover_preview_targets(
     target_platform: waterui_cli::platform::TargetPlatform,
     sccache_path: Option<&Path>,
     progress: Option<&BuildProgress>,
-) -> Result<Vec<PreviewTarget>> {
-    let exports = discover_hydrolysis_preview_exports(
+) -> Result<Vec<(PreviewTarget, Option<(f32, f32)>)>> {
+    let records = discover_hydrolysis_previews(
         host,
         project_path,
         theme,
@@ -676,22 +690,25 @@ async fn discover_preview_targets(
         progress.cloned(),
     )
     .await?;
-    // `#[preview]` exports `waterui_preview_<crate>_<fn>`; crate names are
-    // normalized like `function_path_to_symbol` does (dashes become
-    // underscores).
-    let prefix = format!("waterui_preview_{}_", crate_name.replace('-', "_"));
-    let found: Vec<String> = exports
+    let normalized_crate = crate_name.replace('-', "_");
+    let found: Vec<_> = records
         .into_iter()
-        .filter(|symbol| symbol.starts_with(&prefix))
+        .filter(|record| record.crate_name() == normalized_crate)
         .collect();
     if found.is_empty() {
-        bail!("no `waterui_preview_*` exports found in {project_path:?}");
+        bail!("no `#[preview]` `.wmeta` records found in {project_path:?}");
     }
     Ok(found
         .into_iter()
-        .map(|symbol| PreviewTarget::Function {
-            function_path: symbol[prefix.len()..].to_string(),
-            symbol,
+        .map(|record| {
+            let frame_size = record.frame_size();
+            (
+                PreviewTarget::Function {
+                    function_path: record.crate_relative_path(),
+                    symbol: record.symbol().to_string(),
+                },
+                frame_size,
+            )
         })
         .collect())
 }
@@ -836,7 +853,7 @@ mod tests {
             panic!("expected function target");
         };
         assert_eq!(function_path, "dashboard::card");
-        assert_eq!(symbol, "waterui_preview_my_crate_card");
+        assert_eq!(symbol, "waterui_preview_my_crate::dashboard::card");
     }
 
     #[test]

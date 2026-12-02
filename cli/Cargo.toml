@@ -76,7 +76,7 @@ schemars = { version = "1.2", features = ["derive"] }
 smol = "2.0.2"
 target-lexicon = "0.13.5"
 thiserror = "2.0.21"
-jiff = { version = "0.2", features = ["serde"] }
+jiff.workspace = true
 toml = "1.1.8"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

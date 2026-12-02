@@ -186,6 +186,7 @@ pub(super) struct DevicePayload {
     dir: PathBuf,
     libraries: Vec<String>,
     parts: [StagedPart; 2],
+    effective_frame: (f32, f32),
 }
 
 /// What the cached stripped libraries were made from, and what they are.
@@ -242,6 +243,13 @@ impl DevicePayload {
         // The declared faces ship inside it too, as they do in a packaged
         // app — the preview renders text in the application's own fonts.
         let symbols = build.built.app_symbols().await?;
+        let effective_frame = crate::preview::effective_preview_frame(
+            &symbols,
+            request.source,
+            request.explicit_frame,
+            request.width,
+            request.height,
+        )?;
         let resources_dir = dir.join(PayloadPart::Resources.dir());
         let (libraries, bundle_stamp) = futures_util::try_join!(
             stage_stripped_libraries(project, host, abi, &build, &root),
@@ -253,7 +261,9 @@ impl DevicePayload {
                 assets::write_android_library_resources(&manifest, &resources_dir, &fonts).await
             },
         )?;
-        Self::from_staged(root, libraries, bundle_stamp).await
+        let mut payload = Self::from_staged(root, libraries, bundle_stamp).await?;
+        payload.effective_frame = effective_frame;
+        Ok(payload)
     }
 
     /// The payload inside `cache_root`, the preview cache holding
@@ -313,9 +323,14 @@ impl DevicePayload {
                 dir,
                 libraries,
                 parts: [libraries_part, resources_part],
+                effective_frame: (0.0, 0.0),
             })
         })
         .await
+    }
+
+    pub(super) const fn effective_frame(&self) -> (f32, f32) {
+        self.effective_frame
     }
 
     /// The local payload directory, laid out as it lands on the device.

@@ -8,14 +8,14 @@
 //! produced — [`crate::build::BuiltTarget::app_library`] — never a separate
 //! host-profile compile.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use color_eyre::eyre::{Context as _, Result, bail};
 use object::read::archive::ArchiveFile;
 use object::{File, FileKind, Object, ObjectSection, ObjectSymbol};
 use waterui_assets_planner::BundleMountMeta;
-use waterui_meta::{DIR_SECTION, dir_records};
+use waterui_meta::{DIR_SECTION, PREVIEW_META_PREFIX, PreviewMeta, dir_records};
 
 /// Symbols of one compiled Rust artifact: an rlib/staticlib archive (every
 /// member parsed) or a single object/dylib.
@@ -156,6 +156,70 @@ impl ArtifactSymbols {
             bail!("artifact defines `{leaf}` more than once with different payloads");
         }
         Ok(payload)
+    }
+
+    /// Every `#[preview]` record emitted into the artifact's `.wmeta`
+    /// (`__wmeta` on Mach-O) metadata directory under `waterui_meta_preview_*`.
+    ///
+    /// Records are deduplicated by symbol (returning an error when two records
+    /// for the same symbol disagree) and returned in deterministic
+    /// `(module_path, name, symbol)` order.
+    ///
+    /// # Errors
+    /// Returns an error when a `waterui_meta_preview_*` payload fails to
+    /// decode or two records for the same preview symbol carry conflicting
+    /// metadata.
+    pub fn preview_records(&self) -> Result<Vec<PreviewMeta>> {
+        let mut by_symbol = BTreeMap::<String, PreviewMeta>::new();
+        let mut decode_error: Option<eyre::Report> = None;
+        for_each_object(&self.data, |file| {
+            if decode_error.is_some() {
+                return;
+            }
+            for_each_dir_section(&file, |data| {
+                if decode_error.is_some() {
+                    return;
+                }
+                for record in dir_records(data) {
+                    if !record.name.starts_with(PREVIEW_META_PREFIX.as_bytes()) {
+                        continue;
+                    }
+                    let record_name = String::from_utf8_lossy(record.name);
+                    match PreviewMeta::from_payload(record.payload) {
+                        Ok(meta) => {
+                            let symbol = meta.symbol().to_string();
+                            if let Some(existing) = by_symbol.get(&symbol) {
+                                if existing != &meta {
+                                    decode_error = Some(eyre::eyre!(
+                                        "artifact defines conflicting preview metadata records for `{symbol}`"
+                                    ));
+                                    return;
+                                }
+                            } else {
+                                by_symbol.insert(symbol, meta);
+                            }
+                        }
+                        Err(error) => {
+                            decode_error = Some(eyre::eyre!(
+                                "failed to decode preview metadata record `{record_name}`: {error}"
+                            ));
+                            return;
+                        }
+                    }
+                }
+            });
+        });
+        if let Some(error) = decode_error {
+            return Err(error);
+        }
+        let mut records: Vec<PreviewMeta> = by_symbol.into_values().collect();
+        records.sort_by(|left, right| {
+            left.module_path()
+                .cmp(right.module_path())
+                .then_with(|| left.name().cmp(right.name()))
+                .then_with(|| left.symbol().cmp(right.symbol()))
+        });
+        Ok(records)
     }
 }
 
@@ -320,6 +384,50 @@ mod tests {
         assert!(
             symbols.leaves_with_prefix("waterui_meta_").is_empty(),
             "a release rlib must not carry waterui_meta_* statics"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn reads_sibling_preview_records_from_wmeta_and_omits_them_in_release() -> std::io::Result<()> {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/preview_meta");
+        let debug_rlib = built_lib_fixture(&fixture, &["--offline"])?;
+        let debug_symbols = ArtifactSymbols::read(&debug_rlib).expect("debug rlib should parse");
+        let records = debug_symbols
+            .preview_records()
+            .expect("preview records should decode");
+        assert_eq!(records.len(), 2, "expected two sibling card previews");
+        assert_eq!(
+            records[0].symbol(),
+            "waterui_preview_preview_meta::alpha::card"
+        );
+        assert_eq!(records[0].name(), "card");
+        assert_eq!(records[0].module_path(), "preview_meta::alpha");
+        assert_eq!(records[0].crate_relative_path(), "alpha::card");
+        assert!(records[0].file().ends_with("lib.rs"));
+        assert!(records[0].line() > 0);
+        assert_eq!(records[0].frame_size(), None);
+
+        assert_eq!(
+            records[1].symbol(),
+            "waterui_preview_preview_meta::beta::card"
+        );
+        assert_eq!(records[1].name(), "card");
+        assert_eq!(records[1].module_path(), "preview_meta::beta");
+        assert_eq!(records[1].crate_relative_path(), "beta::card");
+        assert!(records[1].file().ends_with("lib.rs"));
+        assert!(records[1].line() > records[0].line());
+        assert_eq!(records[1].frame_size(), Some((320.0, 240.0)));
+
+        let release_rlib = built_lib_fixture(&fixture, &["--offline", "--release"])?;
+        let release_symbols =
+            ArtifactSymbols::read(&release_rlib).expect("release rlib should parse");
+        assert!(
+            release_symbols
+                .preview_records()
+                .expect("release preview records decode")
+                .is_empty(),
+            "release rlib must carry zero preview records"
         );
         Ok(())
     }

@@ -767,6 +767,48 @@ pub fn navigation_block_16(env: Environment) -> App<impl Windows, impl AppMenuBa
 }
 
 // ---------------------------------------------------------------------------
+// navigation.md § "## Resident apps and windows on demand" — quit confirmation
+// ---------------------------------------------------------------------------
+pub fn navigation_block_quit_confirm(env: Environment) -> App<impl Windows> {
+    fn editor_content() -> impl View {
+        text("editor")
+    }
+
+    use waterui::app::{App, Quit, QuitReply, Windows};
+    use waterui::dialog::{Dialog, DialogAction};
+
+    fn app(env: Environment) -> App<impl Windows> {
+        let unsaved = binding(true);
+        let confirm_quit = binding(false);
+        let dialog_presented = confirm_quit.clone();
+
+        App::new(env)
+            .on_quit_request(move || {
+                let ask = unsaved.snapshot();
+                confirm_quit.set(ask);
+                async move {
+                    if ask {
+                        QuitReply::Cancel
+                    } else {
+                        QuitReply::Quit
+                    }
+                }
+            })
+            .window(Window::new("Editor", move || {
+                editor_content().dialog(
+                    Dialog::new(&dialog_presented, "Unsaved changes")
+                        .action(DialogAction::cancel("Cancel", || {}))
+                        .action(DialogAction::destructive("Quit Anyway", |q: Quit| {
+                            q.terminate();
+                        })),
+                )
+            }))
+    }
+
+    app(env)
+}
+
+// ---------------------------------------------------------------------------
 // navigation.md § "## Resident apps and windows on demand" — rust block 17/17
 // ---------------------------------------------------------------------------
 pub fn navigation_block_17(env: Environment) -> App<impl Windows> {

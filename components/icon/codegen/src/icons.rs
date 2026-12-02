@@ -46,6 +46,8 @@ pub struct IconEntry {
     pub source_name: String,
     /// Constructor function identifier, e.g. `r#ab_testing`.
     pub fn_name: String,
+    /// Whether this icon is directional and mirrors automatically under RTL layout.
+    pub auto_mirror: bool,
     /// Webfont glyph data, when the set ships codepoints.
     pub glyph: Option<GlyphConst>,
     /// SVG path/viewbox/constructor section, when the set ships vector data.
@@ -123,6 +125,7 @@ mod tests {
             icons: vec![IconEntry {
                 source_name: "ab-testing".to_owned(),
                 fn_name: "r#ab_testing".to_owned(),
+                auto_mirror: false,
                 glyph: Some(GlyphConst {
                     type_path: "crate::IconGlyph".to_owned(),
                     escape: "\\u{F01C4}".to_owned(),
@@ -160,6 +163,7 @@ mod tests {
             icons: vec![IconEntry {
                 source_name: "activity".to_owned(),
                 fn_name: "r#activity".to_owned(),
+                auto_mirror: false,
                 glyph: None,
                 svg: Some(SvgConst {
                     path_const: "ACTIVITY_PATH".to_owned(),
@@ -189,6 +193,7 @@ mod tests {
                 IconEntry {
                     source_name: "star".to_owned(),
                     fn_name: "r#star".to_owned(),
+                    auto_mirror: false,
                     glyph: Some(GlyphConst {
                         type_path: "IconGlyph".to_owned(),
                         escape: "\\u{f005}".to_owned(),
@@ -208,6 +213,7 @@ mod tests {
                 IconEntry {
                     source_name: "glyph-only".to_owned(),
                     fn_name: "r#glyph_only".to_owned(),
+                    auto_mirror: true,
                     glyph: Some(GlyphConst {
                         type_path: "IconGlyph".to_owned(),
                         escape: "\\u{f006}".to_owned(),
@@ -229,7 +235,7 @@ mod tests {
             "#[cfg(all(feature = \"webfont\", not(feature = \"svg\")))]\n/// `star` icon.\n#[inline]\npub const fn r#star() -> crate::Icon {\n    crate::Icon::from_glyph(IconGlyph::new('\\u{f005}', FONT_FAMILY))\n}\n"
         ));
         assert!(out.contains(
-            "#[cfg(feature = \"webfont\")]\n/// `glyph-only` icon.\n#[inline]\npub const fn r#glyph_only() -> crate::Icon {\n    crate::Icon::from_glyph(IconGlyph::new('\\u{f006}', FONT_FAMILY))\n}\n"
+            "#[cfg(feature = \"webfont\")]\n/// `glyph-only` icon.\n#[inline]\npub const fn r#glyph_only() -> crate::Icon {\n    crate::Icon::from_glyph(IconGlyph::new('\\u{f006}', FONT_FAMILY).with_auto_mirror(true))\n}\n"
         ));
         assert!(!out.contains("GLYPH_ONLY_PATH"));
     }

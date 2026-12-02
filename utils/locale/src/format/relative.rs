@@ -6,7 +6,7 @@ use fixed_decimal::Decimal;
 use icu_experimental::relativetime::{
     RelativeTimeFormatter, RelativeTimeFormatterOptions, options::Numeric,
 };
-use jiff::{SignedDuration, Timestamp, Zoned, civil::Date};
+use jiff::{SignedDuration, Timestamp, ZonedDateTime, civil::Date};
 use nami::impl_constant;
 
 use crate::format::LocalizedDisplay;
@@ -209,7 +209,7 @@ impl RelativeTime {
 
     /// Computes the relative offset of `target` relative to `reference`.
     #[must_use]
-    pub fn between_zoned(target: &Zoned, reference: &Zoned) -> Self {
+    pub fn between_zoned(target: &ZonedDateTime, reference: &ZonedDateTime) -> Self {
         Self::from_signed_duration(target.duration_since(reference))
     }
 

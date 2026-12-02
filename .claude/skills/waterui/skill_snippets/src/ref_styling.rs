@@ -552,6 +552,9 @@ pub fn styling_block_14() {
         mdi::flag().foreground(Accent) // theme color
     };
     let _ = { lucide::star().foreground(Color::srgb_hex("#F59E0B")) };
+    let _ = {
+        lucide::arrow_left().auto_mirror(false) // directional icons mirror in RTL by default
+    };
 }
 
 // ---------------------------------------------------------------------------

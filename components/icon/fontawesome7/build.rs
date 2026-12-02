@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use waterui_icons_codegen::icons::{
     FontFamily, GlyphConst, IconEntry, IconModule, SvgConst, ViewboxConst, write_icon_module,
 };
-use waterui_icons_codegen::{rust_const_name, rust_fn_name};
+use waterui_icons_codegen::{is_directional_icon, rust_const_name, rust_fn_name};
 
 /// Font Awesome version
 const FA_VERSION: &str = "7.1.0";
@@ -138,9 +138,11 @@ fn generate_style_module(out_dir: &str, style: &str, icons: &HashMap<String, Ico
             }
         });
 
+        let auto_mirror = style != "brands" && is_directional_icon(icon_name);
         entries.push(IconEntry {
             source_name: icon_name.clone(),
             fn_name: rust_fn_name(icon_name),
+            auto_mirror,
             glyph: Some(GlyphConst {
                 type_path: "IconGlyph".to_owned(),
                 escape: format!("\\u{{{codepoint:04x}}}"),

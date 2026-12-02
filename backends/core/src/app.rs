@@ -559,11 +559,12 @@ impl<W: Windows, M: AppMenuBar> App<W, M> {
     /// `MenuItem::Quit`, or [`Quit::request`]. Returning
     /// [`QuitReply::Cancel`] vetoes the quit and the application keeps
     /// running; [`QuitReply::Quit`] lets termination proceed to
-    /// [`App::on_terminate`]. A *required* termination — a termination
-    /// signal, the last window closing under [`LastWindowPolicy::Quit`], or
-    /// a Windows session that ends whatever the application answered —
-    /// never asks. At most one question is open at a time; a required
-    /// request arriving while the question is open supersedes it.
+    /// [`App::on_terminate`]. A *required* termination — [`Quit::terminate`],
+    /// a termination signal, the last window closing under
+    /// [`LastWindowPolicy::Quit`], or a Windows session that ends whatever the
+    /// application answered — never asks. At most one question is open at a
+    /// time; a required request arriving while the question is open supersedes
+    /// it.
     ///
     /// The handler extracts from the application environment like any other
     /// [`Handler`], and its future is driven on the runner's local executor.
@@ -597,11 +598,11 @@ impl<W: Windows, M: AppMenuBar> App<W, M> {
     ///
     /// `handler` runs exactly once, after [`App::on_quit_request`] answered
     /// [`QuitReply::Quit`] — or immediately for a *required* termination,
-    /// which skips the question: a termination signal, the last window
-    /// closing under [`LastWindowPolicy::Quit`], or a Windows session that
-    /// ends whatever the application answered. The runner waits for the
-    /// future to complete before tearing down, so this is where state is
-    /// persisted and resources released.
+    /// which skips the question: [`Quit::terminate`], a termination signal,
+    /// the last window closing under [`LastWindowPolicy::Quit`], or a Windows
+    /// session that ends whatever the application answered. The runner waits
+    /// for the future to complete before tearing down, so this is where state
+    /// is persisted and resources released.
     ///
     /// The handler extracts from the application environment like any other
     /// [`HandlerOnce`], and its future is driven on the runner's local

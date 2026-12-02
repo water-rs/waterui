@@ -31,6 +31,13 @@ extern crate alloc;
 
 use alloc::vec::Vec;
 
+mod preview;
+
+pub use preview::{
+    PREVIEW_EXPORT_PREFIX, PREVIEW_META_PREFIX, PreviewMeta, PreviewMetaError, preview_payload,
+    preview_payload_len,
+};
+
 /// The section name the metadata directory is parked in on COFF and ELF
 /// targets.
 ///
