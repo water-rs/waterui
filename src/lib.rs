@@ -106,7 +106,7 @@ pub mod prelude {
     #[cfg(feature = "navigation")]
     pub use super::navigation::{self, *};
     pub use super::reactive::collection::{
-        CollectionExt, SignalCollection, StateList, StateListBindings,
+        BindingList, CollectionExt, ElementBindings, SignalCollection,
     };
     pub use super::style::*;
     pub use super::views::ForEach;

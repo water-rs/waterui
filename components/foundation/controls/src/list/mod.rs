@@ -1032,7 +1032,7 @@ mod tests {
         use alloc::vec;
         use alloc::vec::Vec;
         use core::cell::{Cell, RefCell};
-        use nami::collection::StateList;
+        use nami::collection::BindingList;
         use waterui_core::id::Identifiable;
 
         use waterui_text::text;
@@ -1054,12 +1054,12 @@ mod tests {
         let deleted_ids = Rc::new(RefCell::new(Vec::new()));
         let moved_events = Rc::new(RefCell::new(Vec::new()));
 
-        let first = StateList::from(vec![
+        let first = BindingList::from(vec![
             Entry { id: 10, title: "A" },
             Entry { id: 20, title: "B" },
             Entry { id: 30, title: "C" },
         ]);
-        let second = StateList::from(vec![
+        let second = BindingList::from(vec![
             Entry {
                 id: 100,
                 title: "X",

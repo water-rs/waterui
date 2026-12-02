@@ -33,7 +33,7 @@
 //! }
 //!
 //! fn people_table(
-//!     people: StateList<Person>,
+//!     people: BindingList<Person>,
 //!     selection: Binding<Option<u64>>,
 //!     sort_order: Binding<Option<TableSort<PersonSort>>>,
 //! ) -> impl View {
@@ -1039,7 +1039,7 @@ mod tests {
     use alloc::collections::BTreeSet;
     use alloc::vec;
 
-    use nami::collection::StateList;
+    use nami::collection::BindingList;
     use nami::{Binding, Signal as _};
     use waterui_core::id::{Id as RawId, Identifiable};
 
@@ -1067,8 +1067,8 @@ mod tests {
         Name,
     }
 
-    fn sample_people() -> StateList<Person> {
-        StateList::from(vec![
+    fn sample_people() -> BindingList<Person> {
+        BindingList::from(vec![
             Person {
                 id: 10,
                 name: "Ada",

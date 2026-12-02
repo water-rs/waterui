@@ -3459,7 +3459,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn drop_resolution_stays_within_owning_part_and_uses_post_removal_index() {
-        use nami::collection::StateList;
+        use nami::collection::BindingList;
         use waterui_controls::list::{ForEachExt as _, List, ListMove, Section, row};
         use waterui_core::id::Identifiable;
         use waterui_core::views::ForEach;
@@ -3474,8 +3474,8 @@ mod tests {
             }
         }
 
-        let part1 = StateList::from(vec![Entry(10), Entry(20), Entry(30)]);
-        let part2 = StateList::from(vec![Entry(100), Entry(200)]);
+        let part1 = BindingList::from(vec![Entry(10), Entry(20), Entry(30)]);
+        let part2 = BindingList::from(vec![Entry(100), Entry(200)]);
         let config = List::content((
             Section::new("Account").content(row("Plan", "Pro")),
             Section::new("Items").content(

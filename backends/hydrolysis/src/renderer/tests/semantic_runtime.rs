@@ -13,7 +13,7 @@ use accesskit::{
 };
 use nami::Binding;
 use nami::Signal as _;
-use nami::collection::StateList;
+use nami::collection::BindingList;
 use waterui::ViewExt as _;
 use waterui::accessibility::{AccessibilityRole, AccessibilityState};
 use waterui::component::list::List;
@@ -1285,7 +1285,7 @@ fn selectable_sortable_table_with_non_text_cell_works() {
         Name,
     }
 
-    let people = StateList::from(vec![
+    let people = BindingList::from(vec![
         Person { id: 1, name: "Ada" },
         Person {
             id: 2,

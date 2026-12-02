@@ -894,7 +894,7 @@ impl<T: TabSet> Tabs<T, ()> {
     /// Creates a tab container driven by a caller-owned selection.
     ///
     /// `tabs` is a [`TabSet`]: a `Vec` for a fixed set, a tuple for tabs whose
-    /// roots differ, `ForEach` over a reactive [`nami::collection::StateList`] for a set that
+    /// roots differ, `ForEach` over a reactive [`nami::collection::BindingList`] for a set that
     /// changes at runtime. The set's id is the tab's identity — it is also
     /// the type `selection` binds.
     pub fn new(selection: &Binding<T::Id>, tabs: T) -> Self {
@@ -982,7 +982,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use nami::Signal as _;
-    use nami::collection::StateList;
+    use nami::collection::BindingList;
     use nami::id::SelfId;
     use waterui_core::Str;
 
@@ -997,7 +997,7 @@ mod tests {
         let panes = [1, 2, 3].map(SelfId::new);
         let tabs = Tabs::new(
             &selection,
-            ForEach::new(StateList::from(panes.to_vec()), |pane: SelfId<i32>| {
+            ForEach::new(BindingList::from(panes.to_vec()), |pane: SelfId<i32>| {
                 tab(match *pane {
                     1 => "One",
                     2 => "Two",
@@ -1024,7 +1024,7 @@ mod tests {
         let panes = [1, 2].map(SelfId::new);
         let tabs = Tabs::new(
             &selection,
-            ForEach::new(StateList::from(panes.to_vec()), |pane: SelfId<i32>| {
+            ForEach::new(BindingList::from(panes.to_vec()), |pane: SelfId<i32>| {
                 tab(if *pane == 1 { "One" } else { "Two" })
             }),
         );
@@ -1155,7 +1155,7 @@ mod tests {
             snapshot.get_id(1).expect("id")
         );
 
-        let list = StateList::from(vec![SelfId::new(Pane::First), SelfId::new(Pane::Second)]);
+        let list = BindingList::from(vec![SelfId::new(Pane::First), SelfId::new(Pane::Second)]);
         let foreach_layout = Tabs::new(
             &pane,
             ForEach::new(list, |entry: SelfId<Pane>| {

@@ -379,7 +379,7 @@ pub mod reactivity_block_11 {
     #[state]
     #[derive(Clone)]
     pub struct Editor {
-        pub rows: StateList<Row>,
+        pub rows: BindingList<Row>,
     }
 
     fn delete_row(ListDelete(id): ListDelete<u64>, mut state: Editor) {
@@ -543,7 +543,7 @@ pub fn reactivity_block_16() {
 
     use waterui::layout::scroll::scroll_horizontal;
 
-    let mut rows = StateList::from(seed_vec); // bulk-seed in one move — not a push loop
+    let mut rows = BindingList::from(seed_vec); // bulk-seed in one move — not a push loop
     rows.push(Row {
         id: 9,
         title: "Last".into(),
@@ -575,7 +575,7 @@ pub fn reactivity_block_16() {
 pub fn reactivity_stack_for_each_prose() {
     use waterui::layout::stack::{HStack, VStack};
 
-    let rows = StateList::<Row>::new();
+    let rows = BindingList::<Row>::new();
     let _ = VStack::for_each(rows.clone(), glue_row_view);
     let _ = HStack::for_each(rows, glue_row_view);
 }

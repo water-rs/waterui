@@ -71,7 +71,7 @@ pub fn skill_block_02() {
     let status = Binding::container(Str::from("idle"));
     let blur = Binding::f64(4.0);
     let url = "https://waterui.dev/logo.png";
-    let rows = StateList::<GlueRow>::new();
+    let rows = BindingList::<GlueRow>::new();
     let row_view = glue_row_view;
 
     let _ = {
@@ -123,7 +123,7 @@ pub mod skill_block_05 {
     #[state]
     #[derive(Clone)]
     pub struct Editor {
-        rows: StateList<Row>,
+        rows: BindingList<Row>,
         editing: Binding<bool>,
     }
 
@@ -142,7 +142,7 @@ pub mod skill_block_05 {
     /// Glue: constructs an `Editor` and hands it to the snippet's `content`.
     pub fn use_it() -> impl View {
         content(Editor {
-            rows: StateList::new(),
+            rows: BindingList::new(),
             editing: Binding::bool(false),
         })
     }
@@ -166,7 +166,7 @@ pub fn skill_block_06() {
         title: Str::from("Hello"),
     }];
 
-    let rows = StateList::from(seed_rows); // bulk-seed; .push/.insert/.remove (&mut self) diff by id
+    let rows = BindingList::from(seed_rows); // bulk-seed; .push/.insert/.remove (&mut self) diff by id
 
     let _ = {
         scroll(VStack::for_each(rows.clone(), |row| text(row.title))) // virtualized inside scroll
@@ -700,7 +700,7 @@ pub fn skill_block_08_imports_are_live() {
     let _ = Files::new([waterui::Url::from("file:///tmp/payload")]);
     let _ = text("tab").draggable(GlueTab);
     let _ = Animation::default();
-    let _ = ForEach::new(StateList::<GlueRow>::new(), glue_row_view);
+    let _ = ForEach::new(BindingList::<GlueRow>::new(), glue_row_view);
     let _ = binding::<i32>(0);
     let _ = when(Binding::bool(true), || text("a")).otherwise(|| text("b"));
     let _ = with(text("x"), 1_i32);

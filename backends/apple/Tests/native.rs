@@ -9274,7 +9274,10 @@ mod owner_lifetimes {
     /// The hierarchy the repairs cover: `.size`/`padding` wrappers around
     /// `hstack`/`zstack` containers plus a lazy `ForEach` membership — one
     /// tree holding every repaired owner class.
-    fn hierarchy(track: &waterui::reactive::Binding<String>, items: &StateList<Row>) -> impl View {
+    fn hierarchy(
+        track: &waterui::reactive::Binding<String>,
+        items: &BindingList<Row>,
+    ) -> impl View {
         let track = track.clone();
         let items = items.clone();
         zstack((
@@ -9390,7 +9393,7 @@ mod owner_lifetimes {
         // afterwards names a real retainer, not a pooled autorelease.
         let mut env = resolve::env();
         let track = binding(String::from("first"));
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }]);
         // The theme `Foreground` slot backs every unstyled chunk — the
         // `label_leaf` default watcher this fix touches. Reinstall it
         // from a binding the test keeps, so a live update is reachable.
@@ -10337,7 +10340,7 @@ mod scroll {
             }
         }
 
-        let mut items = StateList::<Entry>::new();
+        let mut items = BindingList::<Entry>::new();
         let _ = items.replace(
             (0..60_u64)
                 .map(|index| Entry {
@@ -11059,7 +11062,7 @@ mod list_scroll {
             MAIN_QUEUE_DEADLINE, drain_main_queue, pump_main_until, render,
         };
 
-        let mut items = StateList::<Msg>::new();
+        let mut items = BindingList::<Msg>::new();
         let _ = items.replace(
             (0..80_u64)
                 .map(|index| Msg {
@@ -15053,7 +15056,7 @@ mod transition {
     use waterui::animation::Animation;
     use waterui::component::Dynamic;
     use waterui::component::label::label;
-    use waterui::prelude::{StateList, VStack, hstack, scroll, spacer, text, vstack};
+    use waterui::prelude::{BindingList, VStack, hstack, scroll, spacer, text, vstack};
     use waterui_apple::contract::Mounted;
     use waterui_apple::native_test_support::transition::ManualTransitionClock;
     use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
@@ -16681,7 +16684,7 @@ mod transition {
     /// re-measures live members but never the ghost.
     pub fn collection_ghost_keeps_its_last_placement() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             let height = match row.id % 3 {
                 0 => 20.0,
@@ -16756,7 +16759,7 @@ mod transition {
     /// ghost stays ahead of an insertion at the head, as in Hydrolysis.
     pub fn ghosts_rebase_across_later_edits() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         // Only row 2 claims a transition — an anchor that ghosts would
         // make "first" ambiguous.
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
@@ -16823,7 +16826,7 @@ mod transition {
     /// completes on its own clock.
     pub fn reinsertion_creates_a_fresh_instance_beside_the_ghost() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let flags: DiedFlags = Rc::new(RefCell::new(Vec::new()));
         let leaf = super::resolve::render(VStack::for_each(items.clone(), {
             let flags = Rc::clone(&flags);
@@ -16895,7 +16898,7 @@ mod transition {
     pub fn unplaced_lazy_row_releases_immediately() {
         let _mtm = mtm();
         let rows: Vec<Row> = (0..40).map(|id| Row { id }).collect();
-        let mut items = StateList::from(rows);
+        let mut items = BindingList::from(rows);
         let leaf = super::resolve::render(scroll(VStack::for_each(items.clone(), |row: Row| {
             Metadata::new(
                 hstack((text(format!("row {}", row.id)), spacer())).size(300.0, 30.0),
@@ -16936,7 +16939,7 @@ mod transition {
         /// How far pixel alignment may move one member against another.
         const PIXEL: f64 = 0.5;
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         // Only the middle row claims a transition.
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             let height = match row.id {
@@ -16986,7 +16989,7 @@ mod transition {
     /// order, as the fixed path's `reconcile_subviews` keeps it.
     pub fn an_insert_before_existing_members_paints_in_item_order() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             hstack((text(format!("row {}", row.id)), spacer())).size(200.0, 20.0)
         }));
@@ -17209,7 +17212,7 @@ mod transition {
 
     /// A single-selection list whose every row claims the row transition
     /// — fixed-height rows, so the frozen height is a real contract.
-    fn row_list(items: &StateList<Row>) -> AnyView {
+    fn row_list(items: &BindingList<Row>) -> AnyView {
         use waterui::component::list::List;
         use waterui::reactive::binding;
         AnyView::new(
@@ -17227,7 +17230,7 @@ mod transition {
     /// row's last measurement, and completion deletes the row.
     pub fn list_ghost_row_keeps_its_frozen_height() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -17258,7 +17261,7 @@ mod transition {
     /// accessibility tree.
     pub fn list_ghost_row_is_not_selectable_or_accessible() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -17290,7 +17293,7 @@ mod transition {
     /// own transition ramps the host alpha from the absent sample.
     pub fn list_claimed_insertion_plays_without_row_animation() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -19326,7 +19329,7 @@ mod row_major_table {
     use waterui::component::table::{SortDirection, Table, TableColumn, TableSort};
     use waterui::component::text;
     use waterui::id::Identifiable;
-    use waterui::reactive::collection::StateList;
+    use waterui::reactive::collection::BindingList;
     use waterui::reactive::{Binding, Signal as _};
     use waterui_core::layout::ProposalSize;
 
@@ -19369,7 +19372,7 @@ mod row_major_table {
     }
 
     fn selectable_sortable_table_with_non_text_cell() {
-        let people = StateList::from(vec![
+        let people = BindingList::from(vec![
             Person { id: 1, name: "Ada" },
             Person {
                 id: 2,
@@ -22524,7 +22527,7 @@ mod pager {
     use waterui::component::text;
     use waterui::id::SelfId;
     use waterui::layout::Pager;
-    use waterui::reactive::{binding, collection::StateList};
+    use waterui::reactive::{binding, collection::BindingList};
     use waterui_core::Signal as _;
 
     use super::resolve;
@@ -22618,7 +22621,7 @@ mod pager {
 
     fn assert_for_each_insertions_and_removals() {
         let selected = binding(2_i32);
-        let mut cards = StateList::from(vec![
+        let mut cards = BindingList::from(vec![
             SelfId::new(1_i32),
             SelfId::new(2_i32),
             SelfId::new(3_i32),

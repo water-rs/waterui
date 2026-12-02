@@ -1045,7 +1045,7 @@ fn scroll_view_scrolls_to_virtualized_vstack_item_by_identity() {
     use waterui_layout::scroll::ScrollController;
     use waterui_layout::stack::VStack;
 
-    let mut messages = StateList::<ChatMessage>::new();
+    let mut messages = BindingList::<ChatMessage>::new();
     let _ = messages.replace(
         (0..40_u64)
             .map(|i| ChatMessage {

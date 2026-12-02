@@ -24,7 +24,7 @@ use waterui::component::{hstack, text, vstack};
 use waterui::id::SelfId;
 use waterui::navigation::{NavigationSplitView, NavigationStack, NavigationView, Tab, Tabs};
 use waterui::reactive::Signal as _;
-use waterui::reactive::collection::StateList;
+use waterui::reactive::collection::BindingList;
 use waterui::views::ForEach;
 use waterui::{Binding, View, ViewExt};
 use waterui_controls::label::{LabelDisplayMode, label};
@@ -493,17 +493,17 @@ fn semantic_toolbar_action_respects_reactive_disabled_and_visible_states() {
 // ---------------------------------------------------------------------------
 // Reactive-collection `Tabs` — water-rs/waterui#1194
 //
-// `Tabs` over `nami::collection::StateList<SelfId<i32>>`: a tab's `SelfId` is its
+// `Tabs` over `nami::collection::BindingList<SelfId<i32>>`: a tab's `SelfId` is its
 // identity, a surviving id keeps its retained subviews — content, navigation
 // state — and only inserted ids materialize.
 // ---------------------------------------------------------------------------
 
 /// The tabs fixture's collection handle, kept mutable outside the app.
-type TabIds = StateList<SelfId<i32>>;
+type TabIds = BindingList<SelfId<i32>>;
 
 fn keyed_tabs(ids: Vec<i32>) -> (TabIds, Vec<SelfId<i32>>) {
     let panes: Vec<SelfId<i32>> = ids.into_iter().map(SelfId::new).collect();
-    (StateList::from(panes.clone()), panes)
+    (BindingList::from(panes.clone()), panes)
 }
 
 /// Mounts a `Tabs` whose tabs are keyed by `list`'s `SelfId`s; each tab's
