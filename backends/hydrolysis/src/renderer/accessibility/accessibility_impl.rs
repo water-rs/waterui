@@ -3342,7 +3342,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     /// Registers an accessibility node keyed by `semantic_key` under the
     /// active owner, carrying `bounds` on the rendered walk or `None` on the
     /// semantic walk.
-    #[cfg(feature = "accessibility")]
+    #[cfg(all(feature = "accessibility", waterui_feature = "canvas"))]
     pub(crate) fn register_accessibility_node_keyed(
         &mut self,
         node: AccessibilityNode,

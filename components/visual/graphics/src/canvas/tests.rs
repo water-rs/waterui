@@ -1010,106 +1010,94 @@ fn canvas_without_accessibility_children_reports_none() {
     assert_eq!(scene.view.accessibility_revision().snapshot(), 0);
 }
 
-#[test]
-fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
+#[derive(Clone, Debug, PartialEq)]
+struct A11yBar {
+    id: u64,
+    name: &'static str,
+    value: i32,
+    selected: bool,
+    x: f32,
+}
+
+fn bar(id: u64, name: &'static str, value: i32, selected: bool, x: f32) -> A11yBar {
+    A11yBar {
+        id,
+        name,
+        value,
+        selected,
+        x,
+    }
+}
+
+fn mount_bar_a11y_canvas(
+    bars: nami::Binding<Vec<A11yBar>>,
+    offset: nami::Binding<Affine2>,
+    show_extra: nami::Binding<bool>,
+    activated: Rc<Cell<u64>>,
+) -> MountedCanvas {
     use waterui_accessibility::{AccessibilityRole, AccessibilityState};
     use waterui_core::Str;
     use waterui_text::Text;
 
-    #[derive(Clone, Debug, PartialEq)]
-    struct Bar {
-        id: u64,
-        name: &'static str,
-        value: i32,
-        selected: bool,
-        x: f32,
-    }
+    mount(Canvas::new(move |cx| {
+        cx.transform(offset, |cx| {
+            cx.each(
+                bars,
+                |bar: &A11yBar| bar.id,
+                move |cx, bar| {
+                    let id = bar.snapshot().id;
+                    let activated = Rc::clone(&activated);
+                    cx.accessibility(
+                        super::AccessibilityElement::new(
+                            id,
+                            bar.map(|b| Rect::new(Point::new(b.x, 0.0), Size::new(30.0, 50.0))),
+                            AccessibilityRole::Button,
+                        )
+                        .label(bar.map(|b| Text::verbatim(b.name)))
+                        .value(bar.map(|b| Str::from(format!("${}", b.value))))
+                        .state(bar.map(|b| AccessibilityState::new().selected(b.selected)))
+                        .on_activate(move || activated.set(id)),
+                    );
+                },
+            );
+        });
+        cx.scope(show_extra, |cx, show: &bool| {
+            if *show {
+                cx.accessibility(
+                    super::AccessibilityElement::new(
+                        99,
+                        Rect::new(Point::new(0.0, 60.0), Size::new(80.0, 16.0)),
+                        AccessibilityRole::Text,
+                    )
+                    .label("Total")
+                    .state(AccessibilityState::new().disabled(true)),
+                );
+            }
+        });
+    }))
+}
+
+#[test]
+fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
+    use waterui_core::Str;
 
     let bars = binding(vec![
-        Bar {
-            id: 10,
-            name: "Jan",
-            value: 120,
-            selected: false,
-            x: 0.0,
-        },
-        Bar {
-            id: 20,
-            name: "Feb",
-            value: 180,
-            selected: true,
-            x: 40.0,
-        },
+        bar(10, "Jan", 120, false, 0.0),
+        bar(20, "Feb", 180, true, 40.0),
     ]);
     let offset = binding(Affine2::translate(10.0, 5.0));
     let show_extra = binding(false);
     let activated = Rc::new(Cell::new(0_u64));
-
-    let scene = mount(Canvas::new({
-        let bars = bars.clone();
-        let offset = offset.clone();
-        let show_extra = show_extra.clone();
-        let activated = Rc::clone(&activated);
-        move |cx| {
-            cx.transform(offset, |cx| {
-                cx.each(
-                    bars,
-                    |bar: &Bar| bar.id,
-                    move |cx, bar| {
-                        let id = bar.snapshot().id;
-                        let activated = Rc::clone(&activated);
-                        cx.accessibility(
-                            super::AccessibilityElement::new(
-                                id,
-                                bar.map(|b| Rect::new(Point::new(b.x, 0.0), Size::new(30.0, 50.0))),
-                                AccessibilityRole::Button,
-                            )
-                            .label(bar.map(|b| Text::verbatim(b.name)))
-                            .value(bar.map(|b| Str::from(format!("${}", b.value))))
-                            .state(bar.map(|b| AccessibilityState::new().selected(b.selected)))
-                            .on_activate(move || activated.set(id)),
-                        );
-                    },
-                );
-            });
-            cx.scope(show_extra, |cx, show: &bool| {
-                if *show {
-                    cx.accessibility(
-                        super::AccessibilityElement::new(
-                            99,
-                            Rect::new(Point::new(0.0, 60.0), Size::new(80.0, 16.0)),
-                            AccessibilityRole::Text,
-                        )
-                        .label("Total")
-                        .state(AccessibilityState::new().disabled(true)),
-                    );
-                }
-            });
-        }
-    }));
+    let scene = mount_bar_a11y_canvas(
+        bars.clone(),
+        offset.clone(),
+        show_extra.clone(),
+        Rc::clone(&activated),
+    );
 
     let revision = scene.view.accessibility_revision();
     let rev0 = revision.snapshot();
-    let children = scene.view.accessibility_children();
-    assert_eq!(children.len(), 2);
-    assert_eq!(children[0].id(), 10);
-    assert_eq!(
-        children[0].bounds(),
-        Rect::new(Point::new(10.0, 5.0), Size::new(30.0, 50.0))
-    );
-    assert_eq!(children[0].role(), &AccessibilityRole::Button);
-    assert_eq!(children[0].label().map(Str::as_str), Some("Jan"));
-    assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
-    assert!(!children[0].state().is_selected());
-    assert!(children[0].activate());
-    assert_eq!(activated.get(), 10);
-
-    assert_eq!(children[1].id(), 20);
-    assert_eq!(
-        children[1].bounds(),
-        Rect::new(Point::new(50.0, 5.0), Size::new(30.0, 50.0))
-    );
-    assert!(children[1].state().is_selected());
+    assert_initial_bar_children(&scene.view, &activated);
 
     // Live transform change updates transformed bounds and bumps revision.
     offset.set(Affine2::translate(20.0, 15.0));
@@ -1118,28 +1106,15 @@ fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
         rev1 > rev0,
         "transform change must bump accessibility revision"
     );
-    let children = scene.view.accessibility_children();
     assert_eq!(
-        children[0].bounds(),
+        scene.view.accessibility_children()[0].bounds(),
         Rect::new(Point::new(20.0, 15.0), Size::new(30.0, 50.0))
     );
 
     // Reorder + value update in `cx.each`.
     bars.set(vec![
-        Bar {
-            id: 20,
-            name: "Feb",
-            value: 200,
-            selected: false,
-            x: 0.0,
-        },
-        Bar {
-            id: 10,
-            name: "Jan",
-            value: 120,
-            selected: true,
-            x: 40.0,
-        },
+        bar(20, "Feb", 200, false, 0.0),
+        bar(10, "Jan", 120, true, 40.0),
     ]);
     let rev2 = revision.snapshot();
     assert!(rev2 > rev1, "collection reorder/update must bump revision");
@@ -1159,6 +1134,32 @@ fn canvas_accessibility_children_follow_signals_transforms_and_collections() {
     assert_eq!(children[2].label().map(Str::as_str), Some("Total"));
     assert!(children[2].state().is_disabled());
     assert!(!children[2].activate());
+}
+
+fn assert_initial_bar_children(view: &super::CanvasView, activated: &Cell<u64>) {
+    use waterui_accessibility::AccessibilityRole;
+    use waterui_core::Str;
+
+    let children = view.accessibility_children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].id(), 10);
+    assert_eq!(
+        children[0].bounds(),
+        Rect::new(Point::new(10.0, 5.0), Size::new(30.0, 50.0))
+    );
+    assert_eq!(children[0].role(), &AccessibilityRole::Button);
+    assert_eq!(children[0].label().map(Str::as_str), Some("Jan"));
+    assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
+    assert!(!children[0].state().is_selected());
+    assert!(children[0].activate());
+    assert_eq!(activated.get(), 10);
+
+    assert_eq!(children[1].id(), 20);
+    assert_eq!(
+        children[1].bounds(),
+        Rect::new(Point::new(50.0, 5.0), Size::new(30.0, 50.0))
+    );
+    assert!(children[1].state().is_selected());
 }
 
 #[cfg(debug_assertions)]

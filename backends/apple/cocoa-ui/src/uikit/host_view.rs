@@ -151,10 +151,10 @@ pub struct HostViewIvars {
     /// `clear_handlers` cannot revoke it.
     retired: Cell<bool>,
     /// Logical child accessibility elements published by self-drawn content
-    /// (such as a canvas), in VoiceOver navigation order.
+    /// (such as a canvas), in `VoiceOver` navigation order.
     custom_accessibility_children: RefCell<Vec<Retained<AccessibleChildElement>>>,
     /// Stable child lookup by element id so updates reuse existing
-    /// `UIAccessibilityElement` instances and preserve VoiceOver focus.
+    /// `UIAccessibilityElement` instances and preserve `VoiceOver` focus.
     custom_accessibility_children_by_id: RefCell<HashMap<u64, Retained<AccessibleChildElement>>>,
     /// Ordered ids of the currently exposed custom accessibility children,
     /// used to detect structural changes for layout-changed notifications.
@@ -1228,7 +1228,7 @@ impl HostView {
     /// this host (such as marks inside a canvas).
     ///
     /// Existing elements whose `id` remains present are updated in place so
-    /// VoiceOver focus is preserved across data and layout changes. Passing an
+    /// `VoiceOver` focus is preserved across data and layout changes. Passing an
     /// empty slice restores default single-view behavior.
     pub fn set_custom_accessibility_children(&self, children: &[ChildElement]) {
         let mut by_id = self
