@@ -2,6 +2,7 @@
 mod camera_preview;
 mod canvas;
 mod harness;
+mod list_bindings;
 mod pager;
 mod resizable_split;
 mod settle;

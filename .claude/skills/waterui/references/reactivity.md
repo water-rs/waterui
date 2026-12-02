@@ -326,12 +326,16 @@ use waterui::layout::scroll::scroll_horizontal;
 let mut rows = StateList::from(seed_vec);      // bulk-seed in one move — not a push loop
 rows.push(Row { id: 9, title: "Last".into() });
 rows.insert(0, Row { id: 0, title: "First".into() });   // positional splice, id-diffed
+rows.move_item(0, 1);                // single move patch — no remove + insert pair
+let _ = rows.position(&9);           // O(n) id lookup without snapshotting
 let _ = rows.remove(0);              // #[must_use] — bind the removed value
+let count = rows.len_signal();       // reactive length (CollectionExt in prelude); also is_empty_signal()
 let snapshot = rows.snapshot();      // Vec<Row>, for read-only work
 let _ = rows.replace(new_vec);       // wholesale swap, diffed by id: moves and changed rows
 
 scroll(VStack::for_each(rows.clone(), row_view))
 scroll_horizontal(HStack::for_each(rows.clone(), row_view))
+// Pass `rows.bindings()` to receive a per-element two-way `Binding<Row>` (field writes do not rebuild rows).
 ```
 
 `ForEach` implements `Views` (a collection of views), not `View`, so a container has to

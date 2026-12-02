@@ -105,7 +105,9 @@ pub mod prelude {
     pub use super::layout::*;
     #[cfg(feature = "navigation")]
     pub use super::navigation::{self, *};
-    pub use super::reactive::collection::{SignalCollection, StateList};
+    pub use super::reactive::collection::{
+        CollectionExt, SignalCollection, StateList, StateListBindings,
+    };
     pub use super::style::*;
     pub use super::views::ForEach;
     pub use waterui_core::dynamic::{DynamicHandler, watch};
