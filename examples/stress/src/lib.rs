@@ -64,9 +64,7 @@ fn system_tile(toggle: &Binding<bool>, index: usize) -> impl View + use<> {
 
     let scale = toggle.select(hi_scale, lo_scale).with(easing.clone());
     let rotation = toggle.select(hi_rot, -hi_rot).with(easing);
-    let offset_x = toggle
-        .select(amp, -amp)
-        .with(Animation::spring(260.0, 20.0));
+    let offset_x = toggle.select(amp, -amp).with(Animation::snappy());
 
     RoundedRectangle::new(CornerRadius::fraction(0.22))
         .fill(stress_card_background(index))
@@ -101,7 +99,7 @@ fn filter_tile(
     let blur = blur_target
         .clone()
         .map(move |v| (idx * 0.17).sin().mul_add(1.6, v).clamp(0.0, 12.0) as f32)
-        .with(Animation::spring(220.0, 14.0));
+        .with(Animation::smooth());
 
     let saturation = saturation_target
         .clone()

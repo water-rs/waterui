@@ -240,9 +240,8 @@ fn combined_section(
         saturation: combined_saturation.clone(),
         hue: combined_hue.clone(),
     };
-    let animated_blur = animated_filter_value(combined_blur, Animation::spring(200.0, 15.0));
-    let animated_saturation =
-        animated_filter_value(combined_saturation, Animation::spring(200.0, 15.0));
+    let animated_blur = animated_filter_value(combined_blur, Animation::smooth());
+    let animated_saturation = animated_filter_value(combined_saturation, Animation::smooth());
     let animated_hue = combined_hue
         .clone()
         .map(Angle::degrees)

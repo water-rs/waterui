@@ -58,7 +58,7 @@ let blur_radius = Binding::new(0.0_f32);
 // Apply animation curve to the binding
 let animated_blur = blur_radius
     .clone()
-    .with(Animation::spring(200.0, 15.0));
+    .with(Animation::smooth());
 
 // Use animated value with filter
 sample_view.blur(animated_blur)
