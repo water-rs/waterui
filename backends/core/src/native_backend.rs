@@ -919,6 +919,8 @@ native_backend! {
         menu<C>: waterui_controls::menu::ResolvedMenu<C>,
         /// A scroll view.
         scroll<C>: waterui_layout::scroll::ScrollView<C>,
+        /// A horizontal paging container with snapping and an optional page indicator.
+        pager<C>: waterui_layout::pager::PagerConfig<C>,
         /// A resizable split container with draggable dividers.
         resizable_split<C>: waterui_layout::resizable_split::ResizableSplitConfig<C>,
         /// A container with a fixed child list and a layout.
@@ -1249,6 +1251,17 @@ mod tests {
         fn children(self) -> Vec<C> {
             let (_, content, _, _) = self.into_inner().into_parts();
             alloc::vec![content]
+        }
+    }
+
+    impl<C: 'static> Parent<C> for waterui_layout::pager::PagerConfig<C> {
+        fn children(self) -> Vec<C> {
+            let (_, pages, _) = self.into_parts();
+            let snapshot = pages.snapshot();
+            snapshot
+                .range()
+                .filter_map(|index| snapshot.get_view(index))
+                .collect()
         }
     }
 

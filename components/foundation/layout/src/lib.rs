@@ -59,7 +59,7 @@ mod transform;
 pub use direction::{AutomaticLayoutDirection, layout_direction};
 pub use transform::{Affine2, Vec2};
 
-pub use collections::{grid, scroll};
+pub use collections::{grid, pager, scroll};
 pub use containers::{absolute, aspect_ratio, container, frame, resizable_split, spacer};
 pub use modifiers::{alignment_guide, background, overlay, padding, report_size, safe_area};
 
@@ -67,6 +67,7 @@ pub use spacer::{Spacer, spacer, spacer_min};
 pub mod stack;
 
 pub use grid::{Grid, GridRow, grid, grid_row};
+pub use pager::{Pager, PagerConfig, PagerPages};
 pub use scroll::{
     IntoScrollDriver, ScrollCollectionId, ScrollController, ScrollDriver, ScrollItemTarget,
     ScrollRequest, ScrollTarget, ScrollView, scroll, scroll_both, scroll_horizontal,

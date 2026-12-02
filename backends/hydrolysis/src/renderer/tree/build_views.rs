@@ -94,6 +94,14 @@ impl_widget_behavior!(
     ; a11y: crate::widgets::nav::tabs::emit_tabs_accessibility
 );
 impl_widget_behavior!(
+    crate::widgets::layout::pager::PagerRenderState<E>,
+    crate::widgets::layout::pager::render_pager_node,
+    crate::widgets::layout::pager::measure_pager_node
+    ; prepare: prepare_pages
+    ; dirty: take_layout_dirty
+    ; a11y: crate::widgets::layout::pager::emit_pager_accessibility
+);
+impl_widget_behavior!(
     crate::renderer::views::ResolvedGradient,
     crate::renderer::render_gradient_node,
     crate::renderer::measure_gradient_node
@@ -318,6 +326,26 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         let core = renderer.new_core();
         renderer.with_probe_reader(&core, ReaderPhase::Record, |renderer| {
             state.prebuild_contents(renderer, env);
+        });
+        let state = Rc::new(RefCell::new(state));
+        Self::build_widget_with_core(state, stretch, env, core)
+    }
+
+    /// Build a persistent pager node: pages are materialized once by id into
+    /// [`RetainedSubview`]s, reconciled across dynamic insertions/removals,
+    /// and snapped horizontally with spring physics.
+    pub(super) fn build_pager(
+        pager: waterui_layout::pager::PagerConfig<HeldChild<E>>,
+        env: &Environment,
+        renderer: &mut SemanticCore<E>,
+    ) -> Self {
+        use crate::widgets::layout::pager::PagerRenderState;
+        use waterui_core::NativeView as _;
+        let stretch = pager.stretch_axis();
+        let mut state = PagerRenderState::from_config(pager, renderer);
+        let core = renderer.new_core();
+        renderer.with_probe_reader(&core, ReaderPhase::Record, |renderer| {
+            state.prebuild_pages(renderer, env);
         });
         let state = Rc::new(RefCell::new(state));
         Self::build_widget_with_core(state, stretch, env, core)

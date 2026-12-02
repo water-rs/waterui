@@ -1335,6 +1335,17 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         }))
     }
 
+    fn pager<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::pager::PagerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("pager");
+        let renderer = &mut *self.renderer;
+        RenderNode::build_pager(native.map_slots(C::into_child), env, renderer)
+    }
+
     fn resizable_split<C: ChildView<Self>>(
         &mut self,
         native: waterui_layout::resizable_split::ResizableSplitConfig<C>,

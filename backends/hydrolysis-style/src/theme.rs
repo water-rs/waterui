@@ -70,6 +70,7 @@ pub use look::{DragMapping, Knob, SliderLayout, SliderLook, SliderSpec, ValueInd
 mod menu;
 #[cfg(waterui_feature = "navigation")]
 mod navigation;
+mod pager;
 mod picker;
 mod progress;
 mod resizable_split;
@@ -125,6 +126,7 @@ pub use menu::{MenuLayout, MenuLook, MenuPresentationMotion, MenuPresentationSam
 pub use navigation::{
     BarSurface, NavigationBarLook, NavigationMetrics, NavigationMotion, NavigationSpec,
 };
+pub use pager::{PagerIndicatorLook, PagerIndicatorMetrics, default_pager_indicator_look};
 pub use picker::{
     MenuPickerLayout, MenuPickerLook, PickerSpec, RadioGroupLook, RadioLayout, WheelPickerLayout,
     WheelPickerLook,

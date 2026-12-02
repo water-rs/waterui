@@ -70,6 +70,7 @@ mod keyboard_band;
 pub use keyboard_band::KeyboardBand;
 mod menu;
 mod navigation;
+mod pager;
 pub use pointer::{CursorInteraction, PointerCursor, PointerInteraction};
 mod resizable_split;
 mod search_bar;
@@ -122,6 +123,7 @@ pub use navigation::{
     SearchBarPlacement, SearchUpdater, bar_item, bar_item_accessibility_label, first_button,
     first_control, image_bar_item, mirror_enabled, title_bar_item,
 };
+pub use pager::PagerView;
 pub use resizable_split::ResizableSplitView;
 pub use search_bar::SearchBar;
 pub use split::{ColumnWidth, SplitColumnController, SplitController};
