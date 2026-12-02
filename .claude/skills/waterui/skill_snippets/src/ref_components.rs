@@ -871,12 +871,13 @@ pub fn components_block_22() {
     let _ = { text("t").strikethrough(true) };
     let _ = { text("t").color(color) };
 
-    // The other font slots named in the prose.
+    // The other font slots and subtree `ViewExt::font` named in the prose.
     let _ = text("t").font(font::Title);
     let _ = text("t").font(font::Headline);
     let _ = text("t").font(font::Subheadline);
     let _ = text("t").font(font::Body);
     let _ = text("t").font(font::Footnote);
+    let _ = vstack((text("a"), text("b"))).font(font::Caption);
 
     // `.line_limit(impl IntoComputed<Option<NonZeroUsize>>)` named in the prose.
     use core::num::NonZeroUsize;
