@@ -366,6 +366,14 @@ impl<L, T> DatePicker<L, T> {
         &mut self.label
     }
 
+    /// The canonical [`DateTime`] binding this picker reads and writes.
+    ///
+    /// Exposed so [`crate::valid::ValidatableView`] can validate the picker's
+    /// value.
+    pub const fn value_binding(&mut self) -> &mut Binding<DateTime> {
+        &mut self.value
+    }
+
     /// Sets how large the date picker is drawn. When omitted, the picker
     /// inherits the nearest ambient [`ControlSize`] or defaults to
     /// [`ControlSize::Small`].

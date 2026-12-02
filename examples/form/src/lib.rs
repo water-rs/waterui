@@ -19,8 +19,10 @@ use waterui::text::font::ResolvedFont;
 #[form]
 struct RegistrationForm {
     /// Full name of the user
+    #[form(prompt = "Full name of the user")]
     full_name: String,
     /// Email address for account
+    #[form(prompt = "Email address for account")]
     email: String,
     /// Age in years
     age: i32,

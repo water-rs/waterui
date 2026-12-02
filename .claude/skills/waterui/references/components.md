@@ -863,26 +863,36 @@ When the row set is *derived* — filtered or sorted from other state — do not
 `#[form]` on a struct derives `Default`, `Clone`, `Debug`, `FormBuilder`, and `Project` —
 so the struct gains a generated form UI, per-field bindings, and an inference-free
 constructor. Field types with a built-in control are `Str` and `String` (text field),
-`bool` (toggle), `i32` (stepper), `f32` / `f64` (slider), and `Color` (color picker); other
-widths have no `FormBuilder` and need a conversion or a hand-written impl:
+`Secure` (secure field), `bool` (toggle), `i32` (stepper), `f32` / `f64` (slider),
+`Color` (color picker), and `jiff::civil::{Date, Time, DateTime}` (date picker); other
+widths have no `FormBuilder` and need a conversion or a hand-written impl. Rust doc
+comments (`///`) are never turned into placeholders; configure individual fields with
+`#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`:
 
 ```rust
 #[form]
 struct Settings {
-    /// Doc comments become field labels. Text fields bind `Str` or `String`.
+    #[form(label = "Display Name", prompt = "Enter your name")]
     display_name: Str,
+    #[form(secure, prompt = "API token")]
+    api_token: Str,
+    #[form(range = 0.0..=1.0, step = 0.05)]
     volume: f64,
     notifications: bool,
+    #[form(skip)]
+    revision: u64,
 }
 
 let settings = Settings::binding();              // Binding<Settings>, no annotation needed
-form(&settings)                                  // whole generated form
+form(&settings)                                  // whole generated form (Form<Settings>, also Validatable)
 field("Name", &settings.project().display_name)  // or drive one field yourself
 ```
 
-Validation wraps a validatable control (`TextField`, `Stepper`, `Slider`): the binding
-accepts only values the validator passes, and the failure reason shows under the control.
-`Required` and a `Range` are validators; combine with `.and(..)` / `.or(..)`. A text field is backed by styled text, so lift a plain-text
+Validation wraps any validatable control (`TextField`, `SecureField`, `Stepper`, `Slider`,
+`DatePicker`) or a whole derived `Form<T>` (`form(&binding)`): invalid values mark the
+control or form via `AccessibilityState::invalid` and render the failure reason below it.
+`Required`, `Range<T>`, and closures `Fn(T) -> Result<(), E>` are validators; combine with
+`.and(..)` / `.or(..)`. A text field is backed by styled text, so lift a plain-text
 validator with `Plain(..)`. `SecureField` (`secure(label, &Binding<Secure>)`) edits a
 password without exposing it in `Debug`; it defaults to `ContentType::Password` and shares
 `.prompt(..)`, `.content_type(..)` (e.g. `ContentType::NewPassword`), `.submit_label(..)`,
