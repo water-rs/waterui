@@ -570,3 +570,28 @@ env.install(MapGpu::new(waterui_url::Url::new("https://tiles.openfreemap.org/sty
 Maps need the `internet` permission; showing the user's location needs the `location`
 permission declared in `Water.toml` *and* requested at runtime — see
 [project.md](project.md).
+
+## Camera Preview (`camera` feature)
+
+`camera_preview(&camera)` / `CameraPreview::new(&camera)` displays a live camera stream on the
+host GPU without a CPU round-trip. Enable the opt-in `camera` feature on `waterui` (not in
+`default`, so apps without camera capture carry none of `waterkit-camera`). Pass either a
+reactive `CameraSession` (`CameraSession::new()`, `CameraSession::front()`, `CameraSession::back()`,
+`CameraSession::device(id)`) or an already-opened `Arc<waterkit_camera::Camera>`. Configure
+scaling, horizontal mirroring, and orientation rotation with reactive attributes:
+
+```rust
+use waterui::component::{CameraOrientation, CameraSession, camera_preview};
+use waterui::layout::ContentMode;
+
+let camera = CameraSession::front();
+camera_preview(&camera)
+    .content_mode(ContentMode::Fill)
+    .mirrored(true)
+    .orientation(CameraOrientation::Automatic)
+```
+
+`CameraSession::state()` reports `Idle | Starting | Running { width, height } | Error(Str)`,
+`CameraSession::set_facing(...)` switches front/back cameras live, and `CameraSession::on_frame`
+attaches a zero-copy GPU frame observer for live analyzers such as barcode scanning. Camera
+access requires the `camera` permission declared in `Water.toml` and requested at runtime.

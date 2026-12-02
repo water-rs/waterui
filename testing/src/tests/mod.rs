@@ -1,6 +1,9 @@
+#[cfg(feature = "camera")]
+mod camera_preview;
 mod canvas;
 mod harness;
 mod pager;
+mod resizable_split;
 mod settle;
 mod shape_morph;
 mod sheet;

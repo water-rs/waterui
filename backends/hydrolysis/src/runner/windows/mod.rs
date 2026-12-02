@@ -2,6 +2,7 @@
 //! `DirectComposition` presentation, compositor-clock pacing, keyboard/pointer
 //! input, IME and accessibility.
 
+#[cfg(feature = "accessibility")]
 mod accessibility;
 mod clock_api;
 mod ime;

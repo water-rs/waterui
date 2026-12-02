@@ -3,7 +3,9 @@
 
 use alloc::boxed::Box;
 use alloc::rc::{Rc, Weak};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use arc_swap::ArcSwapOption;
 use core::any::Any;
 use core::cell::{Cell, RefCell};
 use core::fmt;
@@ -32,13 +34,14 @@ use crate::canvas::resource::{GlyphRun, ImageSource};
 use crate::canvas::text::TextPlacement;
 use crate::color::{Color, WorkingColor};
 use crate::draw::{Recorder, Region, ShapeData, kurbo};
-use crate::host::{NextFrame, SceneInvalidator};
+use crate::host::{NextFrame, RedrawHandle};
 
 /// What every context of one mounted canvas shares.
 pub struct Shared {
     pub(crate) env: Environment,
-    invalidator: RefCell<Option<SceneInvalidator>>,
+    invalidator: Arc<ArcSwapOption<RedrawHandle>>,
     pub(crate) size: SignalCell<Size>,
+    pub(crate) scale_factor: SignalCell<f32>,
     pub(crate) clock: SignalCell<Duration>,
     /// The clocks [`Cx::time_until`] handed out, each with the time it holds
     /// at.
@@ -67,8 +70,9 @@ impl Shared {
     pub(crate) fn new(env: Environment, size: SignalCell<Size>) -> Rc<Self> {
         Rc::new(Self {
             env,
-            invalidator: RefCell::new(None),
+            invalidator: Arc::new(ArcSwapOption::empty()),
             size,
+            scale_factor: SignalCell::new(1.0),
             clock: SignalCell::new(Duration::ZERO),
             bounded_clocks: RefCell::new(Vec::new()),
             stale: RefCell::new(Vec::new()),
@@ -96,15 +100,23 @@ impl Shared {
         self.accessibility_revision.set(&Context::from(next));
     }
 
-    pub(crate) fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
-        *self.invalidator.borrow_mut() = invalidator;
+    pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
+        self.invalidator.store(invalidator.map(Arc::new));
+    }
+
+    pub(crate) fn redraw_handle(&self) -> RedrawHandle {
+        let slot = Arc::clone(&self.invalidator);
+        RedrawHandle::new(move || {
+            if let Some(invalidator) = slot.load_full() {
+                invalidator.request_redraw();
+            }
+        })
     }
 
     /// Asks the host for a pass: an attribute or the structure changed.
     pub(crate) fn invalidate(&self) {
-        let invalidator = self.invalidator.borrow().clone();
-        if let Some(invalidator) = invalidator {
-            invalidator();
+        if let Some(invalidator) = self.invalidator.load_full() {
+            invalidator.request_redraw();
         }
     }
 
@@ -408,6 +420,12 @@ impl Cx {
         Computed::new(self.shared.size.clone())
     }
 
+    /// The target surface's physical pixel scale factor.
+    #[must_use]
+    pub fn scale_factor(&self) -> Computed<f32> {
+        Computed::new(self.shared.scale_factor.clone())
+    }
+
     /// The time since the canvas was mounted.
     ///
     /// It advances once per presented frame while something observes it — a
@@ -417,6 +435,15 @@ impl Cx {
     #[must_use]
     pub fn time(&self) -> Computed<Duration> {
         Computed::new(self.shared.clock.clone())
+    }
+
+    /// Whether the environment requests reduced motion, as a reactive signal.
+    ///
+    /// Defaults to `false` when the host has not installed
+    /// [`ReduceMotion`](waterui_structural_transition::ReduceMotion).
+    #[must_use]
+    pub fn reduce_motion(&self) -> Computed<bool> {
+        crate::host::reduce_motion(&self.shared.env)
     }
 
     /// The time since the canvas was mounted, held at `end` once it gets
@@ -429,6 +456,12 @@ impl Cx {
     #[must_use]
     pub fn time_until(&self, end: Duration) -> Computed<Duration> {
         Computed::new(self.shared.bounded_clock(end))
+    }
+
+    /// A thread-safe handle that asks the host for another frame from any thread.
+    #[must_use]
+    pub fn redraw_handle(&self) -> RedrawHandle {
+        self.shared.redraw_handle()
     }
 
     /// `color` resolved in the canvas's environment: a theme colour as a

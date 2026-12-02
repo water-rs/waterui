@@ -166,7 +166,7 @@ reexported-dependencies = { anyhow = "waterui::Error", bytemuck = "waterui::grap
 # on nami 0.12 (water-rs/gtk-backend#144 and water-rs/waterui-winui#84).
 # Drop the `git`/`rev` half once each backend releases a migrated version.
 [package.metadata.waterui.scaffold-pins]
-hydrolysis-glass = { version = "0.1.0", git = "https://github.com/water-rs/hydrolysis-glass", rev = "f28bd3326210c1f988a7d0e83d92f30886c9fa11" }
+hydrolysis-glass = { version = "0.1.0", git = "https://github.com/water-rs/hydrolysis-glass", rev = "3626656e1001073a42f6f27268fb8eeae59109c0" }
 waterui-gtk = { version = "0.2.1", git = "https://github.com/water-rs/gtk-backend", rev = "0173db0e8e066305ff49bc4e12197c1056321831" }
 waterui-winui = { version = "0.1.0", git = "https://github.com/water-rs/winui-backend", rev = "4c8c82bb133940d1d2671c1d29c5b448ad035255" }
 
@@ -514,6 +514,9 @@ remote = ["waterui-internal/remote"]
 # enables Hydrolysis's `video-gpu` feature from it. Deliberately not implied by
 # `video`: a platform that bridges a native player must not link it.
 video-gpu = ["video", "gpu", "waterui-internal/video-gpu"]
+# Live camera preview (`CameraPreview`, `camera_preview`, `CameraSession`).
+# Opt-in so apps without camera capture carry none of `waterkit-camera`.
+camera = ["gpu", "waterui-internal/camera"]
 webview = ["waterui-internal/webview"]
 map = ["waterui-internal/map"]
 # WaterUI's own GPU vector map as Hydrolysis's map realization; the CLI
@@ -739,7 +742,7 @@ waterui-watcher-set = { path = "utils/watcher-set" }
 # once a release has these changes.
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "fix/5352-widget-theme-accessors" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
 # The waterkit family follows waterkit's `dev` so the framework consumes its
 # unreleased changes; the patches apply only while the `[workspace.dependencies]`
 # requirements admit `dev`'s version (0.3). Every waterkit crate the

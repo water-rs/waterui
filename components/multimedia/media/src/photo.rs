@@ -1466,11 +1466,7 @@ mod tests {
 
     fn settle_frame(content: &mut CanvasView, resources: &SceneResources) {
         let mut session = CanvasSession::new();
-        let frame = SceneFrame {
-            width: 8.0,
-            height: 8.0,
-            time: Instant::now(),
-        };
+        let frame = SceneFrame::new(8.0, 8.0, 1.0, Instant::now());
         let recorded = Content::record(&LayoutSize::new(), |recorder| {
             content.record(&mut session, recorder, resources, frame);
         });

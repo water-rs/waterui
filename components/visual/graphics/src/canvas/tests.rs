@@ -1,6 +1,8 @@
 use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use nami::{Signal, SignalExt as _, binding};
 use waterui_core::Environment;
@@ -17,7 +19,7 @@ use super::{
 use crate::Angle;
 use crate::color::WorkingColor;
 use crate::draw::{self, Content, ContentChange, LayoutSize, Operand};
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate};
 use crate::scene::resources::SceneResources;
 use crate::scene::resources::tests::{Mount, null_resources, removed_images};
 
@@ -37,11 +39,13 @@ fn mount(canvas: Canvas) -> MountedCanvas {
 }
 
 /// Counts the host passes the canvas asks for.
-fn counting_invalidator(scene: &MountedCanvas) -> Rc<Cell<u32>> {
-    let count = Rc::new(Cell::new(0));
-    let invalidator: SceneInvalidator = {
-        let count = Rc::clone(&count);
-        Rc::new(move || count.set(count.get() + 1))
+fn counting_invalidator(scene: &MountedCanvas) -> Arc<AtomicU32> {
+    let count = Arc::new(AtomicU32::new(0));
+    let invalidator = {
+        let count = Arc::clone(&count);
+        RedrawHandle::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })
     };
     scene.view.set_invalidator(Some(invalidator));
     count
@@ -58,11 +62,7 @@ fn record_sized(
     height: f32,
     time: crate::draw::Instant,
 ) -> Content {
-    let frame = SceneFrame {
-        width,
-        height,
-        time,
-    };
+    let frame = SceneFrame::new(width, height, 1.0, time);
     Content::record(&LayoutSize::new(), |recorder| {
         scene
             .view
@@ -81,11 +81,7 @@ fn update_at(scene: &mut MountedCanvas, time: crate::draw::Instant) -> SceneUpda
     scene.view.prepare(
         &mut scene.session,
         &scene.resources,
-        SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time,
-        },
+        SceneFrame::new(100.0, 50.0, 1.0, time),
     )
 }
 
@@ -142,7 +138,11 @@ fn a_signal_operand_updates_in_place_without_recording_again() {
     assert_eq!(updates[0].command, 1);
     assert!(matches!(updates[0].value, Operand::Shape(_)));
     assert_eq!(runs.get(), 1, "the closure runs once");
-    assert_eq!(invalidations.get(), 0, "an operand change records nothing");
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        0,
+        "an operand change records nothing"
+    );
 }
 
 #[test]
@@ -231,7 +231,11 @@ fn a_scope_records_again_alone() {
     count.set(4);
     assert_eq!(scope_runs.get(), 2, "the scope records again");
     assert_eq!(root_runs.get(), 1, "the closure does not");
-    assert_eq!(invalidations.get(), 1, "the host is asked for one pass");
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        1,
+        "the host is asked for one pass"
+    );
     assert_eq!(
         update(&mut scene),
         SceneUpdate::Retained {
@@ -301,7 +305,7 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
     // A changed item under the same key: an in-place slot update.
     dots.set(Vec::from([Dot { id: 1, x: 5.0 }, Dot { id: 2, x: 10.0 }]));
     assert_eq!(item_runs.get(), 2, "a changed item records nothing");
-    assert_eq!(invalidations.get(), 0);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 0);
     let Some(ContentChange::Update(updates)) = content.take_change() else {
         panic!("the moved dot updates its slot");
     };
@@ -315,14 +319,14 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
         Dot { id: 2, x: 10.0 },
     ]));
     assert_eq!(item_runs.get(), 3, "only the new key records");
-    assert_eq!(invalidations.get(), 1);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 1);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
     assert_eq!(edited(&mut content), 3);
 
     // A move reorders without recording; a removal drops.
     dots.set(Vec::from([Dot { id: 2, x: 10.0 }, Dot { id: 1, x: 5.0 }]));
     assert_eq!(item_runs.get(), 3, "a move and a removal record nothing");
-    assert_eq!(invalidations.get(), 2);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 2);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
     assert_eq!(edited(&mut content), 2);
 
@@ -460,11 +464,7 @@ fn time_advances_only_while_observed() {
     let mut idle = mount(Canvas::new(|cx| {
         cx.fill(Rect::from_size(Size::new(1.0, 1.0)), red());
     }));
-    let frame = SceneFrame {
-        width: 1.0,
-        height: 1.0,
-        time: crate::draw::Instant::now(),
-    };
+    let frame = SceneFrame::new(1.0, 1.0, 1.0, crate::draw::Instant::now());
     let mut animating = NextFrame::Perpetual;
     let _ = Content::record(&LayoutSize::new(), |recorder| {
         animating = idle
@@ -588,6 +588,61 @@ fn size_follows_the_box() {
     assert_eq!(seen.get(), Size::new(100.0, 50.0));
 }
 
+#[test]
+fn scale_factor_follows_host_frames() {
+    let seen = Rc::new(Cell::new(0.0_f32));
+    let mut scene = mount(Canvas::new({
+        let seen = Rc::clone(&seen);
+        move |cx| {
+            let scale = cx.scale_factor();
+            seen.set(scale.snapshot());
+            cx.keep(scale.watch(move |change| seen.set(*change.value())));
+        }
+    }));
+    let _ = Content::record(&LayoutSize::new(), |recorder| {
+        scene.view.record(
+            &mut scene.session,
+            recorder,
+            &scene.resources,
+            SceneFrame::new(100.0, 50.0, 2.0, crate::draw::Instant::now()),
+        );
+    });
+    assert!((seen.get() - 2.0).abs() < f32::EPSILON);
+
+    let _ = scene.view.prepare(
+        &mut scene.session,
+        &scene.resources,
+        SceneFrame::new(100.0, 50.0, 3.0, crate::draw::Instant::now()),
+    );
+    assert!((seen.get() - 3.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn reduce_motion_tracks_environment_signal() {
+    use waterui_structural_transition::ReduceMotion;
+
+    let reduced = binding(false);
+    let mut env = Environment::new();
+    env.insert(ReduceMotion::new(reduced.clone()));
+
+    let seen = Rc::new(Cell::new(false));
+    let seen_cb = Rc::clone(&seen);
+    let _view = CanvasView::mount(
+        Canvas::new(move |cx| {
+            let signal = cx.reduce_motion();
+            seen_cb.set(signal.snapshot());
+            let seen_watch = Rc::clone(&seen_cb);
+            cx.keep(signal.watch(move |change| seen_watch.set(*change.value())));
+        }),
+        &env,
+    );
+    assert!(!seen.get());
+    reduced.set(true);
+    assert!(seen.get());
+    reduced.set(false);
+    assert!(!seen.get());
+}
+
 #[cfg(feature = "text")]
 mod text {
     use alloc::rc::Rc;
@@ -597,7 +652,7 @@ mod text {
     use waterui_core::layout::{HorizontalAlignment, Point, Size};
     use waterui_text::styled::StyledStr;
 
-    use super::{Canvas, ContentChange, Operand, counting_invalidator, mount};
+    use super::{Canvas, ContentChange, Operand, Ordering, counting_invalidator, mount};
     use crate::backend::{Handle, ResourceHandle, TextBackend, TextRegistration, TextRequest};
     use crate::canvas::TextPlacement;
     use crate::draw::{Content, LayoutSize, ResourceError, TextLayoutId};
@@ -657,11 +712,7 @@ mod text {
         let (resources, _events) = null_resources();
         let fake = Rc::new(Fake::default());
         resources.set_text(Rc::clone(&fake));
-        let frame = SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time: crate::draw::Instant::now(),
-        };
+        let frame = SceneFrame::new(100.0, 50.0, 1.0, crate::draw::Instant::now());
         let mut content = Content::record(&LayoutSize::new(), |recorder| {
             scene
                 .view
@@ -680,7 +731,7 @@ mod text {
         // Centre-aligned: the 40 point box's centre sits on the origin.
         assert_eq!((moved.translation().x, moved.translation().y), (50.0, 8.0));
         assert_eq!(fake.asked.borrow().len(), 1, "one layout, never redone");
-        assert_eq!(invalidations.get(), 0);
+        assert_eq!(invalidations.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -694,11 +745,7 @@ mod text {
         let invalidations = counting_invalidator(&scene);
         let (resources, _events) = null_resources();
         let fake = Rc::new(Fake::default());
-        let frame = || SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time: crate::draw::Instant::now(),
-        };
+        let frame = || SceneFrame::new(100.0, 50.0, 1.0, crate::draw::Instant::now());
         resources.set_text(Rc::clone(&fake));
         let _content = Content::record(&LayoutSize::new(), |recorder| {
             scene
@@ -707,7 +754,11 @@ mod text {
         });
 
         placement.set(TextPlacement::at(Point::new(0.0, 0.0)).width(24.0));
-        assert_eq!(invalidations.get(), 1, "a new width asks for a pass");
+        assert_eq!(
+            invalidations.load(Ordering::Relaxed),
+            1,
+            "a new width asks for a pass"
+        );
         assert_eq!(
             scene.view.prepare(&mut scene.session, &resources, frame()),
             SceneUpdate::Retained {
@@ -715,7 +766,11 @@ mod text {
             }
         );
         words.set(text("two"));
-        assert_eq!(invalidations.get(), 2, "a new text asks for a pass");
+        assert_eq!(
+            invalidations.load(Ordering::Relaxed),
+            2,
+            "a new text asks for a pass"
+        );
         let _ = scene.view.prepare(&mut scene.session, &resources, frame());
 
         let asked = fake.asked.borrow();
@@ -735,11 +790,7 @@ mod text {
             cx.text(text("hello"), TextPlacement::at(Point::new(0.0, 0.0)));
         }));
         let (resources, _events) = null_resources();
-        let frame = SceneFrame {
-            width: 100.0,
-            height: 50.0,
-            time: crate::draw::Instant::now(),
-        };
+        let frame = SceneFrame::new(100.0, 50.0, 1.0, crate::draw::Instant::now());
         let content = Content::record(&LayoutSize::new(), |recorder| {
             scene
                 .view
@@ -986,7 +1037,7 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
 
     assert!(pressed_enter.snapshot());
     assert_eq!(
-        invalidations.get(),
+        invalidations.load(Ordering::Relaxed),
         1,
         "mutating a scoped signal inside on_input schedules a host pass"
     );
@@ -1181,4 +1232,74 @@ fn canvas_accessibility_duplicate_ids_report_contract_violation() {
         ));
     }));
     let _ = scene.view.accessibility_children();
+}
+
+#[test]
+fn canvas_redraw_handle_wakes_across_threads_and_stops_after_unmount() {
+    let captured = Rc::new(core::cell::RefCell::new(None));
+    let slot = Rc::clone(&captured);
+    let scene = mount(Canvas::new(move |cx| {
+        *slot.borrow_mut() = Some(cx.redraw_handle());
+    }));
+    let redraw = captured
+        .borrow_mut()
+        .take()
+        .expect("Cx::redraw_handle captured during mount");
+
+    // Captured before invalidator install; calling before install is a no-op.
+    redraw.request_redraw();
+
+    let count = counting_invalidator(&scene);
+    let worker_handle = redraw.clone();
+    std::thread::spawn(move || {
+        worker_handle.request_redraw();
+    })
+    .join()
+    .expect("worker thread completes");
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "background thread RedrawHandle request must wake mounted host"
+    );
+
+    scene.view.set_invalidator(None);
+    redraw.request_redraw();
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "RedrawHandle request after unmount must redraw nothing"
+    );
+}
+
+#[test]
+fn canvas_accessibility_interpolated_text_strips_bidi_isolates() {
+    use waterui_accessibility::AccessibilityRole;
+    use waterui_core::Str;
+    use waterui_text::{StyledStr, Text};
+
+    let scene = mount(Canvas::new(move |cx| {
+        cx.accessibility(
+            super::AccessibilityElement::new(
+                1,
+                Rect::from_size(Size::new(30.0, 50.0)),
+                AccessibilityRole::Button,
+            )
+            .label(Text::verbatim("\u{2068}Jan\u{2069}"))
+            .value(Text::verbatim("$\u{2068}120\u{2069}")),
+        );
+        cx.accessibility(
+            super::AccessibilityElement::new(
+                2,
+                Rect::from_size(Size::new(30.0, 50.0)),
+                AccessibilityRole::Text,
+            )
+            .label(StyledStr::plain("\u{2068}Feb\u{2069}")),
+        );
+    }));
+
+    let children = scene.view.accessibility_children();
+    assert_eq!(children.len(), 2);
+    assert_eq!(children[0].label().map(Str::as_str), Some("Jan"));
+    assert_eq!(children[0].value().map(Str::as_str), Some("$120"));
+    assert_eq!(children[1].label().map(Str::as_str), Some("Feb"));
 }

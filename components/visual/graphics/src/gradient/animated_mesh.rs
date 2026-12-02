@@ -76,7 +76,7 @@ impl AnimatedMeshGradientConfig {
     /// `0.0`.
     #[must_use]
     pub fn speed(mut self, speed: f32) -> Self {
-        self.speed = checked_speed(speed);
+        self.speed = super::checked_speed("AnimatedMeshGradient", speed);
         self
     }
 
@@ -359,17 +359,6 @@ fn preset(
     }
 }
 
-/// `speed` when valid; otherwise `0.0`, which holds the gradient still.
-fn checked_speed(speed: f32) -> f32 {
-    if speed.is_finite() && speed >= 0.0 {
-        return speed;
-    }
-    contract_violation!(
-        "AnimatedMeshGradient speed must be finite and >= 0.0, got {speed}; 0.0 is used"
-    );
-    0.0
-}
-
 /// `warp` when valid; otherwise `0.0`, which leaves the vertices on the grid.
 fn checked_warp(warp: f32) -> f32 {
     if warp.is_finite() && warp >= 0.0 {
@@ -424,10 +413,13 @@ impl View for AnimatedMeshGradient {
         Canvas::new(move |cx| {
             let size = cx.size();
             let clock = cx.time();
-            // Only an animating gradient observes the clock, so a gradient
-            // held at speed 0 presents no frames; the region re-records when
-            // the speed crosses zero.
-            let animating = config.map(|config| config.speed > 0.0);
+            let reduce_motion = cx.reduce_motion();
+            // Only an animating gradient with reduced motion off observes the
+            // clock, so speed 0 or `ReduceMotion(true)` presents no frames;
+            // the region re-records when either condition changes.
+            let animating = config
+                .zip(&reduce_motion)
+                .map(|(config, reduced)| config.speed > 0.0 && !reduced);
             cx.scope(animating, move |cx, animating: &bool| {
                 let elapsed: Computed<f64> = if *animating {
                     clock.map(|time| time.as_secs_f64()).computed()
@@ -527,6 +519,71 @@ mod tests {
                 .palette
                 .iter()
                 .all(|color| color.components[3] == 1.0)
+        );
+    }
+
+    #[test]
+    fn reduce_motion_holds_animated_mesh_still() {
+        use core::time::Duration;
+        use nami::binding;
+        use waterui_structural_transition::ReduceMotion;
+
+        use crate::backend::{CanvasSession, CanvasView, NextFrame, SceneFrame, SceneUpdate};
+        use crate::draw::{Content, Instant, LayoutSize};
+        use crate::scene::resources::tests::null_resources;
+
+        let reduced = binding(true);
+        let mut env = Environment::new();
+        env.insert(ReduceMotion::new(reduced.clone()));
+
+        let view = AnimatedMeshGradient::new(AnimatedMeshGradientConfig::aqua_bloom().speed(1.0));
+        let body = view.body(&env).body(&env);
+        let native = Box::new(body) as Box<dyn core::any::Any>;
+        let mut leaf = *native
+            .downcast::<CanvasView>()
+            .unwrap_or_else(|_| panic!("AnimatedMeshGradient::body lowers to CanvasView"));
+        let (resources, _events) = null_resources();
+        let mut session = CanvasSession::new();
+        let t0 = Instant::now();
+        let mut first_next = NextFrame::Perpetual;
+        let _content = Content::record(&LayoutSize::new(), |recorder| {
+            first_next = leaf.record(
+                &mut session,
+                recorder,
+                &resources,
+                SceneFrame::new(120.0, 80.0, 1.0, t0),
+            );
+        });
+        assert_eq!(
+            first_next,
+            NextFrame::Idle,
+            "ReduceMotion(true) must hold AnimatedMeshGradient idle"
+        );
+
+        reduced.set(false);
+        assert_eq!(
+            leaf.prepare(
+                &mut session,
+                &resources,
+                SceneFrame::new(120.0, 80.0, 1.0, t0 + Duration::from_millis(16)),
+            ),
+            SceneUpdate::Retained {
+                next: NextFrame::Perpetual,
+            },
+            "disabling ReduceMotion must resume perpetual animation"
+        );
+
+        reduced.set(true);
+        assert_eq!(
+            leaf.prepare(
+                &mut session,
+                &resources,
+                SceneFrame::new(120.0, 80.0, 1.0, t0 + Duration::from_millis(32)),
+            ),
+            SceneUpdate::Retained {
+                next: NextFrame::Idle,
+            },
+            "re-enabling ReduceMotion must return AnimatedMeshGradient to idle"
         );
     }
 }

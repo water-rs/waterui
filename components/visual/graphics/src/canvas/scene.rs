@@ -36,7 +36,7 @@ use crate::canvas::text::TextPlacement;
 use crate::draw::{
     self, Draw as _, FontId, ImageId, Instant, Recorder, ResourceError, ShapeData, kurbo,
 };
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate};
 #[cfg(feature = "text")]
 use crate::scene::resources::RegisteredText;
 use crate::scene::resources::{HeldResources, RecordingResources, SceneResources};
@@ -587,14 +587,19 @@ impl CanvasScene {
         }
     }
 
-    /// Follows the box, and the frame clock while something observes it.
+    /// Follows the box, scale factor, and frame clock while something observes it.
     fn follow(&mut self, frame: SceneFrame) {
-        let mounted = *self.mounted.get_or_insert(frame.time);
+        let time = frame.time();
+        let mounted = *self.mounted.get_or_insert(time);
         self.shared
-            .advance_clocks(frame.time.saturating_duration_since(mounted));
-        let size = Size::new(frame.width, frame.height);
+            .advance_clocks(time.saturating_duration_since(mounted));
+        let size = frame.size();
         if self.shared.size.snapshot() != size {
             self.shared.size.set(&Context::from(size));
+        }
+        let scale_factor = frame.scale_factor();
+        if self.shared.scale_factor.snapshot().to_bits() != scale_factor.to_bits() {
+            self.shared.scale_factor.set(&Context::from(scale_factor));
         }
     }
 
@@ -687,7 +692,7 @@ impl CanvasScene {
         self.shared.frame_request()
     }
 
-    pub(crate) fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
+    pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
         self.shared.set_invalidator(invalidator);
     }
 

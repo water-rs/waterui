@@ -464,6 +464,7 @@ fn trials() -> Vec<Trial> {
     tests.extend(owner_lifetimes::trials());
     tests.extend(scroll::trials());
     tests.extend(pager::trials());
+    tests.extend(resizable_split::trials());
     tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
     tests.extend(apple_content::trials());
@@ -22661,6 +22662,115 @@ mod pager {
             .downcast_ref::<PagerView>()
             .expect("Pager renders PagerView");
         assert!(pager.indicator_view().isHidden());
+    }
+}
+
+/// Native `ResizableSplit` trials covering orientation, divider styles,
+/// two-way fraction binding, and per-pane minimum size constraints.
+mod resizable_split {
+    use libtest_mimic::Trial;
+    use waterui::component::text;
+    use waterui::layout::{ResizableSplit, SplitDividerStyle, SplitOrientation, SplitPane};
+    use waterui::reactive::binding;
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::ResizableSplitView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::ResizableSplitView;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "resizable_split::horizontal_two_pane_sync_and_min_sizes",
+                || {
+                    assert_horizontal_two_pane();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "resizable_split::vertical_three_pane_and_thick_divider",
+                || {
+                    assert_vertical_three_pane();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn assert_horizontal_two_pane() {
+        let split = binding(0.35_f32);
+        let leaf = resolve::render(
+            ResizableSplit::horizontal(
+                &split,
+                (
+                    SplitPane::new(text("Sidebar")).min_size(100.0),
+                    SplitPane::new(text("Editor")).min_size(120.0),
+                ),
+            )
+            .divider_style(SplitDividerStyle::Thin),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 2);
+        assert!(view.is_vertical_dividers());
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize};
+            view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(401.0, 240.0)));
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_core_foundation::{CGPoint, CGRect, CGSize};
+            view.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(401.0, 240.0)));
+            view.layoutIfNeeded();
+        }
+
+        // Programmatic binding change updates the native split view.
+        split.set(0.6);
+        let fractions = view.fractions();
+        assert_eq!(fractions.len(), 1);
+        assert!(
+            (fractions[0] - 0.6).abs() < 0.03,
+            "expected ~0.6 after binding set, got {}",
+            fractions[0]
+        );
+
+        // Moving divider past the leading pane's 100pt minimum clamps to ~0.25.
+        view.set_divider_position(0, 20.0);
+        assert!(
+            split.snapshot() >= 0.24 && split.snapshot() <= 0.27,
+            "expected clamp at ~0.25, got {}",
+            split.snapshot()
+        );
+    }
+
+    fn assert_vertical_three_pane() {
+        let dividers = binding(vec![0.25_f32, 0.75_f32]);
+        let leaf = resolve::render(
+            ResizableSplit::panes(
+                SplitOrientation::Vertical,
+                &dividers,
+                (text("Top"), text("Middle"), text("Bottom")),
+            )
+            .divider_style(SplitDividerStyle::Thick),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit::panes renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 3);
+        assert!(!view.is_vertical_dividers());
+        assert!(
+            view.divider_thickness() > 1.0,
+            "thick divider should be wider than 1pt, got {}",
+            view.divider_thickness()
+        );
     }
 }
 

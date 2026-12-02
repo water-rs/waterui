@@ -12,7 +12,7 @@ use super::accessibility::CanvasAccessibilityElement;
 use super::scene::CanvasScene;
 pub use super::scene::CanvasSession;
 use crate::draw::Recorder;
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate, canvas_stretch_axis};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate, canvas_stretch_axis};
 use crate::scene::resources::SceneResources;
 
 /// A mounted canvas, as a backend receives it: the raw leaf
@@ -67,9 +67,9 @@ impl CanvasView {
         self.scene.record(session, recorder, resources, frame)
     }
 
-    /// Installs the callback a structural or clock change asks for a frame
+    /// Installs the redraw handle a structural or clock change asks for a frame
     /// through, or clears it on unmount.
-    pub fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
+    pub fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
         self.scene.set_invalidator(invalidator);
     }
 

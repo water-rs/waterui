@@ -1171,3 +1171,19 @@ button("Filters")
         .on_dismiss(|| {}),
     )
 ```
+
+### `ResizableSplit`
+
+`ResizableSplit` divides space across two or more panes separated by draggable dividers whose normalized positions (`0.0..=1.0`) live in a two-way `Binding`. Use `ResizableSplit::horizontal(&fraction, (a, b))` or `ResizableSplit::vertical(&fraction, (a, b))` for two panes, or `ResizableSplit::panes(orientation, &positions, (a, b, c))` for three or more. Wrap panes in `SplitPane::new(view).min_size(pts)` for per-pane minimum extents, and choose divider appearance with `.divider_style(SplitDividerStyle::Thin | Thick)` (an attribute, never a separate component). Realized natively with `NSSplitView` on macOS, draggable `UIView` split handles on iOS, and cursor-afforded draggable splitters with AccessKit `Splitter` nodes on Hydrolysis.
+
+```rust
+let split = binding(0.35_f32);
+ResizableSplit::horizontal(
+    &split,
+    (
+        SplitPane::new(text("Sidebar")).min_size(160.0),
+        SplitPane::new(text("Editor")).min_size(240.0),
+    ),
+)
+.divider_style(SplitDividerStyle::Thin)
+```
