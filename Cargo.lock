@@ -13168,7 +13168,7 @@ dependencies = [
 [[package]]
 name = "waterui-map-gpu"
 version = "0.3.0"
-source = "git+https://github.com/water-rs/map-gpu?branch=chore%2Fcherenkov-0-1#9887feec4672670942281d6179e2f5ecc1228835"
+source = "git+https://github.com/water-rs/map-gpu?branch=main#f07262c1148fc438ee66c8f5db1b6a1c92a86c84"
 dependencies = [
  "arc-swap",
  "blocking",
