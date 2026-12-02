@@ -489,7 +489,7 @@ fn register_divider_accessibility<E: TextEngine>(
     }
 }
 
-#[cfg(feature = "accessibility")]
+#[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
 pub fn emit_resizable_split_accessibility<E: TextEngine>(
     renderer: &mut SemanticCore<E>,
     state: &Rc<RefCell<ResizableSplitRenderState<E>>>,
