@@ -6202,7 +6202,6 @@ dependencies = [
  "waterkit-permission",
  "waterui",
  "waterui-icons-lucide",
- "waterui-map",
  "waterui-map-gpu",
  "waterui-url",
 ]
@@ -13066,6 +13065,7 @@ dependencies = [
  "waterui-macros",
  "waterui-map",
  "waterui-markdown",
+ "waterui-math",
  "waterui-media",
  "waterui-meta",
  "waterui-navigation",
