@@ -12845,6 +12845,7 @@ dependencies = [
  "waterui-accessibility",
  "waterui-core",
  "waterui-layout",
+ "waterui-shape",
  "waterui-signal",
  "waterui-svg",
  "waterui-testing",

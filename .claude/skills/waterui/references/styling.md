@@ -390,13 +390,17 @@ mdi::check_circle()
 mdi::delete().icon_size(20.0)
 mdi::flag().foreground(Accent)                      // theme color
 lucide::star().foreground(Color::srgb_hex("#F59E0B"))
+lucide::arrow_left().auto_mirror(false)             // directional icons mirror in RTL by default
 ```
 
 Every pack function returns `waterui_icon::Icon` from a `snake_case` name
 (`account-circle` → `account_circle()`, `fa::solid::house()`); whether it draws from
 an SVG path or a webfont glyph is controlled by the pack's feature rather than a
 separate type. Colour uses `.foreground(..)`, size flows from the shared `IconSize`
-channel (`.icon_size(..)`, defaulting to `24.0` points). Font Awesome's default
+channel (`.icon_size(..)`, defaulting to `24.0` points). Directional pack icons
+mirror horizontally under `LayoutDirection::RightToLeft` by default without altering
+accessibility semantics; call `.auto_mirror(..)` with a `bool` or reactive boolean
+signal to override. Font Awesome's default
 `webfont` mode draws from bundled Font Awesome fonts (`fa-solid-900.ttf`,
 `fa-regular-400.ttf`, `fa-brands-400.ttf`); its `svg` feature needs no font.
 

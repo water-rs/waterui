@@ -224,4 +224,123 @@ mod svg_sizing {
             bounds.height()
         );
     }
+
+    fn rtl_directional_svg_icon_view() -> impl waterui::View {
+        waterui::env::with(
+            Icon::from_path("M4 4L20 12L4 20Z", 24.0, 24.0)
+                .auto_mirror(true)
+                .a11y_label("Forward"),
+            waterui::prelude::LayoutDirection::RightToLeft,
+        )
+    }
+
+    #[waterui::test(rtl_directional_svg_icon_view)]
+    fn rtl_directional_svg_icon_keeps_accessibility_semantics(app: &mut SemanticApp) {
+        assert_eq!(
+            app.query().role(Role::IMAGE).label("Forward").all().len(),
+            1
+        );
+    }
+
+    fn rtl_directional_glyph_button_view() -> impl waterui::View {
+        waterui::env::with(
+            waterui::component::button(waterui::component::label("Back").icon(Icon::from_glyph(
+                super::IconGlyph::new(super::PUA_CODEPOINT, "Roboto").with_auto_mirror(true),
+            )))
+            .action(|| {}),
+            waterui::prelude::LayoutDirection::RightToLeft,
+        )
+    }
+
+    #[waterui::test(rtl_directional_glyph_button_view)]
+    fn rtl_directional_glyph_button_keeps_control_semantics(app: &mut SemanticApp) {
+        assert_eq!(app.query().role(Role::BUTTON).label("Back").all().len(), 1);
+        app.query().role(Role::IMAGE).assert_not_exists();
+        app.query()
+            .label(super::PUA_CODEPOINT.to_string())
+            .assert_not_exists();
+    }
+
+    fn horizontal_ink_centroid(snapshot: &waterui_testing::Snapshot) -> f64 {
+        let width = snapshot.width();
+        let height = snapshot.height();
+        let pixels = snapshot.rgba8();
+        let bg = [pixels[0], pixels[1], pixels[2], pixels[3]];
+        let mut weighted_x = 0.0_f64;
+        let mut total_weight = 0.0_f64;
+        for y in 0..height {
+            for x in 0..width {
+                let idx = (y as usize * width as usize + x as usize) * 4;
+                let diff = (i32::from(pixels[idx]) - i32::from(bg[0])).abs()
+                    + (i32::from(pixels[idx + 1]) - i32::from(bg[1])).abs()
+                    + (i32::from(pixels[idx + 2]) - i32::from(bg[2])).abs();
+                if diff > 16 {
+                    let weight = f64::from(diff);
+                    weighted_x = (f64::from(x) + 0.5).mul_add(weight, weighted_x);
+                    total_weight += weight;
+                }
+            }
+        }
+        assert!(
+            total_weight > 0.0,
+            "rendered icon frame should not be blank"
+        );
+        weighted_x / total_weight
+    }
+
+    #[waterui::test(theme = TestStyle::new(), viewport = (48, 48))]
+    fn rtl_auto_mirror_flips_directional_svg_and_respects_reactive_override(
+        ui: waterui_testing::UiBuilder,
+    ) {
+        use core::time::Duration;
+        use waterui::Binding;
+        use waterui::graphics::color::Color;
+        use waterui::prelude::LayoutDirection;
+
+        let ltr = ui
+            .clone()
+            .mount_offscreen(|| {
+                waterui::env::with(
+                    Icon::from_path("M4 4L20 12L4 20Z", 24.0, 24.0)
+                        .auto_mirror(true)
+                        .foreground(Color::red()),
+                    LayoutDirection::LeftToRight,
+                )
+            })
+            .snapshot();
+
+        let mirror = Binding::new(true);
+        let mirror_for_view = mirror.clone();
+        let mut rtl_app = ui.mount_offscreen(move || {
+            waterui::env::with(
+                Icon::from_path("M4 4L20 12L4 20Z", 24.0, 24.0)
+                    .auto_mirror(mirror_for_view.clone())
+                    .foreground(Color::red()),
+                LayoutDirection::RightToLeft,
+            )
+        });
+
+        let rtl_mirrored = rtl_app.snapshot();
+        assert_ne!(
+            rtl_mirrored.rgba8(),
+            ltr.rgba8(),
+            "auto-mirrored icon in RTL must differ visually from LTR"
+        );
+        let center = f64::from(ltr.width()) / 2.0;
+        let ltr_centroid = horizontal_ink_centroid(&ltr);
+        let rtl_centroid = horizontal_ink_centroid(&rtl_mirrored);
+        assert!(
+            ltr_centroid < center && rtl_centroid > center,
+            "expected LTR centroid ({ltr_centroid}) < {center} < RTL centroid ({rtl_centroid})"
+        );
+
+        mirror.set(false);
+        rtl_app.pump_for(Duration::from_millis(50));
+        let rtl_unmirrored = rtl_app.snapshot();
+        assert_eq!(
+            rtl_unmirrored.rgba8(),
+            ltr.rgba8(),
+            "disabling auto_mirror reactively in RTL must match LTR"
+        );
+    }
 }

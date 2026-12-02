@@ -136,3 +136,122 @@ fn unsized_lucide_icon_defaults_to_viewbox_size(app: &mut OffscreenApp) {
         bounds.height()
     );
 }
+
+fn rtl_arrow_left_view() -> impl waterui::View {
+    waterui::env::with(
+        waterui_icons_lucide::arrow_left().a11y_label("Back"),
+        waterui::prelude::LayoutDirection::RightToLeft,
+    )
+}
+
+#[waterui::test(rtl_arrow_left_view)]
+fn rtl_lucide_directional_icon_keeps_accessibility_semantics(app: &mut SemanticApp) {
+    assert_eq!(app.query().role(Role::IMAGE).label("Back").all().len(), 1);
+    app.query().label("arrow-left").assert_not_exists();
+}
+
+#[waterui::test(theme = TestStyle::new(), viewport = (48, 48))]
+fn lucide_directional_default_mirrors_in_rtl_and_non_directional_does_not(
+    ui: waterui_testing::UiBuilder,
+) {
+    use core::time::Duration;
+    use waterui::Binding;
+    use waterui::graphics::color::Color;
+    use waterui::prelude::LayoutDirection;
+
+    let arrow_ltr = ui
+        .clone()
+        .mount_offscreen(|| {
+            waterui::env::with(
+                waterui_icons_lucide::arrow_left().foreground(Color::red()),
+                LayoutDirection::LeftToRight,
+            )
+        })
+        .snapshot();
+
+    let arrow_rtl = ui
+        .clone()
+        .mount_offscreen(|| {
+            waterui::env::with(
+                waterui_icons_lucide::arrow_left().foreground(Color::red()),
+                LayoutDirection::RightToLeft,
+            )
+        })
+        .snapshot();
+    assert_ne!(
+        arrow_rtl.rgba8(),
+        arrow_ltr.rgba8(),
+        "lucide::arrow_left() must mirror by default under RTL"
+    );
+
+    let mirror = Binding::new(false);
+    let mirror_for_view = mirror.clone();
+    let mut arrow_override_app = ui.clone().mount_offscreen(move || {
+        waterui::env::with(
+            waterui_icons_lucide::arrow_left()
+                .auto_mirror(mirror_for_view.clone())
+                .foreground(Color::red()),
+            LayoutDirection::RightToLeft,
+        )
+    });
+    assert_eq!(
+        arrow_override_app.snapshot().rgba8(),
+        arrow_ltr.rgba8(),
+        ".auto_mirror(false) must keep lucide::arrow_left() unmirrored in RTL"
+    );
+
+    mirror.set(true);
+    arrow_override_app.pump_for(Duration::from_millis(50));
+    assert_eq!(
+        arrow_override_app.snapshot().rgba8(),
+        arrow_rtl.rgba8(),
+        "reactive Binding<bool> true must mirror lucide::arrow_left() in RTL"
+    );
+
+    let house_ltr = ui
+        .clone()
+        .mount_offscreen(|| {
+            waterui::env::with(
+                waterui_icons_lucide::house().foreground(Color::red()),
+                LayoutDirection::LeftToRight,
+            )
+        })
+        .snapshot();
+    let house_rtl = ui
+        .clone()
+        .mount_offscreen(|| {
+            waterui::env::with(
+                waterui_icons_lucide::house().foreground(Color::red()),
+                LayoutDirection::RightToLeft,
+            )
+        })
+        .snapshot();
+    assert_eq!(
+        house_rtl.rgba8(),
+        house_ltr.rgba8(),
+        "non-directional lucide::house() must not mirror in RTL"
+    );
+
+    let share_ltr = ui
+        .clone()
+        .mount_offscreen(|| {
+            waterui::env::with(
+                waterui_icons_lucide::share().foreground(Color::red()),
+                LayoutDirection::LeftToRight,
+            )
+        })
+        .snapshot();
+    let share_rtl = ui
+        .mount_offscreen(|| {
+            waterui::env::with(
+                waterui_icons_lucide::share().foreground(Color::red()),
+                LayoutDirection::RightToLeft,
+            )
+        })
+        .snapshot();
+    assert_eq!(
+        share_rtl.rgba8(),
+        share_ltr.rgba8(),
+        "symmetric lucide::share() must not mirror in RTL"
+    );
+}
