@@ -358,6 +358,25 @@ impl OnEvent {
         event.into_on_event(handler)
     }
 
+    /// Creates a pair of hover enter (`true`) and exit (`false`) handlers
+    /// backed by one shared [`EventHandler<bool, Args>`].
+    #[must_use]
+    pub fn hover<Args>(handler: impl EventHandler<bool, Args>) -> (Self, Self) {
+        let shared = Rc::new(RefCell::new(boxed_event_handler(handler)));
+        let on_enter = {
+            let shared = Rc::clone(&shared);
+            Self {
+                event: Event::HoverEnter,
+                handler: Box::new(move |env: &Environment| (shared.borrow_mut())(true, env)),
+            }
+        };
+        let on_exit = Self {
+            event: Event::HoverExit,
+            handler: Box::new(move |env: &Environment| (shared.borrow_mut())(false, env)),
+        };
+        (on_enter, on_exit)
+    }
+
     /// Creates a repeatable handler for pointer enter events (carries no payload).
     #[must_use]
     pub fn hover_enter<Args>(handler: impl Handler<Args, ()>) -> Self {
@@ -693,6 +712,30 @@ mod tests {
 
         assert_eq!(*seen.borrow(), Some(Point::new(12.0, 34.0)));
         assert_eq!(total.snapshot(), 1);
+    }
+
+    #[test]
+    fn hover_handler_emits_true_on_enter_and_false_on_exit() {
+        use super::{Event, OnEvent};
+
+        let transitions = Rc::new(RefCell::new(Vec::new()));
+        let count = Binding::i32(0);
+        let (mut on_enter, mut on_exit) = OnEvent::hover({
+            let transitions = Rc::clone(&transitions);
+            move |hovered: bool, State(count): State<Binding<i32>>| {
+                transitions.borrow_mut().push(hovered);
+                *count.get_mut() += 1;
+            }
+        });
+        assert_eq!(on_enter.event(), Event::HoverEnter);
+        assert_eq!(on_exit.event(), Event::HoverExit);
+
+        let env = Environment::new().extending(State(count.clone()));
+        on_enter.handle(&env);
+        on_exit.handle(&env);
+
+        assert_eq!(&*transitions.borrow(), &[true, false]);
+        assert_eq!(count.snapshot(), 2);
     }
 
     #[test]

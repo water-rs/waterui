@@ -517,7 +517,7 @@ web, graphics, and data rows live in [references/media.md](references/media.md).
 | Layout | `hstack` `vstack` `zstack` `scroll` `spacer` `grid` `absolute` `overlay` `Divider` |
 | Controls | `button` `toggle` `slider` `stepper` `field`/`TextField` `progress` `Picker` |
 | Menus | `Menu` `Command` `.context_menu` `Shortcut` `GlobalShortcut` |
-| Interaction | `.on_tap` `.gesture` `TapGesture` `LongPressGesture` `DragGesture` `.draggable` `.drop_destination` `.on_hover_enter` `.cursor` |
+| Interaction | `.on_tap` `.gesture` `TapGesture` `LongPressGesture` `DragGesture` `.draggable` `.drop_destination` `.on_hover` `.on_hover_enter` `.on_hover_exit` `.on_hover_move` `.cursor` |
 | Text | `text` `text!` `StyledStr` `Code` `RichText` `include_markdown!` `FlowMarkdown` |
 | Collections | `List` `ForEach` `Lazy` `StateList` `SignalCollection` `ScrollController` `Table` `TableColumn` `TableSort` `SortDirection` `table` `col` |
 | Content | `Avatar` `Link` `Disclosure` `.badge(n)` `loading()` |

@@ -648,6 +648,24 @@ pub trait ViewExt: View + Sized {
         Metadata::new(self, OnEvent::new(event, handler))
     }
 
+    /// Adds a handler that triggers when the cursor enters or exits this view's
+    /// bounds, delivering `true` on enter and `false` on exit as the handler's
+    /// first argument.
+    ///
+    /// Prefer this over paired [`on_hover_enter`](Self::on_hover_enter) /
+    /// [`on_hover_exit`](Self::on_hover_exit) calls when mirroring hover state
+    /// into a `Binding<bool>` or reacting to hover transitions.
+    ///
+    /// Only affects platforms with cursor support (macOS, iPadOS with trackpad,
+    /// Android API 24+).
+    fn on_hover<H, Args>(self, handler: H) -> Metadata<OnEvent, Metadata<OnEvent, Self>>
+    where
+        H: EventHandler<bool, Args>,
+    {
+        let (on_enter, on_exit) = OnEvent::hover(handler);
+        Metadata::new(Metadata::new(self, on_enter), on_exit)
+    }
+
     /// Adds a handler that triggers when the cursor enters this view's bounds.
     ///
     /// This event can fire multiple times as the cursor moves in and out of the view.

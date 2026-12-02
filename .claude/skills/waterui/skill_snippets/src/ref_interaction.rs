@@ -191,8 +191,7 @@ pub fn interaction_block_06() -> impl View {
     let is_hovered = Binding::bool(false);
 
     card()
-        .on_hover_enter(|State(hovered): State<Binding<bool>>| hovered.set(true))
-        .on_hover_exit(|State(hovered): State<Binding<bool>>| hovered.set(false))
+        .on_hover(|hovered: bool, State(is_hovered): State<Binding<bool>>| is_hovered.set(hovered))
         .state(&is_hovered)
 }
 
