@@ -45,8 +45,8 @@ use suiteki::Str;
 #[cfg(feature = "capture")]
 use waterui_capture::{CaptureHandle, CaptureScope};
 use waterui_layout::{
-    AspectRatio, ContentMode, HorizontalAlignmentGuide, IgnoreSafeArea, LayoutPriority, Overlay,
-    ReportSize, VerticalAlignmentGuide,
+    AspectRatio, ContentMode, EdgeSet, HorizontalAlignmentGuide, IgnoreSafeArea, LayoutPriority,
+    Overlay, ReportSize, VerticalAlignmentGuide,
     frame::Frame,
     padding::{EdgeInsets, Padding},
     stack::Alignment,
@@ -899,6 +899,23 @@ pub trait ViewExt: View + Sized {
     /// Adds padding on the top and bottom edges only.
     fn padding_vertical(self, value: impl IntoSignalF32) -> Padding<Self> {
         Padding::new(value.into_signal_f32().map(EdgeInsets::vertical), self)
+    }
+
+    /// Adds `value` points of padding on every edge in `edges` (zero elsewhere).
+    ///
+    /// Combine edges with `|` (for example, `EdgeSet::LEADING | EdgeSet::TOP`).
+    fn padding_on(self, edges: EdgeSet, value: impl IntoSignalF32) -> Padding<Self> {
+        Padding::new(
+            value.into_signal_f32().map(move |v| {
+                EdgeInsets::new(
+                    if edges.top { v } else { 0.0 },
+                    if edges.leading { v } else { 0.0 },
+                    if edges.bottom { v } else { 0.0 },
+                    if edges.trailing { v } else { 0.0 },
+                )
+            }),
+            self,
+        )
     }
 
     /// Adds default padding to this view.
@@ -2531,5 +2548,23 @@ mod tests {
             .abs()
                 < f32::EPSILON
         );
+    }
+
+    #[test]
+    fn padding_on_maps_selected_edges_and_tracks_signal() {
+        use nami::{Binding, Signal as _};
+        use waterui_layout::{EdgeSet, padding::EdgeInsets};
+
+        let amount = Binding::new(8.0_f32);
+        let (edges, ()) =
+            ().padding_on(EdgeSet::LEADING | EdgeSet::TOP, amount.clone())
+                .into_inner();
+        assert_eq!(edges.snapshot(), EdgeInsets::new(8.0, 8.0, 0.0, 0.0));
+
+        amount.set(12.0);
+        assert_eq!(edges.snapshot(), EdgeInsets::new(12.0, 12.0, 0.0, 0.0));
+
+        let (trailing, ()) = ().padding_on(EdgeSet::TRAILING, 6.0).into_inner();
+        assert_eq!(trailing.snapshot(), EdgeInsets::new(0.0, 0.0, 0.0, 6.0));
     }
 }

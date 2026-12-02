@@ -87,13 +87,16 @@ Common modifiers on stacks:
 .spacing(8.0)
 .leading()   // or .alignment(Leading); hstack aligns vertically: .top() / .centered() / .bottom()
 .padding()  /  .padding_with(16.0)  /  .padding_with(EdgeInsets::vertical(10.0).with_horizontal(16.0))
+.padding_on(EdgeSet::TOP, 8.0)  /  .padding_on(EdgeSet::LEADING | EdgeSet::TOP, 12.0)
 ```
 
 `.padding()` is 14 pt on every edge. `.padding_with` takes `impl IntoComputed<EdgeInsets>`: a
 bare number (every edge), a `[top, leading, bottom, trailing]` array, an `EdgeInsets` (using
 `EdgeInsets::vertical(v)` / `EdgeInsets::horizontal(h)` and `.with_horizontal(h)` /
 `.with_vertical(v)` / `.with_top(..)` for named axes), or a signal of one.
-`.padding_horizontal(x)` / `.padding_vertical(x)` pad one axis. Bare `(v, h)` pairs do not
+`.padding_horizontal(x)` / `.padding_vertical(x)` pad one axis, and `.padding_on(edges, x)`
+pads any `EdgeSet` combination (`TOP`, `LEADING`, `BOTTOM`, `TRAILING`, `HORIZONTAL`,
+`VERTICAL`, combined with `|`) with a signal-valued amount. Bare `(v, h)` pairs do not
 convert to `EdgeInsets` — always name both axes. The array order is `[top, leading, bottom,
 trailing]` (SwiftUI's order, not CSS).
 
