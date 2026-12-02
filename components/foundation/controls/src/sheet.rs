@@ -360,7 +360,7 @@ mod tests {
 
     #[test]
     fn user_dismiss_respects_dismissible_and_invokes_on_dismiss() {
-        let presented = Binding::new(true);
+        let presented = Binding::bool(true);
         let calls = Rc::new(Cell::new(0_u32));
         let calls_ref = Rc::clone(&calls);
 
@@ -381,7 +381,7 @@ mod tests {
 
     #[test]
     fn dismiss_handle_closes_without_invoking_on_dismiss() {
-        let presented = Binding::new(true);
+        let presented = Binding::bool(true);
         let calls = Rc::new(Cell::new(0_u32));
         let calls_ref = Rc::clone(&calls);
         let sheet =
@@ -458,7 +458,7 @@ mod tests {
             }
         }
 
-        let presented = Binding::new(true);
+        let presented = Binding::bool(true);
         let view = SheetView::new((), Sheet::new(&presented, || ProbeSheetContent));
         let mut backend = CapturingBackend { seen: None };
         view.dispatch(&mut backend, &Environment::new(), ());

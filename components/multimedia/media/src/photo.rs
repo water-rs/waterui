@@ -1268,7 +1268,7 @@ mod tests {
     #[test]
     fn source_subscription_and_appear_start_each_url_once() {
         let replacement = Url::from_file_path_str("/photos/replacement.png");
-        let source = Binding::new(Url::from_file_path_str("/photos/initial.png"));
+        let source = Binding::container(Url::from_file_path_str("/photos/initial.png"));
         let signal = EmitsDuringSubscription {
             source: source.clone(),
             replacement: replacement.clone(),
@@ -1306,7 +1306,7 @@ mod tests {
         let ledger = ContentLedger::new();
         env.insert(ledger.clone());
         let initial = Url::from_file_path_str("/photos/initial.png");
-        let source = Binding::new(initial.clone());
+        let source = Binding::container(initial.clone());
         let load_state = Rc::new(RefCell::new(PhotoLoadState::default()));
         let owe = move |url: &Url| ContentLedger::owe::<Photo>(&env, url.as_str().to_owned());
 
@@ -1466,11 +1466,7 @@ mod tests {
 
     fn settle_frame(content: &mut CanvasView, resources: &SceneResources) {
         let mut session = CanvasSession::new();
-        let frame = SceneFrame {
-            width: 8.0,
-            height: 8.0,
-            time: Instant::now(),
-        };
+        let frame = SceneFrame::new(8.0, 8.0, 1.0, Instant::now());
         let recorded = Content::record(&LayoutSize::new(), |recorder| {
             content.record(&mut session, recorder, resources, frame);
         });

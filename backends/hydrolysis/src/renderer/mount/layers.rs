@@ -1647,11 +1647,12 @@ fn mount_canvas<T: LayerTarget<E>, E: crate::text::TextEngine>(
         clippy::cast_possible_truncation,
         reason = "canvas sizes are logical points well inside f32"
     )]
-    let scene_frame = waterui_graphics::backend::SceneFrame {
-        width: source.bounds.width() as f32,
-        height: source.bounds.height() as f32,
-        time: source.time,
-    };
+    let scene_frame = waterui_graphics::backend::SceneFrame::new(
+        source.bounds.width() as f32,
+        source.bounds.height() as f32,
+        crate::num_cast::f64_as_f32(cx.display_scale),
+        source.time,
+    );
     let update = {
         let mut rt = source.runtime.borrow_mut();
         let CanvasRuntime { view, session, .. } = &mut *rt;
@@ -1694,11 +1695,12 @@ fn mount_shader_paint<T: LayerTarget<E>, E: crate::text::TextEngine>(
         clippy::cast_possible_truncation,
         reason = "shader paint sizes are logical points well inside f32"
     )]
-    let scene_frame = waterui_graphics::backend::SceneFrame {
-        width: source.bounds.width() as f32,
-        height: source.bounds.height() as f32,
-        time: source.time,
-    };
+    let scene_frame = waterui_graphics::backend::SceneFrame::new(
+        source.bounds.width() as f32,
+        source.bounds.height() as f32,
+        crate::num_cast::f64_as_f32(cx.display_scale),
+        source.time,
+    );
     let update = {
         let mut rt = source.runtime.borrow_mut();
         let ShaderPaintRuntime { scene, session, .. } = &mut *rt;

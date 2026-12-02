@@ -173,6 +173,7 @@ fn facade_features() {
         ("dialog", &["dialog"]),
         ("map", &["map"]),
         ("video", &["video", "video_player"]),
+        ("camera", &["camera"]),
         ("canvas", &["canvas"]),
         ("gpu", &["gpu_surface"]),
     ];

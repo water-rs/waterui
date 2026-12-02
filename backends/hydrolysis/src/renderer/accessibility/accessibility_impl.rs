@@ -489,6 +489,12 @@ pub enum AccessibilityActionTarget<E: crate::text::TextEngine> {
         handle: ScrollHandle,
         axis: ScrollAxis,
     },
+    SplitDivider {
+        dividers: nami::Binding<Vec<f32>>,
+        min_sizes: Vec<f32>,
+        divider_index: usize,
+        available_extent: f32,
+    },
     /// A `List` row. `ScrollIntoView` reveals the row's measured span through
     /// the list's scroll handle; `Click` resolves the activation a pointer
     /// click on the row's centre would run — the topmost gesture recognizer
@@ -2515,6 +2521,90 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             AccessibilityActionTarget::Scroll { handle, axis } => {
                 handle_accessibility_scroll_action(self, &handle, axis, action, target_node)
             }
+            AccessibilityActionTarget::SplitDivider {
+                dividers,
+                min_sizes,
+                divider_index,
+                available_extent,
+            } => {
+                const STEP: f32 = 0.05;
+                let current = dividers.snapshot();
+                let resolved = waterui_layout::resizable_split::resolve_split_fractions(
+                    &current,
+                    &min_sizes,
+                    available_extent,
+                );
+                let Some(&cur_fraction) = resolved.get(divider_index) else {
+                    return false;
+                };
+                match action {
+                    AccessibilityAction::Increment => {
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            cur_fraction + STEP,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::Decrement => {
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            cur_fraction - STEP,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::SetValue => {
+                        let parsed = match action_data {
+                            Some(accesskit::ActionData::NumericValue(value)) =>
+                            {
+                                #[allow(clippy::cast_possible_truncation)]
+                                Some(value as f32)
+                            }
+                            Some(accesskit::ActionData::Value(raw)) => {
+                                let trimmed = raw.trim();
+                                trimmed.strip_suffix('%').map_or_else(
+                                    || trimmed.parse::<f32>().ok(),
+                                    |percent| percent.trim().parse::<f32>().ok().map(|p| p / 100.0),
+                                )
+                            }
+                            _ => None,
+                        };
+                        let Some(target) = parsed else {
+                            return false;
+                        };
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            target,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::Focus => true,
+                    _ => declined_action("split divider", action),
+                }
+            }
             #[cfg(feature = "list")]
             AccessibilityActionTarget::ListRow {
                 index,
@@ -4235,6 +4325,17 @@ impl<E: crate::text::TextEngine> Clone for AccessibilityActionTarget<E> {
             Self::Scroll { handle, axis } => Self::Scroll {
                 handle: handle.clone(),
                 axis: *axis,
+            },
+            Self::SplitDivider {
+                dividers,
+                min_sizes,
+                divider_index,
+                available_extent,
+            } => Self::SplitDivider {
+                dividers: dividers.clone(),
+                min_sizes: min_sizes.clone(),
+                divider_index: *divider_index,
+                available_extent: *available_extent,
             },
             #[cfg(feature = "list")]
             Self::ListRow {

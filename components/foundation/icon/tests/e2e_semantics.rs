@@ -309,7 +309,7 @@ mod svg_sizing {
             })
             .snapshot();
 
-        let mirror = Binding::new(true);
+        let mirror = Binding::bool(true);
         let mirror_for_view = mirror.clone();
         let mut rtl_app = ui.mount_offscreen(move || {
             waterui::env::with(

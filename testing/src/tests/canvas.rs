@@ -559,7 +559,7 @@ fn canvas_child_accessibility_elements_expose_bounds_and_activate_offscreen() {
     use waterui::accessibility::{AccessibilityRole, AccessibilityState};
     use waterui::graphics::canvas::AccessibilityElement;
 
-    let active = binding(0_u64);
+    let active = waterui::Binding::u64(0);
     let mut app = ui()
         .viewport(200, 100)
         .theme(Material3::defaults())
@@ -647,4 +647,58 @@ fn canvas_child_accessibility_elements_expose_bounds_and_activate_offscreen() {
         .label("Second bar")
         .selected(true)
         .assert_exists();
+}
+
+#[test]
+fn canvas_child_accessibility_interpolated_text_strips_bidi_isolates() {
+    use waterui::accessibility::AccessibilityRole;
+    use waterui::graphics::canvas::AccessibilityElement;
+
+    let label_name = "Jan";
+    let value_amount = 120;
+    let mut app = ui()
+        .viewport(200, 100)
+        .theme(Material3::defaults())
+        .mount_offscreen(move || {
+            Canvas::new(move |cx| {
+                let bounds = Rect::new(Point::new(10.0, 10.0), Size::new(80.0, 80.0));
+                cx.accessibility(
+                    AccessibilityElement::new(1, bounds, AccessibilityRole::Button)
+                        .label(waterui::text!("{label_name}"))
+                        .value(waterui::text!("${value_amount}")),
+                );
+            })
+            .offered_label(waterui::Str::from("Bar chart"))
+        });
+
+    app.query()
+        .role(Role::BUTTON)
+        .label("Jan")
+        .value("$120")
+        .assert_exists();
+}
+
+#[test]
+fn canvas_observes_host_scale_factor() {
+    let seen = binding(0.0_f32);
+    let seen_cb = seen.clone();
+    let mut app = ui()
+        .viewport(100, 100)
+        .scale_factor(2.0)
+        .theme(Material3::defaults())
+        .mount_offscreen(move || {
+            let seen_cb = seen_cb.clone();
+            Canvas::new(move |cx| {
+                let scale = cx.scale_factor();
+                cx.keep(scale.watch(move |change| seen_cb.set(*change.value())));
+                cx.fill(cx.size().map(Rect::from_size), rgb(0.2, 0.4, 0.8));
+            })
+        });
+
+    let _snapshot = app.snapshot();
+    assert!(
+        (seen.snapshot() - 2.0).abs() < f32::EPSILON,
+        "expected Canvas Cx::scale_factor() to observe host scale_factor 2.0, got {}",
+        seen.snapshot()
+    );
 }

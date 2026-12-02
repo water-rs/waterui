@@ -1,10 +1,11 @@
 use alloc::sync::Arc;
 use core::fmt;
 
-use nami::Signal;
 use nami::watcher::BoxWatcherGuard;
-use waterui_core::contract_violation;
+use nami::{Computed, Signal};
 use waterui_core::layout::{ProposalSize, Size, StretchAxis};
+use waterui_core::{Environment, contract_violation};
+use waterui_structural_transition::ReduceMotion;
 
 use crate::draw::Instant;
 
@@ -43,17 +44,69 @@ pub fn invalidate_on_change<S: Signal>(redraw: &RedrawHandle, signal: &S) -> Box
     Box::new(signal.watch(move |_| redraw.request_redraw()))
 }
 
+/// Reads [`ReduceMotion`] from `env` as a reactive signal, defaulting to
+/// `false` when the host has not installed it.
+pub fn reduce_motion(env: &Environment) -> Computed<bool> {
+    env.get::<ReduceMotion>()
+        .map(ReduceMotion::signal)
+        .cloned()
+        .unwrap_or_else(|| Computed::constant(false))
+}
+
 /// The frame a host presents a mounted scene leaf in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneFrame {
+    width: f32,
+    height: f32,
+    scale_factor: f32,
+    time: Instant,
+}
+
+impl SceneFrame {
+    /// Creates a frame descriptor for a box of `width` by `height` logical
+    /// points on a surface at `scale_factor` physical pixels per logical point,
+    /// presented at `time`.
+    #[must_use]
+    pub const fn new(width: f32, height: f32, scale_factor: f32, time: Instant) -> Self {
+        Self {
+            width,
+            height,
+            scale_factor,
+            time,
+        }
+    }
+
     /// The width of the box the leaf draws into, in logical points.
-    pub width: f32,
-    /// The height of that box, in logical points.
-    pub height: f32,
+    #[must_use]
+    pub const fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// The height of the box the leaf draws into, in logical points.
+    #[must_use]
+    pub const fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// The size of the box the leaf draws into, in logical points.
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        Size::new(self.width, self.height)
+    }
+
+    /// The physical pixel scale factor of the target surface.
+    #[must_use]
+    pub const fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
     /// The instant of the presented frame, on the host's frame clock — the
     /// clock every animation of the host samples, which a test harness
     /// advances by pumped frames.
-    pub time: Instant,
+    #[must_use]
+    pub const fn time(&self) -> Instant {
+        self.time
+    }
 }
 
 /// Which frames a mounted scene leaf needs after the one it was just presented in.

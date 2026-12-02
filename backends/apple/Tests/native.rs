@@ -464,6 +464,7 @@ fn trials() -> Vec<Trial> {
     tests.extend(owner_lifetimes::trials());
     tests.extend(scroll::trials());
     tests.extend(pager::trials());
+    tests.extend(resizable_split::trials());
     tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
     tests.extend(apple_content::trials());
@@ -1313,7 +1314,7 @@ mod resolve {
         assert!(!labels[2].is_selectable());
 
         // Reactive `Binding<bool>` toggles selectability dynamically.
-        let flag = Binding::new(false);
+        let flag = Binding::bool(false);
         let reactive_leaf = render(text("trace_id").selectable(flag.clone()));
         let reactive_view = cocoa_ui::view::retain_base(reactive_leaf.view());
         let reactive_label_view = text_leaf_label(&reactive_view);
@@ -1708,7 +1709,7 @@ mod resolve {
     pub fn mixed_checkbox_renders_mixed_and_activates_to_on() {
         use nami::{Binding, Signal as _, SignalExt as _};
 
-        let items = Binding::new([true, false, false]);
+        let items = Binding::container([true, false, false]);
         let all = Binding::mapping(
             &items,
             |list| list.iter().all(|&done| done),
@@ -2348,7 +2349,7 @@ mod tabs {
     /// A `Binding` inside the accessory updates the mounted text in place
     /// — the same `UITabAccessory` keeps serving the capsule.
     pub fn binding_updates_preserve_the_accessory_mount() {
-        let track = binding(String::from("first"));
+        let track = nami::Binding::container(String::from("first"));
         let (_pane, leaf) = tabs(text!("{track}"));
         let controller = tab_bar_controller(&leaf);
         let accessory = installed_accessory(&controller);
@@ -2397,7 +2398,7 @@ mod tabs {
     /// not by the leaf, so a retained handle stays valid but must report
     /// no accessory, and no later write may reach the old label.
     pub fn dropping_the_leaf_releases_accessory_watchers() {
-        let track = binding(String::from("first"));
+        let track = nami::Binding::container(String::from("first"));
         let (label, controller) = {
             let (_pane, leaf) = tabs(text!("{track}"));
             let controller = tab_bar_controller(&leaf);
@@ -11502,7 +11503,7 @@ mod navigation {
     /// whose configuration carries no title, which the bar draws as an empty
     /// capsule. Plain text beside it stays a hosted view.
     fn a_text_toolbar_button_draws_its_title() {
-        let title = binding(Str::from("Edit"));
+        let title = nami::Binding::container(Str::from("Edit"));
         let leaf = resolve::render(NavigationStack::new(
             NavigationView::new("Inbox", text("root")).navigation_toolbar(
                 NavigationToolbar::default()
@@ -12461,7 +12462,7 @@ mod list_ax {
         use waterui::views::ForEach;
 
         let entry = |id, label, visible| FilteredListEntry { id, label, visible };
-        let backing = Binding::new(vec![
+        let backing = Binding::container(vec![
             entry(10, "Alpha", true),
             entry(15, "Hidden-1", false),
             entry(20, "Beta", true),
@@ -18800,8 +18801,8 @@ mod border_modifier {
     }
 
     fn a_reactive_border_updates_layer_without_rebuilding() {
-        let width = Binding::new(2.0_f32);
-        let corner_radius = Binding::new(4.0_f32);
+        let width = Binding::f32(2.0);
+        let corner_radius = Binding::f32(4.0);
         let leaf = autoreleasepool(|_| {
             super::resolve::render(label("content").border_with(
                 Border::new(Color::red(), width.clone()).corner_radius(corner_radius.clone()),
@@ -18950,7 +18951,7 @@ mod shadow_modifier {
     }
 
     fn a_reactive_shadow_updates_layer_without_rebuilding() {
-        let phase = Binding::new(false);
+        let phase = Binding::bool(false);
         let radius = phase.map(|on| if on { 9.0_f32 } else { 2.0 });
         let offset_x = phase.map(|on| if on { 6.0_f32 } else { 1.0 });
         let color = phase.map(|on| Color::srgb(0, 0, 0).with_opacity(if on { 0.8 } else { 0.2 }));
@@ -19375,8 +19376,8 @@ mod row_major_table {
                 name: "Grace",
             },
         ]);
-        let selection = Binding::new(Some(1_u64));
-        let sort_order = Binding::new(Some(TableSort::ascending(PersonSort::Name)));
+        let selection = Binding::container(Some(1_u64));
+        let sort_order = Binding::container(Some(TableSort::ascending(PersonSort::Name)));
         let view = Table::new(
             people,
             (
@@ -20803,8 +20804,8 @@ mod a11y_actions_modifiers {
     }
 
     fn hint_and_busy_compose_reactively() {
-        let hint = Binding::new(Str::from_static("Opens the thread"));
-        let busy = Binding::new(false);
+        let hint = Binding::container(Str::from_static("Opens the thread"));
+        let busy = Binding::bool(false);
         let state = busy.map(|b| AccessibilityState::new().busy(b));
 
         // Hint inner, state outer.
@@ -20870,7 +20871,7 @@ mod a11y_actions_modifiers {
         let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
         let archive_log = Rc::clone(&log);
         let pin_log = Rc::clone(&log);
-        let pin_name = Binding::new(Str::from_static("Pin"));
+        let pin_name = Binding::container(Str::from_static("Pin"));
 
         let leaf = resolve::render(
             vstack((text("Thread"),))
@@ -20945,7 +20946,7 @@ mod a11y_actions_modifiers {
     }
 
     fn adjustable_advertises_and_dispatches_on_host_and_leaf() {
-        let container_rating = Binding::new(2_i32);
+        let container_rating = Binding::i32(2);
         let inc_c = container_rating.clone();
         let dec_c = container_rating.clone();
         let host_leaf = resolve::render(
@@ -20958,7 +20959,7 @@ mod a11y_actions_modifiers {
                 .a11y_role(AccessibilityRole::Group),
         );
 
-        let text_rating = Binding::new(4_i32);
+        let text_rating = Binding::i32(4);
         let inc_t = text_rating.clone();
         let dec_t = text_rating.clone();
         let text_leaf = resolve::render(
@@ -21376,9 +21377,9 @@ mod a11y_live_and_announcer {
             spoken_log.borrow_mut().push((String::from(msg), priority));
         });
 
-        let status = Binding::new(Str::from_static("Idle"));
-        let region = Binding::new(LiveRegion::Polite);
-        let label_text = Binding::new(Str::from_static("Initial"));
+        let status = Binding::container(Str::from_static("Idle"));
+        let region = Binding::container(LiveRegion::Polite);
+        let label_text = Binding::container(Str::from_static("Initial"));
 
         let _text_leaf =
             resolve::render_with(text(status.clone()).a11y_live(region.clone()), |env| {
@@ -21420,7 +21421,7 @@ mod a11y_live_and_announcer {
         let spoken = Rc::new(RefCell::new(Vec::<(String, LiveRegion)>::new()));
         let spoken_log = Rc::clone(&spoken);
         let mut env = Environment::new();
-        env.insert(Binding::new(locales::FR));
+        env.insert(Binding::container(locales::FR));
         env.insert(
             TranslationCatalog::new()
                 .add_toml(
@@ -21468,7 +21469,7 @@ mod a11y_live_and_announcer {
                 waterui::theme::install_color_signal::<Accent>(env, black.clone());
                 waterui::theme::install_color_signal::<Surface>(env, black.clone());
                 waterui::theme::install_color_signal::<Border>(env, black);
-                env.insert(Binding::new(locales::FR));
+                env.insert(Binding::container(locales::FR));
                 env.insert(
                     TranslationCatalog::new()
                         .add_toml(locales::FR, "\"waterui.snackbar.close\" = \"Fermer\"")
@@ -22176,7 +22177,7 @@ mod a11y_invalid {
     }
 
     fn validatable_field_exposes_invalid_error_and_omits_row_when_valid() {
-        let value = Binding::new(Str::from("a@b.c"));
+        let value = Binding::container(Str::from("a@b.c"));
         let leaf = resolve::render(ValidatableView::new(
             TextField::new("Email", &value),
             Plain(Required),
@@ -22328,11 +22329,11 @@ mod control_size {
 
     fn ambient_control_size_propagates_to_all_eight_controls() {
         let on = binding(false);
-        let slider_val = binding(0.5_f64);
+        let slider_val = nami::Binding::f64(0.5);
         let choice = binding(id(1));
-        let step = binding(1_i32);
-        let text_val = binding(Str::from_static("hello"));
-        let date = binding(Date::new(2025, 6, 15).expect("valid test date"));
+        let step = nami::Binding::i32(1);
+        let text_val = nami::Binding::container(Str::from_static("hello"));
+        let date = nami::Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
 
         // Small-default controls under ambient ExtraSmall map to AppKit Small.
         let btn_leaf = resolve::render(
@@ -22413,11 +22414,11 @@ mod control_size {
 
     fn explicit_size_overrides_ambient_control_size_on_all_eight_controls() {
         let on = binding(false);
-        let slider_val = binding(0.5_f64);
+        let slider_val = nami::Binding::f64(0.5);
         let choice = binding(id(1));
-        let step = binding(1_i32);
-        let text_val = binding(Str::from_static("hello"));
-        let date = binding(Date::new(2025, 6, 15).expect("valid test date"));
+        let step = nami::Binding::i32(1);
+        let text_val = nami::Binding::container(Str::from_static("hello"));
+        let date = nami::Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
 
         // Explicit Large overrides ambient ExtraSmall on all Small-default controls.
         let btn_leaf = resolve::render(
@@ -22661,6 +22662,115 @@ mod pager {
             .downcast_ref::<PagerView>()
             .expect("Pager renders PagerView");
         assert!(pager.indicator_view().isHidden());
+    }
+}
+
+/// Native `ResizableSplit` trials covering orientation, divider styles,
+/// two-way fraction binding, and per-pane minimum size constraints.
+mod resizable_split {
+    use libtest_mimic::Trial;
+    use waterui::component::text;
+    use waterui::layout::{ResizableSplit, SplitDividerStyle, SplitOrientation, SplitPane};
+    use waterui::reactive::binding;
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::ResizableSplitView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::ResizableSplitView;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "resizable_split::horizontal_two_pane_sync_and_min_sizes",
+                || {
+                    assert_horizontal_two_pane();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "resizable_split::vertical_three_pane_and_thick_divider",
+                || {
+                    assert_vertical_three_pane();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn assert_horizontal_two_pane() {
+        let split = binding(0.35_f32);
+        let leaf = resolve::render(
+            ResizableSplit::horizontal(
+                &split,
+                (
+                    SplitPane::new(text("Sidebar")).min_size(100.0),
+                    SplitPane::new(text("Editor")).min_size(120.0),
+                ),
+            )
+            .divider_style(SplitDividerStyle::Thin),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 2);
+        assert!(view.is_vertical_dividers());
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize};
+            view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(401.0, 240.0)));
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_core_foundation::{CGPoint, CGRect, CGSize};
+            view.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(401.0, 240.0)));
+            view.layoutIfNeeded();
+        }
+
+        // Programmatic binding change updates the native split view.
+        split.set(0.6);
+        let fractions = view.fractions();
+        assert_eq!(fractions.len(), 1);
+        assert!(
+            (fractions[0] - 0.6).abs() < 0.03,
+            "expected ~0.6 after binding set, got {}",
+            fractions[0]
+        );
+
+        // Moving divider past the leading pane's 100pt minimum clamps to ~0.25.
+        view.set_divider_position(0, 20.0);
+        assert!(
+            split.snapshot() >= 0.24 && split.snapshot() <= 0.27,
+            "expected clamp at ~0.25, got {}",
+            split.snapshot()
+        );
+    }
+
+    fn assert_vertical_three_pane() {
+        let dividers = binding(vec![0.25_f32, 0.75_f32]);
+        let leaf = resolve::render(
+            ResizableSplit::panes(
+                SplitOrientation::Vertical,
+                &dividers,
+                (text("Top"), text("Middle"), text("Bottom")),
+            )
+            .divider_style(SplitDividerStyle::Thick),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit::panes renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 3);
+        assert!(!view.is_vertical_dividers());
+        assert!(
+            view.divider_thickness() > 1.0,
+            "thick divider should be wider than 1pt, got {}",
+            view.divider_thickness()
+        );
     }
 }
 

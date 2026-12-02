@@ -150,7 +150,7 @@ Two more sizing modifiers:
 To read back a view's committed placed size (for adaptive layouts driven by available width rather than window or platform checks), attach `.report_size(&Binding<Size>)`. The binding is written after layout commits only when the size changes and never feeds back into layout proposals:
 
 ```rust
-let size = binding(Size::zero());
+let size = Binding::container(Size::zero());
 let adaptive = when(size.map(|s| s.width > 600.0), two_column)
     .otherwise(one_column)
     .max_width(f32::INFINITY)
@@ -295,7 +295,7 @@ let feed = scroll(VStack::for_each(records, row_view)).scroll_controller(&by_id)
 by_id.animate_to(50_000, Animation::default());  // scroll a ScrollView to an item by identity
 
 let offset = ScrollController::<Point>::new(Point::zero());
-let reported = Binding::new(Point::zero());
+let reported = Binding::container(Point::zero());
 let view = scroll(content).scroll_controller(&offset).report_offset(&reported);
 let lifted = reported.map(|o| o.y > 0.0);        // e.g. lift a top bar once content passes under it
 offset.scroll_to(Point::new(0.0, 2_400.0));
@@ -699,7 +699,7 @@ A `font::Font` built from a slot carries the same overrides, and every one of th
 setting is a signal, never a `watch(..)`:
 
 ```rust
-let family: Binding<Option<Str>> = Binding::new(None); // e.g. a user setting
+let family: Binding<Option<Str>> = Binding::container(None); // e.g. a user setting
 text("~/src").font(font::Font::from(font::Body).family(family.clone()))
 ```
 
@@ -1170,4 +1170,20 @@ button("Filters")
         .label("Filter options")
         .on_dismiss(|| {}),
     )
+```
+
+### `ResizableSplit`
+
+`ResizableSplit` divides space across two or more panes separated by draggable dividers whose normalized positions (`0.0..=1.0`) live in a two-way `Binding`. Use `ResizableSplit::horizontal(&fraction, (a, b))` or `ResizableSplit::vertical(&fraction, (a, b))` for two panes, or `ResizableSplit::panes(orientation, &positions, (a, b, c))` for three or more. Wrap panes in `SplitPane::new(view).min_size(pts)` for per-pane minimum extents, and choose divider appearance with `.divider_style(SplitDividerStyle::Thin | Thick)` (an attribute, never a separate component). Realized natively with `NSSplitView` on macOS, draggable `UIView` split handles on iOS, and cursor-afforded draggable splitters with AccessKit `Splitter` nodes on Hydrolysis.
+
+```rust
+let split = binding(0.35_f32);
+ResizableSplit::horizontal(
+    &split,
+    (
+        SplitPane::new(text("Sidebar")).min_size(160.0),
+        SplitPane::new(text("Editor")).min_size(240.0),
+    ),
+)
+.divider_style(SplitDividerStyle::Thin)
 ```

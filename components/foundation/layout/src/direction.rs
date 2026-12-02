@@ -47,7 +47,7 @@ mod tests {
 
     #[test]
     fn resolves_automatic_direction_and_respects_override_precedence() {
-        let auto = Binding::new(LayoutDirection::RightToLeft);
+        let auto = Binding::container(LayoutDirection::RightToLeft);
         let mut env = Environment::new();
         env.insert(AutomaticLayoutDirection(auto.clone().into()));
         assert_eq!(
@@ -67,7 +67,7 @@ mod tests {
             LayoutDirection::RightToLeft
         );
 
-        let override_binding = Binding::new(LayoutDirection::LeftToRight);
+        let override_binding = Binding::container(LayoutDirection::LeftToRight);
         env.insert(override_binding.clone());
         assert_eq!(
             layout_direction(&env).snapshot(),

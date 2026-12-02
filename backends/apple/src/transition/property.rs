@@ -379,7 +379,7 @@ impl InsertionRun {
     fn update_blur(&mut self, sample: &TransitionProperties) {
         use nami::Signal as _;
         if self.blur.is_none() && sample.blur > 0.0 {
-            let radius = nami::Binding::new(sample.blur);
+            let radius = nami::Binding::container(sample.blur);
             let mut guards = waterui_graphics::backend::ParamGuards::default();
             let effect = waterui_graphics::backend::AnyEffect::filter(
                 waterui_graphics::backend::filtrate::filters::Blur(guards.bind(radius.clone())),

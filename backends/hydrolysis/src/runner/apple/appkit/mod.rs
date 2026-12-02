@@ -846,7 +846,7 @@ struct MacosSystemObservers {
 }
 
 fn observe_macos_signals(mtm: MainThreadMarker, application: &Application) -> MacosSystemObservers {
-    let color_scheme = Binding::new(framework_scheme(application.color_scheme()));
+    let color_scheme = Binding::container(framework_scheme(application.color_scheme()));
     let appearance = application.observe_color_scheme({
         let color_scheme = color_scheme.clone();
         move |scheme| {
@@ -854,7 +854,7 @@ fn observe_macos_signals(mtm: MainThreadMarker, application: &Application) -> Ma
             crate::theme::sync_color_scheme(&color_scheme, resolved);
         }
     });
-    let reduce_motion_binding = Binding::new(system_reduce_motion());
+    let reduce_motion_binding = Binding::container(system_reduce_motion());
     let reduce_motion = ReduceMotion::new(reduce_motion_binding.clone());
     let reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
         if reduce_motion_binding.snapshot() != reduced {

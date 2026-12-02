@@ -106,7 +106,7 @@ impl LivePhoto {
         Self {
             source: source.into_computed(),
             activation_duration: Duration::from_millis(250),
-            is_playing: Binding::new(false),
+            is_playing: Binding::bool(false),
             resizable: false,
             content_mode: None,
             decorative: false,

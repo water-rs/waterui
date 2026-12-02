@@ -361,7 +361,7 @@ mod tests {
 
     impl Harness {
         fn focused_field(initial: &str) -> Self {
-            let value = Binding::new(Str::from(initial.to_owned()));
+            let value = Binding::container(Str::from(initial.to_owned()));
             let view = RefCell::new(Some(AnyView::new(
                 field("Name", &value).width(300.0).height(60.0),
             )));

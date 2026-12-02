@@ -24,7 +24,7 @@ enum TestRoute {
 }
 
 fn tabs_view() -> impl View {
-    let selection = Binding::new(0usize);
+    let selection = Binding::container(0usize);
 
     Tabs::new(
         &selection,
@@ -181,7 +181,7 @@ fn lifecycle_view(
 }
 
 fn split_view() -> impl View {
-    let selection = Binding::new(None::<i32>);
+    let selection = Binding::container(None::<i32>);
 
     NavigationSplitView::new(
         &selection,
@@ -206,7 +206,7 @@ fn split_view() -> impl View {
 /// tab-scoped push navigation: pushing inside one tab must leave the other
 /// tab's stack where the user left it.
 fn tabs_with_stacks_view() -> impl View {
-    let selection = Binding::new(0usize);
+    let selection = Binding::container(0usize);
 
     Tabs::new(
         &selection,
@@ -686,7 +686,7 @@ fn dismiss_pops_path_driven_pushed_page_and_updates_path(ui: UiBuilder) {
 
 #[waterui::test()]
 fn dismiss_closes_sheet_inside_pushed_navigation_page_before_popping(ui: UiBuilder) {
-    let sheet_open = Binding::new(false);
+    let sheet_open = Binding::bool(false);
     let sheet_for_ui = sheet_open.clone();
 
     let mut app = ui.mount(move || {
@@ -741,7 +741,7 @@ fn dismiss_closes_sheet_inside_pushed_navigation_page_before_popping(ui: UiBuild
 
 #[waterui::test()]
 fn dismiss_inside_navigation_stack_nested_in_sheet_pops_before_closing_sheet(ui: UiBuilder) {
-    let outer_sheet = Binding::new(false);
+    let outer_sheet = Binding::bool(false);
     let outer_for_ui = outer_sheet.clone();
 
     let mut app = ui.mount(move || {

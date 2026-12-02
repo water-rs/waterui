@@ -338,7 +338,7 @@ mod tests {
     /// the payload a backend receives.
     #[test]
     fn only_the_segmented_style_stretches() {
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let cases = [
             (PickerStyle::Automatic, StretchAxis::None),
             (PickerStyle::Menu, StretchAxis::None),
@@ -365,7 +365,7 @@ mod tests {
     fn picker_control_size_inherits_from_environment_and_explicit_size_wins() {
         use waterui_controls::ControlSize;
 
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let base_env = Environment::new();
         let mut ambient_env = Environment::new();
         ControlSize::ExtraSmall.install(&mut ambient_env);
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn style_shorthands_select_their_variant() {
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let items = || alloc::vec![TaggedView::new(0, Text::new("One"))];
         assert_eq!(
             Picker::new("Mode", items(), &selection)
@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn ambient_picker_style_applies_unless_overridden() {
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let items = || alloc::vec![TaggedView::new(0, Text::new("One"))];
         let mut env = Environment::new();
         PickerStyle::Wheel.install(&mut env);

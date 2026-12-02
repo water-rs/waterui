@@ -980,7 +980,7 @@ mod tests {
             Computed::constant(WorkingColor::new([1.0, 1.0, 1.0, 1.0])),
         );
 
-        let selection = nami::Binding::new(Option::<i32>::None);
+        let selection = nami::Binding::container(Option::<i32>::None);
         let config = render_config(
             List::content((
                 TaggedView::new(1, || {
@@ -1165,7 +1165,7 @@ mod tests {
         assert_eq!(explicit.style(), ListStyle::Plain);
 
         // Chaining `.style(...)` after `.selection(...)` (on `ListBuilder`) works identically.
-        let sel = Binding::new(Option::<i32>::None);
+        let sel = Binding::container(Option::<i32>::None);
         let builder_styled = render_config(
             List::content((TaggedView::new(1, || text!("Row")),))
                 .selection(&sel)
@@ -1222,7 +1222,7 @@ mod tests {
             Computed::constant(WorkingColor::new([1.0, 1.0, 1.0, 1.0])),
         );
 
-        let selection = Binding::new(Some(1_i32));
+        let selection = Binding::container(Some(1_i32));
         let sidebar_config = render_config(
             List::content((TaggedView::new(1, || text!("Item")),))
                 .style(ListStyle::Sidebar)
@@ -1245,8 +1245,8 @@ mod tests {
     #[test]
     fn collapsible_section_threads_expanded_binding_and_preserves_tags() {
         let env = Environment::new();
-        let expanded = Binding::new(false);
-        let selection = Binding::new(Some(1_i32));
+        let expanded = Binding::bool(false);
+        let selection = Binding::container(Some(1_i32));
         let config = render_config(
             List::content((
                 Section::new("Pinned").expanded(&expanded).content((

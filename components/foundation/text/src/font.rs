@@ -803,8 +803,8 @@ mod tests {
     #[test]
     fn bold_and_monospaced_follow_signals() {
         let env = env_with_body(ResolvedFont::new(17.0, FontWeight::Normal));
-        let is_bold = Binding::new(false);
-        let is_mono = Binding::new(false);
+        let is_bold = Binding::bool(false);
+        let is_mono = Binding::bool(false);
         let resolved = Font::new(Body)
             .bold(is_bold.clone())
             .monospaced(is_mono.clone())
@@ -901,7 +901,7 @@ mod tests {
             FontWeight::Normal,
             "Inter",
         ));
-        let setting: Binding<Option<Str>> = Binding::new(None);
+        let setting: Binding<Option<Str>> = Binding::container(None);
         let resolved = Font::new(Body).family(setting.clone()).resolve(&env);
 
         let observed = Rc::new(RefCell::new(Vec::new()));
@@ -980,7 +980,7 @@ mod tests {
     #[test]
     fn reactive_default_font_updates_unstyled_descendants_in_place() {
         let mut env = env_with_scale();
-        let active: Binding<Font> = Binding::new(Font::from(Caption));
+        let active: Binding<Font> = Binding::container(Font::from(Caption));
         DefaultFont::new(active.clone()).install(&mut env);
 
         let resolved = Font::default().resolve(&env);

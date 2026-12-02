@@ -210,7 +210,7 @@ impl NavigationPath<ErasedNavigationRoute> {
     /// Creates an empty heterogeneous navigation path.
     pub fn heterogeneous() -> Self {
         Self {
-            inner: Binding::new(Vec::new()),
+            inner: Binding::container(Vec::new()),
             marker: PhantomData,
             #[cfg(feature = "serde")]
             restoration: Rc::new(RefCell::new(RestorationRegistry::default())),
@@ -549,7 +549,7 @@ impl<R: Clone + PartialEq + 'static> Default for NavigationPath<R> {
 impl<R: Clone + PartialEq + 'static> From<Vec<R>> for NavigationPath<R> {
     fn from(routes: Vec<R>) -> Self {
         Self {
-            inner: Binding::new(routes),
+            inner: Binding::container(routes),
             marker: PhantomData,
             #[cfg(feature = "serde")]
             restoration: Rc::new(RefCell::new(RestorationRegistry::default())),
