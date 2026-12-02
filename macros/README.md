@@ -145,13 +145,13 @@ fn sidebar() -> impl View {
 
 **How it works:**
 
-1. Generates a C-exported symbol that returns the view:
+1. Generates a module-unique C-exported entry symbol (`waterui_preview_<module_path>::<fn_name>`) and a `.wmeta` metadata record (`waterui_meta_preview_<module_path>::<fn_name>`) under `cfg(debug_assertions)`:
    ```text
-   #[unsafe(no_mangle)]
-   pub unsafe extern "C" fn waterui_preview_my_crate_sidebar() -> *mut WuiAnyView
+   #[unsafe(export_name = "waterui_preview_my_crate::sidebar")]
+   pub unsafe extern "C" fn __waterui_preview_entry() -> *mut ()
    ```
-2. The CLI builds the project as a dylib and loads this symbol
-3. The preview app renders the view using native rendering pipeline
+2. Optional frame dimensions (`#[preview(width = 320, height = 240)]`) are stored in the `.wmeta` record alongside `(symbol, name, module_path, file, line)`
+3. The CLI enumerates `.wmeta` records from compiled artifacts and links the preview binary against the selected entry symbol
 
 **Usage:**
 

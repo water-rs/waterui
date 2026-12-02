@@ -13041,7 +13041,6 @@ version = "0.5.1"
 dependencies = [
  "nami",
  "object 0.40.0",
- "pastey 0.2.3",
  "suiteki",
  "tracing",
  "waterui",
