@@ -19,7 +19,18 @@ fn randomized_incremental_matches_full_lowering() {
             .into(),
         index: 0,
     };
-    wait!(cherenkov::testing::incremental::equivalence(&mut renderer, font));
+    wait!(cherenkov::testing::incremental::equivalence(
+        &mut renderer,
+        font,
+        |expected, actual| {
+            let to_image = |readback: &cherenkov::Readback| F32Image {
+                width: readback.width,
+                height: readback.height,
+                pixels: readback.pixels.clone(),
+            };
+            assert_images_match(&to_image(expected), &to_image(actual));
+        },
+    ));
 }
 }
 
