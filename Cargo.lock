@@ -13174,6 +13174,7 @@ dependencies = [
  "waterui-color",
  "waterui-controls",
  "waterui-core",
+ "waterui-interaction",
  "waterui-layout",
  "waterui-math",
  "waterui-media",

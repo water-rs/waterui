@@ -1343,6 +1343,10 @@ fn normalize_incomplete_link_element(element: RichTextElement) -> RichTextElemen
         RichTextElement::Quote { content } => RichTextElement::Quote {
             content: normalize_incomplete_link_elements(content),
         },
+        RichTextElement::TaskItem { checked, content } => RichTextElement::TaskItem {
+            checked,
+            content: normalize_incomplete_link_elements(content),
+        },
         RichTextElement::Table {
             headers,
             rows,
@@ -1526,7 +1530,10 @@ fn rich_text_contains_kind(element: &RichTextElement, kind: FlowElementKind) -> 
         | (RichTextElement::Heading { .. }, FlowElementKind::Heading)
         | (RichTextElement::Table { .. }, FlowElementKind::Table)
         | (RichTextElement::Code { .. }, FlowElementKind::CodeBlock)
-        | (RichTextElement::List { .. }, FlowElementKind::ListItem)
+        | (
+            RichTextElement::List { .. } | RichTextElement::TaskItem { .. },
+            FlowElementKind::ListItem,
+        )
         | (RichTextElement::Quote { .. }, FlowElementKind::Quote)
         | (RichTextElement::Link { .. }, FlowElementKind::Link)
         | (RichTextElement::Divider, FlowElementKind::Hr) => true,
@@ -1539,9 +1546,11 @@ fn rich_text_contains_kind(element: &RichTextElement, kind: FlowElementKind) -> 
         (RichTextElement::List { items, .. }, _) => items
             .iter()
             .any(|child| rich_text_contains_kind(child, kind)),
-        (RichTextElement::Quote { content }, _) => content
-            .iter()
-            .any(|child| rich_text_contains_kind(child, kind)),
+        (RichTextElement::Quote { content } | RichTextElement::TaskItem { content, .. }, _) => {
+            content
+                .iter()
+                .any(|child| rich_text_contains_kind(child, kind))
+        }
         (RichTextElement::Table { headers, rows, .. }, _) => {
             headers
                 .iter()
@@ -1608,7 +1617,9 @@ fn rich_text_element_text_len(element: &RichTextElement) -> usize {
         }
         RichTextElement::List { items, .. } => items.iter().map(rich_text_element_text_len).sum(),
         RichTextElement::Code { code, .. } => code.chars().count(),
-        RichTextElement::Quote { content } => content.iter().map(rich_text_element_text_len).sum(),
+        RichTextElement::Quote { content } | RichTextElement::TaskItem { content, .. } => {
+            content.iter().map(rich_text_element_text_len).sum()
+        }
         RichTextElement::Group { elements, .. } | RichTextElement::Heading { elements, .. } => {
             elements.iter().map(rich_text_element_text_len).sum()
         }
@@ -1693,6 +1704,21 @@ fn truncate_rich_text_element(
         }),
         RichTextElement::Quote { content } => truncate_rich_text_children(content, remaining)
             .map(|kept| RichTextElement::Quote { content: kept }),
+        RichTextElement::TaskItem { checked, content } => {
+            if content.is_empty() {
+                (*remaining > 0).then_some(RichTextElement::TaskItem {
+                    checked: *checked,
+                    content: Vec::new(),
+                })
+            } else {
+                truncate_rich_text_children(content, remaining).map(|kept| {
+                    RichTextElement::TaskItem {
+                        checked: *checked,
+                        content: kept,
+                    }
+                })
+            }
+        }
         // A formula reveals whole or not at all: there is no meaningful way to
         // show the first few characters of one, and typing out its LaTeX would
         // show the reader the source rather than the formula.
@@ -2254,5 +2280,41 @@ mod tests {
             .collect();
         assert_eq!(after.len(), 3);
         assert_eq!(&after[..2], &before[..]);
+    }
+
+    #[test]
+    fn flow_markdown_truncates_task_items_preserving_checked_state() {
+        let rich = RichText::from_markdown("- [x] 完成任務・タスク・작업\n- [ ] Next\n");
+        let [list] = rich.elements() else {
+            panic!("expected list, got {:?}", rich.elements());
+        };
+        assert!(rich_text_contains_kind(list, FlowElementKind::ListItem));
+        assert_eq!(
+            rich_text_element_text_len(list),
+            "完成任務・タスク・작업".chars().count() + "Next".chars().count()
+        );
+
+        let mut budget = 4;
+        let truncated = truncate_rich_text_element(list, &mut budget)
+            .expect("task list with positive budget should remain visible");
+        assert_eq!(budget, 0);
+        let RichTextElement::List { items, .. } = truncated else {
+            panic!("expected List, got {truncated:?}");
+        };
+        assert_eq!(items.len(), 1);
+        let RichTextElement::TaskItem {
+            checked: true,
+            content,
+        } = &items[0]
+        else {
+            panic!("expected checked TaskItem, got {:?}", items[0]);
+        };
+        assert_eq!(
+            content
+                .iter()
+                .map(rich_text_element_text_len)
+                .sum::<usize>(),
+            4
+        );
     }
 }
