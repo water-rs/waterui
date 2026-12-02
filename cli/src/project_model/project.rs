@@ -979,14 +979,17 @@ impl Project {
         Ok(self.enabled_features(target).await?.contains("video-gpu"))
     }
 
-    /// Whether the application's graph links the GPU map
-    /// (`waterui-map-gpu`) for `target`, which Hydrolysis then realizes `Map`
-    /// with.
+    /// Whether the application's graph selects the GPU map (`waterui`'s
+    /// `map-gpu` feature or a direct `waterui-map-gpu` dependency) for
+    /// `target`, which Hydrolysis then realizes `Map` with.
     ///
     /// # Errors
     ///
     /// Returns an error when Cargo metadata cannot be resolved.
     pub async fn uses_map_gpu(&self, target: &Triple) -> eyre::Result<bool> {
+        if self.enabled_features(target).await?.contains("map-gpu") {
+            return Ok(true);
+        }
         self.links_runtime_package(target, "waterui-map-gpu").await
     }
 
@@ -4572,14 +4575,15 @@ pub(crate) const fn validate_hydrolysis_map_engine(
     Ok(())
 }
 
-/// Error returned when a Hydrolysis build enables `waterui/map` without linking
-/// `waterui-map-gpu`.
+/// Error returned when a Hydrolysis build enables `waterui/map` without
+/// selecting `waterui/map-gpu` or linking `waterui-map-gpu`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[error(
     "this application enables `waterui`'s `map` feature for {platform:?} with the \
-     Hydrolysis backend, but does not link `waterui-map-gpu` (which enables \
-     `hydrolysis/map-gpu`). Hydrolysis bridges no platform map; add `waterui-map-gpu` \
-     to the application's dependencies or disable `waterui`'s `map` feature."
+     Hydrolysis backend, but does not enable `waterui/map-gpu` or link `waterui-map-gpu` \
+     (which enables `hydrolysis/map-gpu`). Hydrolysis bridges no platform map; enable \
+     `waterui`'s `map-gpu` feature (or add `waterui-map-gpu`), or disable `waterui`'s \
+     `map` feature."
 )]
 pub struct MissingHydrolysisMapEngine {
     platform: TargetPlatform,
@@ -5279,8 +5283,10 @@ mod webview_backend_tests {
                 .expect_err("waterui/map without waterui-map-gpu must fail before build");
             let message = err.to_string();
             assert!(
-                message.contains("waterui-map-gpu") && message.contains("hydrolysis/map-gpu"),
-                "missing-map diagnostic should name both crates/features: {message}"
+                message.contains("waterui/map-gpu")
+                    && message.contains("waterui-map-gpu")
+                    && message.contains("hydrolysis/map-gpu"),
+                "missing-map diagnostic should name the facade feature, crate, and backend feature: {message}"
             );
             assert!(validate_hydrolysis_map_engine(true, true, platform).is_ok());
             assert!(validate_hydrolysis_map_engine(false, false, platform).is_ok());

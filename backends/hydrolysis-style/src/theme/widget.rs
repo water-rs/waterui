@@ -1386,6 +1386,11 @@ pub trait WidgetTheme {
         super::avatar::default_avatar_look(env)
     }
 
+    /// The look of a pager's page indicator dots and page-snapping motion.
+    fn pager_indicator(&self, env: &Environment) -> super::PagerIndicatorLook {
+        super::pager::default_pager_indicator_look(env)
+    }
+
     /// The look of a syntax-highlighted code block.
     fn code(&self, env: &Environment) -> super::CodeLook;
 }

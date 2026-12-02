@@ -218,19 +218,20 @@ defaults are `canvas`, `gpu`, `assets`, `dialog`, `snackbar`, `highlight` (the `
 `avatar`, `cpu-time`, `link`, `list`, `table`, `navigation`, `menu`, the standard form/control
 features, and the `locale-datetime` / `locale-list` formatters. Everything else is opt-in in
 `Cargo.toml`: `image` (`Photo`, `MediaPicker`), `video` (`Video`, `VideoPlayer`; the
-generated project's own `video` feature forwards to it), `video-gpu`, `remote` (web URLs for `Photo`,
-`Url::fetch`), `webview`, `capture`, `flow-markdown`, `markdown-math`, `inspector`,
+generated project's own `video` feature forwards to it), `video-gpu`, `map`, `map-gpu`
+(Hydrolysis GPU vector maps), `remote` (web URLs for `Photo`,
+`Url::fetch`), `webview`, `capture`, `flow-markdown`, `math` (`waterui::math`), `markdown-math`, `inspector`,
 `inspector-signals`, `widgets` (home-screen widgets, `#[waterui::widget]`), `ts` / `ts-ota`
 (TypeScript views and their over-the-air update client `waterui::ts::Ota`),
 `navigation-restoration`, `haptics` (`Feedback`, `Haptic`, `Intensity`,
 `ViewExt::sensory_feedback`), and `std`. The `all` feature enables every one of these except `ts`,
-`ts-ota`, `widgets`, `markdown-math`, and `erased-dispatch`. Charts,
-barcodes, and particles have facade features `chart`, `barcode`, and `particle`, exposing the
-independent crates as `waterui::chart`, `waterui::barcode`, and `waterui::particle` (while
+`ts-ota`, `widgets`, `math`, `markdown-math`, and `erased-dispatch`. Charts,
+barcodes, particles, and math formulas have facade features `chart`, `barcode`, `particle`, and `math`, exposing the
+independent crates as `waterui::chart`, `waterui::barcode`, `waterui::particle`, and `waterui::math` (while
 `canvas` is enabled by default and exposes `waterui::canvas`, also at
 `waterui::graphics::canvas`). Direct dependencies such as `waterui-chart` remain valid and expose
 the same types as the facade, including with dynamic linking. Maps have the facade
-feature `map` (`waterui::map`, the same types as a direct `waterui-map` dependency).
+features `map` (`waterui::map`, the same types as a direct `waterui-map` dependency) and `map-gpu` (forwarded by the `water` CLI to enable Hydrolysis's GPU vector map at compile time).
 Mermaid diagrams use a direct dependency on `waterui-mermaid`, which lives
 in its own repository (water-rs/mermaid) and is a git dependency until it can be
 published. Mermaid additionally needs one modifier at the root of the app: a

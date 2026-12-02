@@ -1,5 +1,6 @@
 //! The leaf a mounted [`Canvas`](super::Canvas) becomes.
 
+use alloc::vec::Vec;
 use core::fmt;
 
 use nami::{Computed, Signal};
@@ -7,10 +8,11 @@ use waterui_core::layout::{Size, StretchAxis};
 use waterui_core::{Environment, Native, NativeView, Str, View};
 
 use super::Canvas;
+use super::accessibility::CanvasAccessibilityElement;
 use super::scene::CanvasScene;
 pub use super::scene::CanvasSession;
 use crate::draw::Recorder;
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate, canvas_stretch_axis};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate, canvas_stretch_axis};
 use crate::scene::resources::SceneResources;
 
 /// A mounted canvas, as a backend receives it: the raw leaf
@@ -65,9 +67,9 @@ impl CanvasView {
         self.scene.record(session, recorder, resources, frame)
     }
 
-    /// Installs the callback a structural or clock change asks for a frame
+    /// Installs the redraw handle a structural or clock change asks for a frame
     /// through, or clears it on unmount.
-    pub fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
+    pub fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
         self.scene.set_invalidator(invalidator);
     }
 
@@ -87,6 +89,28 @@ impl CanvasView {
     #[must_use]
     pub const fn value(&self) -> &Computed<Option<Str>> {
         self.scene.value()
+    }
+
+    /// Updates the canvas's logical box signal immediately so layout-dependent
+    /// queries (such as [`accessibility_children`](Self::accessibility_children))
+    /// observe the current frame size before the render pass runs.
+    pub fn set_size(&self, size: Size) {
+        self.scene.set_size(size);
+    }
+
+    /// Reactive revision counter incremented whenever the canvas's child
+    /// accessibility elements or any of their bound signals change.
+    #[must_use]
+    pub fn accessibility_revision(&self) -> Computed<u64> {
+        self.scene.accessibility_revision()
+    }
+
+    /// Snapshot of the canvas's active child accessibility elements in
+    /// recording order, with enclosing transforms applied to their logical
+    /// bounds. Returns an empty vector when the canvas declares no children.
+    #[must_use]
+    pub fn accessibility_children(&self) -> Vec<CanvasAccessibilityElement> {
+        self.scene.accessibility_children()
     }
 
     /// Whether this canvas registered an input handler via [`Canvas::on_input`].

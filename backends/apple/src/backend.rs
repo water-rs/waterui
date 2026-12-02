@@ -195,6 +195,16 @@ impl NativeBackend for AppleBackend {
         )
     }
 
+    fn pager<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::pager::PagerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("pager");
+        crate::components::pager::realize_pager(native.map_slots(C::into_child), &self.entry(env))
+    }
+
     fn dynamic<C: ChildView<Self>>(
         &mut self,
         native: waterui_core::Dynamic<C>,

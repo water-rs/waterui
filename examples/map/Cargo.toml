@@ -16,8 +16,7 @@ publish = false
 workspace = true
 
 [dependencies]
-waterui = { workspace = true, features = ["gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list"] }
-waterui-map.workspace = true
+waterui = { workspace = true, features = ["gpu", "map-gpu", "assets", "snackbar", "highlight", "locale-datetime", "locale-list"] }
 waterui-map-gpu.workspace = true
 waterui-icons-lucide.workspace = true
 waterui-url.workspace = true

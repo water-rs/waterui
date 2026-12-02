@@ -5,26 +5,25 @@ from `use waterui::prelude::*;` unless an explicit import is shown.
 
 **Feature gates.** `waterui`'s default features are `gpu`, `assets`, `dialog`, `snackbar`,
 `highlight`, `locale-datetime` and `locale-list`. Everything else is opt-in, chiefly `image`,
-`video`, `video-gpu`, `webview`, `flow-markdown` (also gates `RichText` and
-`include_markdown!`), `markdown-math`, `navigation-restoration`, `haptics`, `inspector`, `remote`, `ts`,
+`video`, `video-gpu`, `map`, `map-gpu`, `webview`, `flow-markdown` (also gates `RichText` and
+`include_markdown!`), `math`, `markdown-math`, `navigation-restoration`, `haptics`, `inspector`, `remote`, `ts`,
 `widgets`, and the component features `canvas`, `chart`, `barcode` and `particle`. `all`
-turns on the full set except `ts`, `markdown-math` and `widgets`. A missing module here is
+turns on the full set except `ts`, `math`, `markdown-math` and `widgets`. A missing module here is
 usually a missing feature in `Cargo.toml`, not a wrong path:
 
 ```toml
 waterui = { version = "…", features = ["webview"] }
 ```
 
-**Component crates.** Charts, barcodes and particles are independent crates that the
-facade re-exports behind features — `waterui::chart::LineChart`,
-`waterui::barcode::Barcode`, `waterui::particle::ParticleSystem`, and `waterui::canvas` for
-the drawing API. A direct dependency on the crate (`waterui-chart`) names the same types.
-Maps are not a facade feature: `waterui_map::Map` needs `waterui-map` in `Cargo.toml`, like
-the icon packs. "Could not find `chart` in `waterui`" therefore means the feature is off:
+**Component crates.** Charts, barcodes, particles, math formulas, and maps are re-exported behind
+facade features — `waterui::chart::LineChart`, `waterui::barcode::Barcode`,
+`waterui::particle::ParticleSystem`, `waterui::math::view::Math`, `waterui::map::Map`, and
+`waterui::canvas` for the drawing API. A direct dependency on the crate (`waterui-chart`,
+`waterui-math`, `waterui-map`) names the same types. "Could not find `chart` in `waterui`"
+therefore means the feature is off:
 
 ```toml
-waterui = { version = "…", features = ["chart", "barcode", "particle", "canvas"] }
-waterui-map = "…"
+waterui = { version = "…", features = ["chart", "barcode", "particle", "canvas", "math", "map"] }
 ```
 
 One more manifest fact worth knowing: `default-features = false` is a real pattern for
@@ -304,6 +303,36 @@ let view = scroll(content).scroll_controller(&offset).report_offset(&reported);
 let lifted = reported.map(|o| o.y > 0.0);        // e.g. lift a top bar once content passes under it
 offset.scroll_to(Point::new(0.0, 2_400.0));
 offset.animate_to(Point::new(0.0, 2_400.0), Animation::ease_in_out(Duration::from_millis(400)));
+```
+
+### Paging (`Pager`)
+
+`Pager` is a horizontal paging container with platform snapping physics and an
+accessible page indicator shown by default (opt out with `.hide_page_indicator()`).
+Pages are addressed by identity — `.tag(...)` on a fixed tuple/list of pages, or
+`Identifiable` item ids via `Pager::for_each`:
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Welcome,
+    Sync,
+    Done,
+}
+
+let step = binding(Step::Welcome);
+let onboarding = Pager::new(
+    &step,
+    (
+        text("Welcome").tag(Step::Welcome),
+        text("Sync").tag(Step::Sync),
+        text("Done").tag(Step::Done),
+    ),
+);
+
+let selected_card = binding(1_u64);
+let carousel = Pager::for_each(&selected_card, records, |r| text(r.title))
+    .hide_page_indicator();
 ```
 
 ## Controls

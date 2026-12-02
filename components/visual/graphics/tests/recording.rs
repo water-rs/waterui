@@ -3,7 +3,6 @@
 //! and `Canvas`.
 #![cfg(feature = "cpu")]
 
-use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -15,7 +14,7 @@ use waterui_graphics::backend::draw::{
     Color, Content, ContentChange, Draw, LayoutSize, Recorder, Srgb, Stroke, WorkingColor,
 };
 use waterui_graphics::backend::{
-    FontSource, ImageColorSpace, ImageData, Rgba8, SceneInvalidator, invalidate_on_change,
+    FontSource, ImageColorSpace, ImageData, RedrawHandle, Rgba8, invalidate_on_change,
 };
 use waterui_graphics::canvas::{
     Drawing, Font, Glyph, GlyphRun, ImageColorSpace as CanvasColorSpace, ImageSource, PixelBuffer,
@@ -241,15 +240,16 @@ fn a_signal_operand_updates_the_content_without_recording_again() {
 
 #[test]
 fn an_invalidator_fires_when_a_bound_signal_changes() {
-    let flag = Rc::new(Cell::new(false));
-    let asked = Rc::clone(&flag);
-    let invalidator: SceneInvalidator = Rc::new(move || asked.set(true));
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = Arc::clone(&flag);
+    let invalidator =
+        RedrawHandle::new(move || asked.store(true, std::sync::atomic::Ordering::Relaxed));
 
     let color = Binding::new(srgb(1.0, 0.0, 0.0));
     let _guard = invalidate_on_change(&invalidator, &color.computed());
     color.set(srgb(0.0, 0.0, 1.0));
     assert!(
-        flag.get(),
+        flag.load(std::sync::atomic::Ordering::Relaxed),
         "a signal change did not reach the scene invalidator"
     );
 }
