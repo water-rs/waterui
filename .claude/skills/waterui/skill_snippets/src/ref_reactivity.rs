@@ -770,7 +770,12 @@ pub fn reactivity_block_22() {
     }
     async fn warm_cache() {}
 
+    async fn search(_q: &str) -> Vec<Str> {
+        Vec::new()
+    }
+
     let result = Binding::new(Str::from(""));
+    let results: Binding<Vec<Str>> = Binding::new(Vec::new());
     let fetching = Binding::new(false);
     let query = Binding::new(Str::from(""));
 
@@ -786,6 +791,16 @@ pub fn reactivity_block_22() {
     {
         let view = Divider;
         view.task(|| async { warm_cache().await }); // starts on appear, cancels on disappear; supports extractors
+    }
+    {
+        let view = Divider;
+        view.task_for(
+            &query,
+            |q: Str, State(out): State<Binding<Vec<Str>>>| async move {
+                out.set(search(&q).await);
+            },
+        )
+        .state(&results);
     }
     {
         let view = Divider;

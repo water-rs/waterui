@@ -1239,6 +1239,92 @@ fn task_starts_on_appear_extracts_state_and_cancels_on_disappear() {
     );
 }
 
+#[test]
+fn task_for_restarts_on_key_change_cancelling_in_flight_before_next() {
+    use core::future::pending;
+    use nami::Binding;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use waterui_core::extract::State;
+    use waterui_text::text;
+
+    use super::ParkedRunnables;
+
+    struct CancelGuard(i32, Rc<RefCell<Vec<String>>>);
+    impl Drop for CancelGuard {
+        fn drop(&mut self) {
+            self.1.borrow_mut().push(format!("drop:{}", self.0));
+        }
+    }
+
+    let key = Binding::new(1_i32);
+    let recorded = Binding::new(0_i32);
+    let events = Rc::new(RefCell::new(Vec::new()));
+
+    let view = AnyView::new(
+        text("Keyed")
+            .task_for(&key, {
+                let events = Rc::clone(&events);
+                move |k: i32, State(recorded): State<Binding<i32>>| {
+                    let events = Rc::clone(&events);
+                    async move {
+                        let _guard = CancelGuard(k, Rc::clone(&events));
+                        events.borrow_mut().push(format!("start:{k}"));
+                        recorded.set(k * 100);
+                        pending::<()>().await;
+                    }
+                }
+            })
+            .state(&recorded),
+    );
+
+    let env = test_environment();
+    let mut renderer = test_renderer();
+    let bounds = Rect::new(0.0, 0.0, 200.0, 120.0);
+
+    renderer.prepare_window_tree(view, &env);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert!(
+        events.borrow().is_empty(),
+        ".task_for(..) must not start before the view appears"
+    );
+
+    renderer.reset_scene();
+    renderer.begin_rebuild_frame();
+    renderer.capture_window_tree(
+        AnyView::new(()),
+        &env,
+        bounds,
+        Affine::IDENTITY,
+        Affine::IDENTITY,
+    );
+    renderer.finish_rebuild_frame();
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+
+    assert_eq!(*events.borrow(), vec!["start:1"]);
+    assert_eq!(recorded.snapshot(), 100);
+
+    key.set(2);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert_eq!(*events.borrow(), vec!["start:1", "drop:1", "start:2"]);
+    assert_eq!(recorded.snapshot(), 200);
+
+    drop(renderer);
+    env.get::<ParkedRunnables>()
+        .expect("test_environment installs ParkedRunnables")
+        .drain();
+    assert_eq!(
+        *events.borrow(),
+        vec!["start:1", "drop:1", "start:2", "drop:2"]
+    );
+}
+
 /// A Snackbar-style entrance keeps its hidden target through the first animated
 /// signal sample, then changes that target from `on_appear`. This must create an
 /// active animation instead of binding the already-settled value on the first

@@ -364,6 +364,23 @@ pub trait ViewExt: View + Sized {
         Metadata::new(self, TaskHook::new(task))
     }
 
+    /// Attaches a keyed asynchronous task that restarts whenever `key` changes.
+    ///
+    /// When the view appears, `task` runs with `key`'s current value and any
+    /// extracted parameters (such as `State<T>`). Each distinct change to `key`
+    /// drops (cancels) the currently running future before starting the next
+    /// one. Leaving the view hierarchy cancels the active future and stops
+    /// watching `key`.
+    fn task_for<C, H, Args, Fut>(self, key: &C, task: H) -> Metadata<TaskHook, Self>
+    where
+        C: Signal,
+        C::Output: PartialEq + Clone,
+        H: EventHandler<C::Output, Args, Fut>,
+        Fut: Future<Output = ()> + 'static,
+    {
+        Metadata::new(self, TaskHook::for_signal(key, task))
+    }
+
     /// Sets the background of this view.
     ///
     /// The background view renders behind this view, with this view determining

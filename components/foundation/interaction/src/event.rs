@@ -6,15 +6,21 @@
 //! - [`OnChange`] - Repeatable handlers for a signal's value changes
 
 use alloc::{boxed::Box, rc::Rc};
-use core::{cell::RefCell, fmt, future::Future, pin::Pin};
+use core::{
+    cell::RefCell,
+    fmt,
+    future::Future,
+    pin::Pin,
+    task::{Context, Poll, Waker},
+};
 use nami::Signal;
 use nami::watcher::BoxWatcherGuard;
 use waterui_core::{
     Environment, Metadata, Retain, View,
     extract::State,
     handler::{
-        BoxedAction, BoxedActionOnce, EventHandler, Handler, HandlerOnce, ReportExtraction,
-        boxed_action, boxed_action_once, boxed_event_handler,
+        BoxedAction, BoxedActionOnce, BoxedEventAction, EventHandler, Handler, HandlerOnce,
+        ReportExtraction, boxed_action, boxed_action_once, boxed_event_handler,
     },
     layout::Point,
     metadata::MetadataKey,
@@ -112,6 +118,64 @@ impl TaskHook {
         }
     }
 
+    /// Creates a keyed task hook that starts when mounted, cancels the running
+    /// future whenever `key` changes, and then starts the next one.
+    #[must_use]
+    pub fn for_signal<C, H, Args, Fut>(key: &C, task: H) -> Self
+    where
+        C: Signal,
+        C::Output: PartialEq + Clone,
+        H: EventHandler<C::Output, Args, Fut>,
+        Fut: Future<Output = ()> + 'static,
+    {
+        let source = key.clone();
+        let mut raw = boxed_event_handler(task);
+        let factory: Rc<RefCell<BoxedEventAction<C::Output, BoxedTaskFuture>>> =
+            Rc::new(RefCell::new(Box::new(move |value, env| {
+                raw(value, env).map(|future| Box::pin(future) as BoxedTaskFuture)
+            })));
+        Self {
+            factory: Box::new(move |env| {
+                let initial_key = source.snapshot();
+                let shared = Rc::new(RefCell::new(KeyedTaskState {
+                    last_seen: initial_key.clone(),
+                    pending: None,
+                    generation: 0,
+                    waker: None,
+                }));
+                let guard = source.watch({
+                    let shared = Rc::clone(&shared);
+                    move |context| {
+                        let next = context.into_value();
+                        let waker = {
+                            let mut state = shared.borrow_mut();
+                            if state.last_seen == next {
+                                None
+                            } else {
+                                state.last_seen = next.clone();
+                                state.generation = state.generation.wrapping_add(1);
+                                state.pending = Some((state.generation, next));
+                                state.waker.take()
+                            }
+                        };
+                        if let Some(waker) = waker {
+                            waker.wake();
+                        }
+                    }
+                });
+                let initial_future = (factory.borrow_mut())(initial_key, env)?;
+                Ok(Box::pin(KeyedTaskFuture {
+                    active_future: Some(initial_future),
+                    active_generation: 0,
+                    factory: Rc::clone(&factory),
+                    env: env.clone(),
+                    shared,
+                    _guard: Box::new(guard),
+                }))
+            }),
+        }
+    }
+
     /// Invokes the handler against `env` to build the task future.
     ///
     /// Extraction failures are reported through the standard contract violation
@@ -131,6 +195,62 @@ impl TaskHook {
 impl fmt::Debug for TaskHook {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("TaskHook").finish_non_exhaustive()
+    }
+}
+
+struct KeyedTaskState<K> {
+    last_seen: K,
+    pending: Option<(u64, K)>,
+    generation: u64,
+    waker: Option<Waker>,
+}
+
+struct KeyedTaskFuture<K> {
+    // Dropped before `_guard`, `factory`, and `env` so in-flight work cancels
+    // cleanly on teardown.
+    active_future: Option<BoxedTaskFuture>,
+    active_generation: u64,
+    factory: Rc<RefCell<BoxedEventAction<K, BoxedTaskFuture>>>,
+    env: Environment,
+    shared: Rc<RefCell<KeyedTaskState<K>>>,
+    _guard: BoxWatcherGuard,
+}
+
+impl<K: 'static> Future for KeyedTaskFuture<K> {
+    type Output = ();
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            let next_change = {
+                let mut state = this.shared.borrow_mut();
+                state.waker = Some(cx.waker().clone());
+                state.pending.take()
+            };
+
+            if let Some((generation, key)) = next_change
+                && generation != this.active_generation
+            {
+                // Drop the previous future before starting the next one.
+                this.active_future = None;
+                this.active_generation = generation;
+                if let Some(future) =
+                    (this.factory.borrow_mut())(key, &this.env).report_extraction()
+                {
+                    this.active_future = Some(future);
+                }
+            }
+
+            if let Some(future) = this.active_future.as_mut()
+                && future.as_mut().poll(cx).is_ready()
+            {
+                this.active_future = None;
+            }
+
+            if this.shared.borrow().pending.is_none() {
+                return Poll::Pending;
+            }
+        }
     }
 }
 
@@ -573,5 +693,100 @@ mod tests {
 
         assert_eq!(*seen.borrow(), Some(Point::new(12.0, 34.0)));
         assert_eq!(total.snapshot(), 1);
+    }
+
+    #[test]
+    fn keyed_task_cancels_prior_future_before_starting_next_and_survives_completion() {
+        use super::TaskHook;
+        use alloc::{format, string::String, vec};
+        use core::future::pending;
+        use core::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
+
+        unsafe fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(core::ptr::null(), &VTABLE)
+        }
+        unsafe fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+
+        struct CancelLog(i32, Rc<RefCell<Vec<String>>>);
+        impl Drop for CancelLog {
+            fn drop(&mut self) {
+                self.1.borrow_mut().push(format!("drop:{}", self.0));
+            }
+        }
+
+        // SAFETY: `VTABLE` functions ignore the null data pointer and perform no allocations or aliases.
+        let waker = unsafe { Waker::from_raw(RawWaker::new(core::ptr::null(), &VTABLE)) };
+        let mut cx = Context::from_waker(&waker);
+
+        let key = Binding::new(1_i32);
+        let output = Binding::new(0_i32);
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        let hook = TaskHook::for_signal(&key, {
+            let events = Rc::clone(&events);
+            move |k: i32, State(output): State<Binding<i32>>| {
+                let events = Rc::clone(&events);
+                events.borrow_mut().push(format!("build:{k}"));
+                async move {
+                    let _drop = CancelLog(k, Rc::clone(&events));
+                    events.borrow_mut().push(format!("poll:{k}"));
+                    output.set(k * 10);
+                    if k != 3 {
+                        pending::<()>().await;
+                    }
+                }
+            }
+        });
+
+        assert!(
+            events.borrow().is_empty(),
+            "TaskHook::for_signal must not build before appear"
+        );
+
+        let env = Environment::new().extending(State(output.clone()));
+        let mut task = hook.build_future(&env).expect("extraction succeeds");
+        assert_eq!(*events.borrow(), vec!["build:1"]);
+
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(*events.borrow(), vec!["build:1", "poll:1"]);
+        assert_eq!(output.snapshot(), 10);
+
+        // Redundant write with the same value must not cancel or restart.
+        key.set(1);
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(*events.borrow(), vec!["build:1", "poll:1"]);
+
+        // Key change must drop future 1 BEFORE building or polling future 2.
+        key.set(2);
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(
+            *events.borrow(),
+            vec!["build:1", "poll:1", "drop:1", "build:2", "poll:2"]
+        );
+        assert_eq!(output.snapshot(), 20);
+
+        // Completing a keyed future leaves the watcher active for later changes.
+        key.set(3);
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "build:1", "poll:1", "drop:1", "build:2", "poll:2", "drop:2", "build:3", "poll:3",
+                "drop:3"
+            ]
+        );
+        assert_eq!(output.snapshot(), 30);
+
+        // A subsequent transition A -> B -> A restarts even if the settled value matches.
+        key.set(4);
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
+        key.set(5);
+        key.set(4);
+        assert_eq!(task.as_mut().poll(&mut cx), Poll::Pending);
+        assert_eq!(output.snapshot(), 40);
+
+        drop(task);
+        assert_eq!(events.borrow().last().map(String::as_str), Some("drop:4"));
     }
 }
