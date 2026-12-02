@@ -121,7 +121,7 @@ fn material_directional_default_mirrors_in_rtl_and_non_directional_does_not(
         "material arrow_left() must mirror by default under RTL"
     );
 
-    let mirror = Binding::new(false);
+    let mirror = Binding::bool(false);
     let mirror_for_view = mirror.clone();
     let mut arrow_override_app = ui.clone().mount_offscreen(move || {
         waterui::env::with(

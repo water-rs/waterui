@@ -433,7 +433,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         mark_reached!("color");
         let renderer = &mut *self.renderer;
         RenderNode::Color(ColorNode {
-            bounds: nami::Binding::new(kurbo::Rect::ZERO),
+            bounds: nami::Binding::container(kurbo::Rect::ZERO),
             core: renderer.new_core(),
             color: native.resolve(env),
         })
@@ -1254,7 +1254,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
             gesture_group_identity: child.gesture_group_identity(),
             gesture_target: Cell::new(None),
             chrome: RefCell::new(None),
-            chrome_state: nami::Binding::new(
+            chrome_state: nami::Binding::container(
                 waterui_interaction::interaction::InteractionState::empty(),
             ),
         };

@@ -75,7 +75,7 @@ fn composer(draft: Binding<Str>) -> impl View {
 
 #[preview]
 fn main() -> impl View {
-    let draft = Binding::new(Str::from(""));
+    let draft = Binding::container(Str::from(""));
     vstack((conversation(), composer(draft)))
 }
 

@@ -463,7 +463,7 @@ fn animate_to_a_row_lands_in_place_semantic() {
 /// the tap recognizer never activates.
 #[test]
 fn row_content_tap_survives_retained_swipe_order_offscreen() {
-    let highlight = Binding::new(false);
+    let highlight = Binding::bool(false);
     let taps = Rc::new(Cell::new(0));
     let mut app = mount_rendered(
         Environment::new(),
@@ -656,7 +656,7 @@ fn sectioned_mixed_and_filtered_list_edits_by_identity_within_part_offscreen() {
     use accesskit::Role;
 
     let entry = |id, label, visible| FilteredEntry { id, label, visible };
-    let backing = Binding::new(vec![
+    let backing = Binding::container(vec![
         entry(10, "Alpha", true),
         entry(15, "Hidden-1", false),
         entry(20, "Beta", true),
@@ -752,7 +752,7 @@ fn badge_list(items: nami::collection::SignalCollection<Binding<Vec<FieldRow>>>)
 /// can observe whether the retained subtree rebuilt.
 #[test]
 fn for_each_same_id_item_update_rematerializes_row_semantic() {
-    let items = Binding::new(vec![
+    let items = Binding::container(vec![
         FieldRow {
             id: 1,
             badge: "badge-a",
@@ -796,7 +796,7 @@ fn for_each_same_id_item_update_rematerializes_row_semantic() {
 /// survives the re-materialization.
 #[test]
 fn for_each_same_id_item_update_rematerializes_row_offscreen() {
-    let items = Binding::new(
+    let items = Binding::container(
         (0..10)
             .map(|id| FieldRow {
                 id,
@@ -1431,7 +1431,7 @@ fn verify_list_style(style: ListStyle) {
         SelfId::new(2_usize),
         SelfId::new(3_usize),
     ]);
-    let selected = Binding::new(Option::<usize>::None);
+    let selected = Binding::container(Option::<usize>::None);
     let deleted = Rc::new(RefCell::new(Vec::<usize>::new()));
     let moved = Rc::new(RefCell::new(Vec::<(usize, usize)>::new()));
 
@@ -1576,7 +1576,7 @@ fn ambient_list_style_and_navigation_split_sidebar_automatic_resolution() {
     );
 
     // Inside `NavigationSplitView`'s sidebar, `ListStyle::Automatic` resolves to `ListStyle::Sidebar`.
-    let nav_sel = Binding::new(Some(1_i32));
+    let nav_sel = Binding::container(Some(1_i32));
     let mut split_rt = mount_rendered(
         Environment::new(),
         move || {
@@ -1620,9 +1620,9 @@ fn find_collapsible_header(
 
 #[test]
 fn collapsible_section_toggles_rows_a11y_and_preserves_selection() {
-    let first_open = Binding::new(true);
-    let second_open = Binding::new(false);
-    let selected = Binding::new(Some(1_i32));
+    let first_open = Binding::bool(true);
+    let second_open = Binding::bool(false);
+    let selected = Binding::container(Some(1_i32));
 
     let mut rt = mount_rendered(
         Environment::new(),
@@ -1722,7 +1722,7 @@ fn collapsible_section_toggles_rows_a11y_and_preserves_selection() {
 
 #[test]
 fn collapsible_section_semantic_runtime_hides_collapsed_rows() {
-    let sem_open = Binding::new(false);
+    let sem_open = Binding::bool(false);
     let mut sem = mount_semantic(
         Environment::new(),
         {
@@ -1817,7 +1817,7 @@ fn list_look_owns_style_metrics_and_container_parts() {
     use hydrolysis::theme::ListSeparatorMode;
 
     let recorded = Arc::new(Mutex::new(RecordedListParts::default()));
-    let selected = Binding::new(Some(1_i32));
+    let selected = Binding::container(Some(1_i32));
     let mut app = mount_rendered_with(
         Environment::new(),
         {

@@ -797,7 +797,7 @@ struct FetchedState {
 impl FetchedState {
     fn new() -> Self {
         Self {
-            result: Binding::new(None),
+            result: Binding::container(None),
             in_flight: Cell::new(false),
             remaining_attempts: Cell::new(FETCH_RETRY_BUDGET),
         }

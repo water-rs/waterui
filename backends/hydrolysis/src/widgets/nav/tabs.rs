@@ -140,7 +140,7 @@ impl<E: crate::text::TextEngine> TabsRenderState<E> {
             tabs_dirty,
             look: None,
             parts: None,
-            icon_size: Binding::new(DEFAULT_ICON_SIZE),
+            icon_size: Binding::container(DEFAULT_ICON_SIZE),
             _watch: watch,
         };
         state.reconcile();

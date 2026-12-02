@@ -345,13 +345,13 @@ fn reactive_size_change_reflows_via_refresh_not_rebuild() {
     use core::time::Duration;
     use std::time::Instant;
     use waterui::prelude::Color;
-    use waterui::reactive::binding;
+    use waterui::reactive::Binding;
     use waterui::text;
     use waterui_core::Str;
     use waterui_core::handler::AnyViewBuilder;
     use waterui_layout::stack::hstack;
 
-    let label = binding(Str::from("x"));
+    let label = Binding::container(Str::from("x"));
     let builder = {
         let label = label.clone();
         AnyViewBuilder::<AnyView>::new(move || {
@@ -1176,7 +1176,7 @@ fn task_starts_on_appear_extracts_state_and_cancels_on_disappear() {
 
     let started = Rc::new(Cell::new(false));
     let cancelled = Rc::new(Cell::new(false));
-    let counter = Binding::new(0_i32);
+    let counter = Binding::i32(0);
 
     let view = AnyView::new(
         text("Tasked")

@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn resolved_text_switches_with_outer_signal() {
         let env = test_env();
-        let key = Binding::new("greeting");
+        let key = Binding::container("greeting");
         let text: Text = key.clone().into();
         let content = text.resolve(&env).content;
 
@@ -1009,7 +1009,7 @@ mod tests {
     #[test]
     fn size_signal_re_emits_content() {
         let env = type_scale_env();
-        let size = Binding::new(20.0_f64);
+        let size = Binding::container(20.0_f64);
         let content = Text::verbatim("x")
             .font_size(size.clone())
             .body()
@@ -1049,11 +1049,11 @@ mod tests {
     #[test]
     fn boolean_trait_modifiers_accept_literals_and_reactive_signals() {
         let env = type_scale_env();
-        let bold = Binding::new(false);
-        let monospaced = Binding::new(false);
-        let italic = Binding::new(false);
-        let underline = Binding::new(false);
-        let strikethrough = Binding::new(false);
+        let bold = Binding::bool(false);
+        let monospaced = Binding::bool(false);
+        let italic = Binding::bool(false);
+        let underline = Binding::bool(false);
+        let strikethrough = Binding::bool(false);
 
         let content = Text::verbatim("todo")
             .bold(bold.clone())
@@ -1110,7 +1110,7 @@ mod tests {
     #[test]
     fn line_limit_accepts_reactive_signal() {
         let env = test_env();
-        let expanded = Binding::new(false);
+        let expanded = Binding::bool(false);
         let text = Text::verbatim("body").line_limit(expanded.select(None, NonZeroUsize::new(3)));
         let config = text.resolve(&env);
 
@@ -1194,7 +1194,7 @@ mod tests {
         );
 
         // Reactive scope signal updates resolved config in place.
-        let scope_flag = Binding::new(false);
+        let scope_flag = Binding::bool(false);
         let mut reactive_env = env;
         TextSelectable::new(scope_flag.clone()).install(&mut reactive_env);
         let inherited = Text::verbatim("err").resolve(&reactive_env);
@@ -1208,7 +1208,7 @@ mod tests {
         assert!(!overridden.selectable().snapshot());
 
         // Reactive leaf signal overrides scope dynamically.
-        let leaf_flag = Binding::new(false);
+        let leaf_flag = Binding::bool(false);
         let leaf_config = Text::verbatim("err")
             .selectable(leaf_flag.clone())
             .resolve(&scoped_env);
@@ -1222,7 +1222,7 @@ mod tests {
         let mut scoped_env = test_env();
         TextSelectable::new(true).install(&mut scoped_env);
 
-        let inner = Binding::new(Text::verbatim("locked").selectable(false));
+        let inner = Binding::container(Text::verbatim("locked").selectable(false));
         let config = Text::new(inner.clone()).resolve(&scoped_env);
         assert!(!config.selectable().snapshot());
 

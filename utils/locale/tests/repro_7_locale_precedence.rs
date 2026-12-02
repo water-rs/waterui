@@ -45,7 +45,7 @@ fn locale_extract_and_binding_share_full_precedence_across_cjk_and_regional_loca
         assert_eq!(Locale::extract(&env).unwrap().canonical_tag(), expected);
         assert_eq!(locale_binding(&env).snapshot().canonical_tag(), expected);
 
-        let binding = Binding::new(locales::EN_US);
+        let binding = Binding::container(locales::EN_US);
         env.insert(binding.clone());
         assert_eq!(Locale::extract(&env).unwrap().canonical_tag(), "en-US");
         assert_eq!(locale_binding(&env).snapshot().canonical_tag(), "en-US");

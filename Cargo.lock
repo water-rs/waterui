@@ -6615,7 +6615,7 @@ dependencies = [
 [[package]]
 name = "nami"
 version = "0.13.0"
-source = "git+https://github.com/water-rs/nami?branch=main#f131e2c7a0ed2b4fd7b99b59fded97310efee20d"
+source = "git+https://github.com/water-rs/nami?branch=main#4eccd6dd7488da9e7801496533595c15576adc88"
 dependencies = [
  "async-channel",
  "async-io",
@@ -6632,7 +6632,7 @@ dependencies = [
 [[package]]
 name = "nami-core"
 version = "0.5.0"
-source = "git+https://github.com/water-rs/nami?branch=main#f131e2c7a0ed2b4fd7b99b59fded97310efee20d"
+source = "git+https://github.com/water-rs/nami?branch=main#4eccd6dd7488da9e7801496533595c15576adc88"
 dependencies = [
  "kurbo",
 ]
@@ -6640,7 +6640,7 @@ dependencies = [
 [[package]]
 name = "nami-derive"
 version = "0.5.0"
-source = "git+https://github.com/water-rs/nami?branch=main#f131e2c7a0ed2b4fd7b99b59fded97310efee20d"
+source = "git+https://github.com/water-rs/nami?branch=main#4eccd6dd7488da9e7801496533595c15576adc88"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2 1.0.107",

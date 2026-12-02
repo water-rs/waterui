@@ -559,7 +559,7 @@ fn canvas_child_accessibility_elements_expose_bounds_and_activate_offscreen() {
     use waterui::accessibility::{AccessibilityRole, AccessibilityState};
     use waterui::graphics::canvas::AccessibilityElement;
 
-    let active = binding(0_u64);
+    let active = waterui::Binding::u64(0);
     let mut app = ui()
         .viewport(200, 100)
         .theme(Material3::defaults())

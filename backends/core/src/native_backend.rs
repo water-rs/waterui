@@ -1970,7 +1970,7 @@ mod tests {
             use nami::Binding;
             use waterui_controls::slider::slider;
 
-            let value = Binding::new(0.5_f64);
+            let value = Binding::f64(0.5);
             let slider_view = || {
                 slider(Label::new("Volume", Spacer::flexible), &value)
                     .min_value_label(Label::new("Min", Spacer::flexible))
@@ -1997,7 +1997,7 @@ mod tests {
         use nami::Binding;
         use waterui_navigation::{NavigationSplitView, NavigationView};
 
-        let selection = Binding::new(Some(1_i32));
+        let selection = Binding::container(Some(1_i32));
         let authored = || {
             NavigationSplitView::new(&selection, Spacer::flexible(), |_id: i32| {
                 NavigationView::new("Detail", Spacer::flexible())
@@ -2247,7 +2247,7 @@ mod tests {
             }
         }
 
-        let on = Binding::new(false);
+        let on = Binding::bool(false);
         let seen = Rc::new(RefCell::new(0));
         let toggle_tree = Hooks::new(
             Hooks::new(
