@@ -1039,13 +1039,16 @@ impl X11Window {
         }
         let attention = window.attention().snapshot();
         self.set_attention(attention.is_some());
-        let increments = window.resize_increments().snapshot().map(|size| {
-            let scale = self.scale;
-            (
-                f64_as_u32(f64::from(size.width) * scale).max(1),
-                f64_as_u32(f64::from(size.height) * scale).max(1),
-            )
-        });
+        let increments = window
+            .resize_increments()
+            .map(nami::Signal::snapshot)
+            .map(|size| {
+                let scale = self.scale;
+                (
+                    f64_as_u32(f64::from(size.width) * scale).max(1),
+                    f64_as_u32(f64::from(size.height) * scale).max(1),
+                )
+            });
         self.resize_increments = increments;
         let frame = validated_window_frame(window.frame().snapshot());
         self.logical_frame = (frame.x(), frame.y(), frame.width(), frame.height());
