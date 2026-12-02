@@ -54,6 +54,7 @@ waterui-svg = { workspace = true, optional = true }
 waterui-chart = { workspace = true, optional = true }
 waterui-barcode = { workspace = true, optional = true }
 waterui-particle = { workspace = true, optional = true }
+waterui-math = { workspace = true, optional = true }
 waterui-markdown = { workspace = true, optional = true }
 waterui-assets = { workspace = true, optional = true }
 waterui-assets-macros = { workspace = true, optional = true }
@@ -187,6 +188,10 @@ video-gpu = ["video", "gpu", "waterui-core/video-gpu"]
 webview = ["dep:waterui-webview", "waterui-core/webview", "waterui-backend-core/webview"]
 # Maps (`waterui::map`).
 map = ["dep:waterui-map", "waterui-core/map", "waterui-backend-core/map"]
+# Selects `WaterUI`'s own GPU vector map as Hydrolysis's map realization: the
+# `water` CLI reads it and enables `hydrolysis/map-gpu`. Not implied by `map`:
+# Apple bridges MapKit and never links `waterui-map-gpu`.
+map-gpu = ["map", "waterui-core/map-gpu"]
 # The `#[waterui::widget]` authoring surface and its `WidgetKit` snapshot
 # schema (`waterui::widgets`). Off by default: an application that declares
 # no widgets pays for none of the schema or its FFI glue — and the `water`
@@ -221,16 +226,16 @@ flow-markdown = [
     "toggle",
     "waterui-core/flow-markdown",
 ]
+# Standalone mathematical formula rendering (`waterui::math`), backed by
+# `waterui-math`. Off by default and outside `all` — it brings a layout engine,
+# an OpenType `MATH` table reader, a LaTeX parser and MathCAT's speech rules
+# (about 2.7 MiB of release artifact), and declares a bundled math font for the
+# asset pipeline.
+math = ["dep:waterui-math", "waterui-core/math"]
 # Mathematical formulas in Markdown: `$…$` and `$$…$$` are parsed and typeset
-# through `waterui-math`. Off by default, and deliberately so — it brings a
-# layout engine, an OpenType `MATH` table reader, a LaTeX parser and MathCAT's
-# speech rules (about 2.7 MiB of release artifact), and the component declares a
-# math font for the asset pipeline to bundle. An application that shows no
-# formulas should pay none of that.
-#
-# With this off the Markdown parser is built without `ENABLE_MATH`, so a dollar
-# sign in prose stays a dollar sign, exactly as it does today.
-markdown-math = ["flow-markdown", "waterui-markdown?/math", "waterui-core/markdown-math"]
+# through `waterui-math`. With this off the Markdown parser is built without
+# `ENABLE_MATH`, so a dollar sign in prose stays a dollar sign.
+markdown-math = ["flow-markdown", "math", "waterui-markdown?/math", "waterui-core/markdown-math"]
 # Haptic and sensory feedback (`waterui::haptic`, `Feedback`, `Haptic`, `Intensity`,
 # `ViewExt::sensory_feedback`). Opt-in so applications without haptics pay none of it.
 haptics = ["waterui-interaction/haptics", "waterui-core/haptics"]
@@ -293,6 +298,7 @@ all = [
     "image",
     "webview",
     "map",
+    "map-gpu",
     "flow-markdown",
     "video-gpu",
     "navigation-restoration",

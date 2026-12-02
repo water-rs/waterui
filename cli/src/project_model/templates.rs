@@ -188,8 +188,8 @@ pub struct BrowserAnswers {
     /// video player is linked, and Android's backend realizes its decoder
     /// plane.
     pub video_gpu: bool,
-    /// The application's graph links `waterui-map-gpu` — Hydrolysis
-    /// realizes `Map` with the GPU map.
+    /// The application's graph enables `waterui/map-gpu` or links
+    /// `waterui-map-gpu` — Hydrolysis realizes `Map` with the GPU map.
     pub map_gpu: bool,
 }
 
@@ -249,8 +249,9 @@ pub struct WebAnswers {
     /// Whether the application enables the standard `WebView`: an `<iframe>`
     /// realizes it (the `webview-system` Hydrolysis feature).
     pub webview: bool,
-    /// Whether the application links `waterui-map-gpu`: the GPU map
-    /// realizes `Map` (the `map-gpu` Hydrolysis feature).
+    /// Whether the application enables `waterui/map-gpu` or links
+    /// `waterui-map-gpu`: the GPU map realizes `Map` (the `map-gpu`
+    /// Hydrolysis feature).
     pub map_gpu: bool,
 }
 

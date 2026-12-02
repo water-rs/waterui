@@ -261,6 +261,8 @@ pub use waterui_markdown as markdown;
 #[cfg(feature = "flow-markdown")]
 #[doc(inline)]
 pub use waterui_markdown::include_markdown;
+#[cfg(feature = "math")]
+pub use waterui_math as math;
 #[cfg(feature = "image")]
 pub use waterui_media as media;
 #[cfg(feature = "navigation")]
