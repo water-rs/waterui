@@ -208,30 +208,23 @@ impl Host {
         let scale = cocoa_ui::view::backing_scale_factor(&self.view);
         #[expect(
             clippy::cast_possible_truncation,
-            reason = "view boxes are logical points well inside f32"
+            reason = "view boxes are logical points and display scales are small factors well inside f32"
         )]
-        let (width, height) = (bounds.size.width as f32, bounds.size.height as f32);
+        let (width, height, scale_f32) = (
+            bounds.size.width as f32,
+            bounds.size.height as f32,
+            scale as f32,
+        );
         let logical = KurboSize::new(f64::from(width), f64::from(height));
-        if self.wants_input_events {
-            #[expect(
-                clippy::cast_possible_truncation,
-                reason = "a display scale is a small factor that f32 holds exactly"
-            )]
-            let scale_f32 = scale as f32;
-            if self.delivered_resize.record(logical, scale_f32) {
-                self.scene.borrow().input(&SurfaceInputEvent::Resize {
-                    size: logical,
-                    scale: scale_f32,
-                });
-            }
+        if self.wants_input_events && self.delivered_resize.record(logical, scale_f32) {
+            self.scene.borrow().input(&SurfaceInputEvent::Resize {
+                size: logical,
+                scale: scale_f32,
+            });
         }
         self.layout.set(&LayoutSize::change(logical, None));
         let now = Instant::now();
-        let scene_frame = SceneFrame {
-            width,
-            height,
-            time: now,
-        };
+        let scene_frame = SceneFrame::new(width, height, scale_f32, now);
         let installed = self.content.borrow().is_some();
         let update = if installed {
             self.scene.borrow_mut().prepare(

@@ -2392,7 +2392,7 @@ mod generation_tests {
     #[test]
     fn device_replacement_rebuilds_scene_resources_once() {
         let draws = Rc::new(Cell::new(0_u32));
-        let trigger = Binding::new(0_u32);
+        let trigger = Binding::u32(0);
         let gpu_a = OffscreenGpuContext::for_tests();
         let mut runtime = HeadlessRuntime::new_for_tests_on_context(
             gpu_a,

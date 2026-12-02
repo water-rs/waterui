@@ -1695,11 +1695,7 @@ pub mod tests {
             session: &mut CanvasSession,
         ) -> FrameReport {
             let time = FrameTime::now();
-            let frame = SceneFrame {
-                width: 8.0,
-                height: 8.0,
-                time: time.instant(),
-            };
+            let frame = SceneFrame::new(8.0, 8.0, 1.0, time.instant());
             let update = view.prepare(session, &self.resources, frame);
             if let SceneUpdate::Retained { .. } = update {
                 return FrameReport {

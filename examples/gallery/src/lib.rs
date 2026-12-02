@@ -105,8 +105,8 @@ impl DemoState {
             bluetooth: binding(false),
             volume: binding(40.0),
             quantity: binding(2),
-            name: binding(Str::from("")),
-            size: Binding::new("Medium"),
+            name: binding(""),
+            size: Binding::container("Medium"),
             onboarding: binding(OnboardingStep::Welcome),
         }
     }
@@ -436,7 +436,7 @@ type CatalogState = (Binding<Option<usize>>, Vec<Binding<bool>>, DemoState);
 /// Builds fresh catalog state: `selected` starts on the first control, every
 /// group starts expanded, and the demo state starts at its defaults.
 fn new_state() -> CatalogState {
-    let selected = Binding::new(Some(0));
+    let selected = Binding::container(Some(0));
     let groups_open = Category::ALL.iter().map(|_| binding(true)).collect();
     (selected, groups_open, DemoState::new())
 }

@@ -215,7 +215,7 @@ fn a_held_source_registers_once_and_a_released_one_registers_fresh() {
 
 #[test]
 fn a_signal_operand_updates_the_content_without_recording_again() {
-    let color = Binding::new(srgb(1.0, 0.0, 0.0));
+    let color = Binding::container(srgb(1.0, 0.0, 0.0));
     let paint = color.computed();
     let mut content = Content::record(&LayoutSize::new(), |recorder| {
         recorder.fill(
@@ -245,7 +245,7 @@ fn an_invalidator_fires_when_a_bound_signal_changes() {
     let invalidator =
         RedrawHandle::new(move || asked.store(true, std::sync::atomic::Ordering::Relaxed));
 
-    let color = Binding::new(srgb(1.0, 0.0, 0.0));
+    let color = Binding::container(srgb(1.0, 0.0, 0.0));
     let _guard = invalidate_on_change(&invalidator, &color.computed());
     color.set(srgb(0.0, 0.0, 1.0));
     assert!(

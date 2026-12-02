@@ -290,18 +290,18 @@ fn combined_section(
 /// Root view: interactive showcase of every filter section.
 pub fn demo() -> impl View {
     // State for individual filter sections
-    let blur_radius = Binding::new(0.0_f32);
-    let brightness = Binding::new(0.0_f32);
-    let saturation = Binding::new(1.0_f32);
-    let contrast = Binding::new(1.0_f32);
-    let hue = Binding::new(0.0_f32);
-    let grayscale = Binding::new(0.0_f32);
-    let opacity = Binding::new(1.0_f32);
+    let blur_radius = Binding::f32(0.0);
+    let brightness = Binding::f32(0.0);
+    let saturation = Binding::f32(1.0);
+    let contrast = Binding::f32(1.0);
+    let hue = Binding::f32(0.0);
+    let grayscale = Binding::f32(0.0);
+    let opacity = Binding::f32(1.0);
 
     // State for combined filter section
-    let combined_blur = Binding::new(0.0_f32);
-    let combined_saturation = Binding::new(1.0_f32);
-    let combined_hue = Binding::new(0.0_f32);
+    let combined_blur = Binding::f32(0.0);
+    let combined_saturation = Binding::f32(1.0);
+    let combined_hue = Binding::f32(0.0);
 
     scroll(
         vstack((

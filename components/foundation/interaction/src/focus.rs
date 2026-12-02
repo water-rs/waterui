@@ -58,7 +58,7 @@ mod tests {
 
     #[test]
     fn clearing_matching_focus_sets_source_to_none() {
-        let source = Binding::new(Some(Field::Username));
+        let source = Binding::container(Some(Field::Username));
         let focused = Focused::new(&source, Field::Username);
 
         focused.0.set(false);
@@ -68,7 +68,7 @@ mod tests {
 
     #[test]
     fn clearing_other_field_focus_is_ignored() {
-        let source = Binding::new(Some(Field::Password));
+        let source = Binding::container(Some(Field::Password));
         let focused = Focused::new(&source, Field::Username);
 
         focused.0.set(false);
@@ -78,7 +78,7 @@ mod tests {
 
     #[test]
     fn reads_true_only_while_source_holds_the_matching_value() {
-        let source = Binding::new(Some(Field::Username));
+        let source = Binding::container(Some(Field::Username));
         let focused = Focused::new(&source, Field::Username);
 
         assert!(focused.0.snapshot());
@@ -90,7 +90,7 @@ mod tests {
 
     #[test]
     fn setting_focus_writes_the_matching_value() {
-        let source = Binding::new(None::<Field>);
+        let source = Binding::container(None::<Field>);
         let focused = Focused::new(&source, Field::Password);
 
         focused.0.set(true);
@@ -100,7 +100,7 @@ mod tests {
 
     #[test]
     fn focusing_one_field_unfocuses_the_other() {
-        let source = Binding::new(Some(Field::Username));
+        let source = Binding::container(Some(Field::Username));
         let username = Focused::new(&source, Field::Username);
         let password = Focused::new(&source, Field::Password);
 
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn clearing_focus_on_empty_source_is_a_no_op() {
-        let source = Binding::new(None::<Field>);
+        let source = Binding::container(None::<Field>);
         let focused = Focused::new(&source, Field::Username);
 
         focused.0.set(false);
@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn source_changes_reach_focused_watchers() {
-        let source = Binding::new(Some(Field::Username));
+        let source = Binding::container(Some(Field::Username));
         let focused = Focused::new(&source, Field::Username);
         let seen = Rc::new(RefCell::new(Vec::new()));
         let _guard = focused.0.watch({

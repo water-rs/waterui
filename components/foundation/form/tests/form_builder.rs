@@ -53,7 +53,7 @@ fn doc_comments_do_not_become_prompts_and_jiff_types_build_date_pickers() {
     use waterui_core::Native;
 
     let env = Environment::new();
-    let text_binding = Binding::new(Str::from(""));
+    let text_binding = Binding::container(Str::from(""));
     let field_view = <Str as FormBuilder>::view(&text_binding, "Username");
     let text_cfg = AnyView::new(field_view.body(&env))
         .downcast::<Native<TextFieldConfig<AnyView>>>()
@@ -61,15 +61,15 @@ fn doc_comments_do_not_become_prompts_and_jiff_types_build_date_pickers() {
         .into_inner();
     assert_eq!(text_cfg.prompt().content().snapshot().to_plain(), "");
 
-    let date = Binding::new(Date::constant(2025, 6, 15));
+    let date = Binding::container(Date::constant(2025, 6, 15));
     let date_cfg = <Date as FormBuilder>::view(&date, "Event Date").config();
     assert_eq!(date_cfg.ty(), DatePickerType::Date);
 
-    let time = Binding::new(Time::constant(9, 30, 0, 0));
+    let time = Binding::container(Time::constant(9, 30, 0, 0));
     let time_cfg = <Time as FormBuilder>::view(&time, "Start Time").config();
     assert_eq!(time_cfg.ty(), DatePickerType::HourAndMinute);
 
-    let dt = Binding::new(Date::constant(2025, 6, 15).at(9, 30, 0, 0));
+    let dt = Binding::container(Date::constant(2025, 6, 15).at(9, 30, 0, 0));
     let dt_cfg = <DateTime as FormBuilder>::view(&dt, "Created At").config();
     assert_eq!(dt_cfg.ty(), DatePickerType::DateHourAndMinute);
 
@@ -85,7 +85,7 @@ fn doc_comments_do_not_become_prompts_and_jiff_types_build_date_pickers() {
 
 #[waterui::test]
 fn form_attributes_wire_labels_prompts_secure_ranges_and_skip(ui: UiBuilder) {
-    let account = Binding::new(DocumentedAccount {
+    let account = Binding::container(DocumentedAccount {
         internal_id: 99,
         ..DocumentedAccount::default()
     });

@@ -18,9 +18,9 @@ fn panic_message(payload: &(dyn Any + Send)) -> String {
 
 #[test]
 fn element_handle_and_scope_survive_unrelated_updates_and_panic_on_removal() {
-    let show_target: Binding<bool> = binding(true);
-    let extra_rows: Binding<usize> = binding(0);
-    let target_taps: Binding<usize> = binding(0);
+    let show_target = Binding::bool(true);
+    let extra_rows = Binding::usize(0);
+    let target_taps = Binding::usize(0);
 
     let show_target_view = show_target.clone();
     let target_taps_view = target_taps.clone();

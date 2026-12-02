@@ -720,7 +720,7 @@ mod tests {
         should_panic(expected = "a slider step must be positive and finite")
     )]
     fn invalid_step_is_ignored() {
-        let value = Binding::new(0.0_f64);
+        let value = Binding::f64(0.0);
         let stepped = slider("Volume", &value).step(2.0).step(0.0);
 
         // Release outcome: the slider keeps the step it had.
@@ -733,7 +733,7 @@ mod tests {
         should_panic(expected = "a slider range must have finite bounds with start <= end")
     )]
     fn reversed_range_clamps_without_panicking_in_release() {
-        let value = Binding::new(5.0_f64);
+        let value = Binding::f64(5.0);
         let clamped = slider("Volume", &value).range(10.0..=2.0);
         assert_eq!(clamped.range.snapshot(), 10.0..=10.0);
         assert_eq!(snap(5.0, &(10.0..=2.0), None), 10.0);
@@ -753,9 +753,9 @@ mod tests {
         let mut env = Environment::new();
         env.insert(locales::EN);
 
-        let opacity = Binding::new(0.8_f32);
-        let max_opacity = Binding::new(1.0_f32);
-        let step = Binding::new(0.1_f32);
+        let opacity = Binding::f32(0.8);
+        let max_opacity = Binding::f32(1.0);
+        let step = Binding::f32(0.1);
         let cfg = slider("Opacity", &opacity)
             .range(max_opacity.map(|max| 0.0_f32..=max))
             .step(step.clone())
@@ -775,7 +775,7 @@ mod tests {
             Some(25.0)
         );
 
-        let rating = Binding::new(4_u32);
+        let rating = Binding::u32(4);
         let u32_cfg = slider("Rating", &rating)
             .range(1_u32..=5_u32)
             .step(1_u32)
@@ -789,7 +789,7 @@ mod tests {
         use crate::size::ControlSize;
         use waterui_core::plugin::Plugin as _;
 
-        let value = Binding::new(0.5_f64);
+        let value = Binding::f64(0.5);
         let base_env = Environment::new();
         let mut ambient_env = Environment::new();
         ControlSize::Small.install(&mut ambient_env);

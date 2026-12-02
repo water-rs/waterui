@@ -484,7 +484,7 @@ fn subtree_text_selectable_inherits_supports_leaf_override_and_preserves_buttons
 /// then clears selection/focus and restores pass-through when toggled back off.
 #[test]
 fn reactive_selectable_toggle_enables_and_clears_selection() {
-    let selectable = Binding::new(false);
+    let selectable = Binding::bool(false);
     let taps = Rc::new(Cell::new(0usize));
     let selectable_for_view = selectable.clone();
     let taps_for_view = Rc::clone(&taps);

@@ -44,7 +44,7 @@
 //!     })
 //!     .state(&counter);
 //!
-//! let query: Binding<Str> = binding(Str::from(""));
+//! let query: Binding<Str> = binding("");
 //! let history: Binding<Vec<Str>> = binding(Vec::new());
 //!
 //! button("Search")
@@ -132,7 +132,7 @@
 //! #     Str::from("payload")
 //! # }
 //! # fn asynchronous() {
-//! # let result_binding: Binding<Str> = binding(Str::from(""));
+//! # let result_binding: Binding<Str> = binding("");
 //! # let fetching: Binding<bool> = binding(false);
 //! button("Fetch Data")
 //!     .action_async(|State(result): State<Binding<Str>>| async move {

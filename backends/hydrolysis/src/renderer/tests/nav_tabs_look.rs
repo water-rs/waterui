@@ -191,7 +191,7 @@ fn two_tabs() -> AnyView {
             })
         })
         .collect::<Vec<_>>();
-    AnyView::new(Tabs::new(&nami::Binding::new(0usize), tabs))
+    AnyView::new(Tabs::new(&nami::Binding::container(0usize), tabs))
 }
 
 /// Selecting a tab moves the container's operands to the new item and
@@ -500,7 +500,7 @@ fn tabs_compact_floating_bar_centers_pill_and_reserves_bottom_margin() {
     let mut renderer = test_renderer_with_theme(theme);
 
     let tabs = Tabs::new(
-        &Binding::new(0usize),
+        &Binding::container(0usize),
         ["Home", "Work"]
             .into_iter()
             .map(|name| Tab::new(name, move || NavigationView::new(name, text::text("pane"))))
@@ -575,7 +575,7 @@ fn tabs_sidebar_ignores_compact_and_floating_margin() {
         ..Default::default()
     });
     let sidebar = Tabs::new(
-        &Binding::new(0usize),
+        &Binding::container(0usize),
         ["Home", "Work"]
             .into_iter()
             .map(|name| Tab::new(name, move || NavigationView::new(name, text::text("pane"))))
@@ -708,7 +708,7 @@ fn tabs_foreground_overrides_paint_selected_and_unselected_items_on_selection() 
     .selected_foreground(Srgb::from_hex("#FF0000"))
     .unselected_foreground(Srgb::from_hex("#0000FF"));
 
-    let selection = Binding::new(0usize);
+    let selection = Binding::container(0usize);
     let builder = AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(Tabs::new(
             &selection,
@@ -801,7 +801,7 @@ fn tabs_content_records_before_bar_chrome_and_buttons_receive_taps() {
         recorder.fill(frame, Paint::Solid(WorkingColor::new([0.0, 1.0, 1.0, 0.5])));
     }));
 
-    let selection = Binding::new(0usize);
+    let selection = Binding::usize(0);
     let builder = AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(Tabs::new(
             &selection,
@@ -901,7 +901,7 @@ fn max_tab_bar_label_span(font: Option<waterui_text::font::Font>, with_icon: boo
 
     let look = tabs_look_with_label_font(font);
     let builder = AnyViewBuilder::<AnyView>::new(move || {
-        let selection = Binding::new(0usize);
+        let selection = Binding::usize(0);
         if with_icon {
             let items: Vec<_> = ["Dashboard", "Settings"]
                 .into_iter()
@@ -975,7 +975,7 @@ fn tabs_label_font_applies_to_measured_and_drawn_tab_labels() {
             ..Default::default()
         });
         let tabs = Tabs::new(
-            &Binding::new(0usize),
+            &Binding::usize(0),
             ["Dashboard Overview", "Account Settings"]
                 .into_iter()
                 .map(|title| Tab::new(title, || NavigationView::new("x", text::text("x"))))
@@ -1043,7 +1043,7 @@ fn mount_reactive_icon_tabs(look: TabsLook, width: u32) -> (Rig, Rc<std::cell::C
 
     let builds = Rc::new(std::cell::Cell::new(0usize));
     let builds_for_view = Rc::clone(&builds);
-    let selection = Binding::new(0usize);
+    let selection = Binding::usize(0);
     let builder = AnyViewBuilder::<AnyView>::new(move || {
         let items: Vec<_> = ["Home", "Work"]
             .into_iter()
@@ -1188,7 +1188,7 @@ fn tabs_icon_size_scales_measured_compact_bar_width() {
         });
         let count = Rc::new(Cell::new(0usize));
         let tabs = Tabs::new(
-            &Binding::new(0usize),
+            &Binding::usize(0),
             ["A", "B"]
                 .into_iter()
                 .map(|title| {
