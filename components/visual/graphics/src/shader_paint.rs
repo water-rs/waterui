@@ -981,7 +981,7 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
     fn continuous_shader_paint_holds_still_under_reduce_motion() {
         use waterui_structural_transition::ReduceMotion;
 
-        let reduced = Binding::new(true);
+        let reduced = Binding::bool(true);
         let mut env = Environment::new();
         env.insert(ReduceMotion::new(reduced.clone()));
 
