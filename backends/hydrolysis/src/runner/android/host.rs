@@ -1649,7 +1649,7 @@ fn prepare_android_host_env(
     // `nativeSetColorScheme` pushes, so the default tokens re-resolve on a
     // theme flip the way macOS's appearance binding does (#1972).
     let color_scheme = nami::binding(appearance.color_scheme);
-    let reduce_motion = Binding::new(appearance.reduce_motion);
+    let reduce_motion = Binding::container(appearance.reduce_motion);
     env.insert(ReduceMotion::new(reduce_motion.clone()));
     let safe_area = nami::binding(waterui_layout::padding::EdgeInsets::default());
     env.insert(crate::platform::WindowSafeArea(safe_area.clone()));

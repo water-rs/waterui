@@ -303,7 +303,7 @@ pub use secure::{SecureField, secure};
 ///         name: "Lexo Liu".to_string(),
 ///         email: "me@lexo.cool".to_string(),
 ///     };
-///     let form_binding = Binding::new(initial_data);
+///     let form_binding = Binding::container(initial_data);
 ///     form(&form_binding)
 /// }
 /// ```
@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn map_string_binding_round_trip() {
-        let source = Binding::new(String::from("hello"));
+        let source = Binding::container(String::from("hello"));
         let mapped = map_string_binding(&source);
         assert_eq!(mapped.snapshot().as_str(), "hello");
 

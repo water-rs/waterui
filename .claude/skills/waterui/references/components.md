@@ -151,7 +151,7 @@ Two more sizing modifiers:
 To read back a view's committed placed size (for adaptive layouts driven by available width rather than window or platform checks), attach `.report_size(&Binding<Size>)`. The binding is written after layout commits only when the size changes and never feeds back into layout proposals:
 
 ```rust
-let size = binding(Size::zero());
+let size = Binding::container(Size::zero());
 let adaptive = when(size.map(|s| s.width > 600.0), two_column)
     .otherwise(one_column)
     .max_width(f32::INFINITY)
@@ -296,7 +296,7 @@ let feed = scroll(VStack::for_each(records, row_view)).scroll_controller(&by_id)
 by_id.animate_to(50_000, Animation::default());  // scroll a ScrollView to an item by identity
 
 let offset = ScrollController::<Point>::new(Point::zero());
-let reported = Binding::new(Point::zero());
+let reported = Binding::container(Point::zero());
 let view = scroll(content).scroll_controller(&offset).report_offset(&reported);
 let lifted = reported.map(|o| o.y > 0.0);        // e.g. lift a top bar once content passes under it
 offset.scroll_to(Point::new(0.0, 2_400.0));
@@ -667,7 +667,7 @@ A `font::Font` built from a slot carries the same overrides, and every one of th
 setting is a signal, never a `watch(..)`:
 
 ```rust
-let family: Binding<Option<Str>> = Binding::new(None); // e.g. a user setting
+let family: Binding<Option<Str>> = Binding::container(None); // e.g. a user setting
 text("~/src").font(font::Font::from(font::Body).family(family.clone()))
 ```
 

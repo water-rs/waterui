@@ -55,7 +55,7 @@ mod tests {
     #[test]
     fn report_writes_only_when_size_changes() {
         let writes = Rc::new(Cell::new(0usize));
-        let size = Binding::new(Size::zero()).filter({
+        let size = Binding::container(Size::zero()).filter({
             let writes = Rc::clone(&writes);
             move |_| {
                 writes.set(writes.get() + 1);

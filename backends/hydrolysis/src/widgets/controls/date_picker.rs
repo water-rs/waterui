@@ -73,7 +73,7 @@ impl<E: crate::text::TextEngine> DatePickerRenderState<E> {
             _range_watch: range_watch,
             look: None,
             parts: None,
-            report: Binding::new(InteractionState::empty()),
+            report: Binding::container(InteractionState::empty()),
         }
     }
 

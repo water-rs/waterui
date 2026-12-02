@@ -74,7 +74,7 @@ pub struct Phase {
 impl Default for Phase {
     fn default() -> Self {
         Self {
-            binding: Binding::new(AppPhase::default()),
+            binding: Binding::container(AppPhase::default()),
             hooks: Vec::new(),
         }
     }

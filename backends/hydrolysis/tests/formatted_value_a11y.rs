@@ -22,7 +22,7 @@ fn node_value(tree: &accesskit::TreeUpdate, role: Role, label: &str) -> Option<S
 
 #[test]
 fn slider_publishes_formatted_value_and_tracks_updates_semantic() {
-    let temp = Binding::new(21.0_f64);
+    let temp = Binding::f64(21.0);
     let temp_for_view = temp.clone();
     let mut app = mount_semantic(
         Environment::new(),
@@ -50,7 +50,7 @@ fn slider_publishes_formatted_value_and_tracks_updates_semantic() {
 
 #[test]
 fn slider_publishes_formatted_value_and_tracks_updates_rendered() {
-    let temp = Binding::new(21.0_f64);
+    let temp = Binding::f64(21.0);
     let temp_for_view = temp.clone();
     let mut app = mount_rendered(
         Environment::new(),
@@ -78,7 +78,7 @@ fn slider_publishes_formatted_value_and_tracks_updates_rendered() {
 
 #[test]
 fn slider_explicit_a11y_value_overrides_formatter() {
-    let temp = Binding::new(21.0_f64);
+    let temp = Binding::f64(21.0);
     let temp_for_view = temp.clone();
     let mut app = mount_rendered(
         Environment::new(),
@@ -107,7 +107,7 @@ fn slider_explicit_a11y_value_overrides_formatter() {
 
 #[test]
 fn stepper_publishes_formatted_value_and_tracks_updates() {
-    let count = Binding::new(3_i64);
+    let count = Binding::i64(3);
     let count_for_semantic = count.clone();
     let mut semantic = mount_semantic(
         Environment::new(),
@@ -157,7 +157,7 @@ fn stepper_publishes_formatted_value_and_tracks_updates() {
 
 #[test]
 fn stepper_explicit_a11y_value_overrides_formatter() {
-    let count = Binding::new(3_i64);
+    let count = Binding::i64(3);
     let count_for_view = count.clone();
     let mut app = mount_rendered(
         Environment::new(),

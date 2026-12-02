@@ -1391,8 +1391,8 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let pacer = CompositorPacer::new(message_hwnd.0 as usize, Arc::clone(&clock_api));
     pacer.start();
 
-    let appearance = Binding::new(query_system_appearance());
-    let reduce_motion_binding = Binding::new(query_reduce_motion());
+    let appearance = Binding::container(query_system_appearance());
+    let reduce_motion_binding = Binding::container(query_reduce_motion());
     let reduce_motion = ReduceMotion::new(reduce_motion_binding.clone());
     let prepared = prepare_desktop_environment(
         env,

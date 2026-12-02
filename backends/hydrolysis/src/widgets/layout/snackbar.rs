@@ -466,12 +466,12 @@ fn flush_snackbar_host<E: TextEngine>(
             if rows.iter().any(|row| row.id == presentation.id()) {
                 continue;
             }
-            let opacity = Binding::new(0.0_f32);
-            let entrance_offset = Binding::new(initial_offset_y(
+            let opacity = Binding::f32(0.0);
+            let entrance_offset = Binding::container(initial_offset_y(
                 presentation.position(),
                 look.motion_offset_y,
             ));
-            let stack_offset = Binding::new(0.0_f32);
+            let stack_offset = Binding::f32(0.0);
             let subview = build_rendered_snackbar(
                 presentation,
                 &look,

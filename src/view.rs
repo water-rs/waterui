@@ -326,8 +326,8 @@ pub trait ViewExt: View + Sized {
     /// ```
     /// use waterui::prelude::*;
     ///
-    /// let selection = Binding::new(0_i32);
-    /// let last_seen = Binding::new(0_i32);
+    /// let selection = Binding::i32(0);
+    /// let last_seen = Binding::i32(0);
     ///
     /// let view = text!("{selection}")
     ///     .on_change(&selection, |value: i32, State(last_seen): State<Binding<i32>>| {
@@ -1171,7 +1171,7 @@ pub trait ViewExt: View + Sized {
     /// ```rust
     /// use waterui::prelude::*;
     ///
-    /// let saved_count = Binding::new(0_i32);
+    /// let saved_count = Binding::i32(0);
     /// text!("Saved").sensory_feedback(Feedback::Success, &saved_count);
     /// ```
     #[cfg(feature = "haptics")]
@@ -2034,7 +2034,7 @@ mod tests {
     #[test]
     fn interaction_state_does_not_borrow_the_binding() {
         fn reported(content: AnyView) -> impl View {
-            let state = Binding::new(InteractionState::empty());
+            let state = Binding::container(InteractionState::empty());
             content.interaction_state(&state)
         }
 
@@ -2049,7 +2049,7 @@ mod tests {
         use crate::haptic::Feedback;
 
         fn triggered(content: AnyView) -> impl View {
-            let count = Binding::new(0_i32);
+            let count = Binding::i32(0);
             content.sensory_feedback(Feedback::Success, &count)
         }
 
@@ -2062,7 +2062,7 @@ mod tests {
         use waterui_core::{Environment, metadata::Metadata};
         use waterui_locale::{TranslationCatalog, locales};
 
-        let locale = Binding::new(locales::EN);
+        let locale = Binding::container(locales::EN);
         let mut env = Environment::new();
         env.insert(locale.clone());
         env.insert(
@@ -2096,7 +2096,7 @@ mod tests {
         use waterui_core::{Environment, Metadata};
         use waterui_locale::{TranslationCatalog, locales};
 
-        let locale = Binding::new(locales::EN);
+        let locale = Binding::container(locales::EN);
         let mut env = Environment::new();
         env.insert(locale.clone());
         env.insert(
@@ -2114,7 +2114,7 @@ mod tests {
         locale.set(locales::FR);
         assert_eq!(hint_signal.snapshot().as_str(), "Ouvre la discussion");
 
-        let ran = Binding::new(0_i32);
+        let ran = Binding::i32(0);
         let ran_action = ran.clone();
         let Metadata { value: actions, .. } =
             ().a11y_action("Archive", move || ran_action.set(ran_action.snapshot() + 1));
@@ -2128,7 +2128,7 @@ mod tests {
             .expect("custom action runs");
         assert_eq!(ran.snapshot(), 1);
 
-        let rating = Binding::new(3_i32);
+        let rating = Binding::i32(3);
         let inc_rating = rating.clone();
         let dec_rating = rating.clone();
         let Metadata {
@@ -2190,7 +2190,7 @@ mod tests {
             AnyView::new(()).dynamic_range(DynamicRange::Standard);
         assert_eq!(constant.value.range().snapshot(), DynamicRange::Standard);
 
-        let range = Binding::new(DynamicRange::Standard);
+        let range = Binding::container(DynamicRange::Standard);
         let reactive: Metadata<DynamicRangeMetadata, AnyView> =
             AnyView::new(()).dynamic_range(range.clone());
         assert_eq!(reactive.value.range().snapshot(), DynamicRange::Standard);
@@ -2207,7 +2207,7 @@ mod tests {
 
         use crate::style::Anchor;
 
-        let angle = Binding::new(Angle::ZERO);
+        let angle = Binding::container(Angle::ZERO);
         let tilted = AnyView::new(()).rotation_from(Angle::degrees(45.0), Anchor::TOP_LEFT);
         assert!((tilted.value.angle().snapshot().to_degrees() - 45.0).abs() < 1e-5);
         assert_eq!(tilted.value.anchor(), Anchor::TOP_LEFT);
@@ -2278,9 +2278,9 @@ mod tests {
             }
         }
 
-        let expanded = Binding::new(false);
+        let expanded = Binding::bool(false);
         let animated_height = expanded.select(240.0_f32, 0.0_f32).animated();
-        let width_signal = Binding::new(120.0_f32);
+        let width_signal = Binding::f32(120.0);
 
         let _ = AnyView::new(()).width(width_signal.clone());
         let _ = AnyView::new(()).height(animated_height.clone());
@@ -2319,8 +2319,8 @@ mod tests {
         assert!(invalidations.get() > 0);
         assert!((layout.size_that_fits(proposal, &[]).height - 240.0).abs() < f32::EPSILON);
 
-        let ideal_w = Binding::new(90.0_f32);
-        let ideal_h = Binding::new(45.0_f32);
+        let ideal_w = Binding::f32(90.0);
+        let ideal_h = Binding::f32(45.0);
         let ideal_view = AnyView::new(())
             .ideal_width(ideal_w.clone())
             .ideal_height(ideal_h.clone())
@@ -2384,7 +2384,7 @@ mod tests {
         } = ().a11y_live(LiveRegion::Polite);
         assert_eq!(static_live.region().snapshot(), LiveRegion::Polite);
 
-        let region = Binding::new(LiveRegion::Off);
+        let region = Binding::container(LiveRegion::Off);
         let Metadata {
             value: reactive_live,
             ..
@@ -2405,7 +2405,7 @@ mod tests {
         let _ = scoped;
 
         let mut env = Environment::new();
-        let flag = Binding::new(true);
+        let flag = Binding::bool(true);
         TextSelectable::new(flag.clone()).install(&mut env);
 
         let inherited = text("copyable").resolve(&env);

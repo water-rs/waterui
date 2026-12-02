@@ -403,7 +403,7 @@ impl ControlChrome {
     fn new() -> Self {
         Self {
             parts: None,
-            report: nami::Binding::new(InteractionState::empty()),
+            report: nami::Binding::container(InteractionState::empty()),
         }
     }
 }

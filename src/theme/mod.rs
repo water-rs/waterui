@@ -24,9 +24,9 @@ mod tests {
         use crate::widget::avatar;
         use waterui_icon::{Icon, IconGlyph};
 
-        let selected = Binding::new(false);
+        let selected = Binding::bool(false);
         let signal = selected.select(Color::from(Accent), Color::from(SurfaceVariant));
-        let binding_color = Binding::new(Color::from(Srgb::new(1.0, 0.0, 0.0)));
+        let binding_color = Binding::container(Color::from(Srgb::new(1.0, 0.0, 0.0)));
         let computed_color = binding_color.computed();
 
         // Palette structs and theme tokens work directly across modifiers.
@@ -65,7 +65,7 @@ mod tests {
             .foreground(signal);
 
         // ForegroundOverride resolves a reactive signal in place.
-        let active = Binding::new(false);
+        let active = Binding::bool(false);
         let light = WorkingColor::new([0.1, 0.2, 0.3, 1.0]);
         let dark = WorkingColor::new([0.9, 0.8, 0.7, 1.0]);
         let mut env = Environment::new();

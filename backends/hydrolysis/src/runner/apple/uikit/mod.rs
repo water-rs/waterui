@@ -182,7 +182,7 @@ impl UiKitApplication {
         install_window_registries::<ParleyEngine>(&mut services);
         #[cfg(feature = "menu")]
         services.insert(HydrolysisTextContextMenuMode::Overlay);
-        let reduce_motion_binding = Binding::new(system_reduce_motion());
+        let reduce_motion_binding = Binding::container(system_reduce_motion());
         services.insert(ReduceMotion::new(reduce_motion_binding.clone()));
         let reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
             if reduce_motion_binding.snapshot() != reduced {

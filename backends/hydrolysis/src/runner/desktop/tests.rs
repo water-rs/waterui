@@ -429,7 +429,7 @@ fn window_desktop_identity_splits_wm_class_from_instance_name() {
 #[test]
 fn launch_activation_follows_open_on_show_windows() {
     let env = Environment::new();
-    let closed_state = Binding::new(WindowState::Closed);
+    let closed_state = Binding::container(WindowState::Closed);
     let closed =
         crate::runner::window::root_window(Window::new("", || ()).state(&closed_state), &env);
     let on_click = crate::runner::window::root_window(
@@ -504,8 +504,9 @@ fn declared_window_lifecycle_opens_focuses_closes_and_reopens() {
 
 #[test]
 fn desktop_state_mounts_focuses_closes_reopens_and_resolves_placement() {
-    let state_binding = Binding::new(WindowState::Closed);
-    let frame_binding = Binding::new(Rect::new(Point::new(0.0, 0.0), Size::new(200.0, 150.0)));
+    let state_binding = Binding::container(WindowState::Closed);
+    let frame_binding =
+        Binding::container(Rect::new(Point::new(0.0, 0.0), Size::new(200.0, 150.0)));
     let app = App::new(Environment::new())
         .window(
             Window::new("Main", || ())
@@ -580,7 +581,7 @@ fn desktop_state_dismisses_popups_on_unmatched_outside_press() {
     harness.state.mount_pending_windows(&mut host);
     assert_eq!(harness.state.windows().len(), 1);
 
-    let popup_state = Binding::new(WindowState::Normal);
+    let popup_state = Binding::container(WindowState::Normal);
     let manager: PopupWindowManager<ParleyEngine> = harness.state.popup_window_manager.clone();
     manager.show(
         Window::new("Popup", || ()).state(&popup_state),

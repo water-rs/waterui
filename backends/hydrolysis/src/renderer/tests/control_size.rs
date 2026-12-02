@@ -80,12 +80,12 @@ fn picker_items() -> Vec<PickerItem<Id>> {
 
 #[test]
 fn ambient_control_size_propagates_to_all_eight_controls() {
-    let on = Binding::new(false);
-    let slider_val = Binding::new(0.5_f64);
-    let choice = Binding::new(id(1));
-    let step = Binding::new(1_i32);
-    let text_val = Binding::new(Str::from_static("hello"));
-    let date = Binding::new(Date::new(2025, 6, 15).expect("valid test date"));
+    let on = Binding::bool(false);
+    let slider_val = Binding::f64(0.5);
+    let choice = Binding::container(id(1));
+    let step = Binding::i32(1);
+    let text_val = Binding::container(Str::from_static("hello"));
+    let date = Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
 
     // `Large` is distinct from both defaults (`Small` and Slider's `ExtraSmall`).
     let view = vstack((
@@ -167,12 +167,12 @@ fn ambient_control_size_propagates_to_all_eight_controls() {
 
 #[test]
 fn explicit_size_overrides_ambient_control_size_on_all_eight_controls() {
-    let on = Binding::new(false);
-    let slider_val = Binding::new(0.5_f64);
-    let choice = Binding::new(id(1));
-    let step = Binding::new(1_i32);
-    let text_val = Binding::new(Str::from_static("hello"));
-    let date = Binding::new(Date::new(2025, 6, 15).expect("valid test date"));
+    let on = Binding::bool(false);
+    let slider_val = Binding::f64(0.5);
+    let choice = Binding::container(id(1));
+    let step = Binding::i32(1);
+    let text_val = Binding::container(Str::from_static("hello"));
+    let date = Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
 
     // Explicit `Medium` differs from both ambient `Large` and every control's default.
     let view = vstack((

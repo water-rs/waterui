@@ -739,7 +739,6 @@ pub mod toolbar_reach {
     };
     use waterui_backend_core::window::WindowStyle;
     use waterui_controls::list::List;
-    use waterui_core::Str;
     use waterui_core::id::SelfId;
     use waterui_core::layout::Size;
     use waterui_layout::frame::Frame;
@@ -1095,7 +1094,7 @@ pub mod toolbar_reach {
                         NavigationView::new("Inbox", content())
                             .navigation_title_display_mode(NavigationTitleDisplayMode::Large)
                             .navigation_subtitle("3 unread")
-                            .searchable(&binding(Str::from("")))
+                            .searchable(&binding(""))
                             .search_prompt("Search mail"),
                     )
                     .destination(|id: u64| {

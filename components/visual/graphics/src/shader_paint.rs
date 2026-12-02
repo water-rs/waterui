@@ -885,8 +885,8 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
 
     #[test]
     fn shader_paint_scene_retains_static_recordings_and_recovers_on_new_target() {
-        let continuous = Binding::new(false);
-        let param0 = Binding::new(1.0_f32);
+        let continuous = Binding::bool(false);
+        let param0 = Binding::f32(1.0);
         let mut scene = ShaderPaintScene::new(
             ShaderPaintView::new(FRAGMENT)
                 .expect("valid fragment shader")
@@ -971,9 +971,9 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         use core::cell::RefCell;
         use core::sync::atomic::{AtomicUsize, Ordering};
 
-        let continuous = Binding::new(false);
-        let param0 = Binding::new(1.0_f32);
-        let param1 = Binding::new(2.0_f32);
+        let continuous = Binding::bool(false);
+        let param0 = Binding::f32(1.0);
+        let param1 = Binding::f32(2.0);
         let signal = ShaderParamsSignal::new(
             continuous.computed(),
             vec![param0.computed(), param1.computed()],
