@@ -535,10 +535,6 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
 
     /// Build a concrete `CanvasView` node owning its [`CanvasRuntime`].
     #[cfg(hydrolysis_canvas)]
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the mutable borrow is required by the shared signature even though this implementation does not mutate it"
-    )]
     fn build_canvas_node(
         view: waterui_graphics::backend::CanvasView,
         renderer: &mut SemanticCore<E>,
@@ -560,17 +556,24 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
                 }
             })
         };
+        let a11y_watch = {
+            let cell = Rc::downgrade(&core.cell);
+            view.accessibility_revision().watch(move |_| {
+                if let Some(cell) = cell.upgrade() {
+                    cell.mark(Dirty::PAINT);
+                }
+            })
+        };
         let watchers = [
             intrinsic_watch,
             watch_paint(view.label()),
             watch_paint(view.value()),
+            a11y_watch,
         ];
-        let cell = Rc::downgrade(&core.cell);
-        view.set_invalidator(Some(Rc::new(move || {
-            if let Some(cell) = cell.upgrade() {
-                cell.mark(Dirty::PAINT);
-            }
-        })));
+        let wake = renderer.producer_wake(&core.cell, renderer.host_redraw_handle.clone());
+        view.set_invalidator(Some(waterui_graphics::backend::RedrawHandle::new(
+            move || wake.request_redraw(),
+        )));
         Self::Canvas(Box::new(CanvasNode {
             accessibility_identity: Rc::new(()),
             core,
@@ -586,10 +589,6 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
 
     /// Build a concrete `ShaderPaintScene` node owning its [`ShaderPaintRuntime`].
     #[cfg(hydrolysis_shader_paint)]
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "the mutable borrow is required by the shared signature even though this implementation does not mutate it"
-    )]
     fn build_shader_paint_node(
         mut scene: waterui_graphics::backend::ShaderPaintScene,
         renderer: &mut SemanticCore<E>,
@@ -604,12 +603,10 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
             })
         };
         let watchers = [watch_paint(scene.label()), watch_paint(scene.value())];
-        let cell = Rc::downgrade(&core.cell);
-        scene.set_invalidator(Some(Rc::new(move || {
-            if let Some(cell) = cell.upgrade() {
-                cell.mark(Dirty::PAINT);
-            }
-        })));
+        let wake = renderer.producer_wake(&core.cell, renderer.host_redraw_handle.clone());
+        scene.set_invalidator(Some(waterui_graphics::backend::RedrawHandle::new(
+            move || wake.request_redraw(),
+        )));
         Self::ShaderPaint(Box::new(ShaderPaintNode {
             accessibility_identity: Rc::new(()),
             core,

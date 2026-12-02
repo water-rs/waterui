@@ -55,6 +55,7 @@ pub mod image;
 pub mod input_view;
 mod list_table;
 mod menu;
+mod pager;
 mod panel;
 mod popup_button;
 mod search_field;
@@ -104,6 +105,7 @@ pub use label::Label;
 mod slider;
 pub use crate::menu::{Command, KeyModifiers, MenuTreeNode};
 pub use menu::{Menu, MenuAction, MenuButton, MenuItem, append_edit_menu};
+pub use pager::PagerView;
 pub use panel::{
     Panel, content_bounds, convert_to_screen, did_resize_notification,
     view_frame_did_change_notification, window_of,

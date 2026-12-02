@@ -127,11 +127,7 @@ fn invalid_swap_chain_is_reconfigured_and_retried_in_the_same_frame() {
 fn text_caret_tick_wakes_redraw_without_layout_rebuild() {
     let mut runtime = test_runtime_window(&test_environment());
     let now = Instant::now();
-    let motion = TextCaretMotion {
-        fade_cycle_duration: Duration::from_millis(1_000),
-        frame_interval: Duration::from_millis(16),
-        min_opacity: 0.2,
-    };
+    let motion = TextCaretMotion::new(Duration::from_millis(1_000), Duration::from_millis(16), 0.2);
     runtime.renderer.set_frame_instant(now);
     runtime.renderer.set_text_caret_motion(motion);
     // Focus by identity: the caret animates off the focused field's identity, and
@@ -153,7 +149,7 @@ fn text_caret_tick_wakes_redraw_without_layout_rebuild() {
     assert!(!runtime.platform.take_redraw_request());
 
     let deadline = now
-        .checked_add(motion.frame_interval)
+        .checked_add(motion.frame_interval())
         .expect("test caret deadline overflow");
     let env = Environment::new();
 
@@ -285,11 +281,7 @@ fn a_terminal_frame_failure_requests_no_further_frame() {
 fn hidden_window_reports_no_deadline_for_an_armed_animation() {
     let mut runtime = test_runtime_window(&test_environment());
     let now = Instant::now();
-    let motion = TextCaretMotion {
-        fade_cycle_duration: Duration::from_millis(1_000),
-        frame_interval: Duration::from_millis(16),
-        min_opacity: 0.2,
-    };
+    let motion = TextCaretMotion::new(Duration::from_millis(1_000), Duration::from_millis(16), 0.2);
     runtime.renderer.set_frame_instant(now);
     runtime.renderer.set_text_caret_motion(motion);
     let focused_field = Rc::new(());
@@ -299,7 +291,7 @@ fn hidden_window_reports_no_deadline_for_an_armed_animation() {
 
     let env = Environment::new();
     let deadline = now
-        .checked_add(motion.frame_interval)
+        .checked_add(motion.frame_interval())
         .expect("test caret deadline overflow");
 
     // The same arm the caret test proves wakes a visible pump.

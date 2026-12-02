@@ -84,11 +84,13 @@ remote = []
 video-gpu = []
 webview = []
 map = []
+map-gpu = []
 widgets = []
 ts = []
 ts-ota = []
 navigation-restoration = []
 flow-markdown = []
+math = []
 markdown-math = []
 haptics = []
 hotkey = []
@@ -136,6 +138,7 @@ all = [
     "image",
     "webview",
     "map",
+    "map-gpu",
     "flow-markdown",
     "video-gpu",
     "navigation-restoration",

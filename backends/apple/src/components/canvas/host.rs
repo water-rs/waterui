@@ -27,8 +27,8 @@ use waterui_graphics::backend::draw::{
     Content, ContentChange, Instant, LayoutSize, LiveOwner, SampleFlag,
 };
 use waterui_graphics::backend::{
-    CanvasSession, CanvasView, NextFrame, SceneFrame, SceneInvalidator, SceneResources,
-    SceneUpdate, canvas_stretch_axis, resolve_canvas_proposal,
+    CanvasSession, CanvasView, NextFrame, RedrawHandle, SceneFrame, SceneResources, SceneUpdate,
+    canvas_stretch_axis, resolve_canvas_proposal,
 };
 use waterui_graphics::input::SurfaceInputEvent;
 
@@ -91,6 +91,9 @@ pub struct Host {
     clock: FrameClock,
     /// The intrinsic size layout was last told about.
     published: Cell<Option<waterui_core::layout::Size>>,
+    /// Deferred child accessibility sync requested while `scene` was borrowed
+    /// inside [`Self::frame`].
+    a11y_dirty: Cell<bool>,
     /// This host, for the callbacks it hands out.
     me: Weak<Self>,
 }
@@ -138,6 +141,61 @@ impl Host {
         if let Some(tree) = self.tree.borrow().as_ref() {
             tree.show_completed();
         }
+    }
+
+    /// Projects the canvas's current label, value, and child accessibility
+    /// elements onto the platform host view.
+    ///
+    /// If `scene` is currently mutably borrowed (for example when `frame()`
+    /// updates `Cx::size()` and triggers a child's bounds signal synchronously),
+    /// records `a11y_dirty` so `frame()` runs the sync immediately after
+    /// releasing its borrow.
+    fn sync_accessibility(&self) {
+        let Ok(scene) = self.scene.try_borrow() else {
+            self.a11y_dirty.set(true);
+            return;
+        };
+        self.a11y_dirty.set(false);
+        let label = scene.label().snapshot();
+        let value = scene.value().snapshot();
+        let children = scene.accessibility_children();
+        drop(scene);
+
+        cocoa_ui::view::set_accessibility_content(&self.view, label.as_deref(), value.as_deref());
+        let mapped: Vec<cocoa_ui::accessibility::ChildElement> = children
+            .into_iter()
+            .map(|child| {
+                let rect = child.bounds();
+                let state = child.state();
+                cocoa_ui::accessibility::ChildElement {
+                    id: child.id(),
+                    frame: cocoa_ui::Rect::new(
+                        f64::from(rect.x()),
+                        f64::from(rect.y()),
+                        f64::from(rect.width()),
+                        f64::from(rect.height()),
+                    ),
+                    role: crate::components::accessibility_metadata::role(child.role()),
+                    label: child.label().map(|s| s.as_str().to_owned()),
+                    value: child.value().map(|s| s.as_str().to_owned()),
+                    disabled: state.is_disabled(),
+                    selected: state.is_selected(),
+                    checked: state
+                        .checked_state()
+                        .map(crate::components::accessibility_metadata::checked),
+                    expanded: state.expanded_state(),
+                    busy: state.is_busy(),
+                    hidden: state.is_hidden(),
+                    invalid: state.is_invalid().then(|| {
+                        state
+                            .error_message()
+                            .map_or_default(|s| s.as_str().to_owned())
+                    }),
+                    activate: child.action().cloned(),
+                }
+            })
+            .collect();
+        self.view.set_custom_accessibility_children(&mapped);
     }
 
     /// One pass.
@@ -188,6 +246,9 @@ impl Host {
             SceneUpdate::Retained { next } => next,
             SceneUpdate::Record => self.record(scene_frame),
         };
+        if self.a11y_dirty.get() {
+            self.sync_accessibility();
+        }
         if scale.to_bits() != self.scale.get().to_bits() {
             self.scale.set(scale);
             // Taken in its own statement: the `RefMut` must be gone before
@@ -333,6 +394,7 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
     let intrinsic_signal = view.intrinsic_size().clone();
     let label_signal = view.label().clone();
     let value_signal = view.value().clone();
+    let a11y_revision = view.accessibility_revision();
     let scene = Rc::new(RefCell::new(view));
     let host = Rc::new_cyclic(|weak: &Weak<Host>| {
         let tick = weak.clone();
@@ -341,6 +403,7 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             me: weak.clone(),
             view: host_view.clone(),
             published: Cell::new(intrinsic_signal.snapshot()),
+            a11y_dirty: Cell::new(false),
             scene: Rc::clone(&scene),
             session: RefCell::new(CanvasSession::new()),
             wants_input_events,
@@ -376,12 +439,21 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             }),
         }
     });
-    let invalidator: SceneInvalidator = {
-        let weak = Rc::downgrade(&host);
-        Rc::new(move || {
-            if let Some(host) = weak.upgrade() {
-                host.request();
+    let invalidator: RedrawHandle = {
+        let owned = shared(Rc::downgrade(&host), mtm);
+        RedrawHandle::new(move || {
+            if let Some(mtm) = MainThreadMarker::new() {
+                if let Some(host) = owned.get(mtm).upgrade() {
+                    host.request();
+                }
+                return;
             }
+            let owned = Arc::clone(&owned);
+            enqueue(move |mtm| {
+                if let Some(host) = owned.get(mtm).upgrade() {
+                    host.request();
+                }
+            });
         })
     };
     scene.borrow().set_invalidator(Some(invalidator));
@@ -401,6 +473,7 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
         &intrinsic_signal,
         &label_signal,
         &value_signal,
+        &a11y_revision,
     );
     leaf.keep(host_view);
     leaf.keep(Unmount { host, input });
@@ -413,6 +486,7 @@ fn bind_canvas_signals(
     intrinsic_signal: &nami::Computed<Option<waterui_core::layout::Size>>,
     label_signal: &nami::Computed<Option<waterui_core::Str>>,
     value_signal: &nami::Computed<Option<waterui_core::Str>>,
+    a11y_revision: &nami::Computed<u64>,
 ) {
     {
         let weak = Rc::downgrade(host);
@@ -427,13 +501,9 @@ fn bind_canvas_signals(
     }
     let sync_a11y = {
         let weak = Rc::downgrade(host);
-        let label = label_signal.clone();
-        let value = value_signal.clone();
         Rc::new(move || {
             if let Some(host) = weak.upgrade() {
-                let l = label.snapshot();
-                let v = value.snapshot();
-                cocoa_ui::view::set_accessibility_content(&host.view, l.as_deref(), v.as_deref());
+                host.sync_accessibility();
             }
         })
     };
@@ -441,7 +511,11 @@ fn bind_canvas_signals(
         let sync = Rc::clone(&sync_a11y);
         leaf.bind(label_signal, move |_| sync());
     }
-    leaf.watch(value_signal, move |_| sync_a11y());
+    {
+        let sync = Rc::clone(&sync_a11y);
+        leaf.watch(value_signal, move |_| sync());
+    }
+    leaf.watch(a11y_revision, move |_| sync_a11y());
 }
 
 fn install_host_handlers(view: &HostView, host: &Rc<Host>, input: Option<&PlatformView>) {

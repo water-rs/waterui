@@ -1,4 +1,5 @@
-use alloc::rc::Rc;
+use alloc::sync::Arc;
+use core::fmt;
 
 use nami::Signal;
 use nami::watcher::BoxWatcherGuard;
@@ -7,17 +8,39 @@ use waterui_core::layout::{ProposalSize, Size, StretchAxis};
 
 use crate::draw::Instant;
 
-/// Callback used by a mounted scene leaf to request another host pass.
-pub type SceneInvalidator = Rc<dyn Fn()>;
+/// Wakes the host for another frame from anywhere: a decoder thread, a
+/// browser's compositor callback, a network task, or a mounted scene leaf.
+///
+/// The backend supplies it to mounted views and GPU content; requesting a
+/// redraw while a frame is already scheduled is a no-op. It wakes the same view
+/// instance only: a view that a parent rebuild tears down retires its handle,
+/// and a later request through that handle redraws nothing.
+#[derive(Clone)]
+pub struct RedrawHandle(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for RedrawHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedrawHandle")
+    }
+}
+
+impl RedrawHandle {
+    /// A handle that runs `wake` on every request.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(wake))
+    }
+
+    /// Asks the host for another frame.
+    pub fn request_redraw(&self) {
+        (self.0)();
+    }
+}
 
 /// Asks for a frame whenever `signal` changes, for as long as the returned
 /// guard lives.
-pub fn invalidate_on_change<S: Signal>(
-    invalidator: &SceneInvalidator,
-    signal: &S,
-) -> BoxWatcherGuard {
-    let invalidator = Rc::clone(invalidator);
-    Box::new(signal.watch(move |_| invalidator()))
+pub fn invalidate_on_change<S: Signal>(redraw: &RedrawHandle, signal: &S) -> BoxWatcherGuard {
+    let redraw = redraw.clone();
+    Box::new(signal.watch(move |_| redraw.request_redraw()))
 }
 
 /// The frame a host presents a mounted scene leaf in.

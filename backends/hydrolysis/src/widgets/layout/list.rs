@@ -642,7 +642,7 @@ impl RowSectionChrome {
 
     const fn header_height(&self, metrics: &crate::theme::ListMetrics) -> f64 {
         if self.header.is_some() {
-            metrics.section_header_height as f64
+            metrics.section_header_height() as f64
         } else {
             0.0
         }
@@ -650,7 +650,7 @@ impl RowSectionChrome {
 
     const fn footer_height(&self, metrics: &crate::theme::ListMetrics) -> f64 {
         if self.footer.is_some() {
-            metrics.section_footer_height as f64
+            metrics.section_footer_height() as f64
         } else {
             0.0
         }
@@ -1918,8 +1918,9 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
     if let Some(list_metrics) = list_metrics {
         // `min_row_height` is the floor every row is estimated and measured
         // against; unset, the style's or theme's one-line height applies.
-        let row_floor = f64::from(effective_min_height.unwrap_or(list_metrics.one_line_row_height))
-            + f64::from(style_geom.row_gap);
+        let row_floor =
+            f64::from(effective_min_height.unwrap_or_else(|| list_metrics.one_line_row_height()))
+                + f64::from(style_geom.row_gap);
         // A 0 floor still needs a positive seed estimate — measured extents
         // replace it row by row anyway.
         let row_estimate = row_floor.max(1.0);
@@ -2052,7 +2053,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                         0.0
                     };
                     let header_height =
-                        list_metrics.map_or(0.0, |m| f64::from(m.section_header_height));
+                        list_metrics.map_or(0.0, |m| f64::from(m.section_header_height()));
                     let slot_height = if is_rendered {
                         let cached = state.extent_index.borrow().measured(position);
                         if let Some(extent) = cached {
@@ -2197,7 +2198,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                     )
                 } else {
                     let inset =
-                        list_metrics.map_or(0.0, |m| f64::from(m.horizontal_inset)) + outer_inset;
+                        list_metrics.map_or(0.0, |m| f64::from(m.horizontal_inset())) + outer_inset;
                     kurbo::Rect::new(
                         slot_rect.x0 + inset,
                         slot_rect.y0 + top_gap,
@@ -2469,7 +2470,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                 }
             }
             if let Some(footer) = chrome.footer {
-                let inset = list_metrics.map_or(0.0, |m| f64::from(m.horizontal_inset));
+                let inset = list_metrics.map_or(0.0, |m| f64::from(m.horizontal_inset()));
                 let footer_rect = kurbo::Rect::new(
                     slot_rect.x0 + inset,
                     slot_rect.y1 - footer_height,
@@ -2677,7 +2678,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
     let min_row_height = state.borrow().effective_min_row_height(style_geom);
     // `min_row_height` is the floor every row is estimated and measured
     // against; unset, the style's or theme's one-line height applies.
-    let row_floor = f64::from(min_row_height.unwrap_or(list_metrics.one_line_row_height))
+    let row_floor = f64::from(min_row_height.unwrap_or_else(|| list_metrics.one_line_row_height()))
         + f64::from(style_geom.row_gap);
     // A 0 floor still needs a positive seed estimate — measured extents
     // replace it row by row anyway.
@@ -2860,7 +2861,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
                         f64::from(style_geom.inter_section_gap)
                     } else {
                         0.0
-                    } + f64::from(list_metrics.section_header_height);
+                    } + f64::from(list_metrics.section_header_height());
                     {
                         let state_ref = state.borrow();
                         let mut extent_index = state_ref.extent_index.borrow_mut();
@@ -3004,7 +3005,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
 
     let mut visible_header_ids: Vec<ListItemId> = Vec::new();
     let outer_inset = f64::from(style_geom.outer_horizontal_inset);
-    let header_horizontal_inset = f64::from(list_metrics.horizontal_inset) + outer_inset;
+    let header_horizontal_inset = f64::from(list_metrics.horizontal_inset()) + outer_inset;
     for (section_index, first_row_id, resting_y, slot_height) in collapsed_headers {
         let slot_rect =
             kurbo::Rect::new(viewport.x0, resting_y, viewport.x1, resting_y + slot_height);
@@ -3021,7 +3022,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         } else {
             0.0
         };
-        let header_height = f64::from(list_metrics.section_header_height);
+        let header_height = f64::from(list_metrics.section_header_height());
         let hit_rect = kurbo::Rect::new(
             slot_rect.x0 + outer_inset,
             slot_rect.y0 + top_gap,
@@ -3140,7 +3141,7 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
             let render_ctx = ctx.render_context();
             ctx.renderer_mut().push_live(render_ctx, &source);
         }
-        let horizontal_inset = f64::from(list_metrics.horizontal_inset) + outer_inset;
+        let horizontal_inset = f64::from(list_metrics.horizontal_inset()) + outer_inset;
         if let Some(header) = chrome.header.clone() {
             let header_hit_rect = kurbo::Rect::new(
                 slot_rect.x0 + outer_inset,
@@ -3560,9 +3561,9 @@ pub fn render_list_parts<E: crate::text::TextEngine>(
         };
         if draw_separator {
             let separator = kurbo::Rect::new(
-                row_rect.x0 + f64::from(list_metrics.divider_leading_inset),
+                row_rect.x0 + f64::from(list_metrics.divider_leading_inset()),
                 row_rect.y1 - 1.0,
-                row_rect.x1 - f64::from(list_metrics.divider_trailing_inset),
+                row_rect.x1 - f64::from(list_metrics.divider_trailing_inset()),
                 row_rect.y1,
             );
             ctx.draw_context(|draw| {
@@ -3878,8 +3879,8 @@ fn row_edit_controls(
     };
     let mut trailing_x = controls.trailing_x;
     if let Some(span) = movable_span {
-        let control_width = f64::from(metrics.move_control_width);
-        let vertical_inset = f64::from(metrics.trailing_control_vertical_inset);
+        let control_width = f64::from(metrics.move_control_width());
+        let vertical_inset = f64::from(metrics.trailing_control_vertical_inset());
         let control_height = vertical_inset
             .mul_add(-2.0, slot_height)
             .max(vertical_inset * 2.0);
@@ -3889,7 +3890,7 @@ fn row_edit_controls(
             trailing_x,
             row_rect.y0 + vertical_inset + control_height,
         );
-        trailing_x -= control_width + f64::from(metrics.trailing_control_spacing);
+        trailing_x -= control_width + f64::from(metrics.trailing_control_spacing());
         let half_height = control_rect.height() / 2.0;
         controls.reorder = Some(control_rect);
         controls.reorder_up = (index > span.start).then(|| {
@@ -3910,14 +3911,14 @@ fn row_edit_controls(
         });
     }
     if delete_enabled {
-        let vertical_inset = f64::from(metrics.trailing_control_vertical_inset);
+        let vertical_inset = f64::from(metrics.trailing_control_vertical_inset());
         let delete_rect = kurbo::Rect::new(
-            trailing_x - f64::from(metrics.delete_control_width),
+            trailing_x - f64::from(metrics.delete_control_width()),
             row_rect.y0 + vertical_inset,
             trailing_x,
             row_rect.y1 - vertical_inset,
         );
-        trailing_x = delete_rect.x0 - f64::from(metrics.trailing_control_spacing);
+        trailing_x = delete_rect.x0 - f64::from(metrics.trailing_control_spacing());
         controls.delete = Some(delete_rect);
     }
     controls.trailing_x = trailing_x;
@@ -4354,7 +4355,7 @@ fn list_content_rect(
     // insets edge for edge; unset, the theme's symmetric inset keeps the
     // same rect. The row's height was measured at this same width.
     let vertical_insets = insets.map_or_else(
-        || f64::from(metrics.vertical_inset) * 2.0,
+        || f64::from(metrics.vertical_inset()) * 2.0,
         |insets| f64::from(insets.top() + insets.bottom()),
     );
     let (left_inset, right_inset) = list_row_horizontal_insets(insets, metrics, env);
