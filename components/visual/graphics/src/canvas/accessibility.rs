@@ -4,7 +4,6 @@ use alloc::rc::{Rc, Weak};
 use core::cell::RefCell;
 use core::fmt;
 
-use nami::signal::IntoSignal;
 use nami::watcher::{BoxWatcherGuard, Context};
 use nami::{Computed, Signal, SignalExt as _};
 use waterui_accessibility::{
@@ -12,8 +11,7 @@ use waterui_accessibility::{
 };
 use waterui_core::layout::{Point, Rect, Size};
 use waterui_core::{Environment, Str};
-use waterui_text::Text;
-use waterui_text::styled::StyledStr;
+use waterui_text::{IntoText, Text};
 
 use crate::canvas::cx::Shared;
 use crate::canvas::geometry::lower_rect;
@@ -24,35 +22,15 @@ use crate::draw::kurbo;
 /// accessibility element.
 pub type AccessibilityActionCallback = Rc<dyn Fn()>;
 
-/// Marker for [`IntoAccessibilityText`] backed by [`Text`].
+/// Marker for [`IntoAccessibilityText`] backed by any [`IntoText`] value.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct TextElementText;
-
-/// Marker for [`IntoAccessibilityText`] backed by `Option<Text>`.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub struct OptionalTextElementText;
-
-/// Marker for [`IntoAccessibilityText`] backed by [`StyledStr`].
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub struct StyledElementText;
-
-/// Marker for [`IntoAccessibilityText`] backed by a [`Str`] signal.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub struct StrSignalElementText;
 
 /// Marker for [`IntoAccessibilityText`] backed by an `Option<Str>` signal.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct OptionalStrSignalElementText;
-
-/// Marker for [`IntoAccessibilityText`] backed by a [`Text`] signal.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy)]
-pub struct TextSignalElementText;
 
 /// Marker for [`IntoAccessibilityText`] backed by an `Option<Text>` signal.
 #[doc(hidden)]
@@ -179,39 +157,20 @@ fn resolve_text(text: &Text, env: &Environment) -> Computed<Option<Str>> {
 /// Inputs accepted by [`AccessibilityElement::label`] and
 /// [`AccessibilityElement::value`].
 ///
-/// Supports static and localized [`Text`] (including `text!(...)`),
-/// [`StyledStr`], [`AccessibilityLabel`], [`AccessibilityValue`], and any
-/// static or reactive signal of [`Str`], `Option<Str>`, [`Text`], or
+/// Supports any [`IntoText`] input (static/localized [`Text`], `text!(...)`,
+/// `&'static str`, `String`, [`Str`], [`StyledStr`](waterui_text::styled::StyledStr),
+/// and reactive signals whose output converts to [`Text`]), [`AccessibilityLabel`],
+/// [`AccessibilityValue`], and any static or reactive signal of `Option<Str>` or
 /// `Option<Text>`.
 pub trait IntoAccessibilityText<Marker> {
     #[doc(hidden)]
     fn into_element_text(self) -> ElementText;
 }
 
-impl IntoAccessibilityText<TextElementText> for Text {
+impl<T: IntoText> IntoAccessibilityText<TextElementText> for T {
     fn into_element_text(self) -> ElementText {
-        ElementText::resolved(move |env| resolve_text(&self, env))
-    }
-}
-
-impl IntoAccessibilityText<OptionalTextElementText> for Option<Text> {
-    fn into_element_text(self) -> ElementText {
-        self.map_or_else(
-            || ElementText::signal(Computed::constant(None)),
-            |text| ElementText::resolved(move |env| resolve_text(&text, env)),
-        )
-    }
-}
-
-impl IntoAccessibilityText<StyledElementText> for StyledStr {
-    fn into_element_text(self) -> ElementText {
-        ElementText::signal(Computed::constant(Some(self.to_semantic())))
-    }
-}
-
-impl<T: IntoSignal<Str>> IntoAccessibilityText<StrSignalElementText> for T {
-    fn into_element_text(self) -> ElementText {
-        ElementText::signal(self.into_computed().map(Some).computed())
+        let text = self.into_text();
+        ElementText::resolved(move |env| resolve_text(&text, env))
     }
 }
 
@@ -220,16 +179,6 @@ impl<S: Signal<Output = Option<Str>> + 'static> IntoAccessibilityText<OptionalSt
 {
     fn into_element_text(self) -> ElementText {
         ElementText::signal(Computed::new(self))
-    }
-}
-
-impl<S: Signal<Output = Text> + 'static> IntoAccessibilityText<TextSignalElementText> for S {
-    fn into_element_text(self) -> ElementText {
-        let computed = Computed::new(self);
-        ElementText::resolved(move |env| {
-            let text = Text::new(computed.clone());
-            resolve_text(&text, env)
-        })
     }
 }
 
