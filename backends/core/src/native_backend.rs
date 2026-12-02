@@ -924,6 +924,8 @@ native_backend! {
         scroll<C>: waterui_layout::scroll::ScrollView<C>,
         /// A horizontal paging container with snapping and an optional page indicator.
         pager<C>: waterui_layout::pager::PagerConfig<C>,
+        /// A resizable split container with draggable dividers.
+        resizable_split<C>: waterui_layout::resizable_split::ResizableSplitConfig<C>,
         /// A container with a fixed child list and a layout.
         fixed_container<C>: waterui_layout::container::FixedContainer<alloc::vec::Vec<C>>,
         /// A view whose content a handler replaces.
@@ -1263,6 +1265,13 @@ mod tests {
                 .range()
                 .filter_map(|index| snapshot.get_view(index))
                 .collect()
+        }
+    }
+
+    impl<C> Parent<C> for waterui_layout::resizable_split::ResizableSplitConfig<C> {
+        fn children(self) -> Vec<C> {
+            let (_, _, _, panes) = self.into_parts();
+            panes.into_iter().map(|pane| pane.content).collect()
         }
     }
 
