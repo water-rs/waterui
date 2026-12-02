@@ -22623,7 +22623,7 @@ mod canvas_accessibility_children {
         assert_macos_children_projection(&leaf, &value, &selected, &activated);
 
         #[cfg(target_os = "ios")]
-        assert_ios_children_projection(&leaf, &value, &activated);
+        assert_ios_children_projection(&leaf, &value, &selected, &activated);
     }
 
     #[cfg(target_os = "macos")]
@@ -22722,6 +22722,7 @@ mod canvas_accessibility_children {
     fn assert_ios_children_projection(
         leaf: &waterui_apple::contract::NativeLeaf,
         value: &waterui::Binding<Str>,
+        selected: &waterui::Binding<bool>,
         activated: &Cell<usize>,
     ) {
         use cocoa_ui::objc2::msg_send;
@@ -22765,6 +22766,7 @@ mod canvas_accessibility_children {
         assert_eq!(activated.get(), 1);
 
         value.set(Str::from("$250"));
+        selected.set(true);
         // SAFETY: standard `UIAccessibilityContainer` selector.
         let updated: Option<
             cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
