@@ -75,6 +75,11 @@ pub use waterui_layout::{
 #[doc(inline)]
 #[cfg(feature = "image")]
 pub use waterui_media as media;
+#[cfg(feature = "camera")]
+pub use waterui_media::camera::{
+    CameraFacing, CameraOrientation, CameraPreview, CameraSession, CameraSessionState,
+    IntoCameraSource, IntoContentMode, camera_preview,
+};
 #[doc(inline)]
 pub use waterui_text as text;
 #[cfg(feature = "video")]

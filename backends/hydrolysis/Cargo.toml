@@ -695,6 +695,7 @@ hwui = [
 # (`AndroidVideoSurfaceHost`). The CLI enables it for an application that
 # selects `waterui/video-gpu`.
 video-gpu = ["gpu", "dep:waterui-video-gpu", "waterui-backend-core/video"]
+camera = ["gpu", "waterui-backend-core/camera"]
 # The GPU vector map as the realization of `Map`: this backend bridges no
 # platform map. The CLI enables it for an application that links
 # `waterui-map-gpu`.

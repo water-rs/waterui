@@ -85,6 +85,7 @@ webview-cef = [
 # without video compiles and links none of it.
 video = ["video_player", "dep:waterui-video", "dep:waterkit-audio", "cocoa-ui/avkit", "waterui-backend-core/video"]
 video_player = ["dep:waterui-video", "dep:waterkit-audio", "cocoa-ui/avkit", "waterui-backend-core/video"]
+camera = ["gpu_surface", "waterui-backend-core/camera"]
 
 # The `preview::run` entry `water preview` links — the generated preview
 # package enables it; `water run` never does, so every other Apple app

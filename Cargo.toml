@@ -514,6 +514,9 @@ remote = ["waterui-internal/remote"]
 # enables Hydrolysis's `video-gpu` feature from it. Deliberately not implied by
 # `video`: a platform that bridges a native player must not link it.
 video-gpu = ["video", "gpu", "waterui-internal/video-gpu"]
+# Live camera preview (`CameraPreview`, `camera_preview`, `CameraSession`).
+# Opt-in so apps without camera capture carry none of `waterkit-camera`.
+camera = ["gpu", "waterui-internal/camera"]
 webview = ["waterui-internal/webview"]
 map = ["waterui-internal/map"]
 # WaterUI's own GPU vector map as Hydrolysis's map realization; the CLI
