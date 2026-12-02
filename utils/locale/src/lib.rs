@@ -468,7 +468,7 @@ mod tests {
         assert!(formatted_dt.contains("9:30"));
 
         let zoned = dt
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .expect("UTC conversion must succeed");
         let formatted_zoned = zoned
             .formatted((DateStyle::Long, TimeStyle::Long))
