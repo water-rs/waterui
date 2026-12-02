@@ -463,6 +463,7 @@ fn trials() -> Vec<Trial> {
     tests.extend(dismiss::trials());
     tests.extend(owner_lifetimes::trials());
     tests.extend(scroll::trials());
+    tests.extend(pager::trials());
     tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
     tests.extend(apple_content::trials());
@@ -22510,5 +22511,154 @@ mod control_size {
         );
         let sl = find_control::<NSSlider>(slider_leaf.view()).expect("Slider mounts NSSlider");
         assert_eq!(NSControl::controlSize(&sl), NSControlSize::Regular);
+    }
+}
+
+/// Native `Pager` trials covering identity-keyed selection, page snapping,
+/// dynamic insertions/removals, `.hide_page_indicator()`, and accessibility.
+mod pager {
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::text;
+    use waterui::id::SelfId;
+    use waterui::layout::Pager;
+    use waterui::reactive::{binding, collection::StateList};
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::PagerView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::PagerView;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        Welcome,
+        Sync,
+        Done,
+    }
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("pager::tagged_selection_snapping_and_accessibility", || {
+                assert_tagged_selection_snapping_and_accessibility();
+                Ok(())
+            }),
+            Trial::test("pager::for_each_insertions_and_removals", || {
+                assert_for_each_insertions_and_removals();
+                Ok(())
+            }),
+            Trial::test("pager::hide_page_indicator_hides_indicator", || {
+                assert_hide_page_indicator();
+                Ok(())
+            }),
+        ]
+    }
+
+    fn assert_tagged_selection_snapping_and_accessibility() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(Pager::new(
+            &selected,
+            (
+                text("Welcome").tag(Step::Welcome),
+                text("Sync").tag(Step::Sync),
+                text("Done").tag(Step::Done),
+            ),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders cocoa-ui PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 0);
+
+        // Programmatic binding update moves the native pager.
+        selected.set(Step::Done);
+        assert_eq!(pager.current_page(), 2);
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::msg_send;
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+            pager.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(300.0, 200.0)));
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+            let value: Option<cocoa_ui::Retained<NSString>> =
+                // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityValue`.
+                unsafe { msg_send![&*indicator, accessibilityValue] };
+            assert_eq!(
+                value.map(|s| s.to_string()),
+                Some(String::from("Page 3 of 3"))
+            );
+
+            // Accessibility decrement moves back to Sync and updates the binding.
+            // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityPerformDecrement`.
+            let decremented: bool =
+                unsafe { msg_send![&*indicator, accessibilityPerformDecrement] };
+            assert!(decremented);
+            assert_eq!(selected.snapshot(), Step::Sync);
+            assert_eq!(pager.current_page(), 1);
+
+            // Snapping from a scrolled offset past half a page advances to Done.
+            pager.snap_to_scroll_offset(560.0);
+            assert_eq!(selected.snapshot(), Step::Done);
+            assert_eq!(pager.current_page(), 2);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+        }
+    }
+
+    fn assert_for_each_insertions_and_removals() {
+        let selected = binding(2_i32);
+        let mut cards = StateList::from(vec![
+            SelfId::new(1_i32),
+            SelfId::new(2_i32),
+            SelfId::new(3_i32),
+        ]);
+        let leaf = resolve::render(Pager::for_each(
+            &selected,
+            cards.clone(),
+            |card: SelfId<i32>| text(format!("Card {}", *card)),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager::for_each renders PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 1);
+
+        // Prepending shifts index 1 -> 2 while preserving card 2 identity.
+        cards.insert(0, SelfId::new(0_i32));
+        assert_eq!(pager.page_count(), 4);
+        assert_eq!(pager.current_page(), 2);
+        assert_eq!(selected.snapshot(), 2);
+
+        // Removing the selected card relocates to the surviving neighbor (card 3).
+        let _ = cards.remove(2);
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(selected.snapshot(), 3);
+        assert_eq!(pager.current_page(), 2);
+    }
+
+    fn assert_hide_page_indicator() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(
+            Pager::new(
+                &selected,
+                (text("One").tag(Step::Welcome), text("Two").tag(Step::Sync)),
+            )
+            .hide_page_indicator(),
+        );
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders PagerView");
+        assert!(pager.indicator_view().isHidden());
     }
 }
