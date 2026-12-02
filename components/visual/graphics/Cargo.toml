@@ -69,6 +69,7 @@ waterui-core.workspace = true
 waterui-signal.workspace = true
 waterui-layout.workspace = true
 waterui-frame-rate.workspace = true
+waterui-structural-transition.workspace = true
 waterui-macros = { workspace = true, features = ["shader"], optional = true }
 nami.workspace = true
 # The render-target-neutral recorder: always on — `draw`, `CanvasView`,
