@@ -39,13 +39,15 @@ Automatically implements the `FormBuilder` trait for structs, generating form UI
 
 **Type-to-Component Mapping:**
 
-| Rust Type                    | UI Component  | Description                              |
-| ---------------------------- | ------------- | ---------------------------------------- |
-| `String`, `Str`              | `TextField`   | Text input with optional placeholder     |
-| `bool`                       | `Toggle`      | Boolean switch/checkbox                  |
-| `i8`..`isize`, `u8`..`usize` | `Stepper`     | Numeric stepper with increment/decrement |
-| `f32`, `f64`                 | `Slider`      | Slider (0.0-1.0 range)                   |
-| `Color`                      | `ColorPicker` | Color selection widget                   |
+| Rust Type                  | UI Component  | Description                              |
+| -------------------------- | ------------- | ---------------------------------------- |
+| `String`, `Str`            | `TextField`   | Text input (optional `#[form(prompt)]`)  |
+| `Secure`                   | `SecureField` | Masked password input                    |
+| `bool`                     | `Toggle`      | Boolean switch/checkbox                  |
+| `i32`                      | `Stepper`     | Numeric stepper with increment/decrement |
+| `f32`, `f64`               | `Slider`      | Slider (0.0-1.0 range by default)        |
+| `Color`                    | `ColorPicker` | Color selection widget                   |
+| `Date`, `Time`, `DateTime` | `DatePicker`  | Civil date/time picker (`jiff::civil`)   |
 
 **Example from `examples/form/src/lib.rs`:**
 
@@ -55,15 +57,12 @@ use waterui::reactive::binding;
 
 #[form]
 struct RegistrationForm {
-    /// Full name of the user
+    #[form(prompt = "Full name of the user")]
     full_name: String,
-    /// Email address for account
+    #[form(prompt = "Email address for account")]
     email: String,
-    /// Age in years
     age: i32,
-    /// Whether to receive marketing emails
     newsletter: bool,
-    /// Preferred volume level (0.0 - 1.0)
     volume: f64,
 }
 
@@ -84,9 +83,9 @@ fn registration_view() -> impl View {
 **How it works:**
 
 - Converts `snake_case` field names to "Title Case" labels (e.g., `full_name` → "Full Name")
-- Uses doc comments as placeholder text for text fields
+- Ignores Rust `///` doc comments; customize fields explicitly with `#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`
 - Automatically calls `Project::project()` on the binding to access individual fields
-- Returns a `VStack` containing all generated form controls
+- Returns a `VStack` containing all non-skipped form controls
 
 #### `#[form]`
 
