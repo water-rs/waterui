@@ -2555,7 +2555,7 @@ mod tests {
         use nami::{Binding, Signal as _};
         use waterui_layout::{EdgeSet, padding::EdgeInsets};
 
-        let amount = Binding::new(8.0_f32);
+        let amount = Binding::f32(8.0);
         let (edges, ()) =
             ().padding_on(EdgeSet::LEADING | EdgeSet::TOP, amount.clone())
                 .into_inner();
