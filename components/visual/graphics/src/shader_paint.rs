@@ -42,7 +42,7 @@ use waterui_signal::IntoSignalF32;
 use crate::draw::{Draw as _, Paint, Recorder, ShaderId, ShaderPaint, kurbo::Rect};
 #[cfg(feature = "gpu")]
 use crate::gpu::{Context, Frame};
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate, invalidate_on_change};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate, invalidate_on_change};
 use crate::scene::resources::{RecordingResources, Registered, SceneResources};
 use crate::source::ShaderSource;
 #[cfg(feature = "gpu")]
@@ -392,9 +392,9 @@ impl ShaderPaintScene {
         next
     }
 
-    /// Installs or clears the callback fired when `continuous` or any shader
+    /// Installs or clears the redraw handle fired when `continuous` or any shader
     /// parameter signal changes.
-    pub fn set_invalidator(&mut self, invalidator: Option<SceneInvalidator>) {
+    pub fn set_invalidator(&mut self, invalidator: Option<RedrawHandle>) {
         self.watchers = invalidator.map(|inv| {
             let mut watchers = Vec::with_capacity(1 + self.params.len());
             watchers.push(invalidate_on_change(&inv, &self.continuous));
@@ -895,9 +895,11 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
                 .expect("within param limit"),
         );
 
-        let wakes = Rc::new(Cell::new(0_usize));
-        let wakes_ref = Rc::clone(&wakes);
-        scene.set_invalidator(Some(Rc::new(move || wakes_ref.set(wakes_ref.get() + 1))));
+        let wakes = alloc::sync::Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        let wakes_ref = alloc::sync::Arc::clone(&wakes);
+        scene.set_invalidator(Some(RedrawHandle::new(move || {
+            wakes_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        })));
 
         let size = LayoutSize::new();
         let backend = Rc::new(DummyShaders { next: Cell::new(0) });
@@ -929,14 +931,14 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
         );
 
         param0.set(3.0);
-        assert_eq!(wakes.get(), 1);
+        assert_eq!(wakes.load(core::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(
             scene.prepare(&mut session, &table, frame),
             SceneUpdate::Record
         );
 
         continuous.set(true);
-        assert_eq!(wakes.get(), 2);
+        assert_eq!(wakes.load(core::sync::atomic::Ordering::Relaxed), 2);
         let mut recording = table.recording();
         let _ = crate::draw::Content::record(&size, |recorder| {
             let next = scene.record(&mut session, recorder, &mut recording, frame);
@@ -961,7 +963,7 @@ fn main(@location(0) uv: vec2<f32>) -> @location(0) vec4<f32> {
             SceneUpdate::Record
         );
         param0.set(4.0);
-        assert_eq!(wakes.get(), 3);
+        assert_eq!(wakes.load(core::sync::atomic::Ordering::Relaxed), 3);
     }
 
     #[cfg(feature = "gpu")]

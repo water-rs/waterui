@@ -874,7 +874,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     }
 
     pub(crate) fn set_host_redraw_handle(&mut self, handle: HostRedraw) {
-        self.host_redraw_handle = Some(handle);
+        self.core.host_redraw_handle = Some(handle);
     }
 
     /// The engine's scheduling answer from the last presented frame, drained
