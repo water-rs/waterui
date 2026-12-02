@@ -382,6 +382,37 @@ pub fn components_block_12() {
 }
 
 // ---------------------------------------------------------------------------
+// components.md § "### Paging (`Pager`)"
+// ---------------------------------------------------------------------------
+pub fn components_pager_block() {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        Welcome,
+        Sync,
+        Done,
+    }
+
+    let records = StateList::from(vec![Record {
+        id: 1,
+        title: Str::from("One"),
+    }]);
+
+    let step = binding(Step::Welcome);
+    let _onboarding = Pager::new(
+        &step,
+        (
+            text("Welcome").tag(Step::Welcome),
+            text("Sync").tag(Step::Sync),
+            text("Done").tag(Step::Done),
+        ),
+    );
+
+    let selected_card = binding(1_u64);
+    let _carousel =
+        Pager::for_each(&selected_card, records, |r| text(r.title)).hide_page_indicator();
+}
+
+// ---------------------------------------------------------------------------
 // components.md § "## Controls" — rust block 13/39
 // Listing: three label-display-mode forms.
 // ---------------------------------------------------------------------------
