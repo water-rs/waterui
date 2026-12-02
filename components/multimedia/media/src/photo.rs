@@ -1216,17 +1216,17 @@ mod tests {
     };
     use crate::Url;
     use image::ImageEncoder as _;
-    use waterui::graphics::backend::draw::{
-        Content, FontId, ImageId, ImageLimits, Instant, LayoutSize,
-    };
-    use waterui::graphics::backend::{
-        CanvasSession, CanvasView, FontSource, Handle, ImageData, ResourceError, ResourceHandle,
-        Rgba8, Rgba16F, SceneBackend, SceneFrame, SceneResources,
-    };
     use waterui::graphics::canvas::Canvas;
     use waterui_capture::ContentLedger;
     use waterui_core::handler::BoxedEventAction;
     use waterui_core::{AnyView, Binding, Environment, Signal, View, reactive::watcher::Context};
+    use waterui_graphics::backend::draw::{
+        Content, FontId, ImageId, ImageLimits, Instant, LayoutSize,
+    };
+    use waterui_graphics::backend::{
+        CanvasSession, CanvasView, FontSource, Handle, ImageData, ResourceError, ResourceHandle,
+        Rgba8, Rgba16F, SceneBackend, SceneFrame, SceneResources,
+    };
     use waterui_image::{DecodePath, Image, ReactiveImage, ReactiveImageHandle, reactive_image};
     use waterui_layout::container::FixedContainer;
 

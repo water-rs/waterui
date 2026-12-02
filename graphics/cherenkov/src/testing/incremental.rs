@@ -13,8 +13,6 @@ use crate::{
     Retarget, Shadow, ShapeData, SlotUpdate, Splice, SurfaceFrame, SurfaceId, SurfaceTree,
     WorkingColor,
 };
-use cherenkov_oracle::image::F32Image;
-use cherenkov_oracle::metrics::assert_images_match;
 use cherenkov_record::LayerOp;
 
 /// The structural edits the equivalence run applies between its slot
@@ -92,15 +90,6 @@ fn apply_structural_edit<R: Renderer>(
     1
 }
 
-/// A readback as an image for the visual-equivalence comparison.
-fn image(readback: &crate::Readback) -> F32Image {
-    F32Image {
-        width: readback.width,
-        height: readback.height,
-        pixels: readback.pixels.clone(),
-    }
-}
-
 /// Runs deterministic randomized slot changes against fresh full lowering.
 /// Backend initialization must succeed: a missing GPU must fail this test.
 ///
@@ -108,11 +97,17 @@ fn image(readback: &crate::Readback) -> F32Image {
 /// to 43). The caller loads it, so the harness reads no file and runs the
 /// same wherever the caller can obtain the bytes.
 ///
+/// `assert_match` compares each full-lowering reference readback against the
+/// incremental readback.
+///
 /// # Panics
 /// If a backend fails, output differs, or unrelated commands are re-lowered.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn equivalence<R: Renderer>(renderer: &mut R, font: FontData)
-where
+pub fn equivalence<R: Renderer>(
+    renderer: &mut R,
+    font: FontData,
+    mut assert_match: impl FnMut(&crate::Readback, &crate::Readback),
+) where
     R::Target: From<Offscreen>,
 {
     let font = register_font(renderer, font);
@@ -193,7 +188,7 @@ where
         }
         let a = renderer.readback(ids[0]).expect("incremental readback");
         let b = renderer.readback(ids[1]).expect("full readback");
-        assert_images_match(&image(&b), &image(&a));
+        assert_match(&b, &a);
     }
     assert_patch_counts(
         renderer,
@@ -215,10 +210,16 @@ where
 /// `font` is the outline face the fixture's glyph runs draw (glyph ids 36
 /// to 43); a page has no filesystem, so the caller embeds it.
 ///
+/// `assert_match` compares each full-lowering reference readback against the
+/// incremental readback.
+///
 /// # Panics
 /// If rendering fails, pixels differ, or unchanged commands are rebuilt.
-pub async fn equivalence<R: Renderer>(renderer: &mut R, font: FontData)
-where
+pub async fn equivalence<R: Renderer>(
+    renderer: &mut R,
+    font: FontData,
+    mut assert_match: impl FnMut(&crate::Readback, &crate::Readback),
+) where
     R::Target: From<Offscreen>,
 {
     let font = register_font(renderer, font);
@@ -302,7 +303,7 @@ where
             .await
             .expect("incremental readback");
         let b = renderer.readback(ids[1]).await.expect("full readback");
-        assert_images_match(&image(&b), &image(&a));
+        assert_match(&b, &a);
     }
     assert_patch_counts(
         renderer,

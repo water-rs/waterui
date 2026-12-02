@@ -11,8 +11,9 @@ use quote::quote;
 #[cfg(feature = "widgets")]
 use sha2::Digest as _;
 use std::collections::HashMap;
-use syn::{Data, DeriveInput, Fields, ItemFn, Meta, parse_macro_input};
+use syn::{DeriveInput, ItemFn, parse_macro_input};
 mod apple_available;
+mod form;
 mod identifiable;
 mod locale;
 mod state;
@@ -428,152 +429,38 @@ pub fn derive_transferable(input: TokenStream) -> TokenStream {
 /// | Rust Type | Form Component | Description |
 /// |-----------|----------------|-------------|
 /// | `Str`, `alloc::string::String` | `TextField` | Single-line text input |
+/// | `Secure` | `SecureField` | Masked password input with memory zeroing |
 /// | `bool` | `Toggle` | Switch/checkbox for boolean values |
 /// | `i32` | `Stepper` | Numeric input with +/- buttons |
 /// | `f32`, `f64` | `Slider` | Slider with 0.0-1.0 range |
 /// | `Color` | `ColorPicker` | Color selection widget |
+/// | `Date`, `Time`, `DateTime` | `DatePicker` | Civil date/time picker (`jiff::civil`) |
 ///
 /// Other widths (`i8`/`u32`/`usize`/…) have no `FormBuilder` implementation:
 /// convert the field to one of the types above, or implement `FormBuilder`
 /// yourself for a newtype around it.
 ///
-/// # Panics
+/// # Field Attributes (`#[form(...)]`)
 ///
-/// This function will panic if the struct contains fields without identifiers,
-/// which should not happen with named fields in normal Rust structs.
-#[proc_macro_derive(FormBuilder)]
+/// Rust doc comments (`///`) are ignored and never injected as UI placeholder text.
+/// Configure field presentation explicitly with `#[form(...)]`:
+///
+/// - `#[form(label = "...")]` — custom field label (localized via `Text`)
+/// - `#[form(prompt = "...")]` — explicit input placeholder/prompt
+/// - `#[form(secure)]` — render `Str`, `String`, or `Secure` with `SecureField`
+/// - `#[form(range = min..=max)]` — set inclusive bounds on `Stepper`, `Slider`, or `DatePicker`
+/// - `#[form(step = s)]` — set increment step on `Stepper` or `Slider`
+/// - `#[form(skip)]` — omit non-UI state from the generated form view while keeping it in `Project`
+#[proc_macro_derive(FormBuilder, attributes(form))]
 pub fn derive_form_builder(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let waterui = match waterui_crate_path() {
         Ok(path) => path,
         Err(error) => return error.into_compile_error().into(),
     };
-    let name = &input.ident;
-
-    let fields = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(fields) => &fields.named,
-            _ => {
-                return syn::Error::new_spanned(
-                    input,
-                    "FormBuilder can only be derived for structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new_spanned(input, "FormBuilder can only be derived for structs")
-                .to_compile_error()
-                .into();
-        }
-    };
-
-    // Collect field information
-    let field_views = fields.iter().map(|field| {
-        let field_name = field
-            .ident
-            .as_ref()
-            .expect("field should have an identifier");
-        let field_type = &field.ty;
-
-        // Convert field name from snake_case to "Title Case" for label
-        let field_name_str = field_name.to_string();
-        let label_text = snake_to_title_case(&field_name_str);
-
-        // Extract doc comments as placeholder text
-        let placeholder = field
-            .attrs
-            .iter()
-            .filter_map(|attr| {
-                if attr.path().is_ident("doc")
-                    && let Meta::NameValue(meta) = &attr.meta
-                    && let syn::Expr::Lit(expr_lit) = &meta.value
-                    && let syn::Lit::Str(lit_str) = &expr_lit.lit
-                {
-                    let doc = lit_str.value();
-                    // Clean up the doc comment (remove leading/trailing whitespace)
-                    let cleaned = doc.trim();
-                    if !cleaned.is_empty() {
-                        return Some(cleaned.to_string());
-                    }
-                }
-                None
-            })
-            .collect::<Vec<_>>()
-            .join(" ");
-
-        // Use FormBuilder trait for all types
-        // The FormBuilder::view method will handle whether to use the placeholder or not
-        quote! {
-            <#field_type as #waterui::FormBuilder>::view(
-                &projected.#field_name,
-                #label_text,
-                #waterui::Str::from(#placeholder)
-            )
-        }
-    });
-
-    // Check if we need to require Project trait
-    let requires_project = !fields.is_empty();
-
-    let view_body = if requires_project {
-        quote! {
-            // Use the Project trait to get individual field bindings
-            let projected = <Self as #waterui::reactive::project::Project>::project(binding);
-
-            // Create a vstack with all form fields
-            #waterui::component::stack::vstack((
-                #(#field_views,)*
-            ))
-        }
-    } else {
-        // Empty struct case
-        quote! {
-            #waterui::component::stack::vstack(())
-        }
-    };
-
-    let field_types = fields.iter().map(|field| &field.ty);
-
-    // Generate the implementation.
-    //
-    // The trailing comma inside the inner repetition matters: `#(T),*` over a
-    // single field emits `(V)`, which is a parenthesized type rather than a
-    // one-element tuple, so a single-field form declared `VStack<(V,)>` while
-    // `#view_body` built `VStack<((V,),)>`. Spelling the repetition the same
-    // way the body does keeps the two in step at every arity, including zero.
-    let expanded = quote! {
-        impl #waterui::FormBuilder for #name {
-            type View<L: #waterui::component::label::LabelKind> = #waterui::component::stack::VStack<((#(<#field_types as #waterui::FormBuilder>::View<#waterui::component::label::TitleLabel>,)*),)>;
-
-            fn view<L: #waterui::component::IntoLabel>(
-                binding: &#waterui::Binding<Self>,
-                _label: L,
-                _placeholder: #waterui::Str,
-            ) -> Self::View<L::Kind> {
-                #view_body
-            }
-        }
-    };
-
-    TokenStream::from(expanded)
-}
-
-/// Converts `snake_case` to "Title Case"
-fn snake_to_title_case(s: &str) -> String {
-    s.split('_')
-        .map(|word| {
-            let mut chars = word.chars();
-            chars.next().map_or_else(String::new, |first| {
-                first
-                    .to_uppercase()
-                    .chain(chars.as_str().to_lowercase().chars())
-                    .collect()
-            })
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    form::expand_derive(&input, &waterui)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 /// The `#[form]` attribute macro that automatically derives multiple traits commonly used for forms.
@@ -593,12 +480,13 @@ fn snake_to_title_case(s: &str) -> String {
 ///
 /// #[form]
 /// pub struct UserForm {
-///     /// User's full name
+///     #[form(label = "Full Name", prompt = "Enter your full name")]
 ///     pub name: String,
-///     /// User's age
+///     #[form(range = 0..=120, step = 1)]
 ///     pub age: i32,
-///     /// Email notifications enabled
 ///     pub notifications: bool,
+///     #[form(skip)]
+///     pub revision: u64,
 /// }
 ///
 /// fn create_form() -> impl View {
@@ -620,44 +508,16 @@ fn snake_to_title_case(s: &str) -> String {
 /// }
 /// ```
 #[proc_macro_attribute]
-pub fn form(_args: TokenStream, input: TokenStream) -> TokenStream {
+pub fn form(args: TokenStream, input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
     let waterui = match waterui_crate_path() {
         Ok(path) => path,
         Err(error) => return error.into_compile_error().into(),
     };
-    let _name = &input.ident;
-    let (_impl_generics, _ty_generics, _where_clause) = input.generics.split_for_impl();
-
-    // Check if it's a struct with named fields
-    let _fields = match &input.data {
-        Data::Struct(data_struct) => match &data_struct.fields {
-            Fields::Named(fields) => fields,
-            _ => {
-                return syn::Error::new_spanned(
-                    input,
-                    "The #[form] macro can only be applied to structs with named fields",
-                )
-                .to_compile_error()
-                .into();
-            }
-        },
-        _ => {
-            return syn::Error::new_spanned(
-                input,
-                "The #[form] macro can only be applied to structs",
-            )
-            .to_compile_error()
-            .into();
-        }
-    };
-
-    let expanded = quote! {
-        #[derive(Default, Clone, Debug, #waterui::FormBuilder, #waterui::Project)]
-        #input
-    };
-
-    TokenStream::from(expanded)
+    let args = TokenStream2::from(args);
+    form::expand_attr(&args, &input, &waterui)
+        .unwrap_or_else(syn::Error::into_compile_error)
+        .into()
 }
 
 #[cfg(feature = "widgets")]

@@ -276,13 +276,13 @@ mod tests {
     fn app_new_installs_computed_app_phase_defaulting_to_active() {
         let parts = App::new(Environment::new()).into_parts();
         let phase = parts
-            .env
+            .env()
             .get::<Computed<AppPhase>>()
             .expect("App::new must install Computed<AppPhase> in env");
         assert_eq!(phase.snapshot(), AppPhase::Active);
         assert_eq!(
             parts
-                .env
+                .env()
                 .extract::<State<Computed<AppPhase>>>()
                 .expect("State<Computed<AppPhase>> must be extractable")
                 .snapshot(),
@@ -297,7 +297,7 @@ mod tests {
         let observed_hook = Rc::new(RefCell::new(Vec::new()));
 
         let hook_log = Rc::clone(&observed_hook);
-        let parts = App::new(Environment::new())
+        let mut parts = App::new(Environment::new())
             .on_phase_change(move |phase: AppPhase| {
                 let hook_log = Rc::clone(&hook_log);
                 async move {
@@ -307,7 +307,7 @@ mod tests {
             .into_parts();
 
         let signal = parts
-            .env
+            .env()
             .get::<Computed<AppPhase>>()
             .expect("Computed<AppPhase> installed")
             .clone();
@@ -316,7 +316,8 @@ mod tests {
             signal_log.borrow_mut().push(ctx.into_value());
         });
 
-        let handle = parts.phase.start(&parts.env);
+        let phase = parts.take_phase();
+        let handle = phase.start(parts.env());
 
         // Redundant transition to Active does nothing.
         handle.set_phase(AppPhase::Active);
@@ -347,7 +348,7 @@ mod tests {
         install_executor();
         let fired = Rc::new(Cell::new(0_u32));
         let fired_hook = Rc::clone(&fired);
-        let parts = App::new(Environment::new())
+        let mut parts = App::new(Environment::new())
             .on_phase_change(move |_phase: AppPhase| {
                 let fired_hook = Rc::clone(&fired_hook);
                 async move {
@@ -356,8 +357,9 @@ mod tests {
             })
             .into_parts();
 
-        let signal = parts.env.get::<Computed<AppPhase>>().unwrap().clone();
-        let handle = parts.phase.start_with(&parts.env, AppPhase::Background);
+        let signal = parts.env().get::<Computed<AppPhase>>().unwrap().clone();
+        let phase = parts.take_phase();
+        let handle = phase.start_with(parts.env(), AppPhase::Background);
         drain();
 
         assert_eq!(handle.current(), AppPhase::Background);
@@ -397,7 +399,7 @@ mod tests {
         let second_log = Rc::new(RefCell::new(Vec::new()));
         let second_log_for_hook = Rc::clone(&second_log);
 
-        let parts = App::new(Environment::new())
+        let mut parts = App::new(Environment::new())
             .state(&store)
             .on_phase_change(|phase: AppPhase, store: Store| async move {
                 if phase == AppPhase::Background {
@@ -415,7 +417,8 @@ mod tests {
             })
             .into_parts();
 
-        let handle = parts.phase.start(&parts.env);
+        let phase = parts.take_phase();
+        let handle = phase.start(parts.env());
         handle.set_phase(AppPhase::Background);
         drain();
 
@@ -431,7 +434,7 @@ mod tests {
         let ran = Rc::new(Cell::new(false));
         let ran_hook = Rc::clone(&ran);
 
-        let parts = App::new(Environment::new())
+        let mut parts = App::new(Environment::new())
             .on_phase_change(move |_phase: AppPhase, _: State<u32>| {
                 let ran_hook = Rc::clone(&ran_hook);
                 async move {
@@ -440,7 +443,8 @@ mod tests {
             })
             .into_parts();
 
-        let handle = parts.phase.start(&parts.env);
+        let phase = parts.take_phase();
+        let handle = phase.start(parts.env());
         handle.set_phase(AppPhase::Background);
         drain();
         assert!(!ran.get());

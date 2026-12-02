@@ -187,7 +187,7 @@ impl DesktopHost for FakeDesktopHost {
         }
         let id = self.next_id;
         self.next_id += 1;
-        let frame = window.frame.snapshot();
+        let frame = window.frame().snapshot();
         let width = crate::num_cast::f32_as_u32(frame.width().max(1.0));
         let height = crate::num_cast::f32_as_u32(frame.height().max(1.0));
         let surface = HeadlessSurface::on_painter_with_format(
@@ -270,8 +270,9 @@ where
     W: waterui_backend_core::app::Windows,
     M: waterui_backend_core::app::AppMenuBar,
 {
-    let parts = app.into_parts();
-    let windows = RootWindows::<ParleyEngine>::collect(parts.windows, &parts.env);
+    let (windows, mut parts) = app.into_parts().take_windows();
+    let env = parts.take_env();
+    let windows = RootWindows::<ParleyEngine>::collect(windows, &env);
     let pending_signals = Rc::new(Cell::new(0_u32));
     let declared_changes = Rc::new(RefCell::new(Vec::new()));
     let close_requests = Rc::new(RefCell::new(Vec::new()));
@@ -295,13 +296,18 @@ where
 
     let style = TestStyle::default();
     let prepared = super::prepare_desktop_environment(
-        &parts.env,
+        &env,
         &style,
         ColorScheme::Light,
         ReduceMotion::default(),
         #[cfg(hydrolysis_inspector)]
         None,
     );
+    let last_window = parts.last_window();
+    let termination = parts.take_termination();
+    let phase = parts.take_phase();
+    #[cfg(feature = "menu")]
+    let menu_bar = parts.into_menu_bar();
     let AssembledDesktop {
         state,
         #[cfg(feature = "menu")]
@@ -313,16 +319,16 @@ where
             accessibility_active: prepared.accessibility_active,
             windows,
             #[cfg(feature = "menu")]
-            menu_bar: parts.menu_bar,
+            menu_bar,
             #[cfg(not(feature = "menu"))]
             _menu_bar: std::marker::PhantomData,
-            last_window: parts.last_window,
-            termination: parts.termination,
+            last_window,
+            termination,
             termination_host: TestTerminationHost {
                 terminated: Rc::clone(&terminated),
                 refused,
             },
-            phase: parts.phase,
+            phase,
             signals,
         },
         style,

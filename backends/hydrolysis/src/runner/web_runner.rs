@@ -23,7 +23,7 @@ use nami::Signal;
 use serde::Deserialize;
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
-use waterui_backend_core::app::{App, AppMenuBar, AppParts, AppPhase, Phase, PhaseHandle, Windows};
+use waterui_backend_core::app::{App, AppMenuBar, AppPhase, Phase, PhaseHandle, Windows};
 use waterui_backend_core::window::WindowState;
 use waterui_core::{Environment, Retain, contract_violation};
 use waterui_structural_transition::ReduceMotion;
@@ -448,7 +448,7 @@ impl BrowserRunner {
             }
         }
         let should_close = handle_input_events(&mut self.runtime, &self.env);
-        if should_close || self.runtime.window.state.snapshot() == WindowState::Closed {
+        if should_close || self.runtime.window.state().snapshot() == WindowState::Closed {
             return false;
         }
         let _ = advance_runtime(&mut self.runtime, &self.env, Instant::now());
@@ -689,17 +689,11 @@ pub fn run<W: Windows, M: AppMenuBar>(
         // whatever its policy says. The browser kills the page without
         // notice, so the termination hooks are never called and the machine
         // is never started.
-        let AppParts {
-            windows,
-            #[cfg(feature = "menu")]
-            menu_bar,
-            #[cfg(not(feature = "menu"))]
-                menu_bar: _,
-            mut env,
-            last_window: _,
-            termination: _,
-            phase,
-        } = app.into_parts();
+        let (windows, mut parts) = app.into_parts().take_windows();
+        let mut env = parts.take_env();
+        let phase = parts.take_phase();
+        #[cfg(feature = "menu")]
+        let menu_bar = parts.into_menu_bar();
         let RootWindows {
             initial: windows,
             channels,
@@ -791,7 +785,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
                 .expect("the web runner seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
         super::install_core_window_openers(&mut renderer, unsupported_opener);
         let runtime =
             RuntimeWindow::new_painted(window, platform, renderer, render_diagnostics_config, &env);

@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov-gpu"
-version = "0.0.0"
+version = "0.1.0"
 description = "wgpu backend for the Cherenkov 2D rendering engine"
 edition.workspace = true
 rust-version.workspace = true
@@ -30,8 +30,8 @@ wgpu = { workspace = true, features = ["vulkan"] }
 [dependencies]
 filtrate = { version = "0.2.1", path = "../../filtrate" }
 filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
-cherenkov = { version = "0.0.0", path = ".." }
-cherenkov-stroke = { version = "0.0.0", path = "../stroke" }
+cherenkov = { version = "0.1.0", path = ".." }
+cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
 wgpu.workspace = true
 pollster = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
@@ -119,15 +119,16 @@ half = "2"
 # The working-space ↔ sRGB WGSL fragment the colour-converting modules are
 # composed with (`filtrate_core::space::WGSL`).
 filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
+# `BackdropUnion::MAX_MEMBERS` and `SPIRV_WRITER_FLAGS` stay single-sourced
+# across packaged crates without `#[path = "../..."]` outside the crate root.
+cherenkov-record = { version = "0.1.0", path = "../record" }
+cherenkov-shader = { version = "0.1.0", path = "../shader" }
 # The WGSL engine shaders are compiled once at build time (issue #57), at
 # the naga version wgpu 30 links.
 naga = { version = "30.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
 rspirv = "0.13"
 proc-macro2 = { version = "1", default-features = false }
 quote = { version = "1", default-features = false }
-# `UNION_MAX_MEMBERS` comes from `../record/src/union_cap.rs` via `#[path]` —
-# the same file `cherenkov::BackdropUnion::MAX_MEMBERS` reads — so the
-# build script never depends on the engine crate.
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # `tests/planes.rs` stands Core Animation's own renderer in for the window

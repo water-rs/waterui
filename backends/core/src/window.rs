@@ -104,7 +104,7 @@ pub struct WindowParts<C, T = ()> {
     /// The title of the window.
     ///
     /// Notice that it may not be displayed on all platforms.
-    pub title: Computed<Str>,
+    title: Computed<Str>,
     /// Whether the window is closable.
     ///
     /// How each platform honours `false`:
@@ -113,25 +113,25 @@ pub struct WindowParts<C, T = ()> {
     /// - **Linux (X11 and Wayland):** the button stays drawn and enabled,
     ///   but the close request it sends is ignored.
     /// - **iOS, Android and web:** there is no window close.
-    pub closable: bool,
+    closable: bool,
     /// Whether the window is resizable.
     ///
     /// Notice that it may not be supported on all platforms.
-    pub resizable: bool,
+    resizable: bool,
     /// The frame of the window.
     ///
     /// Notice that it may not be supported on all platforms.
-    pub frame: Binding<Rect>,
+    frame: Binding<Rect>,
     /// The root view builder for the window content.
-    pub content: C,
+    content: C,
     /// The current state of the window.
-    pub state: Binding<WindowState>,
+    state: Binding<WindowState>,
     /// Optional toolbar content for the window.
     ///
     /// `()` when unset; [`Window::toolbar`] stores the toolbar view wrapped in
     /// [`LabelDisplayMode::IconOnly`]. Notice that it may not be supported on
     /// all platforms.
-    pub toolbar: T,
+    toolbar: T,
     /// The visual style of the window.
     ///
     /// Reactive: backends observe the binding and re-apply the style when it
@@ -139,7 +139,7 @@ pub struct WindowParts<C, T = ()> {
     /// runtime through [`WindowHandle::set_style`] or its own binding.
     ///
     /// Notice that it may not be supported on all platforms.
-    pub style: Binding<WindowStyle>,
+    style: Binding<WindowStyle>,
     /// The background style of the window.
     ///
     /// Use this to create transparent or frosted glass windows. Reactive:
@@ -150,7 +150,7 @@ pub struct WindowParts<C, T = ()> {
     /// [`WindowParts::resolved_background`] resolves it to.
     ///
     /// Notice that it may not be supported on all platforms.
-    pub background: Binding<WindowBackground>,
+    background: Binding<WindowBackground>,
     /// Explicit minimum content size the window can be resized down to.
     ///
     /// When `None` (the default), the backend derives the minimum from the
@@ -167,7 +167,7 @@ pub struct WindowParts<C, T = ()> {
     /// targets ignore this.
     ///
     /// [`Layout`]: waterui_core::layout::Layout
-    pub min_size: Option<Computed<Size>>,
+    min_size: Option<Computed<Size>>,
     /// Explicit maximum content size the window can be resized up to.
     ///
     /// When `None` (the default), self-drawn desktop backends derive the maximum
@@ -175,7 +175,7 @@ pub struct WindowParts<C, T = ()> {
     /// proposal. A layout that accepts infinity leaves that axis unbounded.
     /// Native backends may require an explicit maximum. Same platform support
     /// notes as [`Self::min_size`].
-    pub max_size: Option<Computed<Size>>,
+    max_size: Option<Computed<Size>>,
     /// The identity the desktop groups this window under.
     ///
     /// Window-manager rules, desktop-file matching, startup notification and
@@ -191,7 +191,7 @@ pub struct WindowParts<C, T = ()> {
     /// Platform support: X11 and Wayland through the hydrolysis backend.
     /// macOS, iOS, Android and Windows identify an application by its bundle
     /// or package, not per window, and ignore this.
-    pub app_id: Option<Str>,
+    app_id: Option<Str>,
     /// The per-window instance name inside the desktop identity.
     ///
     /// `app_id` names the application class — the X11 `WM_CLASS` class part
@@ -204,7 +204,7 @@ pub struct WindowParts<C, T = ()> {
     ///
     /// Platform support: X11 through the hydrolysis backend. Wayland carries
     /// only `app_id`, and the bundled platforms ignore this.
-    pub instance_name: Option<Str>,
+    instance_name: Option<Str>,
     /// Which monitor the window is placed on, and the frame it takes there.
     ///
     /// When `Some`, the backend resolves [`WindowPlacement::monitor`] each
@@ -220,17 +220,17 @@ pub struct WindowParts<C, T = ()> {
     /// Platform support: hydrolysis (winit) and GTK. Wayland compositors do
     /// not expose global pointer position or absolute window positioning, so
     /// only the size part of the returned rect applies there.
-    pub placement: Option<WindowPlacement>,
+    placement: Option<WindowPlacement>,
     /// How showing and clicking the window affects keyboard focus and app
     /// activation. See [`Activation`] for the per-platform notes.
-    pub activation: Activation,
+    activation: Activation,
     /// Where the window stacks relative to other applications' windows.
     ///
     /// Platform support: hydrolysis/winit, macOS (`NSWindow.level`), GTK
     /// where the compositor honours keep-above. Mobile platforms and
     /// embedded displays have no stacking between applications and ignore
     /// this.
-    pub level: Computed<WindowLevel>,
+    level: Computed<WindowLevel>,
     /// The window's request for the user's attention, if one is pending.
     ///
     /// Setting it asks the platform to draw the user to the window — a
@@ -241,7 +241,7 @@ pub struct WindowParts<C, T = ()> {
     ///
     /// Platform support: hydrolysis/winit (X11, Wayland activation, Windows,
     /// macOS), macOS (`NSApp.requestUserAttention`). Others ignore it.
-    pub attention: Binding<Option<UserAttention>>,
+    attention: Binding<Option<UserAttention>>,
     /// The steps the window's content size moves in while the user resizes
     /// it, such as one character cell of a terminal.
     ///
@@ -249,7 +249,7 @@ pub struct WindowParts<C, T = ()> {
     ///
     /// Platform support: hydrolysis/winit (X11 `WM_NORMAL_HINTS`, macOS),
     /// macOS (`NSWindow.contentResizeIncrements`). Others ignore it.
-    pub resize_increments: Option<Computed<Size>>,
+    resize_increments: Option<Computed<Size>>,
     /// The window's own icon, or `None` for the application icon.
     ///
     /// Reactive: backends observe the binding and re-apply the icon to a
@@ -266,19 +266,19 @@ pub struct WindowParts<C, T = ()> {
     /// Hydrolysis on Android has no per-window icon. `AppKit` and `UIKit`
     /// identify an application by one icon: unsupported there, not faked
     /// through the Dock. The attribute does not cross the C ABI.
-    pub icon: Binding<Option<WindowIcon>>,
+    icon: Binding<Option<WindowIcon>>,
     /// How the window's presentation paces frames against the display refresh.
     ///
     /// Fixed when the window is created; an unsatisfiable mode panics at
     /// surface creation naming the request and what the surface offered.
-    pub present_mode: PresentMode,
+    present_mode: PresentMode,
     /// The window surface's requested colour space and dynamic range, or `None`
     /// for the backend's best available space.
     ///
     /// Fixed when the window is created; an unsatisfiable [`WindowColorSpace::Required`]
     /// request panics at surface creation naming the request and what the
     /// surface offered.
-    pub color_space: Option<WindowColorSpace>,
+    color_space: Option<WindowColorSpace>,
     /// The close-request machine [`Window::on_close_request`] installs into,
     /// shared by `Rc` with [`WindowHandle`] and armed by the backend when the
     /// window is realized.
@@ -1272,7 +1272,7 @@ impl<C, T> Window<C, T> {
 
     /// Set whether the window can be closed by the user.
     ///
-    /// Defaults to `true`. See [`WindowParts::closable`] for how each platform
+    /// Defaults to `true`. See [`WindowParts::is_closable`] for how each platform
     /// honours `false`.
     #[must_use]
     pub const fn closable(mut self, closable: bool) -> Self {
@@ -1849,6 +1849,221 @@ impl<C, T> Window<C, T> {
 }
 
 impl<C, T> WindowParts<C, T> {
+    /// The title of the window.
+    #[must_use]
+    pub const fn title(&self) -> &Computed<Str> {
+        &self.title
+    }
+
+    /// Whether the window is closable.
+    ///
+    /// How each platform honours `false`:
+    ///
+    /// - **macOS and Windows:** the close button is disabled.
+    /// - **Linux (X11 and Wayland):** the button stays drawn and enabled,
+    ///   but the close request it sends is ignored.
+    /// - **iOS, Android and web:** there is no window close.
+    #[must_use]
+    pub const fn is_closable(&self) -> bool {
+        self.closable
+    }
+
+    /// Whether the window is resizable.
+    #[must_use]
+    pub const fn is_resizable(&self) -> bool {
+        self.resizable
+    }
+
+    /// The frame of the window.
+    #[must_use]
+    pub const fn frame(&self) -> &Binding<Rect> {
+        &self.frame
+    }
+
+    /// The root view builder for the window content.
+    #[must_use]
+    pub const fn content(&self) -> &C {
+        &self.content
+    }
+
+    /// Mutable access to the root view builder for the window content.
+    #[must_use]
+    pub const fn content_mut(&mut self) -> &mut C {
+        &mut self.content
+    }
+
+    /// The current state of the window.
+    #[must_use]
+    pub const fn state(&self) -> &Binding<WindowState> {
+        &self.state
+    }
+
+    /// Optional toolbar content for the window.
+    #[must_use]
+    pub const fn toolbar(&self) -> &T {
+        &self.toolbar
+    }
+
+    /// Mutable access to the optional toolbar content.
+    #[must_use]
+    pub const fn toolbar_mut(&mut self) -> &mut T {
+        &mut self.toolbar
+    }
+
+    /// The visual style of the window.
+    #[must_use]
+    pub const fn style(&self) -> &Binding<WindowStyle> {
+        &self.style
+    }
+
+    /// The background style of the window.
+    #[must_use]
+    pub const fn background(&self) -> &Binding<WindowBackground> {
+        &self.background
+    }
+
+    /// Explicit minimum content size the window can be resized down to.
+    #[must_use]
+    pub const fn min_size(&self) -> Option<&Computed<Size>> {
+        self.min_size.as_ref()
+    }
+
+    /// Explicit maximum content size the window can be resized up to.
+    #[must_use]
+    pub const fn max_size(&self) -> Option<&Computed<Size>> {
+        self.max_size.as_ref()
+    }
+
+    /// The identity the desktop groups this window under.
+    #[must_use]
+    pub const fn app_id(&self) -> Option<&Str> {
+        self.app_id.as_ref()
+    }
+
+    /// The per-window instance name inside the desktop identity.
+    #[must_use]
+    pub const fn instance_name(&self) -> Option<&Str> {
+        self.instance_name.as_ref()
+    }
+
+    /// Which monitor the window is placed on, and the frame it takes there.
+    #[must_use]
+    pub const fn placement(&self) -> Option<&WindowPlacement> {
+        self.placement.as_ref()
+    }
+
+    /// How showing and clicking the window affects keyboard focus and app activation.
+    #[must_use]
+    pub const fn activation(&self) -> Activation {
+        self.activation
+    }
+
+    /// Where the window stacks relative to other applications' windows.
+    #[must_use]
+    pub const fn level(&self) -> &Computed<WindowLevel> {
+        &self.level
+    }
+
+    /// The window's request for the user's attention, if one is pending.
+    #[must_use]
+    pub const fn attention(&self) -> &Binding<Option<UserAttention>> {
+        &self.attention
+    }
+
+    /// The steps the window's content size moves in while the user resizes it.
+    #[must_use]
+    pub const fn resize_increments(&self) -> Option<&Computed<Size>> {
+        self.resize_increments.as_ref()
+    }
+
+    /// The window's own icon, or `None` for the application icon.
+    #[must_use]
+    pub const fn icon(&self) -> &Binding<Option<WindowIcon>> {
+        &self.icon
+    }
+
+    /// How the window's presentation paces frames against the display refresh.
+    #[must_use]
+    pub const fn present_mode(&self) -> PresentMode {
+        self.present_mode
+    }
+
+    /// The window surface's requested colour space and dynamic range.
+    #[must_use]
+    pub const fn color_space(&self) -> Option<WindowColorSpace> {
+        self.color_space
+    }
+
+    /// Consumes these parts and returns the window content builder.
+    #[must_use]
+    pub fn into_content(self) -> C {
+        self.content
+    }
+
+    /// Consumes these parts and returns the window toolbar.
+    #[must_use]
+    pub fn into_toolbar(self) -> T {
+        self.toolbar
+    }
+
+    /// Splits the toolbar out of these parts, leaving `()` in its place.
+    #[must_use]
+    pub fn take_toolbar(self) -> (T, WindowParts<C, ()>) {
+        let Self {
+            title,
+            closable,
+            resizable,
+            frame,
+            content,
+            state,
+            toolbar,
+            style,
+            background,
+            min_size,
+            max_size,
+            app_id,
+            instance_name,
+            placement,
+            activation,
+            level,
+            attention,
+            resize_increments,
+            icon,
+            present_mode,
+            color_space,
+            close_request,
+            focus_request,
+        } = self;
+        (
+            toolbar,
+            WindowParts {
+                title,
+                closable,
+                resizable,
+                frame,
+                content,
+                state,
+                toolbar: (),
+                style,
+                background,
+                min_size,
+                max_size,
+                app_id,
+                instance_name,
+                placement,
+                activation,
+                level,
+                attention,
+                resize_increments,
+                icon,
+                present_mode,
+                color_space,
+                close_request,
+                focus_request,
+            },
+        )
+    }
+
     /// The same parts with `content` replaced by `f(content)`.
     pub fn map_content<D>(self, f: impl FnOnce(C) -> D) -> WindowParts<D, T> {
         self.map(f, |toolbar| toolbar)
@@ -2327,13 +2542,13 @@ mod tests {
             .default_size(Size::new(1024.0, 768.0))
             .into_parts(&Environment::new());
 
-        assert!(!parts.closable);
+        assert!(!parts.is_closable());
         assert_eq!(
-            parts.frame.snapshot(),
+            parts.frame().snapshot(),
             Rect::new(Point::zero(), Size::new(1024.0, 768.0))
         );
 
-        let wrapped = parts.content.build();
+        let wrapped = parts.content().build();
         let metadata = AnyView::new(wrapped.body(&Environment::new()))
             .downcast::<Metadata<Environment, WindowRoot<()>>>()
             .expect("WindowHandleView installs WindowHandle via Metadata<Environment>");
@@ -2357,10 +2572,10 @@ mod tests {
         );
 
         let parts = Window::new("Settings", || ()).into_parts(&env);
-        assert_eq!(parts.title.snapshot().as_str(), "Settings");
+        assert_eq!(parts.title().snapshot().as_str(), "Settings");
 
         locale.set(locales::FR);
-        assert_eq!(parts.title.snapshot().as_str(), "Réglages");
+        assert_eq!(parts.title().snapshot().as_str(), "Réglages");
     }
 
     #[test]

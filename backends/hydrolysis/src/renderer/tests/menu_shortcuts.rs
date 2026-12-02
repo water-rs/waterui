@@ -518,7 +518,7 @@ fn a_declared_quit_chord_requests_termination() {
     let terminated = TerminateCount::default();
     let _machine = App::new(Environment::new())
         .into_parts()
-        .termination
+        .into_termination()
         .start(&mut env, terminated.clone());
     let mut runtime = runtime_with_declared_quit(env);
 

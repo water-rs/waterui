@@ -1207,10 +1207,15 @@ pub mod components_block_30 {
 
     #[form]
     struct Settings {
-        /// Doc comments become field labels. Text fields bind `Str` or `String`.
+        #[form(label = "Display Name", prompt = "Enter your name")]
         display_name: Str,
+        #[form(secure, prompt = "API token")]
+        api_token: Str,
+        #[form(range = 0.0..=1.0, step = 0.05)]
         volume: f64,
         notifications: bool,
+        #[form(skip)]
+        revision: u64,
     }
 
     pub fn body() {

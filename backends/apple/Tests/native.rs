@@ -6411,9 +6411,9 @@ mod capture_colour {
     /// `capture_view_rgba` — the `capture_rgba` path the issue's numbers
     /// came from — and must match under the oracle's same-pixels limits.
     pub fn a_capture_realized_identity_filter_preserves_colour() {
-        use waterui::graphics::backend::filtrate::filters::Brightness;
-        use waterui::graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
         use waterui::layout::{PinConstraints, PositionExt, absolute};
+        use waterui_graphics::backend::filtrate::filters::Brightness;
+        use waterui_graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
 
         let _mtm = mtm();
         let column_pin = |leading: f64| {
@@ -6682,8 +6682,8 @@ mod capture_order {
     /// outer capture composites the filter's output. The reference column
     /// is the same native column unfiltered.
     pub fn a_nested_filter_keeps_its_gpu_child_in_order() {
-        use waterui::graphics::backend::filtrate::filters::Brightness;
-        use waterui::graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
+        use waterui_graphics::backend::filtrate::filters::Brightness;
+        use waterui_graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
         let content = |child| layered(child).background(orange()).opacity(0.8);
         // The reference column is unfiltered: the identity chain
         // reproduces it (#3528), so only the GPU column runs the nested

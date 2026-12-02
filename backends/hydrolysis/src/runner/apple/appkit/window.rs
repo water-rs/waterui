@@ -340,7 +340,7 @@ fn create_kit_window(
     declaration: &RootWindow<crate::text::ParleyEngine>,
     activates: bool,
 ) -> InitialKitWindow {
-    let initial_frame = validated_window_frame(declaration.frame.snapshot());
+    let initial_frame = validated_window_frame(declaration.frame().snapshot());
     let primary_height = primary_screen_height(mtm).unwrap_or(0.0);
     let content_rect = top_left_rect_to_cocoa(
         (
@@ -351,10 +351,14 @@ fn create_kit_window(
         ),
         primary_height,
     );
-    let initial_style = declaration.style.snapshot();
-    let style = kit_style_mask(initial_style, declaration.closable, declaration.resizable);
+    let initial_style = declaration.style().snapshot();
+    let style = kit_style_mask(
+        initial_style,
+        declaration.is_closable(),
+        declaration.is_resizable(),
+    );
     let window = Rc::new(KitWindow::new(mtm, content_rect, style));
-    let nonactivating = !activates || declaration.activation != Activation::OnShow;
+    let nonactivating = !activates || declaration.activation() != Activation::OnShow;
     if nonactivating {
         let mask = window.native().styleMask() | NSWindowStyleMask::NonactivatingPanel;
         window.native().setStyleMask(mask);
@@ -654,7 +658,7 @@ fn create_window_surface(
     if transparent {
         window.set_background_color(Rgba::new(0.0, 0.0, 0.0, 0.0));
     }
-    apply_appkit_color_space(window, view, declaration.color_space);
+    apply_appkit_color_space(window, view, declaration.color_space());
     CreatedSurface {
         surface,
         display_moved,
@@ -708,10 +712,10 @@ impl AppKitHostWindow {
         callbacks: &WindowCallbacks,
     ) -> Self {
         assert_eq!(
-            declaration.present_mode,
+            declaration.present_mode(),
             PresentMode::DisplaySynchronized,
             "unsatisfiable window present_mode {:?}: AppKit Core Animation offers only DisplaySynchronized",
-            declaration.present_mode
+            declaration.present_mode()
         );
 
         let InitialKitWindow {
@@ -777,7 +781,7 @@ impl AppKitHostWindow {
             accessibility,
             blur_effect_view: None,
             attention_token: None,
-            color_space: declaration.color_space,
+            color_space: declaration.color_space(),
             nonactivating,
             size_px,
             scale,
@@ -1120,7 +1124,7 @@ impl PlatformWindow for AppKitHostWindow {
     }
 
     fn apply_properties<C, T>(&mut self, window: &WindowParts<C, T>) {
-        let state = window.state.snapshot();
+        let state = window.state().snapshot();
         if state == WindowState::Closed {
             return;
         }
@@ -1131,13 +1135,13 @@ impl PlatformWindow for AppKitHostWindow {
             self.applied_title = Some(title.as_str().to_owned());
         }
 
-        let style = window.style.snapshot();
+        let style = window.style().snapshot();
         if self.applied_style != Some(style) {
-            self.apply_window_style(style, window.closable, window.resizable);
+            self.apply_window_style(style, window.is_closable(), window.is_resizable());
             self.applied_style = Some(style);
         }
 
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         if self.applied_frame != Some(frame) {
             if let Some(primary_height) = primary_screen_height(self.mtm) {
                 self.applying_frame.set(true);
@@ -1161,7 +1165,7 @@ impl PlatformWindow for AppKitHostWindow {
             self.applied_state = Some(state);
         }
 
-        let level = window.level.snapshot();
+        let level = window.level().snapshot();
         if self.applied_level != Some(level) {
             self.window.set_level(match level {
                 WindowLevel::Normal => KitWindowLevel::Normal,
@@ -1170,7 +1174,7 @@ impl PlatformWindow for AppKitHostWindow {
             self.applied_level = Some(level);
         }
 
-        let attention = window.attention.snapshot();
+        let attention = window.attention().snapshot();
         if self.applied_attention != Applied::Value(attention) {
             let application = Application::shared(self.mtm);
             if let Some(token) = self.attention_token.take() {
@@ -1186,10 +1190,7 @@ impl PlatformWindow for AppKitHostWindow {
             self.applied_attention = Applied::Value(attention);
         }
 
-        let increments = window
-            .resize_increments
-            .as_ref()
-            .map(nami::Signal::snapshot);
+        let increments = window.resize_increments().map(nami::Signal::snapshot);
         if self.applied_resize_increments != Applied::Value(increments) {
             let size = increments.map_or(cocoa_ui::Size::new(1.0, 1.0), |inc| {
                 cocoa_ui::Size::new(

@@ -164,7 +164,8 @@ pub const fn ends_event_loop(policy: LastWindowPolicy, open_windows: usize) -> b
 #[cfg(any(target_os = "macos", test))]
 pub fn should_activate_at_launch(windows: &[RootWindow<ParleyEngine>]) -> bool {
     windows.iter().any(|window| {
-        window.activation == Activation::OnShow && window.state.snapshot() != WindowState::Closed
+        window.activation() == Activation::OnShow
+            && window.state().snapshot() != WindowState::Closed
     })
 }
 
@@ -408,12 +409,12 @@ fn arm_declared_windows<Id>(
         let suppress_state_echo = Rc::new(Cell::new(false));
         let on_changed = Rc::clone(on_changed);
         let watch_suppress = Rc::clone(&suppress_state_echo);
-        let state_watch = Retain::new(window.state.watch(move |_| {
+        let state_watch = Retain::new(window.state().watch(move |_| {
             if !watch_suppress.get() {
                 on_changed(id);
             }
         }));
-        let phase = if window.state.snapshot() == WindowState::Closed {
+        let phase = if window.state().snapshot() == WindowState::Closed {
             DeclaredWindowPhase::Closed
         } else {
             pending_windows.push(PendingWindow::declared(id, Rc::clone(&window)));
@@ -747,12 +748,12 @@ where
         let PendingWindow {
             window, activates, ..
         } = pending;
-        let activation = window.activation;
+        let activation = window.activation();
         // `Window::placement` resolves each time the window is shown —
         // including when a closed declared window reopens — so the resolved
         // rect is written into `frame` here, before host window creation reads
         // it.
-        if let Some(placement) = window.placement.as_ref()
+        if let Some(placement) = window.placement()
             && let Some(monitor) = host.resolve_placement_monitor(
                 placement.monitor(),
                 self.focused_window,
@@ -760,7 +761,7 @@ where
                 &self.windows,
             )
         {
-            window.frame.set((placement.place())(&monitor));
+            window.frame().set((placement.place())(&monitor));
         }
 
         let (id, mut platform) =
@@ -768,7 +769,7 @@ where
         let window_env = host.window_env(&platform, &self.env);
         platform.apply_properties(&window);
         let renderer = self.create_window_renderer();
-        let closable = window.closable;
+        let closable = window.is_closable();
         window.arm_close_requests(&window_env);
         let mut runtime = RuntimeWindow::new_painted(
             window,
@@ -802,7 +803,7 @@ where
             if let Some(declared_id) = declared {
                 let entry = &mut self.declared_windows[declared_id.0];
                 if !matches!(entry.phase, DeclaredWindowPhase::PendingOpen)
-                    || entry.window.state.snapshot() == WindowState::Closed
+                    || entry.window.state().snapshot() == WindowState::Closed
                 {
                     if matches!(entry.phase, DeclaredWindowPhase::PendingOpen) {
                         entry.phase = DeclaredWindowPhase::Closed;
@@ -835,7 +836,10 @@ where
         host: &mut H,
         declared_id: DeclaredWindowId,
     ) {
-        let target = self.declared_windows[declared_id.0].window.state.snapshot();
+        let target = self.declared_windows[declared_id.0]
+            .window
+            .state()
+            .snapshot();
         let action =
             transition_declared_window(&mut self.declared_windows[declared_id.0].phase, target);
         match action {
@@ -853,7 +857,7 @@ where
             DeclaredWindowAction::Focus(window_id) => {
                 if let Some(runtime) = self.windows.get_mut(&window_id) {
                     runtime.platform.apply_properties(&runtime.window);
-                    if runtime.window.activation != Activation::Never {
+                    if runtime.window.activation() != Activation::Never {
                         host.focus_window(window_id, runtime);
                     }
                 }
@@ -928,7 +932,7 @@ where
         let mut close_ids = Vec::new();
         for (id, runtime) in &mut self.windows {
             runtime.platform.apply_properties(&runtime.window);
-            if runtime.window.state.snapshot() == WindowState::Closed {
+            if runtime.window.state().snapshot() == WindowState::Closed {
                 close_ids.push(*id);
             }
         }
@@ -1029,7 +1033,7 @@ where
     pub fn dismiss_all_popups(&self) {
         for id in &self.popup_window_ids {
             if let Some(runtime) = self.windows.get(id) {
-                runtime.window.state.set(WindowState::Closed);
+                runtime.window.state().set(WindowState::Closed);
             }
         }
     }

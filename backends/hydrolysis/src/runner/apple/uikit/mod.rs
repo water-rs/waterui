@@ -395,15 +395,19 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
         executor,
         launch: RefCell::new(Some(Launch {
             app: Box::new(move |env| {
-                let parts = app(env).into_parts();
+                let (windows, mut parts) = app(env).into_parts().take_windows();
+                let env = parts.take_env();
+                let phase = parts.take_phase();
+                #[cfg(feature = "menu")]
+                let menu_bar = M::HAS_DECLARED
+                    .then(|| parts.menu_bar().declared().cloned())
+                    .flatten();
                 LaunchParts {
-                    windows: RootWindows::collect(parts.windows, &parts.env),
+                    windows: RootWindows::collect(windows, &env),
                     #[cfg(feature = "menu")]
-                    menu_bar: M::HAS_DECLARED
-                        .then(|| parts.menu_bar.declared().cloned())
-                        .flatten(),
-                    env: parts.env,
-                    phase: parts.phase,
+                    menu_bar,
+                    env,
+                    phase,
                 }
             }),
             env,

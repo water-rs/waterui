@@ -535,7 +535,7 @@ pub fn channel_connects_typed_declarations(_mtm: MainThreadMarker) {
     let declarations = crate::windows::connect_windows(channel, &env);
     assert_eq!(declarations.len(), 1);
     assert_eq!(
-        nami::Signal::snapshot(&declarations[0].title).as_str(),
+        nami::Signal::snapshot(declarations[0].title()).as_str(),
         "Queued Root"
     );
 }

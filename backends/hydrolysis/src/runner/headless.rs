@@ -1166,7 +1166,7 @@ impl HeadlessRuntime {
             ),
         );
 
-        window.frame.set(waterui_core::layout::Rect::new(
+        window.frame().set(waterui_core::layout::Rect::new(
             waterui_core::layout::Point::zero(),
             waterui_core::layout::Size::new(
                 crate::num_cast::u32_as_f32(width.max(1)),
@@ -1194,7 +1194,7 @@ impl HeadlessRuntime {
                 .expect("install_window_registries seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
         install_core_window_openers(&mut renderer, queue_window_opener(&pending_window_queue));
         let runtime = RuntimeWindow::new_painted(
             window,
@@ -1232,7 +1232,7 @@ impl HeadlessRuntime {
         &self,
         window: RootWindow<crate::text::ParleyEngine>,
     ) -> RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine> {
-        let frame = crate::platform::validated_window_frame(window.frame.snapshot());
+        let frame = crate::platform::validated_window_frame(window.frame().snapshot());
         let width = crate::num_cast::f32_as_u32(frame.width().max(1.0));
         let height = crate::num_cast::f32_as_u32(frame.height().max(1.0));
         let mut platform = HeadlessPlatformWindow::on_painter_with_format(
@@ -1263,7 +1263,7 @@ impl HeadlessRuntime {
                 .expect("install_window_registries seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
         install_core_window_openers(
             &mut renderer,
             queue_window_opener(&self.pending_window_queue),
@@ -1304,7 +1304,8 @@ impl HeadlessRuntime {
         if let Some((x, y)) = event_position(&event) {
             // The last mounted popup is the topmost one.
             for popup in self.popup_windows.iter_mut().rev() {
-                let frame = crate::platform::validated_window_frame(popup.window.frame.snapshot());
+                let frame =
+                    crate::platform::validated_window_frame(popup.window.frame().snapshot());
                 let (fx, fy) = (frame.x(), frame.y());
                 if x >= fx && x < fx + frame.width() && y >= fy && y < fy + frame.height() {
                     popup
@@ -1504,7 +1505,7 @@ impl HeadlessRuntime {
                 x_fraction,
                 y_fraction,
             )?;
-            let frame = crate::platform::validated_window_frame(popup.window.frame.snapshot());
+            let frame = crate::platform::validated_window_frame(popup.window.frame().snapshot());
             return Ok(kurbo::Point::new(
                 point.x + f64::from(frame.x()),
                 point.y + f64::from(frame.y()),
@@ -1722,7 +1723,7 @@ impl HeadlessRuntime {
     pub(crate) fn popup_frames(&self) -> Vec<waterui_core::layout::Rect> {
         self.popup_windows
             .iter()
-            .map(|popup| crate::platform::validated_window_frame(popup.window.frame.snapshot()))
+            .map(|popup| crate::platform::validated_window_frame(popup.window.frame().snapshot()))
             .collect()
     }
 
@@ -1829,10 +1830,10 @@ impl HeadlessRuntime {
         // — leaves the merged tree. Flag the main window so the update
         // re-emits without it.
         if self.popup_windows.iter().any(|popup| {
-            popup.window.state.snapshot() == waterui_backend_core::window::WindowState::Closed
+            popup.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed
         }) {
             self.popup_windows.retain(|popup| {
-                popup.window.state.snapshot() != waterui_backend_core::window::WindowState::Closed
+                popup.window.state().snapshot() != waterui_backend_core::window::WindowState::Closed
             });
             self.runtime.request_refresh();
             self.runtime.request_redraw();
@@ -1897,7 +1898,7 @@ impl HeadlessRuntime {
             if let Some(popup_snapshot) = popup_result.snapshot {
                 popup_snapshots.push((
                     popup_index,
-                    crate::platform::validated_window_frame(popup.window.frame.snapshot()),
+                    crate::platform::validated_window_frame(popup.window.frame().snapshot()),
                     popup_snapshot,
                 ));
             } else if composite && popup_lost {
