@@ -438,7 +438,7 @@ impl<L, T: StepperValue> Stepper<L, T> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<T>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<T>) -> Self {
         Self {
             value: T::into_i64_binding(value),
             step: Computed::constant(1),
@@ -558,7 +558,10 @@ impl_label_style_methods!(Stepper<L, T>);
 /// Creates a new Stepper with the given label and binding value.
 ///
 /// See [`Stepper`] for more details.
-pub fn stepper<L: IntoLabel, T: StepperValue>(label: L, value: &Binding<T>) -> Stepper<L::Kind, T> {
+pub fn stepper<M, L: IntoLabel<M>, T: StepperValue>(
+    label: L,
+    value: &Binding<T>,
+) -> Stepper<L::Kind, T> {
     Stepper::new(label, value)
 }
 

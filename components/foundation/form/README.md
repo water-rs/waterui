@@ -351,7 +351,7 @@ impl FormBuilder for TwoColumnForm {
         waterui_controls::TextField<waterui_controls::TitleLabel>,
     ),)>;
 
-    fn view<L: IntoLabel>(
+    fn view<M, L: IntoLabel<M>>(
         binding: &Binding<Self>,
         _label: L,
     ) -> Self::View<L::Kind> {

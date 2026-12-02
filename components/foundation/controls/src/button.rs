@@ -199,9 +199,7 @@ use waterui_interaction::gesture::{GestureObserver, TapGesture};
 use waterui_interaction::interaction::{Disabled, InteractionReport, InteractionState};
 use waterui_text::styled::StyledStr;
 
-use crate::label::{
-    ControlLabel, IntoAccessibilityLabel, IntoLabel, Label, LabelDisplayMode, LabelKind,
-};
+use crate::label::{ControlLabel, IntoLabel, Label, LabelDisplayMode, LabelKind};
 use crate::shortcut::Shortcut;
 
 // ============================================================================
@@ -1660,7 +1658,7 @@ impl<L> Button<L, NoAction, ButtonStyle> {
     /// # }
     /// ```
     #[must_use]
-    pub fn new<I: IntoLabel<Kind = L>>(label: I) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I) -> Self {
         Self {
             label: label.into_label(),
             action: NoAction,
@@ -1718,7 +1716,7 @@ impl<L, Action, Style> Button<L, Action, Style> {
     /// any icon attached at construction time. The visual label rendered on
     /// screen is unaffected.
     #[must_use]
-    pub fn a11y_label<M>(mut self, label: impl IntoAccessibilityLabel<M>) -> Self {
+    pub fn a11y_label(mut self, label: impl waterui_text::IntoText) -> Self {
         self.label = self.label.accessibility_text(label);
         self
     }
@@ -1955,7 +1953,7 @@ where
 /// button("Click me").action(|| {});
 /// # }
 /// ```
-pub fn button<L: IntoLabel>(label: L) -> Button<L::Kind, NoAction> {
+pub fn button<M, L: IntoLabel<M>>(label: L) -> Button<L::Kind, NoAction> {
     Button::new(label)
 }
 

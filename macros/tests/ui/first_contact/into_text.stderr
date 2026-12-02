@@ -6,15 +6,27 @@ error[E0277]: `&std::string::String` cannot be used as WaterUI text
   |     |
   |     required by a bound introduced by this call
   |
-  = help: the trait `IntoText` is not implemented for `&std::string::String`
-  = note: `IntoText` is implemented by `&'static str`, `String`, `Str`, `StyledStr`, `Text`, and `Binding<T>` / `Computed<T>` whose `T` is `IntoText` — pass an owned `String`/`Str` or a reactive binding rather than `&String` or `Option<_>`.
-help: the trait `IntoText` is implemented for `std::string::String`
- --> $WORKSPACE/components/foundation/text/src/text.rs
+  = help: the trait `waterui::Signal` is not implemented for `&std::string::String`
+  = note: `IntoText` is implemented by `&'static str`, `String`, `Str`, `StyledStr`, `Text`, and any `Signal` (`Binding`, `Computed`, `map`, `zip`, `select`, `s!(..)`) whose output converts into `Text` — pass an owned `String`/`Str` or a reactive signal rather than `&String` or `Option<_>`.
+help: the trait `waterui::Signal` is implemented for `std::string::String`
+ --> $CARGO/nami-core-$VERSION/src/lib.rs
   |
-  | impl IntoText for String {
-  | ^^^^^^^^^^^^^^^^^^^^^^^^
+  |               impl $crate::Signal for $ty {
+  |               ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+...
+  | /     impl_constant!(
+  | |         &'static str,
+  | |         u8,
+  | |         u16,
+... |
+  | |         Cow<'static, str>
+  | |     );
+  | |_____- in this macro invocation
+  = note: required for `&std::string::String` to implement `IntoSignal<waterui::component::Text>`
+  = note: required for `&std::string::String` to implement `IntoText`
 note: required by a bound in `waterui::component::text`
  --> $WORKSPACE/components/foundation/text/src/text.rs
   |
   | pub fn text(text: impl IntoText) -> Text {
   |                        ^^^^^^^^ required by this bound in `text`
+  = note: this error originates in the macro `impl_constant` (in Nightly builds, run with -Z macro-backtrace for more info)

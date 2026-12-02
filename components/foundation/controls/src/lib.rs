@@ -34,8 +34,9 @@ pub use error::{
 pub mod input;
 pub mod label;
 pub use label::{
-    Built, ControlLabel, CustomLabel, ErasedLabel, IconLabel, IconPosition, IntoLabel, Label,
-    LabelDisplayMode, LabelKind, SemanticLabel, TitleLabel, label,
+    Built, ControlLabel, CustomLabel, DirectLabelMarker, ErasedLabel, IconLabel, IconPosition,
+    IntoLabel, Label, LabelDisplayMode, LabelKind, SemanticLabel, TextLabelMarker, TitleLabel,
+    label,
 };
 #[cfg(feature = "link")]
 pub mod link;

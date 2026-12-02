@@ -667,7 +667,7 @@ fn app(env: Environment) -> App<impl Windows> {
         })
         .window(Window::new("Editor", || {
             use_env(|State(phase): State<Computed<AppPhase>>| {
-                text(phase.map(|p| format!("{p:?}")).computed())
+                text(phase.map(|p| format!("{p:?}")))
             })
         }))
 }

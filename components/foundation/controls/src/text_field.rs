@@ -270,7 +270,10 @@ impl<L> TextField<L> {
     /// [`Self::prompt`], which is the placeholder shown inside an empty field.
     /// Chain [`Self::hide_label`] to drop the visible label while keeping the
     /// accessibility name.
-    pub fn new<I: IntoLabel<Kind = L>, V: TextFieldValue>(label: I, value: &Binding<V>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>, V: TextFieldValue>(
+        label: I,
+        value: &Binding<V>,
+    ) -> Self {
         Self {
             label: label.into_label(),
             value: V::into_text_field_binding(value),
@@ -425,7 +428,10 @@ impl<L: LabelKind> View for TextField<L> {
 impl_label_style_methods!(TextField<L>);
 
 /// Creates a new [`TextField`] with the specified label and value binding.
-pub fn field<L: IntoLabel, V: TextFieldValue>(label: L, value: &Binding<V>) -> TextField<L::Kind> {
+pub fn field<M, L: IntoLabel<M>, V: TextFieldValue>(
+    label: L,
+    value: &Binding<V>,
+) -> TextField<L::Kind> {
     TextField::new(label, value)
 }
 

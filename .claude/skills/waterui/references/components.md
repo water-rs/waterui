@@ -59,7 +59,9 @@ Two entry points per component, deliberately:
   component can render — arbitrary label views, raw configuration.
 - **`lowercase(...)`** is the ergonomic constructor. It takes narrower, friendlier input
   (`impl IntoLabel`, `impl IntoText`) so string literals flow into the localized text
-  pipeline and pick up correct default accessibility semantics.
+  pipeline, arbitrary reactive signals (`map`, `zip`, `select`, `s!(..)`, `Binding`,
+  `Computed`) work directly without `.computed()`, and controls pick up correct default
+  accessibility semantics.
 
 The types behind the everyday lowercase constructors: `button` → `Button`, `toggle` →
 `Toggle`, `slider` → `Slider`, `stepper` → `Stepper`, `field` → **`TextField`** (not
@@ -1075,7 +1077,7 @@ in when the picture is the subject, such as a full-width profile header. `.focus
 ```rust
 use waterui::accessibility::{AccessibilityAnnouncer, AccessibilityRole, AccessibilityState, LiveRegion};
 
-.a11y_label("Delete message")          // override the derived label
+.a11y_label("Delete message")          // override the derived label (IntoText: localized & signal-aware)
 .a11y_hint("Opens the thread")         // supplemental outcome hint (IntoText)
 .a11y_id("inbox.row.3")                // stable automation id — reaches XCUITest and Android
 .a11y_role(AccessibilityRole::Button)  // also Status, Alert for live regions

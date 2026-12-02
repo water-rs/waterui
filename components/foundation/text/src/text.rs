@@ -2,13 +2,14 @@ use alloc::{
     rc::Rc,
     string::{String, ToString},
 };
+use core::any::TypeId;
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::ops::{Add, AddAssign};
 use fmt::Display;
 
 use nami::signal::IntoSignal;
-use nami::{Binding, Computed, Signal, SignalExt};
+use nami::{Binding, Computed, Signal, SignalExt, impl_constant};
 use suiteki::Str;
 use waterui_color::Color;
 use waterui_core::configurable;
@@ -244,20 +245,39 @@ impl core::cmp::PartialOrd for Text {
     }
 }
 
+impl_constant!(Text);
+
 /// Conversion trait for semantic text construction.
+///
+/// String literals (`&'static str`) enter the localization pipeline, owned
+/// strings (`String`, `Str`, `StyledStr`) stay verbatim, and any reactive
+/// signal (`Binding`, `Computed`, `map`, `zip`, `select`, `s!(..)`, ...)
+/// whose output converts into [`Text`] updates reactively without `.computed()`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be used as WaterUI text",
     label = "expected a text value",
-    note = "`IntoText` is implemented by `&'static str`, `String`, `Str`, `StyledStr`, `Text`, and `Binding<T>` / `Computed<T>` whose `T` is `IntoText` — pass an owned `String`/`Str` or a reactive binding rather than `&String` or `Option<_>`."
+    note = "`IntoText` is implemented by `&'static str`, `String`, `Str`, `StyledStr`, `Text`, and any `Signal` (`Binding`, `Computed`, `map`, `zip`, `select`, `s!(..)`) whose output converts into `Text` — pass an owned `String`/`Str` or a reactive signal rather than `&String` or `Option<_>`."
 )]
 pub trait IntoText {
     /// Convert a value into semantic text.
     fn into_text(self) -> Text;
 }
 
-impl IntoText for Text {
+impl<S> IntoText for S
+where
+    S: IntoSignal<Text>,
+{
     fn into_text(self) -> Text {
-        self
+        let signal = self.into_signal();
+        // Constant sources (`&'static str`, `String`, `Str`, `StyledStr`, `Text`,
+        // `Constant<_>`) have `Guard = ()`: unwrap `snapshot()` directly so owned
+        // strings stay on `TextKind::Raw` and `&'static str` stays a single
+        // `Text::localized` layer without an extra signal wrapper.
+        if TypeId::of::<<S::Signal as Signal>::Guard>() == TypeId::of::<()>() {
+            signal.snapshot()
+        } else {
+            Text::from_signal(signal)
+        }
     }
 }
 
@@ -267,87 +287,45 @@ impl From<TextConfig> for Text {
     }
 }
 
-impl IntoText for &'static str {
-    fn into_text(self) -> Text {
-        Text::localized(self)
-    }
-}
-
-impl IntoText for String {
-    fn into_text(self) -> Text {
-        Text::verbatim(self)
-    }
-}
-
-impl IntoText for Str {
-    fn into_text(self) -> Text {
-        Text::verbatim(self)
-    }
-}
-
-impl IntoText for StyledStr {
-    fn into_text(self) -> Text {
-        Text::computed(self)
-    }
-}
-
-impl<T> IntoText for Computed<T>
-where
-    T: IntoText + Clone + 'static,
-{
-    fn into_text(self) -> Text {
-        Text::from_signal(self)
-    }
-}
-
-impl<T> IntoText for Binding<T>
-where
-    T: IntoText + Clone + 'static,
-{
-    fn into_text(self) -> Text {
-        Text::from_signal(self)
-    }
-}
-
 impl From<&'static str> for Text {
     fn from(value: &'static str) -> Self {
-        value.into_text()
+        Self::localized(value)
     }
 }
 
 impl From<String> for Text {
     fn from(value: String) -> Self {
-        value.into_text()
+        Self::verbatim(value)
     }
 }
 
 impl From<Str> for Text {
     fn from(value: Str) -> Self {
-        value.into_text()
+        Self::verbatim(value)
     }
 }
 
 impl From<StyledStr> for Text {
     fn from(value: StyledStr) -> Self {
-        value.into_text()
+        Self::computed(value)
     }
 }
 
 impl<T> From<Computed<T>> for Text
 where
-    T: IntoText + Clone + 'static,
+    T: Into<Self> + Clone + 'static,
 {
     fn from(value: Computed<T>) -> Self {
-        value.into_text()
+        Self::from_signal(value.map(T::into))
     }
 }
 
 impl<T> From<Binding<T>> for Text
 where
-    T: IntoText + Clone + 'static,
+    T: Into<Self> + Clone + 'static,
 {
     fn from(value: Binding<T>) -> Self {
-        value.into_text()
+        Self::from_signal(value.map(T::into))
     }
 }
 
@@ -472,10 +450,9 @@ impl Text {
         }
     }
 
-    fn from_signal<S, T>(source: S) -> Self
+    fn from_signal<S>(source: S) -> Self
     where
-        S: Signal<Output = T> + Clone + 'static,
-        T: IntoText + Clone + 'static,
+        S: Signal<Output = Self>,
     {
         Self::from_config_signal(move |env| {
             let env = env.clone();
@@ -483,7 +460,7 @@ impl Text {
                 .clone()
                 .zip(&locale_binding(&env))
                 .map(move |(value, _locale)| {
-                    let mut config = value.into_text().resolve(&env);
+                    let mut config = value.resolve(&env);
                     // Each inner value already resolved against `env`, so an
                     // outer scope must not clobber it; only an explicit
                     // `Text::selectable` on the outer `Text` overrides it.
@@ -1231,6 +1208,79 @@ mod tests {
 
         inner.set(Text::verbatim("inherited"));
         assert!(config.selectable().snapshot());
+    }
+
+    #[test]
+    fn constant_sources_preserve_raw_and_localized_representations() {
+        let env = test_env();
+
+        // Owned strings and styled strings must stay on `TextKind::Raw`
+        // (direct `.content()` succeeds without contract violation).
+        assert_eq!(
+            Text::new(String::from("greeting"))
+                .content()
+                .snapshot()
+                .to_plain(),
+            "greeting"
+        );
+        assert_eq!(
+            Text::new(Str::from("greeting"))
+                .content()
+                .snapshot()
+                .to_plain(),
+            "greeting"
+        );
+        assert_eq!(
+            Text::new(StyledStr::plain("greeting"))
+                .content()
+                .snapshot()
+                .to_plain(),
+            "greeting"
+        );
+
+        // Static string literals still resolve through `TranslationCatalog`.
+        assert_eq!(resolved_plain(&Text::new("greeting"), &env), "Hello");
+    }
+
+    #[test]
+    fn arbitrary_derived_signals_satisfy_into_text_without_computed() {
+        let env = test_env();
+
+        // `map` signal producing `String`
+        let count = Binding::i32(1);
+        let mapped = text(count.map(|n| alloc::format!("Items: {n}")));
+        let mapped_content = mapped.resolve(&env).content;
+        assert_eq!(mapped_content.snapshot().to_plain(), "Items: 1");
+        count.set(4);
+        assert_eq!(mapped_content.snapshot().to_plain(), "Items: 4");
+
+        // `zip().map()` signal producing `Text`
+        let first = Binding::container(Str::from("Ada"));
+        let second = Binding::container(Str::from("Lovelace"));
+        let zipped = text(
+            first
+                .zip(&second)
+                .map(|(a, b)| Text::verbatim(alloc::format!("{a} {b}")).bold(true)),
+        );
+        let zipped_content = zipped.resolve(&env).content;
+        assert_eq!(zipped_content.snapshot().to_plain(), "Ada Lovelace");
+        first.set(Str::from("Grace"));
+        assert_eq!(zipped_content.snapshot().to_plain(), "Grace Lovelace");
+
+        // `select` over `&'static str` keys resolves through `TranslationCatalog`
+        let flag = Binding::bool(true);
+        let selected = text(flag.select("greeting", "farewell"));
+        let selected_content = selected.resolve(&env).content;
+        assert_eq!(selected_content.snapshot().to_plain(), "Hello");
+        flag.set(false);
+        assert_eq!(selected_content.snapshot().to_plain(), "Goodbye");
+
+        // `nami::s!` macro signal works directly
+        let formatted = text(nami::s!("Count={count}"));
+        let formatted_content = formatted.resolve(&env).content;
+        assert_eq!(formatted_content.snapshot().to_plain(), "Count=4");
+        count.set(9);
+        assert_eq!(formatted_content.snapshot().to_plain(), "Count=9");
     }
 
     fn test_env() -> Environment {

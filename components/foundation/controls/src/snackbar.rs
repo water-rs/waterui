@@ -428,9 +428,9 @@ impl<I> Snackbar<I> {
     ///     });
     /// ```
     #[must_use]
-    pub fn action<Args>(
+    pub fn action<M, Args>(
         mut self,
-        label: impl IntoLabel,
+        label: impl IntoLabel<M>,
         handler: impl Handler<Args, ()> + 'static,
     ) -> Self {
         self.action = Some(SnackbarAction {

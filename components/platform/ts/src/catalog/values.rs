@@ -15,7 +15,7 @@
 use core::marker::PhantomData;
 use std::collections::BTreeMap;
 
-use nami::{Computed, Signal as _, SignalExt as _};
+use nami::{Computed, Signal as _, SignalExt as _, impl_constant};
 use suiteki::Str;
 use waterui_accessibility::AccessibilityChildren;
 use waterui_core::layout::{Alignment, HorizontalAlignment, VerticalAlignment};
@@ -26,7 +26,7 @@ use waterui_layout::padding::EdgeInsets;
 use waterui_locale::{Locale, TranslationCatalog};
 use waterui_signal::flatten_signal;
 use waterui_text::StyledStr;
-use waterui_text::text::{IntoText, Text, TextConfig};
+use waterui_text::text::{Text, TextConfig};
 use waterui_ts::engine::{JsError, JsFunction, JsValue};
 use waterui_ts::schema::{FieldSchema, NumberKind, StructSchema, TsType, TypeSchema};
 use waterui_url::Url;
@@ -121,15 +121,19 @@ impl ResolvedTextPart {
     }
 }
 
-impl IntoText for ResolvedTextPart {
-    fn into_text(self) -> Text {
-        match self {
-            Self::Localized { key, args } => Text::localized_with(move |env, locale| {
-                TextConfig::new(StyledStr::plain(lookup_and_interpolate(
-                    env, locale, &key, &args,
-                )))
-            }),
-            Self::Verbatim(text) => Text::verbatim(text),
+impl_constant!(ResolvedTextPart);
+
+impl From<ResolvedTextPart> for Text {
+    fn from(value: ResolvedTextPart) -> Self {
+        match value {
+            ResolvedTextPart::Localized { key, args } => {
+                Self::localized_with(move |env, locale| {
+                    TextConfig::new(StyledStr::plain(lookup_and_interpolate(
+                        env, locale, &key, &args,
+                    )))
+                })
+            }
+            ResolvedTextPart::Verbatim(text) => Self::verbatim(text),
         }
     }
 }
@@ -314,18 +318,18 @@ impl IntoJs for TextContent {
     }
 }
 
-impl IntoText for TextContent {
-    fn into_text(self) -> Text {
-        match self {
-            Self::Verbatim(text) => Text::verbatim(text),
-            Self::Localized { key, args } => Text::new(
-                args.0
-                    .map(move |args| ResolvedTextPart::Localized {
-                        key: key.clone(),
-                        args,
-                    })
-                    .computed(),
-            ),
+impl_constant!(TextContent);
+
+impl From<TextContent> for Text {
+    fn from(value: TextContent) -> Self {
+        match value {
+            TextContent::Verbatim(text) => Self::verbatim(text),
+            TextContent::Localized { key, args } => {
+                Self::new(args.0.map(move |args| ResolvedTextPart::Localized {
+                    key: key.clone(),
+                    args,
+                }))
+            }
         }
     }
 }

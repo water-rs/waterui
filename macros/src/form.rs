@@ -309,7 +309,7 @@ pub fn expand_derive(input: &DeriveInput, waterui: &TokenStream2) -> syn::Result
             type View<L: #waterui::component::label::LabelKind> =
                 #waterui::component::stack::VStack<((#(#view_types,)*),)>;
 
-            fn view<L: #waterui::component::IntoLabel>(
+            fn view<M, L: #waterui::component::IntoLabel<M>>(
                 binding: &#waterui::Binding<Self>,
                 _label: L,
             ) -> Self::View<L::Kind> {

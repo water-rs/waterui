@@ -83,7 +83,7 @@ where
     F::Output: View,
 {
     /// Creates a new disclosure with the specified header label and lazy content builder.
-    pub fn new<I: IntoLabel<Kind = L>>(header: I, content: F) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(header: I, content: F) -> Self {
         Self {
             header: header.into_label(),
             content,
@@ -113,7 +113,10 @@ where
 }
 
 /// Creates a disclosure component with a header label and lazy expandable content.
-pub fn disclosure<I: IntoLabel, F: ViewBuilder>(header: I, content: F) -> Disclosure<I::Kind, F>
+pub fn disclosure<M, I: IntoLabel<M>, F: ViewBuilder>(
+    header: I,
+    content: F,
+) -> Disclosure<I::Kind, F>
 where
     F::Output: View,
 {

@@ -32,7 +32,7 @@ impl<L> FilePicker<L> {
     /// Returns URLs that point to the original file locations unless
     /// [`Self::import`] is enabled.
     #[must_use]
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<Vec<Url>>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<Vec<Url>>) -> Self {
         Self {
             label: label.into_label(),
             value: value.clone(),

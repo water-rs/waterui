@@ -769,7 +769,7 @@ impl<L> Toggle<L, ToggleStyle> {
     ///
     /// The label is mandatory. To keep it out of the visual chrome without
     /// losing its accessibility name, chain [`Self::hide_label`].
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, toggle: &Binding<bool>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, toggle: &Binding<bool>) -> Self {
         Self {
             label: label.into_label(),
             toggle: toggle.clone(),
@@ -897,7 +897,7 @@ impl<L: LabelKind, Style: SealedToggleStyle> View for Toggle<L, Style> {
 impl_label_style_methods!(Toggle<L, Style>);
 
 /// Creates a new `Toggle` with the specified label and binding for the toggle state.
-pub fn toggle<L: IntoLabel>(label: L, toggle: &Binding<bool>) -> Toggle<L::Kind> {
+pub fn toggle<M, L: IntoLabel<M>>(label: L, toggle: &Binding<bool>) -> Toggle<L::Kind> {
     Toggle::new(label, toggle)
 }
 

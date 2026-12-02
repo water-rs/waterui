@@ -1,6 +1,7 @@
 //! `button(maybe_title)`: `Option<&'static str>` is not `IntoLabel`; a
-//! control label takes `&'static str`, `String`, `Str`, `StyledStr`, `Text`,
-//! `Label`, or a `Binding` / `Computed` signal.
+//! control label takes `Label<K>` or any `IntoText` value (`&'static str`,
+//! `String`, `Str`, `StyledStr`, `Text`, or any reactive `Signal` whose output
+//! converts into `Text`).
 
 use waterui::prelude::*;
 

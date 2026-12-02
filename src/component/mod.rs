@@ -6,12 +6,13 @@
 pub use waterui_controls::{
     Badge, BadgeConfig, BadgeValue, Built, Button, ButtonAction, ButtonLabel, ButtonRole,
     ButtonStyle, ButtonStyleConfiguration, ButtonTrigger, ControlLabel, ControlSize,
-    CustomButtonStyle, CustomLabel, CustomTextSelection, Disclosure, DisclosureConfig, ErasedLabel,
-    IconLabel, IconPosition, IconSlot, IntoButtonStyle, IntoLabel, Label, LabelDisplayMode,
-    LabelKind, NoopSlot, PrimitiveButtonStyle, PrimitiveButtonStyleConfiguration, Progress,
-    ProgressConfig, ProgressStyle, ProgressWithTotal, SemanticLabel, Shortcut, ShortcutKey,
-    ShortcutModifiers, ShortcutNamedKey, SlotBuilder, TextSelection, TitleLabel, button,
-    disclosure, input, label, loading, shortcut, size, slot, text_selection,
+    CustomButtonStyle, CustomLabel, CustomTextSelection, DirectLabelMarker, Disclosure,
+    DisclosureConfig, ErasedLabel, IconLabel, IconPosition, IconSlot, IntoButtonStyle, IntoLabel,
+    Label, LabelDisplayMode, LabelKind, NoopSlot, PrimitiveButtonStyle,
+    PrimitiveButtonStyleConfiguration, Progress, ProgressConfig, ProgressStyle, ProgressWithTotal,
+    SemanticLabel, Shortcut, ShortcutKey, ShortcutModifiers, ShortcutNamedKey, SlotBuilder,
+    TextLabelMarker, TextSelection, TitleLabel, button, disclosure, input, label, loading,
+    shortcut, size, slot, text_selection,
 };
 #[cfg(feature = "menu")]
 #[doc(inline)]
