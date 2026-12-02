@@ -217,6 +217,8 @@ flow-markdown = [
     "dep:waterui-markdown",
     # A fenced code block in a `RichText` renders through the `Code` widget.
     "highlight",
+    # A Markdown task list item renders through a disabled checkbox `Toggle`.
+    "toggle",
     "waterui-core/flow-markdown",
 ]
 # Mathematical formulas in Markdown: `$…$` and `$$…$$` are parsed and typeset
