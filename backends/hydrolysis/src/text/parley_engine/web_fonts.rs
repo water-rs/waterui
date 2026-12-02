@@ -14,11 +14,12 @@ use std::sync::Arc;
 use parley::fontique::{Blob, FontInfoOverride};
 use waterui_text::FontCollection;
 
-use super::fonts::ResourceFontFamilies;
+use super::fonts::{ParleyFontProvider, ResourceFontFamilies};
 
 /// A page's font collection and the fallback classification of every face
 /// registered into it so far.
 pub struct WebFonts {
+    provider: ParleyFontProvider,
     collection: FontCollection,
     families: ResourceFontFamilies,
 }
@@ -54,8 +55,11 @@ impl WebFonts {
             );
         }
         families.install(&mut font_cx.collection);
+        let provider = ParleyFontProvider::new(font_cx);
+        let collection = FontCollection::from_provider(provider.clone());
         Self {
-            collection: FontCollection::from_parley(font_cx),
+            provider,
+            collection,
             families,
         }
     }
@@ -74,7 +78,7 @@ impl WebFonts {
     /// `font_data` that holds no face is logged and leaves the collection as
     /// it was.
     pub fn register(&mut self, name: &str, font_data: Vec<u8>) {
-        self.collection.with_parley(|font_cx| {
+        self.provider.with_context(|font_cx| {
             if register_face(&mut font_cx.collection, &mut self.families, name, font_data) {
                 self.families.install(&mut font_cx.collection);
             } else {

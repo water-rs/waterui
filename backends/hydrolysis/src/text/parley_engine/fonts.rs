@@ -13,9 +13,222 @@
 //! one, and a self-drawn component reading the environment would have had no
 //! single collection to read.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use parley::fontique::{Blob, Collection, FamilyId, Script, ScriptExt};
 #[cfg(any(not(target_arch = "wasm32"), feature = "web"))]
-use parley::fontique::{Collection, FallbackKey, FamilyId, FontInfo, GenericFamily, Script};
-use waterui_text::FontCollection;
+use parley::fontique::{FallbackKey, FontInfo, GenericFamily};
+use parley::{LayoutContext, PositionedLayoutItem, StyleProperty};
+use waterui_text::font::{FontDesign, FontWeight, ResolvedFont};
+use waterui_text::{
+    FontBytes, FontCollection, FontFace, FontProvider, ShapedGlyph, ShapedRun, ShapedText,
+};
+
+/// The faces, in order, that can answer a Common-script symbol on this
+/// platform.
+///
+/// Symbols, arrows and dingbats like `U+2713 CHECK MARK` report the `Zyyy`
+/// ("Common") script: they have no script of their own, so one resolves
+/// through the fallback list of whatever script its run took. No platform's
+/// script-keyed fallback reaches a face that maps them — on macOS the Latin
+/// fallback resolves to Helvetica, which has no such glyph — so they drew
+/// `.notdef` (water-rs/waterui#1370). Entries are family names; a name that
+/// is not installed is skipped, and the platform's last-resort face stays
+/// last.
+#[cfg(target_vendor = "apple")]
+const SYMBOL_FALLBACK_FAMILIES: &[&str] = &[
+    "Apple Symbols",
+    "Zapf Dingbats",
+    "Arial Unicode MS",
+    ".LastResort",
+];
+/// See [`SYMBOL_FALLBACK_FAMILIES`].
+#[cfg(target_os = "windows")]
+const SYMBOL_FALLBACK_FAMILIES: &[&str] = &["Segoe UI Symbol"];
+/// See [`SYMBOL_FALLBACK_FAMILIES`].
+#[cfg(not(any(target_vendor = "apple", target_os = "windows")))]
+const SYMBOL_FALLBACK_FAMILIES: &[&str] = &["DejaVu Sans", "Noto Sans Symbols 2"];
+
+/// Appends the platform's symbol faces to the tail of every script-keyed
+/// fallback list.
+fn configure_fallbacks(collection: &mut Collection) {
+    let families: Vec<FamilyId> = SYMBOL_FALLBACK_FAMILIES
+        .iter()
+        .filter_map(|name| collection.family_id(name))
+        .collect();
+    if families.is_empty() {
+        return;
+    }
+    for &(script, _) in Script::all_samples() {
+        // Reading the key once lets the platform install its own fallback
+        // for the script before the symbols are appended behind it: writing
+        // an entry first would make fontique skip that lookup entirely.
+        let _ = collection.fallback_families(script);
+        collection.append_fallbacks(script, families.iter().copied());
+    }
+    collection.append_fallbacks(Script::from_bytes(*b"Zyyy"), families.iter().copied());
+}
+
+const fn weight_value(weight: FontWeight) -> f32 {
+    match weight {
+        FontWeight::Thin => 100.0,
+        FontWeight::UltraLight => 200.0,
+        FontWeight::Light => 300.0,
+        FontWeight::Normal => 400.0,
+        FontWeight::Medium => 500.0,
+        FontWeight::SemiBold => 600.0,
+        FontWeight::Bold => 700.0,
+        FontWeight::UltraBold => 800.0,
+        FontWeight::Black => 900.0,
+    }
+}
+
+fn parley_weight(font: &ResolvedFont) -> parley::FontWeight {
+    let base = weight_value(font.weight());
+    let resolved = if font.bold() {
+        font.bold_weight()
+            .map_or_else(|| (base + 300.0).min(1000.0), weight_value)
+    } else {
+        base
+    };
+    parley::FontWeight::new(resolved)
+}
+
+fn cache_blob(blobs: &mut BTreeMap<u64, FontBytes>, blob: &Blob<u8>) -> FontBytes {
+    blobs
+        .entry(blob.id())
+        .or_insert_with(|| FontBytes::new(blob.clone()))
+        .clone()
+}
+
+struct ParleyProviderState {
+    fonts: parley::FontContext,
+    layouts: LayoutContext<()>,
+    blobs: BTreeMap<u64, FontBytes>,
+}
+
+/// Hydrolysis's private [`FontProvider`] over a shared `parley::FontContext`.
+#[derive(Clone)]
+pub(super) struct ParleyFontProvider {
+    state: Rc<RefCell<ParleyProviderState>>,
+}
+
+impl ParleyFontProvider {
+    /// Shares `fonts` behind a [`ParleyFontProvider`], appending the
+    /// platform's symbol fallback tail before sharing.
+    pub(super) fn new(mut fonts: parley::FontContext) -> Self {
+        configure_fallbacks(&mut fonts.collection);
+        Self {
+            state: Rc::new(RefCell::new(ParleyProviderState {
+                fonts,
+                layouts: LayoutContext::new(),
+                blobs: BTreeMap::new(),
+            })),
+        }
+    }
+
+    /// Clones the underlying `parley::FontContext` for shaping.
+    pub(super) fn clone_context(&self) -> parley::FontContext {
+        self.state.borrow().fonts.clone()
+    }
+
+    /// Runs `f` with mutable access to the underlying `parley::FontContext`.
+    #[cfg(any(test, all(target_arch = "wasm32", feature = "web")))]
+    pub(super) fn with_context<R>(&self, f: impl FnOnce(&mut parley::FontContext) -> R) -> R {
+        f(&mut self.state.borrow_mut().fonts)
+    }
+}
+
+impl FontProvider for ParleyFontProvider {
+    fn faces(&self, family: &str) -> Vec<FontFace> {
+        let mut state = self.state.borrow_mut();
+        let ParleyProviderState { fonts, blobs, .. } = &mut *state;
+        let Some(info) = fonts.collection.family_by_name(family) else {
+            return Vec::new();
+        };
+        info.fonts()
+            .iter()
+            .enumerate()
+            .filter_map(|(position, font)| {
+                let bytes = fonts.source_cache.get(font.source());
+                if bytes.is_none() {
+                    tracing::warn!(
+                        family,
+                        position,
+                        "omitting a font face whose source could not be loaded"
+                    );
+                }
+                bytes.map(|blob| FontFace::new(cache_blob(blobs, &blob), font.index()))
+            })
+            .collect()
+    }
+
+    fn shape(&self, text: &str, font: &ResolvedFont, max_width: Option<f32>) -> ShapedText {
+        let mut state = self.state.borrow_mut();
+        let ParleyProviderState {
+            fonts,
+            layouts,
+            blobs,
+        } = &mut *state;
+        let mut builder = layouts.ranged_builder(fonts, text, 1.0, true);
+        builder.push_default(StyleProperty::FontSize(font.size()));
+        builder.push_default(StyleProperty::FontWeight(parley_weight(font)));
+        let family = font.family().map_or_else(
+            || match font.design() {
+                FontDesign::Monospaced => parley::style::GenericFamily::Monospace.into(),
+                FontDesign::Default => parley::style::GenericFamily::SansSerif.into(),
+            },
+            |family| parley::FontFamily::Source(Cow::Borrowed(family.as_str())),
+        );
+        builder.push_default(StyleProperty::FontFamily(family));
+        builder.push_default(StyleProperty::LetterSpacing(font.letter_spacing()));
+        if let Some(line_height) = font.line_height() {
+            builder.push_default(StyleProperty::LineHeight(parley::LineHeight::Absolute(
+                line_height,
+            )));
+        }
+        let mut layout = builder.build(text);
+        layout.break_all_lines(max_width);
+        let mut runs = Vec::new();
+        for line in layout.lines() {
+            for item in line.items() {
+                let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                    continue;
+                };
+                let run = glyph_run.run();
+                let font_data = run.font();
+                let face = FontFace::new(cache_blob(blobs, &font_data.data), font_data.index);
+                let coords = run
+                    .normalized_coords()
+                    .iter()
+                    .map(|coord| coord.to_bits())
+                    .collect();
+                let glyphs = glyph_run
+                    .positioned_glyphs()
+                    .map(|glyph| ShapedGlyph {
+                        id: glyph.id,
+                        x: glyph.x,
+                        y: glyph.y,
+                    })
+                    .collect();
+                runs.push(ShapedRun::new(face, run.font_size(), coords, glyphs));
+            }
+        }
+        ShapedText::new(layout.width(), layout.height(), runs)
+    }
+
+    fn identity(&self) -> usize {
+        Rc::as_ptr(&self.state) as usize
+    }
+}
+
+/// Wraps a Hydrolysis-owned `parley::FontContext` as a [`FontCollection`].
+pub fn from_parley_context(fonts: parley::FontContext) -> FontCollection {
+    FontCollection::from_provider(ParleyFontProvider::new(fonts))
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::super::DeclaredFonts;
@@ -354,7 +567,7 @@ pub fn native_collection(env: &waterui_core::Environment) -> FontCollection {
         }
     }
     resource_fonts.install(&mut font_cx.collection);
-    FontCollection::from_parley(font_cx)
+    from_parley_context(font_cx)
 }
 
 /// Registers the font file at `path` into `font_cx` and classifies its
@@ -402,7 +615,7 @@ fn register_font_file(
 /// directory to scan and no `WebFonts` collection to build on.
 #[cfg(target_arch = "wasm32")]
 pub fn system_collection() -> FontCollection {
-    FontCollection::from_parley(parley::FontContext::new())
+    from_parley_context(parley::FontContext::new())
 }
 
 /// Raw data of the default face of an installed font `family`, resolved
@@ -479,19 +692,22 @@ mod tests {
             ],
         );
 
-        super::native_collection(&env).with_parley(|fonts| {
-            let staged = fonts
-                .collection
-                .family_id("Roboto")
-                .expect("the staged face's family is registered");
-            assert!(
-                fonts
+        super::native_collection(&env)
+            .provider::<super::ParleyFontProvider>()
+            .expect("native_collection uses ParleyFontProvider")
+            .with_context(|fonts| {
+                let staged = fonts
                     .collection
-                    .generic_families(parley::fontique::GenericFamily::SansSerif)
-                    .any(|family| family == staged),
-                "the staged generic face answers sans-serif"
-            );
-        });
+                    .family_id("Roboto")
+                    .expect("the staged face's family is registered");
+                assert!(
+                    fonts
+                        .collection
+                        .generic_families(parley::fontique::GenericFamily::SansSerif)
+                        .any(|family| family == staged),
+                    "the staged generic face answers sans-serif"
+                );
+            });
     }
 
     /// A face a dependency declares is registered too, wherever its file
@@ -506,12 +722,15 @@ mod tests {
         let (mut env, _) = staged_environment(dir.path(), &[]);
         env.insert(crate::text::DeclaredFonts::new([declared]));
 
-        super::native_collection(&env).with_parley(|fonts| {
-            assert!(
-                fonts.collection.family_id("Bungee Color").is_some(),
-                "the declared face's family is registered"
-            );
-        });
+        super::native_collection(&env)
+            .provider::<super::ParleyFontProvider>()
+            .expect("native_collection uses ParleyFontProvider")
+            .with_context(|fonts| {
+                assert!(
+                    fonts.collection.family_id("Bungee Color").is_some(),
+                    "the declared face's family is registered"
+                );
+            });
     }
 
     /// An application that staged nothing still gets the platform's own
@@ -527,12 +746,75 @@ mod tests {
             dir.path().join("fonts"),
         ));
 
-        super::native_collection(&env).with_parley(|fonts| {
-            assert!(
-                fonts.collection.family_names().next().is_some(),
-                "the platform's collection enumerates its faces"
-            );
-        });
+        let collection = super::native_collection(&env);
+        let first_family = collection
+            .provider::<super::ParleyFontProvider>()
+            .expect("native_collection uses ParleyFontProvider")
+            .with_context(|fonts| {
+                fonts
+                    .collection
+                    .family_names()
+                    .next()
+                    .map(ToString::to_string)
+            })
+            .expect("the platform's collection enumerates its faces");
+        assert!(
+            !collection.faces(&first_family).is_empty(),
+            "FontProvider::faces exposes the platform family's faces"
+        );
+        let font =
+            waterui_text::font::ResolvedFont::new(16.0, waterui_text::font::FontWeight::Normal);
+        let shaped_a = collection.shape("Hello map", &font, None);
+        let shaped_b = collection.shape("Hello world", &font, None);
+        assert!(!shaped_a.runs().is_empty());
+        assert_eq!(
+            shaped_a.runs()[0].font().bytes().id(),
+            shaped_b.runs()[0].font().bytes().id(),
+            "repeated shaping reuses cached FontBytes with a stable id"
+        );
+    }
+
+    /// `U+2713 CHECK MARK` reports the `Zyyy` ("Common") script, so it reaches
+    /// fonts only through the fallback tail configured by `ParleyFontProvider`
+    /// (water-rs/waterui#1370).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_common_script_symbol_resolves_to_a_face_that_maps_it() {
+        use parley::fontique::{QueryStatus, Script};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut env = waterui_core::Environment::new();
+        env.insert(waterui_backend_core::ResourceContext::new(
+            dir.path().join("waterui_assets"),
+            dir.path().join("fonts"),
+        ));
+
+        super::native_collection(&env)
+            .provider::<super::ParleyFontProvider>()
+            .expect("native_collection uses ParleyFontProvider")
+            .with_context(|fonts| {
+                let mut covered = None;
+                {
+                    let mut query = fonts.collection.query(&mut fonts.source_cache);
+                    query.set_fallbacks(Script::from_bytes(*b"Latn"));
+                    query.matches_with(|font| {
+                        if font.charmap().is_some_and(|charmap| {
+                            charmap.map('\u{2713}').is_some_and(|glyph| glyph != 0)
+                        }) {
+                            covered = Some(font.family.0);
+                            QueryStatus::Stop
+                        } else {
+                            QueryStatus::Continue
+                        }
+                    });
+                }
+                let covered = covered.expect("no face in the collection maps U+2713 CHECK MARK");
+                let name = fonts.collection.family_name(covered).unwrap_or_default();
+                assert_ne!(
+                    name, ".LastResort",
+                    "U+2713 resolved to the last-resort placeholder face: no real face answered it"
+                );
+            });
     }
 
     #[test]

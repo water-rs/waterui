@@ -427,7 +427,7 @@ pub trait Draw {
 Canvas and `Content` are fully unified. Canvas is a WaterUI view holding a recording closure that receives `&mut Recorder`; there is no second drawing API and no adapter.
 
 - `DrawingState`, `save`/`restore`, the `set_*` style setters and `push_*`/`pop_layer` are removed.
-- Styles are explicit parameters (`fill(shape, paint)`, `stroke(shape, style, paint)`). Transform, clip, opacity and blend are closure scopes. Reactive numbers are nami signals. Text goes through parley layouts.
+- Styles are explicit parameters (`fill(shape, paint)`, `stroke(shape, style, paint)`). Transform, clip, opacity and blend are closure scopes. Reactive numbers are nami signals. Text goes through `TextLayout`.
 - Structural changes re-run the closure, and numeric changes flow through bound signals.
 - chart and mermaid do not use Canvas; they record directly.
 
@@ -496,11 +496,20 @@ DynColor::from_css(parsed)                         // colour space known only at
 
 ## Text
 
-Shaping stays outside the engine: parley, which covers complex scripts (Arabic, Indic, Thai, Hebrew and so on). The engine is responsible for everything between shaped glyphs and pixels, for every script:
+Shaping stays outside the engine (for example parley, which covers complex scripts — Arabic, Indic, Thai, Hebrew and so on), and no shaping library appears in Cherenkov's public API. The engine is responsible for everything between shaped glyphs and pixels, for every script:
 
 ```rust
-let layout: TextLayout = TextLayout::new(parley_layout, |font: &parley::FontData| fonts.get(engine, font))?;
-draw_text(&mut c, &layout, origin); // parley adapter: TextLayout wraps parley::Layout<Paint>
+let mut builder = TextLayout::builder();
+builder.line(|line| {
+    line.glyph_run(TextRun {
+        font, size: 17.0, coords: variation_coords.into(),
+        glyphs: glyphs.into(),
+        synthesis: TextSynthesis::default(),
+        paint,
+    });
+});
+let layout: TextLayout = builder.build();
+draw_text(&mut c, &layout, origin);
 c.glyphs(&GlyphRun {
     font, size: 17.0, coords: variation_coords.into(),
     glyphs: glyphs.into(),        // id, position, and an optional per-glyph transform (vertical CJK)
@@ -508,12 +517,12 @@ c.glyphs(&GlyphRun {
 }, paint);                        // paint is a separate parameter, so it can be bound to a signal
 ```
 
-- **The parley adapter (#26).** `TextLayout::new(layout, font)` takes a shaped `parley::Layout<Paint>` (the engine re-exports the `parley` it lowers as `cherenkov::parley`; parley's unset brush is `Paint::default()`, opaque black) and lowers it once:
-  - Every parley glyph run becomes one `GlyphRun` (font size, normalized coords, positioned glyphs) filled with the style's brush. `font` is called once per distinct font data (blob and collection index) in the layout and returns the engine `Font` it draws with; hosts cache it across layouts, since the engine keys glyph caches on the font id. `FontSource::from(&parley::FontData)` builds the registration (it copies the bytes once, like `FontSource::mapped`). The `TextLayout` keeps those `Font`s alive.
-  - A synthetic oblique (fontique's `skew`) becomes each glyph's transform, `skew(−tan θ, 0)` about the glyph origin. A synthetic bold (fontique's `embolden`, for a weight heavier than any face or `wght` axis of the font offers) draws the run filled and then stroked with a mitred outline whose width is 1/24 of the em at 9 px and below, 1/32 at 36 px and above, and linear in between, so each outline grows by half that width on every side. The pair sits in an isolated group unless the brush is an opaque colour, so a translucent, gradient or image brush covers the overlap once; with an opaque colour the two composite to the same pixels without the group.
-  - Underlines and strikethroughs become rectangle fills: the top edge at `baseline − offset` and the thickness from the decoration, or the run's font metrics where the style leaves them unset, across the run's advance, filled with the decoration's brush. A decoration continuing into the next run of the line with the same brush, offset and thickness is one rectangle, so a style change inside an underline leaves no seam.
-  - Each line draws its underlines, then its glyphs, then its strikethroughs. Inline boxes draw nothing: their content is the host's.
-  - `draw_text(&mut c, &layout, origin)` records those primitives as constants with the layout's top-left at `origin` (glyph positions add in f64 and round once to f32), through the same `glyphs`, `fill` and `group` commands as hand-built content, so both backends draw them on the existing glyph, stroked-glyph and rectangle paths. `layout.layout()` returns the parley layout for metrics and hit testing.
+- **Shaped text lowering (#26).** `TextLayout::builder()` lowers shaper-produced lines of `TextRun`s and `TextDecoration`s once, without coupling Cherenkov to any shaper crate:
+  - Every `TextRun` (registered `Font`, font size, normalized variation coords, positioned `Glyph`s, `TextSynthesis`, and `Paint`) becomes one `GlyphRun` filled with the run's paint. Hosts register each font once through `Engine::font` with `FontSource::bytes(bytes).with_index(index)` and cache it across layouts, since the engine keys glyph caches on the font id. The `TextLayout` retains every `Font` its runs reference.
+  - A synthetic oblique (`TextSynthesis::skew`, in degrees) composes `skew(−tan θ, 0)` about the glyph origin onto each glyph's transform. A synthetic bold (`TextSynthesis::embolden`, for a weight heavier than any face or `wght` axis of the font offers) draws the run filled and then stroked with a mitred outline whose width is 1/24 of the em at 9 px and below, 1/32 at 36 px and above, and linear in between, so each outline grows by half that width on every side. The pair sits in an isolated group unless the brush is an opaque colour, so a translucent, gradient or image brush covers the overlap once; with an opaque colour the two composite to the same pixels without the group.
+  - Underlines and strikethroughs (`TextDecoration { start, end, top, thickness, paint }`) become rectangle fills. A decoration continuing into the next run of the line with the same paint, `top` and `thickness` merges into one rectangle, so a style change inside an underline leaves no seam.
+  - Each line draws its underlines, then its glyph runs, then its strikethroughs. Inline boxes draw nothing: their content is the host's.
+  - `draw_text(&mut c, &layout, origin)` records those primitives as constants with the layout's top-left at `origin` (glyph positions add in f64 and round once to f32), through the same `glyphs`, `fill` and `group` commands as hand-built content, so both backends draw them on the existing glyph, stroked-glyph and rectangle paths.
 - `GlyphRun.glyphs` and `GlyphRun.coords` are `Arc` slices; cloning a run shares both.
 - **Large scripts.** CJK text can touch thousands of distinct glyphs per screen.
   - The glyph atlas is budgeted and evicts least-recently-used pages.

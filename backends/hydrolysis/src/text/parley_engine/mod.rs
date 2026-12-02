@@ -37,8 +37,8 @@ use crate::renderer::{
 };
 
 use super::engine::{
-    Affinity, CARET_WIDTH, FontFamilyResolution, LineMetrics, TextEngine, TextLayout, TextPosition,
-    TextSelection,
+    Affinity, CARET_WIDTH, FontFaceRef, FontFamilyResolution, LineMetrics, TextEngine, TextLayout,
+    TextPosition, TextSelection,
 };
 use super::input::{ResolvedTextLayoutInput, ResolvedTextStyleSpec};
 
@@ -139,7 +139,24 @@ impl ParleyEngine {
         fonts: &FontCollection,
         family_resolution: FontFamilyResolution,
     ) -> Self {
-        Self::new(fonts.with_parley(|fonts| fonts.clone()), family_resolution)
+        let context = fonts.provider::<fonts::ParleyFontProvider>().map_or_else(
+            || {
+                contract_violation!(
+                    "ParleyEngine::from_collection requires a FontCollection backed by Hydrolysis's font provider; an empty font context is used"
+                );
+                parley::FontContext {
+                    collection: parley::fontique::Collection::new(
+                        parley::fontique::CollectionOptions {
+                            system_fonts: false,
+                            ..parley::fontique::CollectionOptions::default()
+                        },
+                    ),
+                    source_cache: parley::fontique::SourceCache::default(),
+                }
+            },
+            fonts::ParleyFontProvider::clone_context,
+        );
+        Self::new(context, family_resolution)
     }
 
     /// An engine shaping against the enumerated system collection — exactly
@@ -288,29 +305,91 @@ impl TextEngine for ParleyEngine {
     fn cherenkov_text(
         &self,
         layout: &Self::Layout,
-        font: &mut dyn FnMut(
-            &parley::FontData,
-        ) -> Result<cherenkov::Font, cherenkov::ResourceError>,
+        font: &mut dyn FnMut(FontFaceRef<'_>) -> Result<cherenkov::Font, cherenkov::ResourceError>,
     ) -> Result<cherenkov::TextLayout, cherenkov::ResourceError> {
         let solid = |rgba: [u8; 4]| Paint::Solid(working_color(rgba8_to_peniko(rgba)));
-        let mut text =
-            cherenkov::TextLayout::new(&layout.0.layout, |brush| solid(brush.rgba), font)?;
-        let default = layout
-            .0
-            .layout
-            .lines()
-            .flat_map(|line| line.items().collect::<Vec<_>>())
-            .find_map(|item| match item {
-                parley::PositionedLayoutItem::GlyphRun(run) => {
-                    Some(run.style().brush).filter(|brush| brush.default)
-                }
-                parley::PositionedLayoutItem::InlineBox(_) => None,
-            });
-        if let Some(default) = default {
-            text = text.with_default_paint(solid(default.rgba));
-        }
+        let mut resolved_fonts: Vec<(u64, u32, cherenkov::Font)> = Vec::new();
+        let mut builder = cherenkov::TextLayout::builder();
+        let mut default_paint = None;
         let mut backgrounds = Vec::new();
+
         for line in layout.0.layout.lines() {
+            builder.try_line(|line_builder| {
+                for item in line.items() {
+                    let parley::PositionedLayoutItem::GlyphRun(run) = item else {
+                        continue;
+                    };
+                    let style = run.style();
+                    if default_paint.is_none() && style.brush.default {
+                        default_paint = Some(solid(style.brush.rgba));
+                    }
+                    let shaped = run.run();
+                    let data = shaped.font();
+                    let key = (data.data.id(), data.index);
+                    let registered = if let Some((_, _, existing)) = resolved_fonts
+                        .iter()
+                        .find(|(blob, index, _)| (*blob, *index) == key)
+                    {
+                        existing.clone()
+                    } else {
+                        let created = font(FontFaceRef {
+                            blob_id: key.0,
+                            data: data.data.data(),
+                            index: key.1,
+                        })?;
+                        resolved_fonts.push((key.0, key.1, created.clone()));
+                        created
+                    };
+                    let synthesis = shaped.synthesis();
+                    line_builder.glyph_run(cherenkov::TextRun {
+                        font: registered,
+                        size: shaped.font_size(),
+                        coords: shaped
+                            .normalized_coords()
+                            .iter()
+                            .map(|coord| coord.to_bits())
+                            .collect(),
+                        glyphs: run
+                            .positioned_glyphs()
+                            .map(|glyph| cherenkov::Glyph {
+                                id: glyph.id,
+                                x: glyph.x,
+                                y: glyph.y,
+                                transform: None,
+                            })
+                            .collect(),
+                        synthesis: cherenkov::TextSynthesis {
+                            skew: synthesis.skew(),
+                            embolden: synthesis.embolden(),
+                        },
+                        paint: solid(style.brush.rgba),
+                    });
+                    let metrics = shaped.font_metrics();
+                    let start = run.offset();
+                    let end = start + run.advance();
+                    if let Some(underline) = &style.underline {
+                        line_builder.underline(cherenkov::TextDecoration {
+                            start,
+                            end,
+                            top: run.baseline()
+                                - underline.offset.unwrap_or(metrics.underline_offset),
+                            thickness: underline.size.unwrap_or(metrics.underline_size),
+                            paint: solid(underline.brush.rgba),
+                        });
+                    }
+                    if let Some(strikethrough) = &style.strikethrough {
+                        line_builder.strikethrough(cherenkov::TextDecoration {
+                            start,
+                            end,
+                            top: run.baseline()
+                                - strikethrough.offset.unwrap_or(metrics.strikethrough_offset),
+                            thickness: strikethrough.size.unwrap_or(metrics.strikethrough_size),
+                            paint: solid(strikethrough.brush.rgba),
+                        });
+                    }
+                }
+                Ok::<(), cherenkov::ResourceError>(())
+            })?;
             line_backgrounds(&line, layout, 0.0, |start, end, top, bottom, colour| {
                 backgrounds.push((
                     kurbo::Rect::new(f64::from(start), top, f64::from(end), bottom),
@@ -318,7 +397,11 @@ impl TextEngine for ParleyEngine {
                 ));
             });
         }
-        Ok(text.with_underlay(backgrounds))
+
+        if let Some(default) = default_paint {
+            builder.default_paint(default);
+        }
+        Ok(builder.build().with_underlay(backgrounds))
     }
 }
 
