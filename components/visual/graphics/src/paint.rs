@@ -170,7 +170,7 @@ mod tests {
         let from_token = accept_paint(Accent).resolve(&env).snapshot();
         assert_eq!(from_token, draw::Paint::Solid(accent));
 
-        let reactive = Binding::new(Color::srgb(255, 0, 0));
+        let reactive = Binding::container(Color::srgb(255, 0, 0));
         let resolved_reactive = accept_paint(reactive.clone()).resolve(&env);
         assert!(matches!(
             resolved_reactive.snapshot(),
@@ -195,7 +195,7 @@ mod tests {
             .snapshot();
         assert!(matches!(from_paint, draw::Paint::Linear(_)));
 
-        let reactive_grad = Binding::new(Gradient::linear(
+        let reactive_grad = Binding::container(Gradient::linear(
             [Color::srgb(255, 0, 0), Color::srgb(0, 255, 0)],
             UnitPoint::LEADING,
             UnitPoint::TRAILING,

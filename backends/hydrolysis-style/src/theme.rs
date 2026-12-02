@@ -73,6 +73,7 @@ mod navigation;
 mod pager;
 mod picker;
 mod progress;
+mod resizable_split;
 mod scroll_indicator;
 #[cfg(waterui_feature = "picker")]
 mod segmented;
@@ -133,6 +134,7 @@ pub use picker::{
 pub use progress::{
     IndicatorLayout, IndicatorLook, LinearLayout, LinearProgressLook, ProgressControl, ProgressSpec,
 };
+pub use resizable_split::{SplitDividerLook, default_split_divider_look};
 pub use scroll_indicator::ScrollIndicatorLook;
 #[cfg(waterui_feature = "picker")]
 pub use segmented::{

@@ -394,7 +394,7 @@ mod tests {
 
     #[test]
     fn dialog_look_overrides_card_widths() {
-        let dialog = Dialog::new(&Binding::new(true), "Confirm");
+        let dialog = Dialog::new(&Binding::bool(true), "Confirm");
         let env = Environment::new();
         let default_view = DialogCard {
             dialog: dialog.clone(),

@@ -64,7 +64,7 @@ impl<E: TextEngine> CodeRenderState<E> {
             look: None,
             chrome: None,
             chrome_parts: None,
-            interaction_state: Binding::new(InteractionState::empty()),
+            interaction_state: Binding::container(InteractionState::empty()),
         }
     }
 

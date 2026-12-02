@@ -47,7 +47,7 @@ impl<E: crate::text::TextEngine> HydroState<E> {
             layout_dependencies: None,
             layout_depth: 0,
             pending_size_reports: Vec::new(),
-            font_revision: nami::Binding::new(0),
+            font_revision: nami::Binding::container(0),
             #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
             sf_symbols: crate::widgets::visual::sf_symbol::SfSymbolCache::new(),
         }

@@ -296,7 +296,7 @@ const TASK_LIST_SPACING: f32 = 8.0;
 
 fn render_task_item(checked: bool, content: Vec<RichTextElement>) -> impl View {
     let label = task_item_label(&content);
-    let checkbox = Toggle::new(label, &Binding::new(checked))
+    let checkbox = Toggle::new(label, &Binding::container(checked))
         .checkbox()
         .hide_label();
     let checkbox = Metadata::new(

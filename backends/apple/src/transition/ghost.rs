@@ -268,7 +268,7 @@ impl GhostRun {
                     tracing::error!("GPU runtime unavailable; the removal blur is not drawn");
                 }
                 realization.blur = Some(Rc::new(RemovalBlur {
-                    radius: nami::Binding::new(radius),
+                    radius: nami::Binding::container(radius),
                     env: self.env.clone(),
                     runtime,
                     pending: Cell::new(false),

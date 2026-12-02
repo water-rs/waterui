@@ -1393,6 +1393,15 @@ pub trait WidgetTheme {
 
     /// The look of a syntax-highlighted code block.
     fn code(&self, env: &Environment) -> super::CodeLook;
+
+    /// The look of a draggable divider in a [`ResizableSplit`](waterui_layout::ResizableSplit).
+    fn split_divider(
+        &self,
+        style: waterui_layout::SplitDividerStyle,
+        env: &Environment,
+    ) -> super::SplitDividerLook {
+        super::resizable_split::default_split_divider_look(style, env)
+    }
 }
 
 #[cfg(test)]

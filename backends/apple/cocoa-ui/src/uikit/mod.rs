@@ -72,6 +72,7 @@ mod menu;
 mod navigation;
 mod pager;
 pub use pointer::{CursorInteraction, PointerCursor, PointerInteraction};
+mod resizable_split;
 mod search_bar;
 pub mod sheet;
 mod split;
@@ -123,6 +124,7 @@ pub use navigation::{
     first_control, image_bar_item, mirror_enabled, title_bar_item,
 };
 pub use pager::PagerView;
+pub use resizable_split::ResizableSplitView;
 pub use search_bar::SearchBar;
 pub use split::{ColumnWidth, SplitColumnController, SplitController};
 pub mod table;

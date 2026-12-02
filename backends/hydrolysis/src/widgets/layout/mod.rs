@@ -12,6 +12,7 @@ mod list_motion;
 #[cfg(feature = "list")]
 pub mod list_row;
 pub mod pager;
+pub mod resizable_split;
 pub mod scroll;
 #[cfg(waterui_feature = "snackbar")]
 pub mod snackbar;

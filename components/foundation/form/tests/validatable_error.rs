@@ -10,7 +10,7 @@ use waterui_form::valid::{Plain, Required, RequiredError, ValidatableView};
 use waterui_testing::{Role, SemanticApp, UiBuilder};
 
 fn email_view() -> impl View {
-    let value = Binding::new(waterui::Str::from("a@b.c"));
+    let value = Binding::container(waterui::Str::from("a@b.c"));
     ValidatableView::new(TextField::new("Email", &value), Plain(Required))
 }
 
@@ -78,7 +78,7 @@ struct SignUpForm {
 
 #[waterui::test]
 fn validatable_derived_form_exposes_and_clears_errors(ui: UiBuilder) {
-    let form_state = Binding::new(SignUpForm {
+    let form_state = Binding::container(SignUpForm {
         email: Str::from("ada@example.com"),
         revision: 1,
     });
@@ -138,7 +138,7 @@ fn validatable_derived_form_exposes_and_clears_errors(ui: UiBuilder) {
 
 #[waterui::test]
 fn validatable_secure_field_exposes_and_clears_errors(ui: UiBuilder) {
-    let secret = Binding::new(Secure::new("hunter2".to_owned()));
+    let secret = Binding::container(Secure::new("hunter2".to_owned()));
     let secret_for_view = secret.clone();
     let mut app =
         ui.mount(move || ValidatableView::new(secure("Password", &secret_for_view), Required));
