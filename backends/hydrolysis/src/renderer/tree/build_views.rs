@@ -100,6 +100,12 @@ impl_widget_behavior!(
     ; a11y: crate::renderer::views::emit_graphics_leaf_accessibility
 );
 impl_widget_behavior!(
+    crate::widgets::layout::resizable_split::ResizableSplitRenderState<E>,
+    crate::widgets::layout::resizable_split::render_resizable_split_node,
+    crate::widgets::layout::resizable_split::measure_resizable_split_node
+    ; a11y: crate::widgets::layout::resizable_split::emit_resizable_split_accessibility
+);
+impl_widget_behavior!(
     ResolvedShape,
     crate::renderer::render_shape_node,
     crate::renderer::measure_shape_node
@@ -312,6 +318,25 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         let core = renderer.new_core();
         renderer.with_probe_reader(&core, ReaderPhase::Record, |renderer| {
             state.prebuild_contents(renderer, env);
+        });
+        let state = Rc::new(RefCell::new(state));
+        Self::build_widget_with_core(state, stretch, env, core)
+    }
+
+    /// Build a persistent resizable split node: panes are prebuilt once into
+    /// [`RetainedSubview`]s so dragging dividers never rebuilds pane subtrees.
+    pub(super) fn build_resizable_split(
+        split: waterui_layout::resizable_split::ResizableSplitConfig<HeldChild<E>>,
+        env: &Environment,
+        renderer: &mut SemanticCore<E>,
+    ) -> Self {
+        use crate::widgets::layout::resizable_split::ResizableSplitRenderState;
+        use waterui_core::NativeView as _;
+        let stretch = split.stretch_axis();
+        let mut state = ResizableSplitRenderState::from_config(split);
+        let core = renderer.new_core();
+        renderer.with_probe_reader(&core, ReaderPhase::Record, |renderer| {
+            state.prebuild_panes(renderer, env);
         });
         let state = Rc::new(RefCell::new(state));
         Self::build_widget_with_core(state, stretch, env, core)

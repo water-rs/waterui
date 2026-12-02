@@ -632,6 +632,7 @@ mod tests {
             #[cfg(waterui_feature = "menu")]
             menu<C>: waterui_controls::menu::ResolvedMenu<C>,
             scroll<C>: waterui_layout::scroll::ScrollView<C>,
+            resizable_split<C>: waterui_layout::resizable_split::ResizableSplitConfig<C>,
             fixed_container<C>: waterui_layout::container::FixedContainer<alloc::vec::Vec<C>>,
             dynamic<C>: waterui_core::Dynamic<C>,
             lazy_container<C>: waterui_layout::container::LazyContainer<C>,

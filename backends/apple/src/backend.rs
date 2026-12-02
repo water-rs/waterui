@@ -195,6 +195,24 @@ impl NativeBackend for AppleBackend {
         )
     }
 
+    fn resizable_split<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::resizable_split::ResizableSplitConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("resizable_split");
+        let ctx = self.entry(env);
+        crate::components::resizable_split::realize_resizable_split(
+            native,
+            |content, child_env| {
+                let child_env = crate::components::accessibility_metadata::child_env(child_env);
+                content.realize(self, &child_env, ())
+            },
+            &ctx,
+        )
+    }
+
     fn dynamic<C: ChildView<Self>>(
         &mut self,
         native: waterui_core::Dynamic<C>,

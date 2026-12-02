@@ -94,6 +94,7 @@ pub mod picker;
 pub mod plain;
 pub mod progress;
 pub mod report_size;
+pub mod resizable_split;
 pub mod resolved_color;
 pub mod resolved_gradient;
 pub mod resolved_shape;

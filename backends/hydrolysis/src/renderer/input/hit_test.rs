@@ -131,7 +131,6 @@ pub struct PointerTarget<E: crate::text::TextEngine> {
     /// The control's own handling of a press on this target, when it tracks
     /// the press instead of acting on release ([`Track`]). The action still
     /// answers keyboard activation.
-    #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
     pub(crate) track: Option<TrackAction>,
     pub(crate) keyboard_step: Option<KeyboardStepAction>,
     /// Whether a press at a window point inside `bounds` is this target's,
@@ -158,7 +157,6 @@ impl<E: crate::text::TextEngine> PointerTarget<E> {
             .as_ref()
             .map_or(0.0, |slot| slot.cancel_distance);
         let within_reach = self.bounds.inflate(reach, reach).contains(point);
-        #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
         if let Some(track) = self.track.as_ref() {
             (track.borrow_mut())(Track::Release {
                 #[cfg(feature = "toggle")]
@@ -166,16 +164,7 @@ impl<E: crate::text::TextEngine> PointerTarget<E> {
                 within_reach,
             });
         }
-        if within_reach && {
-            #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
-            {
-                self.track.is_none()
-            }
-            #[cfg(not(any(feature = "toggle", feature = "picker", feature = "navigation")))]
-            {
-                true
-            }
-        } {
+        if within_reach && self.track.is_none() {
             // The action's verdict is "the tap landed", not a layout
             // input: whatever it writes marks its own readers through
             // the signal guards, so an ordinary activation marks
@@ -373,7 +362,6 @@ pub type PointerAction<E> =
 /// press was a tap or a drag. The target's action still answers keyboard
 /// activation.
 #[derive(Debug, Clone, Copy)]
-#[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
 pub enum Track {
     /// The press landed at this point.
     Begin(Point),
@@ -392,7 +380,6 @@ pub enum Track {
 }
 
 /// A control's handler for [`Track`] steps.
-#[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
 pub type TrackAction = Rc<RefCell<dyn FnMut(Track)>>;
 pub type KeyboardStepAction = Rc<RefCell<dyn FnMut(bool) -> bool>>;
 pub type HoverAction = Rc<RefCell<dyn FnMut(&Environment) -> bool>>;
@@ -2600,7 +2587,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 // Material controls commit on release, not on pointer-down. Keep
                 // the topmost opaque target captured so a release inside its
                 // bounds activates it exactly once; a release outside cancels.
-                #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
                 if let Some(track) = target.track.as_ref() {
                     (track.borrow_mut())(Track::Begin(target.to_local * point));
                 }
@@ -2852,19 +2838,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         // starts under the finger never shows or activates it.
         // A tracked press owns its movement, so a drag never cancels it.
         if pointer_kind != PointerKind::Mouse
-            && {
-                #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
-                {
-                    self.hit_test
-                        .active_pointer_target
-                        .as_ref()
-                        .is_none_or(|target| target.track.is_none())
-                }
-                #[cfg(not(any(feature = "toggle", feature = "picker", feature = "navigation")))]
-                {
-                    true
-                }
-            }
+            && self
+                .hit_test
+                .active_pointer_target
+                .as_ref()
+                .is_none_or(|target| target.track.is_none())
             && self
                 .hit_test
                 .pending_pointer_press
@@ -2932,7 +2910,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             drag_changed |= text_drag_changed;
             refresh_requested |= text_drag_changed;
         }
-        #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
         if let Some(target) = self.hit_test.active_pointer_target.as_ref()
             && let Some(track) = target.track.clone()
         {
@@ -4164,7 +4141,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 
     /// Tells the active press's control, when it tracks its press, that the
     /// press was taken away.
-    #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
     fn cancel_tracked_press(&self) {
         if let Some(track) = self
             .hit_test
@@ -4183,7 +4159,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// steals the sequence through.
     fn consume_active_press(&mut self, at: Instant, env: &Environment) {
         self.hit_test.pending_pointer_press = None;
-        #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
         self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
         self.hit_test.active_pointer_drag_target = None;
@@ -4317,7 +4292,6 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.active_pointer_drag_dirty = None;
         self.hit_test.active_pointer_drag_signature = None;
         self.clear_scrollbar_drag();
-        #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
         self.cancel_tracked_press();
         self.hit_test.active_pointer_target = None;
         self.hit_test.active_embedded_target = None;
@@ -4925,7 +4899,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 owners: self.owner_stack.clone(),
                 interaction,
                 action,
-                #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
                 track: None,
                 keyboard_step: None,
                 press_filter: None,
@@ -4981,7 +4954,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 action: Rc::new(RefCell::new(
                     |_: &mut Self, _: kurbo::Point, _: &Environment| true,
                 )),
-                #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
                 track: None,
                 keyboard_step: None,
                 press_filter: None,
@@ -5092,7 +5064,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 owners: self.owner_stack.clone(),
                 interaction: None,
                 action: Rc::new(RefCell::new(action)),
-                #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
                 track: None,
                 keyboard_step: None,
                 press_filter: None,
@@ -5598,19 +5569,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
     ) where
         F: 'static + FnMut(&mut Self, kurbo::Point, &Environment) -> bool,
     {
-        self.register_press_target(
-            bounds,
-            press_slot,
-            keyboard_focusable,
-            action,
-            #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
-            None,
-        );
+        self.register_press_target(bounds, press_slot, keyboard_focusable, action, None);
     }
 
     /// Registers a keyboard-focusable press target whose control tracks its
     /// press itself ([`Track`]); `action` answers keyboard activation.
-    #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
     pub(crate) fn register_tracked_pointer_target<F>(
         &mut self,
         bounds: kurbo::Rect,
@@ -5629,9 +5592,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         press_slot: PressSlot,
         keyboard_focusable: bool,
         action: F,
-        #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))] track: Option<
-            TrackAction,
-        >,
+        track: Option<TrackAction>,
     ) where
         F: 'static + FnMut(&mut Self, kurbo::Point, &Environment) -> bool,
     {
@@ -5651,7 +5612,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 owners: self.owner_stack.clone(),
                 interaction,
                 action: Rc::new(RefCell::new(action)),
-                #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
                 track,
                 keyboard_step: None,
                 press_filter: None,
@@ -5692,7 +5652,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 owners: self.owner_stack.clone(),
                 interaction,
                 action: Rc::new(RefCell::new(action)),
-                #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
                 track: None,
                 keyboard_step: Some(Rc::new(RefCell::new(keyboard_step))),
                 press_filter,
@@ -6166,7 +6125,6 @@ impl<E: crate::text::TextEngine> Clone for PointerTarget<E> {
             owner: self.owner.clone(),
             interaction: self.interaction.clone(),
             action: self.action.clone(),
-            #[cfg(any(feature = "toggle", feature = "picker", feature = "navigation"))]
             track: self.track.clone(),
             keyboard_step: self.keyboard_step.clone(),
             press_filter: self.press_filter.clone(),

@@ -1335,6 +1335,17 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         }))
     }
 
+    fn resizable_split<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::resizable_split::ResizableSplitConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("resizable_split");
+        let renderer = &mut *self.renderer;
+        RenderNode::build_resizable_split(native.map_slots(C::into_child), env, renderer)
+    }
+
     #[cfg(waterui_feature = "canvas")]
     fn canvas(
         &mut self,

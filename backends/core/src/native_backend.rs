@@ -919,6 +919,8 @@ native_backend! {
         menu<C>: waterui_controls::menu::ResolvedMenu<C>,
         /// A scroll view.
         scroll<C>: waterui_layout::scroll::ScrollView<C>,
+        /// A resizable split container with draggable dividers.
+        resizable_split<C>: waterui_layout::resizable_split::ResizableSplitConfig<C>,
         /// A container with a fixed child list and a layout.
         fixed_container<C>: waterui_layout::container::FixedContainer<alloc::vec::Vec<C>>,
         /// A view whose content a handler replaces.
@@ -1247,6 +1249,13 @@ mod tests {
         fn children(self) -> Vec<C> {
             let (_, content, _, _) = self.into_inner().into_parts();
             alloc::vec![content]
+        }
+    }
+
+    impl<C> Parent<C> for waterui_layout::resizable_split::ResizableSplitConfig<C> {
+        fn children(self) -> Vec<C> {
+            let (_, _, _, panes) = self.into_parts();
+            panes.into_iter().map(|pane| pane.content).collect()
         }
     }
 

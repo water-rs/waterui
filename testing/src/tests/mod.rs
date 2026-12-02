@@ -1,5 +1,6 @@
 mod canvas;
 mod harness;
+mod resizable_split;
 mod settle;
 mod shape_morph;
 mod sheet;

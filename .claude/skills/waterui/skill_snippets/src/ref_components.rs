@@ -1739,3 +1739,18 @@ pub fn components_block_40() {
             .on_dismiss(|| {}),
         );
 }
+
+// ---------------------------------------------------------------------------
+// Block — `ResizableSplit` draggable split container
+// ---------------------------------------------------------------------------
+pub fn components_resizable_split_block() {
+    let split = binding(0.35_f32);
+    let _ = ResizableSplit::horizontal(
+        &split,
+        (
+            SplitPane::new(text("Sidebar")).min_size(160.0),
+            SplitPane::new(text("Editor")).min_size(240.0),
+        ),
+    )
+    .divider_style(SplitDividerStyle::Thin);
+}
