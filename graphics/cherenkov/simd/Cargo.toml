@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov-simd"
-version = "0.0.0"
+version = "0.1.0"
 description = "Shared SIMD dispatch and math for the graphics stack"
 edition.workspace = true
 license.workspace = true
