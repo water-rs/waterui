@@ -1,6 +1,8 @@
 use alloc::rc::Rc;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use nami::{Signal, SignalExt as _, binding};
 use waterui_core::Environment;
@@ -17,7 +19,7 @@ use super::{
 use crate::Angle;
 use crate::color::WorkingColor;
 use crate::draw::{self, Content, ContentChange, LayoutSize, Operand};
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate};
 use crate::scene::resources::SceneResources;
 use crate::scene::resources::tests::{Mount, null_resources, removed_images};
 
@@ -37,11 +39,13 @@ fn mount(canvas: Canvas) -> MountedCanvas {
 }
 
 /// Counts the host passes the canvas asks for.
-fn counting_invalidator(scene: &MountedCanvas) -> Rc<Cell<u32>> {
-    let count = Rc::new(Cell::new(0));
-    let invalidator: SceneInvalidator = {
-        let count = Rc::clone(&count);
-        Rc::new(move || count.set(count.get() + 1))
+fn counting_invalidator(scene: &MountedCanvas) -> Arc<AtomicU32> {
+    let count = Arc::new(AtomicU32::new(0));
+    let invalidator = {
+        let count = Arc::clone(&count);
+        RedrawHandle::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+        })
     };
     scene.view.set_invalidator(Some(invalidator));
     count
@@ -142,7 +146,11 @@ fn a_signal_operand_updates_in_place_without_recording_again() {
     assert_eq!(updates[0].command, 1);
     assert!(matches!(updates[0].value, Operand::Shape(_)));
     assert_eq!(runs.get(), 1, "the closure runs once");
-    assert_eq!(invalidations.get(), 0, "an operand change records nothing");
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        0,
+        "an operand change records nothing"
+    );
 }
 
 #[test]
@@ -231,7 +239,11 @@ fn a_scope_records_again_alone() {
     count.set(4);
     assert_eq!(scope_runs.get(), 2, "the scope records again");
     assert_eq!(root_runs.get(), 1, "the closure does not");
-    assert_eq!(invalidations.get(), 1, "the host is asked for one pass");
+    assert_eq!(
+        invalidations.load(Ordering::Relaxed),
+        1,
+        "the host is asked for one pass"
+    );
     assert_eq!(
         update(&mut scene),
         SceneUpdate::Retained {
@@ -301,7 +313,7 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
     // A changed item under the same key: an in-place slot update.
     dots.set(Vec::from([Dot { id: 1, x: 5.0 }, Dot { id: 2, x: 10.0 }]));
     assert_eq!(item_runs.get(), 2, "a changed item records nothing");
-    assert_eq!(invalidations.get(), 0);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 0);
     let Some(ContentChange::Update(updates)) = content.take_change() else {
         panic!("the moved dot updates its slot");
     };
@@ -315,14 +327,14 @@ fn each_records_inserted_keys_only_and_updates_changed_items_in_place() {
         Dot { id: 2, x: 10.0 },
     ]));
     assert_eq!(item_runs.get(), 3, "only the new key records");
-    assert_eq!(invalidations.get(), 1);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 1);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
     assert_eq!(edited(&mut content), 3);
 
     // A move reorders without recording; a removal drops.
     dots.set(Vec::from([Dot { id: 2, x: 10.0 }, Dot { id: 1, x: 5.0 }]));
     assert_eq!(item_runs.get(), 3, "a move and a removal record nothing");
-    assert_eq!(invalidations.get(), 2);
+    assert_eq!(invalidations.load(Ordering::Relaxed), 2);
     assert!(matches!(update(&mut scene), SceneUpdate::Retained { .. }));
     assert_eq!(edited(&mut content), 2);
 
@@ -597,7 +609,7 @@ mod text {
     use waterui_core::layout::{HorizontalAlignment, Point, Size};
     use waterui_text::styled::StyledStr;
 
-    use super::{Canvas, ContentChange, Operand, counting_invalidator, mount};
+    use super::{Canvas, ContentChange, Operand, Ordering, counting_invalidator, mount};
     use crate::backend::{Handle, ResourceHandle, TextBackend, TextRegistration, TextRequest};
     use crate::canvas::TextPlacement;
     use crate::draw::{Content, LayoutSize, ResourceError, TextLayoutId};
@@ -680,7 +692,7 @@ mod text {
         // Centre-aligned: the 40 point box's centre sits on the origin.
         assert_eq!((moved.translation().x, moved.translation().y), (50.0, 8.0));
         assert_eq!(fake.asked.borrow().len(), 1, "one layout, never redone");
-        assert_eq!(invalidations.get(), 0);
+        assert_eq!(invalidations.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -707,7 +719,11 @@ mod text {
         });
 
         placement.set(TextPlacement::at(Point::new(0.0, 0.0)).width(24.0));
-        assert_eq!(invalidations.get(), 1, "a new width asks for a pass");
+        assert_eq!(
+            invalidations.load(Ordering::Relaxed),
+            1,
+            "a new width asks for a pass"
+        );
         assert_eq!(
             scene.view.prepare(&mut scene.session, &resources, frame()),
             SceneUpdate::Retained {
@@ -715,7 +731,11 @@ mod text {
             }
         );
         words.set(text("two"));
-        assert_eq!(invalidations.get(), 2, "a new text asks for a pass");
+        assert_eq!(
+            invalidations.load(Ordering::Relaxed),
+            2,
+            "a new text asks for a pass"
+        );
         let _ = scene.view.prepare(&mut scene.session, &resources, frame());
 
         let asked = fake.asked.borrow();
@@ -986,7 +1006,7 @@ fn canvas_input_and_ime_caret_forward_events_and_invalidate_reactive_drawing() {
 
     assert!(pressed_enter.snapshot());
     assert_eq!(
-        invalidations.get(),
+        invalidations.load(Ordering::Relaxed),
         1,
         "mutating a scoped signal inside on_input schedules a host pass"
     );
@@ -1181,4 +1201,41 @@ fn canvas_accessibility_duplicate_ids_report_contract_violation() {
         ));
     }));
     let _ = scene.view.accessibility_children();
+}
+
+#[test]
+fn canvas_redraw_handle_wakes_across_threads_and_stops_after_unmount() {
+    let captured = Rc::new(core::cell::RefCell::new(None));
+    let slot = Rc::clone(&captured);
+    let scene = mount(Canvas::new(move |cx| {
+        *slot.borrow_mut() = Some(cx.redraw_handle());
+    }));
+    let redraw = captured
+        .borrow_mut()
+        .take()
+        .expect("Cx::redraw_handle captured during mount");
+
+    // Captured before invalidator install; calling before install is a no-op.
+    redraw.request_redraw();
+
+    let count = counting_invalidator(&scene);
+    let worker_handle = redraw.clone();
+    std::thread::spawn(move || {
+        worker_handle.request_redraw();
+    })
+    .join()
+    .expect("worker thread completes");
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "background thread RedrawHandle request must wake mounted host"
+    );
+
+    scene.view.set_invalidator(None);
+    redraw.request_redraw();
+    assert_eq!(
+        count.load(Ordering::Relaxed),
+        1,
+        "RedrawHandle request after unmount must redraw nothing"
+    );
 }

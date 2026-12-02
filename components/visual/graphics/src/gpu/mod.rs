@@ -87,33 +87,7 @@ type Shared<T> = Arc<T>;
 #[cfg(target_arch = "wasm32")]
 type Shared<T> = Rc<T>;
 
-/// Wakes the host for another frame from anywhere: a decoder thread, a
-/// browser's compositor callback, a network task.
-///
-/// The backend supplies it in [`Context`]; requesting a redraw while a frame
-/// is already scheduled is a no-op. It wakes the same view instance only: a
-/// [`GpuView`](crate::GpuView) that a parent rebuild tears down takes its
-/// content with it, and a later request through its handle redraws nothing.
-#[derive(Clone)]
-pub struct RedrawHandle(Arc<dyn Fn() + Send + Sync>);
-
-impl fmt::Debug for RedrawHandle {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("RedrawHandle")
-    }
-}
-
-impl RedrawHandle {
-    /// A handle that runs `wake` on every request.
-    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(wake))
-    }
-
-    /// Asks the host for another frame.
-    pub fn request_redraw(&self) {
-        (self.0)();
-    }
-}
+pub use crate::host::RedrawHandle;
 
 /// The engine's device, handed to [`GpuContent::setup`](crate::GpuContent::setup).
 #[derive(Debug)]
