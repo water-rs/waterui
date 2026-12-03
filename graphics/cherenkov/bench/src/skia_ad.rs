@@ -426,9 +426,17 @@ fn encode_draw(
         Draw::Shadow {
             shape,
             blur_sigma,
+            spread,
             offset,
             color,
         } => {
+            if *spread != 0.0 {
+                return Err(BenchError::Unsupported {
+                    engine,
+                    feature: Feature::Shadow,
+                    api: Some("shadow spread"),
+                });
+            }
             let mut p = Paint::default();
             p.set_anti_alias(true);
             p.set_color4f(p3_linear4f(color), &p3_cs(engine)?);
