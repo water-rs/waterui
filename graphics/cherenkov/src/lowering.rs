@@ -737,7 +737,13 @@ const fn mul_add_fast(a: f64, b: f64, c: f64) -> f64 {
     }
     #[cfg(not(any(target_arch = "aarch64", target_feature = "fma")))]
     {
-        a * b + c
+        #[expect(
+            clippy::suboptimal_flops,
+            reason = "avoid software libm fma call on targets without hardware FMA"
+        )]
+        {
+            a * b + c
+        }
     }
 }
 
