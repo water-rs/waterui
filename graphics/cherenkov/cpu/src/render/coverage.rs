@@ -167,9 +167,10 @@ impl RowCells {
         clippy::cast_possible_wrap,
         clippy::cast_precision_loss,
         clippy::suboptimal_flops,
-        reason = "surface-clamped column; power-of-two scaling is exact and needs no FMA"
+        clippy::inline_always,
+        reason = "surface-clamped column; power-of-two scaling is exact and must stay inlined across prepare/prepare_boundaries"
     )]
-    #[inline]
+    #[inline(always)]
     fn vertical(&mut self, sign: i32, height: i32, x: i64) {
         let x = x.clamp(0, (self.width as i64) << 16);
         let column = (x >> 16) as usize;

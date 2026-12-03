@@ -357,6 +357,40 @@ fn quantize_u8(c: f32) -> u8 {
     (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
 }
 
+/// Fills a glyph mask coverage span without emitting `memset` PLT calls for
+/// narrow spans (`< 32` pixels), which make up almost all glyph runs.
+#[expect(
+    clippy::inline_always,
+    reason = "narrow fixed-width overlapping stores avoid libc memset overhead per glyph row"
+)]
+#[inline(always)]
+fn fill_u8_span(dst: &mut [u8], val: u8) {
+    let len = dst.len();
+    if len >= 32 {
+        dst.fill(val);
+        return;
+    }
+    if len >= 16 {
+        let v = [val; 16];
+        dst[..16].copy_from_slice(&v);
+        dst[len - 16..].copy_from_slice(&v);
+    } else if len >= 8 {
+        let v = [val; 8];
+        dst[..8].copy_from_slice(&v);
+        dst[len - 8..].copy_from_slice(&v);
+    } else if len >= 4 {
+        let v = [val; 4];
+        dst[..4].copy_from_slice(&v);
+        dst[len - 4..].copy_from_slice(&v);
+    } else if len >= 2 {
+        let v = [val; 2];
+        dst[..2].copy_from_slice(&v);
+        dst[len - 2..].copy_from_slice(&v);
+    } else if len == 1 {
+        dst[0] = val;
+    }
+}
+
 /// An empty mask (missing glyph, empty outline).
 fn empty() -> GlyphMask {
     GlyphMask {
@@ -434,21 +468,7 @@ fn rasterize_edges_u8(
                 Run::Uniform(uniform) => {
                     let alpha = quantize_u8(uniform.0);
                     if alpha != 0 {
-                        let dst = &mut row[range];
-                        if dst.len() >= 32 {
-                            dst.fill(alpha);
-                        } else {
-                            let mut pos = 0;
-                            let word = [alpha; 4];
-                            while pos + 4 <= dst.len() {
-                                dst[pos..pos + 4].copy_from_slice(&word);
-                                pos += 4;
-                            }
-                            while pos < dst.len() {
-                                dst[pos] = alpha;
-                                pos += 1;
-                            }
-                        }
+                        fill_u8_span(&mut row[range], alpha);
                     }
                 }
                 _ => {
@@ -608,6 +628,17 @@ mod budget_tests {
         for v in 0..=255u8 {
             let f = f32::from(v) / 255.0;
             assert_eq!(quantize_u8(f), v);
+        }
+    }
+
+    #[test]
+    fn fill_u8_span_covers_all_short_and_long_lengths() {
+        for len in 0..=64 {
+            let mut buf = vec![0xAAu8; len + 2];
+            fill_u8_span(&mut buf[1..=len], 0x55);
+            assert_eq!(buf[0], 0xAA);
+            assert_eq!(buf[len + 1], 0xAA);
+            assert!(buf[1..=len].iter().all(|&b| b == 0x55));
         }
     }
 }
