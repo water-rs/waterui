@@ -729,6 +729,9 @@ pub enum Draw {
         shape: Shape,
         /// Gaussian blur standard deviation in pixels.
         blur_sigma: f64,
+        /// Spread radius in shape-local units before the blur.
+        #[serde(default)]
+        spread: f64,
         /// Shadow offset in pixels.
         offset: [f64; 2],
         /// Shadow colour.

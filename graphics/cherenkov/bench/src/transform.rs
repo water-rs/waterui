@@ -126,11 +126,13 @@ fn translate_draw(draw: &Draw, d: Vec2) -> Draw {
         Draw::Shadow {
             shape,
             blur_sigma,
+            spread,
             offset,
             color,
         } => Draw::Shadow {
             shape: translate_shape(shape, d),
             blur_sigma: *blur_sigma,
+            spread: *spread,
             offset: *offset,
             color: *color,
         },

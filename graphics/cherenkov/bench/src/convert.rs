@@ -1541,11 +1541,13 @@ mod front {
             Draw::Shadow {
                 shape,
                 blur_sigma,
+                spread,
                 offset,
                 color,
             } => Op::Shadow {
                 shape: shape_kind(shape, cherenkov::FillRule::NonZero),
                 shadow: cherenkov::Shadow::new(*blur_sigma, working(color))
+                    .spread(*spread)
                     .offset(kurbo::Vec2::new(offset[0], offset[1])),
             },
             Draw::Glyphs(run) => Op::Glyphs {
