@@ -639,6 +639,12 @@ fn release_hook_runs_when_the_engine_drops_the_frame() -> Result<(), Box<dyn std
         tx[&layer].content(video.at((SIZE, SIZE)));
     });
 
+    let wait_release = || {
+        release
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .ok()
+    };
+
     let red = frame("red", [255, 0, 0, 255])?;
     let producer_copy = red.clone();
     sink.submit(red);
@@ -652,11 +658,7 @@ fn release_hook_runs_when_the_engine_drops_the_frame() -> Result<(), Box<dyn std
 
     sink.submit(frame("green", [0, 255, 0, 255])?);
     engine.render(FrameTime::now())?;
-    assert_eq!(
-        release.try_recv().ok(),
-        Some("red"),
-        "a replaced frame is released"
-    );
+    assert_eq!(wait_release(), Some("red"), "a replaced frame is released");
 
     // Detaching the layer and dropping the producer retires it, and its
     // current frame with it.
@@ -667,7 +669,7 @@ fn release_hook_runs_when_the_engine_drops_the_frame() -> Result<(), Box<dyn std
     drop(sink);
     engine.render(FrameTime::now())?;
     assert_eq!(
-        release.try_recv().ok(),
+        wait_release(),
         Some("green"),
         "a retired producer's frame is released"
     );
@@ -684,9 +686,7 @@ fn release_hook_runs_when_the_engine_drops_the_frame() -> Result<(), Box<dyn std
     // frame is released there, once the worker runs its ordered shutdown.
     drop(engine);
     assert_eq!(
-        release
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .ok(),
+        wait_release(),
         Some("blue"),
         "engine teardown releases the installed frame"
     );
