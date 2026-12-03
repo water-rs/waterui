@@ -212,16 +212,31 @@ struct FrameSets {
     idle: Arc<AtomicBool>,
 }
 
+/// An output-slot (`slot 0`) `VkImageView` without wgpu's restrictive
+/// `VkImageViewUsageCreateInfo`, so it inherits `VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT`
+/// from the target image (`VUID-VkWriteDescriptorSet-descriptorType-00338`).
+struct OutputViewEntry {
+    view: vk::ImageView,
+    used: bool,
+}
+
 /// Resources released by the renderer's submission-completion callback.
 pub struct Completion {
     device: ash::Device,
     idle: Arc<AtomicBool>,
     retired: Vec<Slot>,
+    retired_views: Vec<vk::ImageView>,
 }
 
 impl Completion {
-    /// Releases attachments and descriptor pools after their submission completes.
+    /// Releases attachments, output views and descriptor pools after their
+    /// submission completes.
     pub fn complete(self) {
+        for view in self.retired_views {
+            // SAFETY: the queue invokes this only after the submission covering
+            // every use of these retired output views has completed.
+            unsafe { self.device.destroy_image_view(view, None) };
+        }
         for slot in self.retired {
             // SAFETY: the queue invokes this only after the submission covering
             // every use of these retired attachments has completed.
@@ -305,10 +320,15 @@ pub struct Mirror {
     cache_path: Option<std::path::PathBuf>,
     pipelines: FxHashMap<PipeKey, vk::Pipeline>,
     attachments: FxHashMap<(u32, u32), SizeEntry>,
+    output_views: FxHashMap<(u64, u64), OutputViewEntry>,
     frames: Vec<FrameSets>,
     active: Option<usize>,
     stamp: Option<Stamp>,
     retired: Vec<Slot>,
+    retired_views: Vec<vk::ImageView>,
+    /// Keeps the `wgpu::Device` (and its underlying `VkDevice`) alive until
+    /// `Mirror::drop` has finished destroying every raw Vulkan object above.
+    _owner: wgpu::Device,
 }
 
 impl std::fmt::Debug for Mirror {
@@ -417,10 +437,13 @@ impl Mirror {
             cache_path,
             pipelines: FxHashMap::default(),
             attachments: FxHashMap::default(),
+            output_views: FxHashMap::default(),
             frames: Vec::new(),
             active: None,
             stamp: None,
             retired: Vec::new(),
+            retired_views: Vec::new(),
+            _owner: device.clone(),
         })
     }
 
@@ -508,7 +531,46 @@ impl Mirror {
             device: self.device.clone(),
             idle: Arc::clone(&self.frames[index].idle),
             retired: std::mem::take(&mut self.retired),
+            retired_views: std::mem::take(&mut self.retired_views),
         })
+    }
+
+    /// Returns a `VkImageView` on slot zero's target `image` without wgpu's
+    /// restrictive `VkImageViewUsageCreateInfo`, so it carries
+    /// `VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT` for both rendering attachment and
+    /// input-attachment descriptor bindings (`VUID-VkWriteDescriptorSet-descriptorType-00338`).
+    ///
+    /// # Errors
+    /// [`MirrorError::Vulkan`] when `vkCreateImageView` fails.
+    pub fn output_view(
+        &mut self,
+        stamp: Stamp,
+        image: vk::Image,
+    ) -> Result<vk::ImageView, MirrorError> {
+        self.check(stamp);
+        let key = (stamp.bind_gen, ash::vk::Handle::as_raw(image));
+        if let Some(entry) = self.output_views.get_mut(&key) {
+            entry.used = true;
+            return Ok(entry.view);
+        }
+        let info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(FORMAT)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: `image` is live for this frame and was created on `self.device`
+        // in `FORMAT` with `COLOR_ATTACHMENT | INPUT_ATTACHMENT`.
+        let view = unsafe { self.device.create_image_view(&info, None) }
+            .map_err(|e| MirrorError::Vulkan("vkCreateImageView", e))?;
+        self.output_views
+            .insert(key, OutputViewEntry { view, used: true });
+        Ok(view)
     }
 
     /// Checks the frame's resource identities have not moved under the
@@ -630,6 +692,16 @@ impl Mirror {
             }
         });
         self.retired.extend(dropped);
+        let mut dropped_views = Vec::new();
+        self.output_views.retain(|_, entry| {
+            if std::mem::take(&mut entry.used) {
+                true
+            } else {
+                dropped_views.push(entry.view);
+                false
+            }
+        });
+        self.retired_views.extend(dropped_views);
     }
 
     /// Creates one transient attachment at `size`: an image with the
@@ -1335,6 +1407,12 @@ impl Mirror {
             for (_, pipeline) in self.pipelines.drain() {
                 self.device.destroy_pipeline(pipeline, None);
             }
+            for (_, entry) in self.output_views.drain() {
+                self.device.destroy_image_view(entry.view, None);
+            }
+            for view in self.retired_views.drain(..) {
+                self.device.destroy_image_view(view, None);
+            }
             for (_, entry) in self.attachments.drain() {
                 for slot in entry.slots {
                     slot.destroy(&self.device);
@@ -1362,12 +1440,177 @@ impl Mirror {
 
 impl Drop for Mirror {
     fn drop(&mut self) {
-        // The renderer drops the mirror with the device it was built
-        // on, after wgpu has waited for every submission; a device that
-        // is already lost accepts the destruction regardless.
-        // SAFETY: as above — nothing in flight refers to these objects.
-        unsafe { self.destroy() };
+        // `_owner` keeps the `VkDevice` alive until after this `Drop` returns.
+        // Wait for any in-flight queue work before tearing down pipelines,
+        // descriptor pools, views and transient slots so early exits or panics
+        // never destroy objects still referenced by an active command buffer.
+        // SAFETY: `self.device` is live while `_owner` is held.
+        unsafe {
+            let _ = self.device.device_wait_idle();
+            self.destroy();
+        }
     }
+}
+
+/// Creates a `WORKING_FORMAT` (`Rgba16Float`) Vulkan render target whose
+/// underlying `VkImage` carries `VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT` in
+/// addition to the standard `usages`, so it can serve as slot zero of a
+/// `VK_KHR_dynamic_rendering_local_read` tile epoch without violating
+/// `VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-09550` or
+/// `VUID-VkWriteDescriptorSet-descriptorType-00338`.
+///
+/// Falls back to standard `device.create_texture` if the device is not Vulkan
+/// or `format != Rgba16Float`.
+#[expect(
+    clippy::too_many_lines,
+    reason = "creates, binds and wraps a dedicated Vulkan local-read target image"
+)]
+pub fn create_local_read_target(
+    device: &wgpu::Device,
+    adapter: &wgpu::Adapter,
+    label: &'static str,
+    size: (u32, u32),
+    usages: wgpu::TextureUsages,
+    format: wgpu::TextureFormat,
+) -> Option<(wgpu::Texture, wgpu::TextureView)> {
+    if format != wgpu::TextureFormat::Rgba16Float
+        || !usages.contains(wgpu::TextureUsages::RENDER_ATTACHMENT)
+    {
+        return None;
+    }
+    // SAFETY: `as_hal` borrows the adapter for this scope.
+    let hal_adapter = unsafe { adapter.as_hal::<wgpu::hal::vulkan::Api>() }?;
+    // SAFETY: the physical device belongs to the live instance.
+    let mem_props = unsafe {
+        hal_adapter
+            .shared_instance()
+            .raw_instance()
+            .get_physical_device_memory_properties(hal_adapter.raw_physical_device())
+    };
+    drop(hal_adapter);
+
+    let mut vk_usage =
+        vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::INPUT_ATTACHMENT;
+    let mut hal_usage = wgpu::wgt::TextureUses::COLOR_TARGET;
+    if usages.contains(wgpu::TextureUsages::TEXTURE_BINDING) {
+        vk_usage |= vk::ImageUsageFlags::SAMPLED;
+        hal_usage |= wgpu::wgt::TextureUses::RESOURCE;
+    }
+    if usages.contains(wgpu::TextureUsages::COPY_SRC) {
+        vk_usage |= vk::ImageUsageFlags::TRANSFER_SRC;
+        hal_usage |= wgpu::wgt::TextureUses::COPY_SRC;
+    }
+    if usages.contains(wgpu::TextureUsages::COPY_DST) {
+        vk_usage |= vk::ImageUsageFlags::TRANSFER_DST;
+        hal_usage |= wgpu::wgt::TextureUses::COPY_DST;
+    }
+
+    // SAFETY: `as_hal` borrows the Vulkan device for this scope; the created
+    // `VkImage` and its dedicated `VkDeviceMemory` are handed to wgpu-hal's
+    // `TextureMemory::Dedicated`, which destroys the image and frees the memory
+    // once all submissions referencing the texture complete.
+    let texture = unsafe {
+        let hal_device = device.as_hal::<wgpu::hal::vulkan::Api>()?;
+        let raw_device = hal_device.raw_device();
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(FORMAT)
+            .extent(vk::Extent3D {
+                width: size.0,
+                height: size.1,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(vk_usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        let image = raw_device.create_image(&image_info, None).ok()?;
+        let reqs = raw_device.get_image_memory_requirements(image);
+        let count = usize::try_from(mem_props.memory_type_count).expect("memory type count");
+        let mem_type = mem_props.memory_types[..count]
+            .iter()
+            .enumerate()
+            .find(|(idx, ty)| {
+                (reqs.memory_type_bits & (1 << idx)) != 0
+                    && ty
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                    && !ty
+                        .property_flags
+                        .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+            })
+            .or_else(|| {
+                mem_props.memory_types[..count]
+                    .iter()
+                    .enumerate()
+                    .find(|(idx, ty)| {
+                        (reqs.memory_type_bits & (1 << idx)) != 0
+                            && !ty
+                                .property_flags
+                                .contains(vk::MemoryPropertyFlags::LAZILY_ALLOCATED)
+                    })
+            })
+            .map(|(idx, _)| u32::try_from(idx).expect("memory type index fits u32"));
+        let Some(memory_type_index) = mem_type else {
+            raw_device.destroy_image(image, None);
+            return None;
+        };
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+        let alloc_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(reqs.size)
+            .memory_type_index(memory_type_index)
+            .push_next(&mut dedicated);
+        let Ok(memory) = raw_device.allocate_memory(&alloc_info, None) else {
+            raw_device.destroy_image(image, None);
+            return None;
+        };
+        if raw_device.bind_image_memory(image, memory, 0).is_err() {
+            raw_device.free_memory(memory, None);
+            raw_device.destroy_image(image, None);
+            return None;
+        }
+        let extent = wgpu::Extent3d {
+            width: size.0,
+            height: size.1,
+            depth_or_array_layers: 1,
+        };
+        let hal_tex = hal_device.texture_from_raw(
+            image,
+            &wgpu::hal::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: hal_usage,
+                memory_flags: wgpu::hal::MemoryFlags::empty(),
+                view_formats: Vec::new(),
+            },
+            None,
+            wgpu::hal::vulkan::TextureMemory::Dedicated(memory),
+        );
+        drop(hal_device);
+        device.create_texture_from_hal::<wgpu::hal::vulkan::Api>(
+            hal_tex,
+            &wgpu::TextureDescriptor {
+                label: Some(label),
+                size: extent,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: usages,
+                view_formats: &[],
+            },
+            wgpu::wgt::TextureUses::UNINITIALIZED,
+        )
+    };
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    Some((texture, view))
 }
 
 impl Slot {

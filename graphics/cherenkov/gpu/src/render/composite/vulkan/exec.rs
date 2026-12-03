@@ -143,7 +143,7 @@ pub fn encode(
         .epoch_at(first_pass)
         .expect("planned tile epoch");
     let output = &surf.composition.images[epoch.output.0];
-    let (view, texture) = match output.target {
+    let (_, texture) = match output.target {
         Target::Part(part) => surf.part(part),
         Target::Scratch(_) => {
             let slot = output.backing.expect("tile output has backing");
@@ -333,8 +333,8 @@ pub fn encode(
         views[slot + 1] = transient.view();
         images[slot + 1] = transient.image();
     }
-    views[0] = crate::render::raw_vk_view(view);
     images[0] = crate::render::raw_vk_image(texture);
+    views[0] = mirror.output_view(stamp, images[0])?;
 
     // The engine's own resources must be in the states the native
     // recording assumes before its command buffer runs. wgpu's tracker

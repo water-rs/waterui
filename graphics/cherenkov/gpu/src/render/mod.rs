@@ -1330,6 +1330,19 @@ pub struct GpuRenderer {
     space_convert: Option<space_convert::Pipelines>,
     last_frame: Option<Instant>,
     origin: Option<Instant>,
+    /// The Vulkan tile executor's mirror of the engine's pipeline
+    /// layout, descriptor sets and attachments (#2191, #2570).
+    ///
+    /// Declared before `device`/`queue` so `Mirror::drop` destroys its raw
+    /// Vulkan objects before the `wgpu::Device` is released.
+    ///
+    /// The reason the device declined where it cannot run an epoch —
+    /// it lacks local-read attachment access or lazily allocated memory
+    /// — which is also what makes [`GpuRenderer::tile_limits`] decline
+    /// to plan; the two answers come from this one field, so no frame
+    /// can be planned for an executor that is not there.
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    tile_mirror: Result<composite::vulkan::Mirror, composite::vulkan::Declined>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     /// Core pipelines keyed by target format, blend mode and shader
@@ -1358,16 +1371,6 @@ pub struct GpuRenderer {
     pipeline_layout: wgpu::PipelineLayout,
     #[cfg(target_vendor = "apple")]
     tile_executor: composite::metal::Executor,
-    /// The Vulkan tile executor's mirror of the engine's pipeline
-    /// layout, descriptor sets and attachments (#2191).
-    ///
-    /// The reason the device declined where it cannot run an epoch —
-    /// it lacks per-pixel attachment access or lazily allocated memory
-    /// — which is also what makes [`GpuRenderer::tile_limits`] decline
-    /// to plan; the two answers come from this one field, so no frame
-    /// can be planned for an executor that is not there.
-    #[cfg(all(unix, not(target_vendor = "apple")))]
-    tile_mirror: Result<composite::vulkan::Mirror, composite::vulkan::Declined>,
     /// The configured pipeline cache, opened once for the whole set.
     pipeline_cache: PipelineCache,
     /// Registered backdrop effect shaders, by raw id — see
@@ -2806,6 +2809,44 @@ fn create_target(
     (texture, view)
 }
 
+/// Creates a render target that may become slot zero of a Vulkan tile epoch.
+/// When `local_read` is active on Vulkan, allocates the underlying `VkImage`
+/// with `VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT` so `RENDERING_LOCAL_READ`
+/// barriers and input-attachment reads satisfy Vulkan valid usage (#2570).
+fn create_tile_target(
+    device: &wgpu::Device,
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(
+            unused_variables,
+            reason = "only Vulkan inspects adapter memory properties"
+        )
+    )]
+    adapter: &wgpu::Adapter,
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(
+            unused_variables,
+            reason = "only Vulkan needs INPUT_ATTACHMENT usage on slot zero"
+        )
+    )]
+    local_read: bool,
+    label: &'static str,
+    size: (u32, u32),
+    usages: wgpu::TextureUsages,
+    format: wgpu::TextureFormat,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    if local_read
+        && let Some(target) = composite::vulkan::mirror::create_local_read_target(
+            device, adapter, label, size, usages, format,
+        )
+    {
+        return target;
+    }
+    create_target(device, label, size, usages, format)
+}
+
 /// Byte size of a `w` × `h` uncompressed texture in `format` — what the
 /// diagnostic tracks for target allocations.
 pub fn texel_bytes(format: wgpu::TextureFormat) -> u64 {
@@ -3956,8 +3997,16 @@ impl Renderer for GpuRenderer {
             }
         };
         let promotes = self.planes.contains_key(&id);
-        let (target, view) =
-            create_target(&self.device, "surface target", size, TARGET_USAGES, format);
+        let local_read = self.local_read_targets();
+        let (target, view) = create_tile_target(
+            &self.device,
+            &self.adapter,
+            local_read,
+            "surface target",
+            size,
+            TARGET_USAGES,
+            format,
+        );
         notify_texture(textures.as_ref(), &target);
         diag::create(
             &self.device,
@@ -3998,15 +4047,22 @@ impl Renderer for GpuRenderer {
         surface.visibility = visibility;
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "rebuilds surface targets, parts, planes and swapchain on resize"
+    )]
     fn resize_surface(&mut self, id: SurfaceId, size: (u32, u32)) {
         let _diag_guard = diag::Guard::scope(self.diag.as_ref());
         diag::set_surface(Some(id.raw()));
+        let local_read = self.local_read_targets();
         let Some(state) = self.surfaces.get_mut(&id) else {
             diag::set_surface(None);
             return;
         };
-        let (target, view) = create_target(
+        let (target, view) = create_tile_target(
             &self.device,
+            &self.adapter,
+            local_read,
             "surface target",
             size,
             TARGET_USAGES,
@@ -4060,8 +4116,10 @@ impl Renderer for GpuRenderer {
         }
         state.replace_target(size, target, view);
         for part in &mut state.parts {
-            *part = create_target(
+            *part = create_tile_target(
                 &self.device,
+                &self.adapter,
+                local_read,
                 "engine part",
                 size,
                 TARGET_USAGES,
@@ -8836,6 +8894,21 @@ impl GpuRenderer {
             reason = "tile executor state exists only on Unix"
         )
     )]
+    #[cfg_attr(
+        not(all(unix, not(target_vendor = "apple"))),
+        expect(clippy::unused_self, reason = "only Vulkan checks self.tile_mirror")
+    )]
+    const fn local_read_targets(&self) -> bool {
+        #[cfg(all(unix, not(target_vendor = "apple")))]
+        {
+            self.tile_mirror.is_ok()
+        }
+        #[cfg(not(all(unix, not(target_vendor = "apple"))))]
+        {
+            false
+        }
+    }
+
     fn tile_limits(&self) -> Result<composite::plan::Limits, composition::Materialization> {
         // Which executor this target has, and whether it is installed.
         // The mirror is absent only because the Vulkan device declined,
@@ -8932,6 +9005,7 @@ impl GpuRenderer {
         let tile_limits = self.tile_limits();
         // Apply this surface's frame and plan materialized image storage.
         let filters = &self.filters;
+        let local_read = self.local_read_targets();
         let Some(surf) = self.surfaces.get_mut(&id) else {
             return Ok(());
         };
@@ -8964,8 +9038,10 @@ impl GpuRenderer {
         let parts = surf.plan.parts() - 1;
         let part_bytes = u64::from(surf.size.0) * u64::from(surf.size.1) * texel_bytes(surf.format);
         while surf.parts.len() < parts {
-            surf.parts.push(create_target(
+            surf.parts.push(create_tile_target(
                 &self.device,
+                &self.adapter,
+                local_read,
                 "engine part",
                 surf.size,
                 TARGET_USAGES,
@@ -9144,8 +9220,10 @@ impl GpuRenderer {
             let old_scratch = surf.scratch.get(&i).map_or(0, |s| {
                 u64::from(s.width) * u64::from(s.height) * texel_bytes(s.texture.format())
             });
-            let (texture, view) = create_target(
+            let (texture, view) = create_tile_target(
                 &self.device,
+                &self.adapter,
+                local_read,
                 "isolation scratch",
                 (nw, nh),
                 TARGET_USAGES,
