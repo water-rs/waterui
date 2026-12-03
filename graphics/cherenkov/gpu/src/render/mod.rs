@@ -1386,8 +1386,8 @@ pub struct GpuRenderer {
     layout0: wgpu::BindGroupLayout,
     group1: Group1,
     globals: wgpu::Buffer,
-    instances: wgpu::Buffer,
-    stops: wgpu::Buffer,
+    instances: FrameTable,
+    stops: FrameTable,
     /// `image_storage::transfer_table`, group 0's `image_decode`.
     image_decode: wgpu::Buffer,
     /// `{0, 1, 2, 2, 1, 3}` — see `quad_index_buffer`.
@@ -1402,8 +1402,9 @@ pub struct GpuRenderer {
     /// The globals buffer size `bind0` was built against.
     bound_globals_size: u64,
     /// The one-word stand-in `bind0` binds as the coverage arena until
-    /// the GPU coverage route allocates the real one.
-    arena_placeholder: wgpu::Buffer,
+    /// the GPU coverage route allocates the real one; `None` on storage-less
+    /// devices where compute coverage never runs.
+    arena_placeholder: Option<wgpu::Buffer>,
     /// The coverage arena generation `bind0` was built against.
     bound_arena_gen: u64,
     /// The frame's GPU coverage dispatch context (issue #2543).
@@ -2004,15 +2005,9 @@ async fn create_device(
     config: &GpuConfig,
 ) -> Result<(wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue), EngineError> {
     if let Some(shared) = &config.device {
-        if !shared
-            .device
-            .features()
-            .contains(wgpu::Features::SHADER_F16)
-        {
-            return Err(EngineError::Backend(
-                "the shared device lacks SHADER_F16".into(),
-            ));
-        }
+        // On the browser target, WebGL2 (and WebGPU adapters without
+        // `shader-f16`) lack `SHADER_F16`; `ShaderDelivery::engine_programs`
+        // selects the full-precision `ENGINE_F32` variants automatically.
         return Ok((
             shared.instance.clone(),
             shared.adapter.clone(),
@@ -2060,12 +2055,14 @@ async fn create_device(
     );
     tracing::debug!(limits = ?adapter.limits(), "adapter limits");
     // The float32 features are what an `Rgba32Float` offscreen surface
-    // needs; a device without them rejects that surface by name.
-    let mut required = wgpu::Features::SHADER_F16
-        | supported
-            & (image_storage::COMPRESSION_FEATURES
-                | wgpu::Features::INDIRECT_FIRST_INSTANCE
-                | float32_target_features());
+    // needs; a device without them rejects that surface by name. On wasm32,
+    // `SHADER_F16` is requested when the adapter advertises it (WebGL2 never
+    // does, and `ShaderDelivery::engine_programs` falls back to `ENGINE_F32`).
+    let mut required = supported
+        & (wgpu::Features::SHADER_F16
+            | image_storage::COMPRESSION_FEATURES
+            | wgpu::Features::INDIRECT_FIRST_INSTANCE
+            | float32_target_features());
     // Pass-boundary timestamps are all Metal is asked for: Apple GPUs
     // advertise `TIMESTAMP_QUERY_INSIDE_ENCODERS` but sample only at
     // stage boundaries, so an encoder-level `write_timestamp` goes through
@@ -2149,12 +2146,255 @@ pub fn layout_entries(entries: &[bindings::Entry]) -> Vec<wgpu::BindGroupLayoutE
         .collect()
 }
 
+/// Width in 16-byte texels of `FrameTable::Texture` (matches the `& 1023u`
+/// and `>> 10u` addressing in `no_storage_tables.wgsl`, well below WebGL2's
+/// 2048 minimum `max_texture_dimension_2d`).
+const DATA_TEX_WIDTH: u32 = 1024;
+/// Bytes per row of a `DATA_TEX_WIDTH`-wide `Rgba32Uint` texture (`1024 * 16`
+/// = 16 KiB, a multiple of `COPY_BYTES_PER_ROW_ALIGNMENT = 256`).
+const DATA_TEX_ROW_BYTES: u64 = DATA_TEX_WIDTH as u64 * 16;
+
+/// How frame-wide read-only tables (`instances`, `stops`) live on the GPU.
+///
+/// Devices with storage buffers use storage buffers directly; storage-less
+/// devices (WebGL2) pack the same 16-byte-aligned records into `Rgba32Uint`
+/// 2D textures sampled through `textureLoad`.
+enum FrameTable {
+    Storage(wgpu::Buffer),
+    Texture {
+        texture: wgpu::Texture,
+        view: wgpu::TextureView,
+        capacity: u64,
+    },
+}
+
+impl FrameTable {
+    fn new(device: &wgpu::Device, label: &str, min_bytes: u64, use_storage: bool) -> Self {
+        if use_storage {
+            return Self::Storage(device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size: min_bytes,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let max_dim = device.limits().max_texture_dimension_2d.max(1);
+        let height = u32::try_from(min_bytes.div_ceil(DATA_TEX_ROW_BYTES).max(1))
+            .expect("frame table height fits u32")
+            .min(max_dim);
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: DATA_TEX_WIDTH,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba32Uint,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Self::Texture {
+            texture,
+            view,
+            capacity: u64::from(height) * DATA_TEX_ROW_BYTES,
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match self {
+            Self::Storage(buffer) => buffer.size(),
+            Self::Texture { capacity, .. } => *capacity,
+        }
+    }
+
+    fn ensure_capacity(&mut self, device: &wgpu::Device, label: &'static str, needed: u64) {
+        if needed <= self.size() {
+            return;
+        }
+        let target = needed.next_power_of_two();
+        match self {
+            Self::Storage(buffer) => {
+                *buffer = grow_buffer(
+                    device,
+                    label,
+                    buffer,
+                    target,
+                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                );
+            }
+            Self::Texture { capacity, .. } => {
+                let old = *capacity;
+                let grown = Self::new(device, label, target, false);
+                diag::grow(
+                    device,
+                    label,
+                    diag::Class::Buffer,
+                    old,
+                    grown.size(),
+                    0,
+                    false,
+                );
+                *self = grown;
+            }
+        }
+    }
+
+    fn binding_resource(&self) -> wgpu::BindingResource<'_> {
+        match self {
+            Self::Storage(buffer) => buffer.as_entire_binding(),
+            Self::Texture { view, .. } => wgpu::BindingResource::TextureView(view),
+        }
+    }
+
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    fn storage_buffer(&self) -> &wgpu::Buffer {
+        match self {
+            Self::Storage(buffer) => buffer,
+            Self::Texture { .. } => {
+                unreachable!("native Vulkan execution requires storage buffers")
+            }
+        }
+    }
+
+    const fn is_storage(&self) -> bool {
+        matches!(self, Self::Storage(_))
+    }
+
+    fn copy_from_staging(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        staging: &wgpu::Buffer,
+        src: u64,
+        dst: u64,
+        size: u64,
+    ) {
+        match self {
+            Self::Storage(buffer) => {
+                encoder.copy_buffer_to_buffer(staging, src, buffer, dst, size);
+            }
+            Self::Texture { .. } => {
+                unreachable!("texture-backed frame tables upload via write_texture")
+            }
+        }
+    }
+
+    /// Uploads a 16-byte-aligned slice into a texture-backed table starting at
+    /// linear byte offset `dst`.
+    fn write_texture(&self, queue: &wgpu::Queue, dst: u64, data: &[u8]) {
+        let Self::Texture { texture, .. } = self else {
+            return;
+        };
+        if data.is_empty() {
+            return;
+        }
+        debug_assert_eq!(dst % 16, 0, "table offset must be 16-byte aligned");
+        debug_assert_eq!(
+            data.len() % 16,
+            0,
+            "table upload size must be 16-byte aligned"
+        );
+        let mut cur_dst = dst;
+        let mut rem = data;
+        let row_rem = cur_dst % DATA_TEX_ROW_BYTES;
+        if row_rem != 0 && !rem.is_empty() {
+            let take = usize::try_from((DATA_TEX_ROW_BYTES - row_rem).min(rem.len() as u64))
+                .expect("partial row fits usize");
+            let x = u32::try_from(row_rem / 16).expect("x fits u32");
+            let y = u32::try_from(cur_dst / DATA_TEX_ROW_BYTES).expect("y fits u32");
+            let width = u32::try_from(take / 16).expect("width fits u32");
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rem[..take],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 16),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            cur_dst += take as u64;
+            rem = &rem[take..];
+        }
+        let full_rows = (rem.len() as u64) / DATA_TEX_ROW_BYTES;
+        if full_rows > 0 {
+            let take =
+                usize::try_from(full_rows * DATA_TEX_ROW_BYTES).expect("full rows fit usize");
+            let y = u32::try_from(cur_dst / DATA_TEX_ROW_BYTES).expect("y fits u32");
+            let height = u32::try_from(full_rows).expect("height fits u32");
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &rem[..take],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(
+                        u32::try_from(DATA_TEX_ROW_BYTES).expect("row bytes fits u32"),
+                    ),
+                    rows_per_image: Some(height),
+                },
+                wgpu::Extent3d {
+                    width: DATA_TEX_WIDTH,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            cur_dst += take as u64;
+            rem = &rem[take..];
+        }
+        if !rem.is_empty() {
+            let y = u32::try_from(cur_dst / DATA_TEX_ROW_BYTES).expect("y fits u32");
+            let width = u32::try_from(rem.len() / 16).expect("width fits u32");
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d { x: 0, y, z: 0 },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                rem,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(width * 16),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
 /// The bind group layouts: group 0 is engine data, group 1 the texture a
 /// composite samples.
-fn create_layouts(device: &wgpu::Device) -> (wgpu::BindGroupLayout, Group1) {
+fn create_layouts(device: &wgpu::Device, use_storage: bool) -> (wgpu::BindGroupLayout, Group1) {
+    let group0 = if use_storage {
+        bindings::ENGINE_GROUP0
+    } else {
+        bindings::ENGINE_GROUP0_NO_STORAGE
+    };
     let layout0 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("engine data"),
-        entries: &layout_entries(bindings::ENGINE_GROUP0),
+        entries: &layout_entries(group0),
     });
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("source texture"),
@@ -2286,9 +2526,9 @@ fn arena_placeholder(device: &wgpu::Device) -> wgpu::Buffer {
 #[derive(Clone, Copy)]
 struct EngineBuffers<'a> {
     globals: &'a wgpu::Buffer,
-    instances: &'a wgpu::Buffer,
-    stops: &'a wgpu::Buffer,
-    arena: &'a wgpu::Buffer,
+    instances: &'a FrameTable,
+    stops: &'a FrameTable,
+    arena: Option<&'a wgpu::Buffer>,
     image_decode: &'a wgpu::Buffer,
 }
 
@@ -2305,41 +2545,43 @@ fn make_bind0(
         arena,
         image_decode,
     } = *buffers;
+    let mut entries = Vec::with_capacity(6);
+    entries.push(wgpu::BindGroupEntry {
+        binding: 0,
+        // One Globals window; the dynamic offset selects
+        // the pass's slot inside the buffer.
+        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: globals,
+            offset: 0,
+            size: wgpu::BufferSize::new(std::mem::size_of::<instance::Globals>() as u64),
+        }),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 1,
+        resource: instances.binding_resource(),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 2,
+        resource: stops.binding_resource(),
+    });
+    entries.push(wgpu::BindGroupEntry {
+        binding: 3,
+        resource: wgpu::BindingResource::TextureView(atlas.view()),
+    });
+    if let Some(arena) = arena {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4,
+            resource: arena.as_entire_binding(),
+        });
+    }
+    entries.push(wgpu::BindGroupEntry {
+        binding: bindings::IMAGE_DECODE_BINDING,
+        resource: image_decode.as_entire_binding(),
+    });
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("engine data"),
         layout: layout0,
-        entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                // One Globals window; the dynamic offset selects
-                // the pass's slot inside the buffer.
-                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                    buffer: globals,
-                    offset: 0,
-                    size: wgpu::BufferSize::new(std::mem::size_of::<instance::Globals>() as u64),
-                }),
-            },
-            wgpu::BindGroupEntry {
-                binding: 1,
-                resource: instances.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 2,
-                resource: stops.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 4,
-                resource: arena.as_entire_binding(),
-            },
-            wgpu::BindGroupEntry {
-                binding: 3,
-                resource: wgpu::BindingResource::TextureView(atlas.view()),
-            },
-            wgpu::BindGroupEntry {
-                binding: bindings::IMAGE_DECODE_BINDING,
-                resource: image_decode.as_entire_binding(),
-            },
-        ],
+        entries: &entries,
     })
 }
 
@@ -2828,13 +3070,17 @@ fn target_bytes(c: &ScratchTarget, deep: u32) -> u64 {
     texels * texel_bytes(c.texture.format())
 }
 
-/// The `image_decode` storage binding: the transfer table straight 8-bit
+/// The `image_decode` binding: the transfer table straight 8-bit
 /// image sources decode through (`image_storage::transfer_table`).
-fn image_decode_buffer(device: &wgpu::Device) -> wgpu::Buffer {
+fn image_decode_buffer(device: &wgpu::Device, use_storage: bool) -> wgpu::Buffer {
     device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("image decode"),
         contents: bytemuck::cast_slice(&image_storage::transfer_table()),
-        usage: wgpu::BufferUsages::STORAGE,
+        usage: if use_storage {
+            wgpu::BufferUsages::STORAGE
+        } else {
+            wgpu::BufferUsages::UNIFORM
+        },
     })
 }
 
@@ -2865,7 +3111,16 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         } else {
             TimestampSupport::Unsupported
         };
-        let (layout0, group1) = create_layouts(&device);
+        #[cfg(test)]
+        let shader_delivery = if config.force_no_storage {
+            shaders::ShaderDelivery::WgslNoStorage
+        } else {
+            shaders::delivery(info.backend, &device)?
+        };
+        #[cfg(not(test))]
+        let shader_delivery = shaders::delivery(info.backend, &device)?;
+        let use_storage = shader_delivery.uses_storage_buffers();
+        let (layout0, group1) = create_layouts(&device, use_storage);
         fire_probe(
             &config,
             CreationPhase::Layouts,
@@ -2878,7 +3133,6 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         // the union module is not in this eager
         // set (it materializes with the first union member). On Vulkan
         // and Metal these are the embedded passthrough binaries (#57).
-        let shader_delivery = shaders::delivery(info.backend, &device)?;
         // What this device — the engine's own or a host's shared one —
         // can keep on chip (#2191). A shared device opened outside
         // `interop::open_vulkan_device` reports `None` here, which is
@@ -2993,20 +3247,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let instances = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: 272 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let stops = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stops"),
-            size: 32 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let instances = FrameTable::new(&device, "instances", 272 * 16, use_storage);
+        let stops = FrameTable::new(&device, "stops", 32 * 16, use_storage);
         let quad_indices = quad_index_buffer(&device);
-        let image_decode = image_decode_buffer(&device);
+        let image_decode = image_decode_buffer(&device, use_storage);
         diag::create(&device, "globals", globals.size());
         diag::create(&device, "instances", instances.size());
         diag::create(&device, "stops", stops.size());
@@ -3019,7 +3263,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         )?;
         let atlas = Atlas::new(&device, config.budget.gpu.0);
         fire_probe(&config, CreationPhase::Atlas, Some(&adapter), Some(&device))?;
-        let arena_placeholder = arena_placeholder(&device);
+        let arena_placeholder = use_storage.then(|| arena_placeholder(&device));
         let bind0 = make_bind0(
             &device,
             &layout0,
@@ -3027,7 +3271,7 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
                 globals: &globals,
                 instances: &instances,
                 stops: &stops,
-                arena: &arena_placeholder,
+                arena: arena_placeholder.as_ref(),
                 image_decode: &image_decode,
             },
             &atlas,
@@ -3151,6 +3395,8 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             PipelineCache::new(pipeline_cache.as_ref(), &config),
         );
         let pipeline_cache = PipelineCache::new(pipeline_cache.as_ref(), &config);
+        let bound_instance_size = instances.size();
+        let bound_stop_size = stops.size();
         let renderer = GpuRenderer {
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             preparation: rayon::ThreadPoolBuilder::new()
@@ -3235,11 +3481,11 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             )]
             exports: FxHashMap::default(),
             bound_atlas: 0,
-            bound_instance_size: 272 * 16,
+            bound_instance_size,
             arena_placeholder,
             bound_arena_gen: 0,
             gpu_cov,
-            bound_stop_size: 32 * 16,
+            bound_stop_size,
             bound_globals_size: 256,
             atlas,
             commit_writes: glyph::CellWrites::default(),
@@ -3315,7 +3561,9 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     } else {
         TimestampSupport::Unsupported
     };
-    let (layout0, group1) = create_layouts(&device);
+    let shader_delivery = shaders::delivery(info.backend, &device)?;
+    let use_storage = shader_delivery.uses_storage_buffers();
+    let (layout0, group1) = create_layouts(&device, use_storage);
     fire_probe(
         &config,
         CreationPhase::Layouts,
@@ -3324,9 +3572,8 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     )?;
     let scratch_format = scratch_wgpu(config.scratch_format);
     // Specialised fragment shaders with statically selected entry points;
-    // the union module is not in this eager set. WebGPU keeps WGSL (#57).
+    // the union module is not in this eager set. WebGPU/WebGL2 keep WGSL (#57).
     let shader_scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
-    let shader_delivery = shaders::delivery(info.backend, &device)?;
     let modules =
         EAGER_CORE_VARIANTS.map(|v| shader_delivery.engine_programs(&device, v, WORKING_FORMAT));
     if let Some(error) = shader_scope.pop().await {
@@ -3413,20 +3660,10 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    let instances = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("instances"),
-        size: 272 * 16,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
-    let stops = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("stops"),
-        size: 32 * 16,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        mapped_at_creation: false,
-    });
+    let instances = FrameTable::new(&device, "instances", 272 * 16, use_storage);
+    let stops = FrameTable::new(&device, "stops", 32 * 16, use_storage);
     let quad_indices = quad_index_buffer(&device);
-    let image_decode = image_decode_buffer(&device);
+    let image_decode = image_decode_buffer(&device, use_storage);
     diag::create(&device, "globals", globals.size());
     diag::create(&device, "instances", instances.size());
     diag::create(&device, "stops", stops.size());
@@ -3439,7 +3676,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
     )?;
     let atlas = Atlas::new(&device, config.budget.gpu.0);
     fire_probe(&config, CreationPhase::Atlas, Some(&adapter), Some(&device))?;
-    let arena_placeholder = arena_placeholder(&device);
+    let arena_placeholder = use_storage.then(|| arena_placeholder(&device));
     let bind0 = make_bind0(
         &device,
         &layout0,
@@ -3447,7 +3684,7 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
             globals: &globals,
             instances: &instances,
             stops: &stops,
-            arena: &arena_placeholder,
+            arena: arena_placeholder.as_ref(),
             image_decode: &image_decode,
         },
         &atlas,
@@ -3535,6 +3772,8 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         PipelineCache::new(pipeline_cache.as_ref(), &config),
     );
     let pipeline_cache = PipelineCache::new(pipeline_cache.as_ref(), &config);
+    let bound_instance_size = instances.size();
+    let bound_stop_size = stops.size();
     let renderer = GpuRenderer {
         instance,
         adapter,
@@ -3599,8 +3838,8 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         )]
         exports: FxHashMap::default(),
         bound_atlas: 0,
-        bound_instance_size: 272 * 16,
-        bound_stop_size: 32 * 16,
+        bound_instance_size,
+        bound_stop_size,
         bound_globals_size: 256,
         atlas,
         commit_writes: glyph::CellWrites::default(),
@@ -4453,7 +4692,7 @@ impl Renderer for GpuRenderer {
                     globals: &self.globals,
                     instances: &self.instances,
                     stops: &self.stops,
-                    arena: &self.arena_placeholder,
+                    arena: self.arena_placeholder.as_ref(),
                     image_decode: &self.image_decode,
                 },
                 atlas,
@@ -4617,18 +4856,9 @@ impl Renderer for GpuRenderer {
             0,
             true,
         );
-        self.instances = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("instances"),
-            size: 272 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        self.stops = self.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("stops"),
-            size: 32 * 16,
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        let use_storage = self.shader_delivery.uses_storage_buffers();
+        self.instances = FrameTable::new(&self.device, "instances", 272 * 16, use_storage);
+        self.stops = FrameTable::new(&self.device, "stops", 32 * 16, use_storage);
         self.globals = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             // One 256-byte stride slot: a single pass's Globals entry.
@@ -4648,7 +4878,7 @@ impl Renderer for GpuRenderer {
                 globals: &self.globals,
                 instances: &self.instances,
                 stops: &self.stops,
-                arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                 image_decode: &self.image_decode,
             },
             atlas,
@@ -5760,13 +5990,20 @@ impl GpuRenderer {
         let scope = self.device.push_error_scope(wgpu::ErrorFilter::Validation);
         // The union-shaped text validates now — invalid WGSL still
         // fails fast — but its module builds on the first union use.
-        let union_source: std::sync::Arc<str> = backdrop_effect_text(&source.source, true).into();
-        let samples_blur = shaders::reads_backdrop_blur(shaders::validate_wgsl(&union_source)?);
+        let validated_union = backdrop_effect_text(&source.source, true);
+        let samples_blur = shaders::reads_backdrop_blur(shaders::validate_wgsl(&validated_union)?);
+        let union_source: std::sync::Arc<str> = self
+            .shader_delivery
+            .backdrop_effect_text(&source.source, true)
+            .into();
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("backdrop effect"),
-                source: wgpu::ShaderSource::Wgsl(backdrop_effect_text(&source.source, false)),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery
+                        .backdrop_effect_text(&source.source, false),
+                ),
             });
         let make =
             |module: &wgpu::ShaderModule, format| -> Result<wgpu::RenderPipeline, ResourceError> {
@@ -5830,13 +6067,20 @@ impl GpuRenderer {
         // The union-shaped text validates now — invalid WGSL still
         // fails fast — but its module builds on the first union use in
         // `prepare_lazy_pipelines`.
-        let union_source: std::sync::Arc<str> = backdrop_effect_text(&source.source, true).into();
-        let samples_blur = shaders::reads_backdrop_blur(shaders::validate_wgsl(&union_source)?);
+        let validated_union = backdrop_effect_text(&source.source, true);
+        let samples_blur = shaders::reads_backdrop_blur(shaders::validate_wgsl(&validated_union)?);
+        let union_source: std::sync::Arc<str> = self
+            .shader_delivery
+            .backdrop_effect_text(&source.source, true)
+            .into();
         let module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("backdrop effect"),
-                source: wgpu::ShaderSource::Wgsl(backdrop_effect_text(&source.source, false)),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery
+                        .backdrop_effect_text(&source.source, false),
+                ),
             });
         // One pipeline per distinct working or scratch format on the plain
         // variant — equal formats share one slot (#170).
@@ -5904,7 +6148,9 @@ impl GpuRenderer {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("content effect"),
-                source: wgpu::ShaderSource::Wgsl(content_effect_text(&source.source)),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery.content_effect_text(&source.source),
+                ),
             });
         let make =
             |module: &wgpu::ShaderModule, format| -> Result<wgpu::RenderPipeline, ResourceError> {
@@ -5956,7 +6202,9 @@ impl GpuRenderer {
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("content effect"),
-                source: wgpu::ShaderSource::Wgsl(content_effect_text(&source.source)),
+                source: wgpu::ShaderSource::Wgsl(
+                    self.shader_delivery.content_effect_text(&source.source),
+                ),
             });
         let mut built_cells: FormatCells<Option<Result<wgpu::RenderPipeline, ResourceError>>> =
             Default::default();
@@ -7267,11 +7515,12 @@ impl GpuRenderer {
     }
 
     fn coverage_options(&self) -> (Option<gpu_cov::CoverageLimit>, path::CoverageRoute) {
-        let has_compute = self
-            .adapter
-            .get_downlevel_capabilities()
-            .flags
-            .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
+        let has_compute = self.shader_delivery.uses_storage_buffers()
+            && self
+                .adapter
+                .get_downlevel_capabilities()
+                .flags
+                .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
             && self.device.limits().max_compute_workgroups_per_dimension > 0
             && self
                 .device
@@ -9546,7 +9795,7 @@ impl GpuRenderer {
                         globals: &self.globals,
                         instances: &self.instances,
                         stops: &self.stops,
-                        arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                        arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                         image_decode: &self.image_decode,
                     },
                     atlas,
@@ -9571,7 +9820,7 @@ impl GpuRenderer {
                     globals: &self.globals,
                     instances: &self.instances,
                     stops: &self.stops,
-                    arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                    arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                     image_decode: &self.image_decode,
                 },
                 atlas,
@@ -9616,7 +9865,7 @@ impl GpuRenderer {
                     globals: &self.globals,
                     instances: &self.instances,
                     stops: &self.stops,
-                    arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                    arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                     image_decode: &self.image_decode,
                 },
                 atlas,
@@ -9639,35 +9888,27 @@ impl GpuRenderer {
     fn grow_frame_buffers(&mut self, copies: &[upload::Copy]) {
         let mut passes = 0u64;
         for copy in copies {
-            let (label, usage, buffer) = match copy.dest {
-                upload::Dest::Instances => (
-                    "instances",
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    &mut self.instances,
-                ),
-                upload::Dest::Stops => (
-                    "stops",
-                    wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    &mut self.stops,
-                ),
-                upload::Dest::Globals => (
-                    "globals",
-                    wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    &mut self.globals,
-                ),
-            };
             let needed = copy.dst + copy.size;
-            if needed > buffer.size() {
-                *buffer = grow_buffer(
-                    &self.device,
-                    label,
-                    buffer,
-                    needed.next_power_of_two(),
-                    usage,
-                );
-            }
-            if matches!(copy.dest, upload::Dest::Globals) {
-                passes = copy.size / 256;
+            match copy.dest {
+                upload::Dest::Instances => {
+                    self.instances
+                        .ensure_capacity(&self.device, "instances", needed);
+                }
+                upload::Dest::Stops => {
+                    self.stops.ensure_capacity(&self.device, "stops", needed);
+                }
+                upload::Dest::Globals => {
+                    if needed > self.globals.size() {
+                        self.globals = grow_buffer(
+                            &self.device,
+                            "globals",
+                            &self.globals,
+                            needed.next_power_of_two(),
+                            wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        );
+                    }
+                    passes = copy.size / 256;
+                }
             }
         }
         // The timestamp query set and resolve buffer grow once for the
@@ -9680,26 +9921,36 @@ impl GpuRenderer {
         }
     }
 
-    /// The frame's upload size and copies: every dirty surface's instances,
-    /// stops and 256-byte globals entries, laid out in the staging slot in
-    /// the order they occupy the frame-wide buffers from offset 0.
-    fn upload_layout(&self, dirty: &[&SurfaceFrame<'_>]) -> (u64, Vec<upload::Copy>) {
+    /// The frame's upload layout: total capacities needed for each table plus
+    /// the staging-buffer copies for storage-backed tables and globals.
+    fn upload_layout(&self, dirty: &[&SurfaceFrame<'_>]) -> ((u64, u64), u64, Vec<upload::Copy>) {
         let (mut instances, mut stops, mut passes) = (0u64, 0u64, 0u64);
         for surf in dirty.iter().filter_map(|sf| self.surfaces.get(&sf.id)) {
             instances += surf.frame.instances.len() as u64;
             stops += surf.frame.stops.len() as u64;
             passes += surf.frame.passes.len() as u64 + u64::from(surf.frame.reduce_slots());
         }
+        let instance_bytes = instances * std::mem::size_of::<instance::Instance>() as u64;
+        let stop_bytes = stops * std::mem::size_of::<instance::Stop>() as u64;
+        let global_bytes = passes * 256;
         let sizes = [
             (
                 upload::Dest::Instances,
-                instances * std::mem::size_of::<instance::Instance>() as u64,
+                if self.instances.is_storage() {
+                    instance_bytes
+                } else {
+                    0
+                },
             ),
             (
                 upload::Dest::Stops,
-                stops * std::mem::size_of::<instance::Stop>() as u64,
+                if self.stops.is_storage() {
+                    stop_bytes
+                } else {
+                    0
+                },
             ),
-            (upload::Dest::Globals, passes * 256),
+            (upload::Dest::Globals, global_bytes),
         ];
         let mut src = 0;
         let mut copies = Vec::new();
@@ -9714,10 +9965,11 @@ impl GpuRenderer {
                 src += size;
             }
         }
-        (src, copies)
+        ((instance_bytes, stop_bytes), src, copies)
     }
 
-    /// Fills the acquired staging slot with this frame's uploads.
+    /// Fills the acquired staging slot with this frame's uploads, and writes
+    /// texture-backed tables directly through `queue.write_texture`.
     #[expect(
         clippy::cast_precision_loss,
         reason = "pixel sizes are well within f32"
@@ -9728,17 +9980,42 @@ impl GpuRenderer {
             .iter()
             .filter_map(|sf| self.surfaces.get(&sf.id))
             .collect();
+        if !self.instances.is_storage() {
+            let mut dst = 0u64;
+            for surf in &surfaces {
+                let data: &[u8] = bytemuck::cast_slice(&surf.frame.instances);
+                self.instances.write_texture(&self.queue, dst, data);
+                dst += data.len() as u64;
+            }
+        }
+        if !self.stops.is_storage() {
+            let mut dst = 0u64;
+            for surf in &surfaces {
+                let data: &[u8] = bytemuck::cast_slice(&surf.frame.stops);
+                self.stops.write_texture(&self.queue, dst, data);
+                dst += data.len() as u64;
+            }
+        }
+        if size == 0 {
+            return;
+        }
+        let stage_instances = self.instances.is_storage();
+        let stage_stops = self.stops.is_storage();
         self.uploads.write(size, copies, |bytes| {
             let mut at = 0;
             let mut put = |data: &[u8]| {
                 bytes.slice(at..at + data.len()).copy_from_slice(data);
                 at += data.len();
             };
-            for surf in &surfaces {
-                put(bytemuck::cast_slice(&surf.frame.instances));
+            if stage_instances {
+                for surf in &surfaces {
+                    put(bytemuck::cast_slice(&surf.frame.instances));
+                }
             }
-            for surf in &surfaces {
-                put(bytemuck::cast_slice(&surf.frame.stops));
+            if stage_stops {
+                for surf in &surfaces {
+                    put(bytemuck::cast_slice(&surf.frame.stops));
+                }
             }
             let mut entry = [0u8; 256];
             for surf in &surfaces {
@@ -9808,12 +10085,18 @@ impl GpuRenderer {
         dirty: &[&SurfaceFrame<'_>],
         stats: &mut FrameStats,
     ) -> Result<(), RenderError> {
-        let (size, copies) = self.upload_layout(dirty);
-        if size == 0 {
+        let ((instance_bytes, stop_bytes), size, copies) = self.upload_layout(dirty);
+        if instance_bytes == 0 && stop_bytes == 0 && size == 0 {
             return Ok(());
         }
+        self.instances
+            .ensure_capacity(&self.device, "instances", instance_bytes);
+        self.stops
+            .ensure_capacity(&self.device, "stops", stop_bytes);
         self.grow_frame_buffers(&copies);
-        if let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)? {
+        if size > 0
+            && let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)?
+        {
             let start = Instant::now();
             self.wait(&submission, "upload staging")?;
             stats.phases.wait_seconds += start.elapsed().as_secs_f64();
@@ -9835,12 +10118,18 @@ impl GpuRenderer {
         dirty: &[&SurfaceFrame<'_>],
         stats: &mut FrameStats,
     ) -> Result<(), RenderError> {
-        let (size, copies) = self.upload_layout(dirty);
-        if size == 0 {
+        let ((instance_bytes, stop_bytes), size, copies) = self.upload_layout(dirty);
+        if instance_bytes == 0 && stop_bytes == 0 && size == 0 {
             return Ok(());
         }
+        self.instances
+            .ensure_capacity(&self.device, "instances", instance_bytes);
+        self.stops
+            .ensure_capacity(&self.device, "stops", stop_bytes);
         self.grow_frame_buffers(&copies);
-        if let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)? {
+        if size > 0
+            && let upload::Acquire::Wait(submission) = self.uploads.acquire(&self.device, size)?
+        {
             tracing::trace!(?submission, "awaiting the upload slot's map");
             let start = Instant::now();
             if let Some(mapped) = self.uploads.take_mapped() {
@@ -9923,7 +10212,7 @@ impl GpuRenderer {
                     globals: &self.globals,
                     instances: &self.instances,
                     stops: &self.stops,
-                    arena: self.gpu_cov.arena().unwrap_or(&self.arena_placeholder),
+                    arena: self.gpu_cov.arena().or(self.arena_placeholder.as_ref()),
                     image_decode: &self.image_decode,
                 },
                 atlas,
@@ -10007,12 +10296,29 @@ impl GpuRenderer {
                         label: Some("upload staging"),
                     });
             for copy in &copies {
-                let dest = match copy.dest {
-                    upload::Dest::Instances => &self.instances,
-                    upload::Dest::Stops => &self.stops,
-                    upload::Dest::Globals => &self.globals,
-                };
-                upload_encoder.copy_buffer_to_buffer(&staging, copy.src, dest, copy.dst, copy.size);
+                match copy.dest {
+                    upload::Dest::Instances => self.instances.copy_from_staging(
+                        &mut upload_encoder,
+                        &staging,
+                        copy.src,
+                        copy.dst,
+                        copy.size,
+                    ),
+                    upload::Dest::Stops => self.stops.copy_from_staging(
+                        &mut upload_encoder,
+                        &staging,
+                        copy.src,
+                        copy.dst,
+                        copy.size,
+                    ),
+                    upload::Dest::Globals => upload_encoder.copy_buffer_to_buffer(
+                        &staging,
+                        copy.src,
+                        &self.globals,
+                        copy.dst,
+                        copy.size,
+                    ),
+                }
             }
             upload_encoder.finish()
         });
@@ -10168,8 +10474,8 @@ impl GpuRenderer {
                     &composite::vulkan::exec::Resources {
                         device: &self.device,
                         globals: &self.globals,
-                        instances: &self.instances,
-                        stops: &self.stops,
+                        instances: self.instances.storage_buffer(),
+                        stops: self.stops.storage_buffer(),
                         image_decode: &self.image_decode,
                         dummy: &self.dummy_view,
                         dummy_texture: &self.dummy,
@@ -11030,8 +11336,8 @@ impl GpuRenderer {
                     let set0 = native
                         .set0_set(
                             raw_vk_buffer(&self.globals),
-                            raw_vk_buffer(&self.instances),
-                            raw_vk_buffer(&self.stops),
+                            raw_vk_buffer(self.instances.storage_buffer()),
+                            raw_vk_buffer(self.stops.storage_buffer()),
                             raw_vk_view(self.atlas.view()),
                         )
                         .map_err(|e| RenderError::Render(e.to_string()))?;
@@ -11450,6 +11756,7 @@ impl GpuRenderer {
                     })
                     .apply(
                         &self.device,
+                        &self.queue,
                         &mut encoder,
                         &surf.scratch[&surf.composition.scratch_slot(i, Target::Scratch(depth))],
                         (pass.region[2], pass.region[3]),
