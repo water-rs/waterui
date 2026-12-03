@@ -876,6 +876,8 @@ pub struct HydrolysisRenderer<E: crate::text::TextEngine> {
     #[cfg(hydrolysis_cherenkov)]
     frame_applied_filter_count: u32,
     #[cfg(hydrolysis_cherenkov)]
+    frame_pending_filter_count: u32,
+    #[cfg(hydrolysis_cherenkov)]
     frame_applied_filter_effect: Duration,
     /// CPU stage times accumulated by `flush_window_tree`, plus the GPU spans
     /// the render pass resolves; drained per pump by `take_frame_stage_times`.
@@ -2411,6 +2413,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             applied_filter_metrics: Arc::default(),
             #[cfg(hydrolysis_cherenkov)]
             frame_applied_filter_count: 0,
+            #[cfg(hydrolysis_cherenkov)]
+            frame_pending_filter_count: 0,
             #[cfg(hydrolysis_cherenkov)]
             frame_applied_filter_effect: Duration::ZERO,
             #[cfg(feature = "frame-profile")]

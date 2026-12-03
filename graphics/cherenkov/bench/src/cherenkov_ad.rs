@@ -543,6 +543,55 @@ pub type Cherenkov = Adapter<false>;
 /// The same scene adapter recording immutable pictures for cache measurements.
 pub type PictureCache = Adapter<true>;
 
+/// Zero-allocation wake signal used only while waiting for asynchronous native
+/// filter pipeline setup to complete before offscreen readback.
+struct FilterWake {
+    waiting: std::sync::atomic::AtomicBool,
+    woken: std::sync::atomic::AtomicBool,
+    lock: std::sync::Mutex<()>,
+    cv: std::sync::Condvar,
+}
+
+impl FilterWake {
+    fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            waiting: std::sync::atomic::AtomicBool::new(false),
+            woken: std::sync::atomic::AtomicBool::new(false),
+            lock: std::sync::Mutex::new(()),
+            cv: std::sync::Condvar::new(),
+        })
+    }
+
+    #[inline]
+    fn notify(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.waiting.load(Ordering::Acquire) {
+            return;
+        }
+        self.notify_slow();
+    }
+
+    #[cold]
+    fn notify_slow(&self) {
+        use std::sync::atomic::Ordering;
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.woken.store(true, Ordering::Release);
+        self.cv.notify_one();
+    }
+
+    #[cold]
+    fn wait_timeout(&self, timeout: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.woken.swap(false, Ordering::AcqRel) {
+            let _ = self.cv.wait_timeout(guard, timeout);
+            guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            self.woken.store(false, Ordering::Release);
+        }
+        drop(guard);
+    }
+}
+
 /// Recording policy is selected at compile time so the direct adapter's
 /// measured recording path has no runtime mode dispatch.
 pub struct Adapter<const PICTURES: bool> {
@@ -550,6 +599,8 @@ pub struct Adapter<const PICTURES: bool> {
     engine: GpuEngine<Gpu>,
     shared_device: SharedDevice,
     surface: Option<Surface<Gpu>>,
+    /// Zero-allocation wake signal for asynchronous native filter setup.
+    filter_wake: Option<std::sync::Arc<FilterWake>>,
     /// Registered fonts per `(blob hash, face index)`.
     fonts: HashMap<(ResourceHash, u32), cherenkov::Font>,
     /// Registered images per (blob hash, declared encoding), shader paints
@@ -1816,6 +1867,7 @@ impl<const PICTURES: bool> Adapter<PICTURES> {
             engine,
             shared_device,
             surface: None,
+            filter_wake: None,
             timings: Timings::default(),
             fonts: HashMap::new(),
             resources: convert::PaintResources::default(),
@@ -1890,12 +1942,15 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             convert::missing_api(&FRONT, f)
         })?;
         let size = (input.scene.width, input.scene.height);
+        let filter_wake = FilterWake::new();
+        let wake_handle = std::sync::Arc::clone(&filter_wake);
+        let wake = move || wake_handle.notify();
         let surface = match self.present.as_deref_mut() {
             Some(present) => {
                 let (target, textures) = TextureTarget::new(size);
                 let surface = self
                     .engine
-                    .surface(target, || {})
+                    .surface(target, wake)
                     .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?;
                 present.source =
                     Some(textures.try_recv().map_err(|e| {
@@ -1910,9 +1965,10 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             }
             None => self
                 .engine
-                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), || {})
+                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), wake)
                 .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?,
         };
+        self.filter_wake = Some(filter_wake);
         if let Some(present) = self.present.as_deref_mut() {
             // Announce the scene's declared headroom as a host display
             // would; the present pass reads it every frame (#97).
@@ -2105,7 +2161,34 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             readback && self.has_motion,
             render_error,
         )?;
-        let stats = self.engine.stats();
+        let mut stats = self.engine.stats();
+        if stats.filters_pending > 0 {
+            if let Some(wake) = &self.filter_wake {
+                wake.waiting
+                    .store(true, std::sync::atomic::Ordering::Release);
+            }
+            while stats.filters_pending > 0 {
+                if matches!(
+                    self.surface.as_ref().map(cherenkov::Surface::next_frame),
+                    Some(cherenkov::Next::Idle)
+                ) && let Some(wake) = &self.filter_wake
+                {
+                    wake.wait_timeout(std::time::Duration::from_secs(30));
+                }
+                self.timings.render_frame(
+                    &self.engine,
+                    &mut self.clock,
+                    frame,
+                    readback && self.has_motion,
+                    render_error,
+                )?;
+                stats = self.engine.stats();
+            }
+            if let Some(wake) = &self.filter_wake {
+                wake.waiting
+                    .store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
         let render_seconds = render_at.elapsed().as_secs_f64();
         self.awaiting_completion = Some(frame);
         let readback_at = std::time::Instant::now();

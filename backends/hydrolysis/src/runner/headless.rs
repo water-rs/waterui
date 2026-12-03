@@ -186,6 +186,8 @@ pub(super) struct HeadlessPlatformWindow {
     inner: OffscreenWindow<HeadlessSurface>,
     pending_events: VecDeque<InputEvent>,
     redraw_requested: Arc<AtomicBool>,
+    redraw_wake_tx: std::sync::mpsc::SyncSender<()>,
+    redraw_wake_rx: std::sync::mpsc::Receiver<()>,
     #[cfg(test)]
     pub(super) frame_wake_count: Rc<Cell<u32>>,
     #[cfg(test)]
@@ -227,6 +229,7 @@ impl HeadlessPlatformWindow {
         height: u32,
         color_format: HeadlessColorFormat,
     ) -> Self {
+        let (redraw_wake_tx, redraw_wake_rx) = std::sync::mpsc::sync_channel(1);
         Self {
             inner: OffscreenWindow::new(HeadlessSurface::on_painter_with_format(
                 painter,
@@ -236,6 +239,8 @@ impl HeadlessPlatformWindow {
             )),
             pending_events: VecDeque::new(),
             redraw_requested: Arc::new(AtomicBool::new(false)),
+            redraw_wake_tx,
+            redraw_wake_rx,
             #[cfg(test)]
             frame_wake_count: Rc::new(Cell::new(0)),
             #[cfg(test)]
@@ -277,7 +282,26 @@ impl HeadlessPlatformWindow {
     }
 
     pub(super) fn take_redraw_request(&self) -> bool {
+        while self.redraw_wake_rx.try_recv().is_ok() {}
         self.redraw_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Blocks until a host redraw wake fires (for example async filter setup
+    /// completion) or `timeout` elapses.
+    #[cfg(hydrolysis_cherenkov)]
+    pub(super) fn wait_for_redraw(&self, timeout: Duration) -> bool {
+        if self.redraw_requested.swap(false, Ordering::AcqRel) {
+            while self.redraw_wake_rx.try_recv().is_ok() {}
+            return true;
+        }
+        match self.redraw_wake_rx.recv_timeout(timeout) {
+            Ok(()) => {
+                self.redraw_requested.store(false, Ordering::Release);
+                while self.redraw_wake_rx.try_recv().is_ok() {}
+                true
+            }
+            Err(_) => self.redraw_requested.swap(false, Ordering::AcqRel),
+        }
     }
 
     /// Whether the device this window renders on was reported lost.
@@ -376,8 +400,10 @@ impl crate::platform::PaintedWindow for HeadlessPlatformWindow {
 
     fn host_redraw_handle(&self) -> Option<crate::renderer::HostRedraw> {
         let pending = Arc::clone(&self.redraw_requested);
+        let wake_tx = self.redraw_wake_tx.clone();
         Some(crate::renderer::HostRedraw::new(move || {
             pending.store(true, Ordering::Release);
+            let _ = wake_tx.try_send(());
         }))
     }
 
@@ -1801,6 +1827,11 @@ impl HeadlessRuntime {
         reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
     )]
     /// Pumps one frame with the frame instant pinned to `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capture_snapshot` is `true` and asynchronous GPU filter
+    /// compilation does not finish within the capture timeout.
     pub fn pump_at(&mut self, capture_snapshot: bool, at: Instant) -> HeadlessPumpResult {
         let frame_started_at = Instant::now();
         self.runtime.renderer.set_frame_instant(at);
@@ -1843,12 +1874,42 @@ impl HeadlessRuntime {
             || self.runtime.mode.is_pending()
             || self.runtime.platform.take_redraw_request();
         let mut render_result = should_render.then(|| {
-            render_window_with_capture(
+            let _ = self.runtime.platform.take_redraw_request();
+            let mut result = render_window_with_capture(
                 &mut self.runtime,
                 &self.env,
                 FrameReader::headless(capture_snapshot),
                 &mut || self.local_executor.drain(),
-            )
+            );
+            #[cfg(hydrolysis_cherenkov)]
+            if capture_snapshot && result.failed.is_none() && !self.runtime.platform.device_lost() {
+                let mut any_rebuilt = result.rebuilt;
+                let mut accumulated_work = result.profile.counters().frame_work();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while self.runtime.renderer.pending_filter_count() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "headless snapshot timed out waiting for {} pending filter(s)",
+                        self.runtime.renderer.pending_filter_count(),
+                    );
+                    let _ = self.runtime.platform.wait_for_redraw(remaining);
+                    result = render_window_with_capture(
+                        &mut self.runtime,
+                        &self.env,
+                        FrameReader::headless(true),
+                        &mut || self.local_executor.drain(),
+                    );
+                    any_rebuilt |= result.rebuilt;
+                    accumulated_work.accumulate(result.profile.counters().frame_work());
+                    if result.failed.is_some() || self.runtime.platform.device_lost() {
+                        break;
+                    }
+                }
+                result.rebuilt = any_rebuilt;
+                *result.profile.counters_mut().frame_work_mut() = accumulated_work;
+            }
+            result
         });
         // The popup renders below can rebuild too; `rebuilt` reports the OR
         // of every pass this pump ran, not only the main window's render.
@@ -1883,12 +1944,37 @@ impl HeadlessRuntime {
             if !(composite || popup.mode.is_pending() || redraw_requested) {
                 continue;
             }
-            let popup_result = render_window_with_capture(
+            let mut popup_result = render_window_with_capture(
                 popup,
                 &self.env,
                 FrameReader::headless(composite),
                 &mut || self.local_executor.drain(),
             );
+            #[cfg(hydrolysis_cherenkov)]
+            if composite && popup_result.failed.is_none() && !popup.platform.device_lost() {
+                let mut any_rebuilt = popup_result.rebuilt;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while popup.renderer.pending_filter_count() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "headless popup snapshot timed out waiting for {} pending filter(s)",
+                        popup.renderer.pending_filter_count(),
+                    );
+                    let _ = popup.platform.wait_for_redraw(remaining);
+                    popup_result = render_window_with_capture(
+                        popup,
+                        &self.env,
+                        FrameReader::headless(true),
+                        &mut || self.local_executor.drain(),
+                    );
+                    any_rebuilt |= popup_result.rebuilt;
+                    if popup_result.failed.is_some() || popup.platform.device_lost() {
+                        break;
+                    }
+                }
+                popup_result.rebuilt = any_rebuilt;
+            }
             rebuilt |= popup_result.rebuilt;
             if failure.is_none() {
                 failure = popup_result.failed;

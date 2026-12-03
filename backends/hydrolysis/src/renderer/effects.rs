@@ -157,4 +157,10 @@ impl<E: crate::text::TextEngine> crate::renderer::HydrolysisRenderer<E> {
             crate::renderer::frame::duration_micros_u64(self.frame_applied_filter_effect),
         )
     }
+
+    /// Filter passes still compiling asynchronously in the last rendered frame.
+    #[cfg(all(hydrolysis_cherenkov, not(target_arch = "wasm32")))]
+    pub(crate) const fn pending_filter_count(&self) -> u32 {
+        self.frame_pending_filter_count
+    }
 }

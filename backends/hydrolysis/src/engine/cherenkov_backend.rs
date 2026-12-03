@@ -302,6 +302,11 @@ impl<B: cherenkov::Backend> SurfaceCore<B> {
         Rc::downgrade(&self.surface)
     }
 
+    /// Filter passes still compiling asynchronously in the last rendered frame.
+    pub fn filters_pending(&self) -> u32 {
+        self.engine.stats().filters_pending
+    }
+
     /// Opens the renderer's frame: while the scope is held, the edits it
     /// makes to the surface before the frame's render wake no host, because
     /// that render draws them.
