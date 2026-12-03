@@ -263,10 +263,152 @@ fn bt2020_hlg_round_trips_through_the_published_equations() {
             HLG_A.mul_add(12.0f64.mul_add(light, -HLG_B).ln(), HLG_C)
         }
     });
-    // The reference takes Ys from the BT.2020 primaries' own luminance
-    // row, which matches Table 5's four-digit coefficients to about 1e-7:
-    // a few 1e-5 of a code here.
-    assert_codes(bt2020_video_codes(signal), [500.0, 448.0, 576.0], 1e-3);
+    assert_codes(bt2020_video_codes(signal), [500.0, 448.0, 576.0], 1e-9);
+}
+
+#[test]
+fn bt2020_primaries_map_to_display_p3_against_independent_chromaticities() {
+    // P010 video-range codes (294, 387, 960) sit near BT.2020 pure red
+    // (R' ≈ 0.9999, G' ≈ -0.0002, B' ≈ 0.0001). Expected linear Display P3
+    // is derived directly from CIE D65 (0.3127, 0.3290), BT.2020
+    // ((0.708, 0.292), (0.170, 0.797), (0.131, 0.046)), and Display P3
+    // ((0.680, 0.320), (0.265, 0.690), (0.150, 0.060)) xy chromaticities,
+    // independent of the oracle's own matrices.
+    let frame = uniform::<P010>(&[294 << 6; 4], &[[387 << 6, 960 << 6]]);
+    let color = YuvColor {
+        matrix: Matrix::Bt2020,
+        range: Range::Video,
+        siting: ChromaSiting::TOP_LEFT,
+        primaries: Primaries::Bt2020,
+        transfer: Transfer::Linear,
+    };
+    let p3 = the_pixel(&decode(&frame, &color).expect("decodes"));
+    let expected = [
+        1.343_426_962_051_571_7,
+        -0.065_464_209_642_343_05,
+        0.002_910_980_771_375_772,
+    ];
+    assert_codes(p3, expected, 1e-12);
+}
+
+#[test]
+fn full_range_p010_bt601_srgb_decodes_to_independent_p3_values() {
+    // Full-range P010 with non-zero luma (600, 400, 700):
+    // Y' = 600 / 1023, Cb = (400 - 512) / 1023, Cr = (700 - 512) / 1023.
+    // BT.601 (Kr = 0.299, Kb = 0.114), sRGB transfer, BT.709 primaries ->
+    // CIE XYZ -> Display P3 computed independently from xy chromaticities.
+    let frame = uniform::<P010>(&[600 << 6; 4], &[[400 << 6, 700 << 6]]);
+    let color = YuvColor {
+        matrix: Matrix::Bt601,
+        range: Range::Full,
+        siting: ChromaSiting::CENTERED,
+        primaries: Primaries::Bt709,
+        transfer: Transfer::Srgb,
+    };
+    let p3 = the_pixel(&decode(&frame, &color).expect("decodes"));
+    let expected = [
+        0.597_278_856_002_078_2,
+        0.223_300_146_089_520_4,
+        0.142_921_340_026_873_98,
+    ];
+    assert_codes(p3, expected, 1e-12);
+
+    // Linear segment of the sRGB EOTF (c <= 0.04045): Nv12 full-range grey 8.
+    let linear_grey = uniform::<Nv12>(&[8; 4], &[[128, 128]]);
+    let p3_grey = YuvColor {
+        matrix: Matrix::Bt601,
+        range: Range::Full,
+        siting: ChromaSiting::CENTERED,
+        primaries: Primaries::DisplayP3,
+        transfer: Transfer::Srgb,
+    };
+    let grey = the_pixel(&decode(&linear_grey, &p3_grey).expect("decodes"));
+    let expected_grey = (8.0 / 255.0) / 12.92;
+    assert_codes(grey, [expected_grey; 3], 1e-12);
+}
+
+#[test]
+fn odd_dimensions_clamp_and_interpolate_chroma_edges() {
+    // 5×3 luma needs ⌈5/2⌉ × ⌈3/2⌉ = 3×2 chroma samples.
+    let luma = [0u8; 15];
+    let chroma = [
+        [CB[0][0], CR[0][0]],
+        [CB[0][1], CR[0][1]],
+        [CB[0][2], CR[0][2]],
+        [CB[1][0], CR[1][0]],
+        [CB[1][1], CR[1][1]],
+        [CB[1][2], CR[1][2]],
+    ];
+    let frame = YuvFrame::<Nv12> {
+        width: 5,
+        height: 3,
+        luma: &luma,
+        chroma: &chroma,
+    };
+    let color_for = |siting| YuvColor {
+        matrix: Matrix::Bt709,
+        range: Range::Full,
+        siting,
+        primaries: Primaries::DisplayP3,
+        transfer: Transfer::Linear,
+    };
+
+    // Cosited on both axes: last luma column (4) and row (2) sit directly on
+    // chroma (2, 1), while luma (3, 1) averages chroma columns 1..=2 and rows 0..=1.
+    let top_left = decode(&frame, &color_for(ChromaSiting::TOP_LEFT)).expect("decodes");
+    assert_chroma(&top_left, 4, 2, [f64::from(CB[1][2]), f64::from(CR[1][2])]);
+    assert_chroma(
+        &top_left,
+        3,
+        1,
+        [
+            (f64::from(CB[0][1]) + f64::from(CB[0][2]) + f64::from(CB[1][1]) + f64::from(CB[1][2]))
+                / 4.0,
+            (f64::from(CR[0][1]) + f64::from(CR[0][2]) + f64::from(CR[1][1]) + f64::from(CR[1][2]))
+                / 4.0,
+        ],
+    );
+
+    // Centred on both axes: luma (4, 2) sits at chroma (1.75, 0.75) ->
+    // x weights 1/4 on col 1, 3/4 on col 2; y weights 1/4 on row 0, 3/4 on row 1.
+    let centered = decode(&frame, &color_for(ChromaSiting::CENTERED)).expect("decodes");
+    let blue_row0 = 0.25f64.mul_add(f64::from(CB[0][1]), 0.75 * f64::from(CB[0][2]));
+    let blue_row1 = 0.25f64.mul_add(f64::from(CB[1][1]), 0.75 * f64::from(CB[1][2]));
+    let red_row0 = 0.25f64.mul_add(f64::from(CR[0][1]), 0.75 * f64::from(CR[0][2]));
+    let red_row1 = 0.25f64.mul_add(f64::from(CR[1][1]), 0.75 * f64::from(CR[1][2]));
+    assert_chroma(
+        &centered,
+        4,
+        2,
+        [
+            0.25f64.mul_add(blue_row0, 0.75 * blue_row1),
+            0.25f64.mul_add(red_row0, 0.75 * red_row1),
+        ],
+    );
+}
+
+#[test]
+fn pq_clamps_super_white_and_footroom_codes() {
+    let color = YuvColor {
+        matrix: Matrix::Bt2020,
+        range: Range::Video,
+        siting: ChromaSiting::LEFT,
+        primaries: Primaries::Bt2020,
+        transfer: Transfer::Pq {
+            reference_white: 203.0,
+        },
+    };
+
+    // Studio-range super-white Y = 1019 gives Y' = 955 / 876 > 1.0; PQ clamps
+    // the signal to 1.0 (10_000 nits / reference_white).
+    let super_white = uniform::<P010>(&[1019 << 6; 4], &[[512 << 6, 512 << 6]]);
+    let white_p3 = the_pixel(&decode(&super_white, &color).expect("decodes"));
+    assert_codes(white_p3, [10_000.0 / 203.0; 3], 1e-9);
+
+    // Studio-range footroom Y = 16 gives Y' < 0.0; PQ clamps to 0.0.
+    let footroom = uniform::<P010>(&[16 << 6; 4], &[[512 << 6, 512 << 6]]);
+    let black_p3 = the_pixel(&decode(&footroom, &color).expect("decodes"));
+    assert_codes(black_p3, [0.0; 3], 1e-12);
 }
 
 #[test]
