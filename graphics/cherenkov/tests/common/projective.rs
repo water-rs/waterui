@@ -73,12 +73,12 @@ impl<'e, B: Backend + ProjectiveLayers> Scene<'e, B> {
         self.surface.update(|tx| edit(&mut tx[&self.layer]));
     }
 
-    fn render(&mut self) -> Result<Vec<[f32; 4]>, RenderError> {
+    fn render(&mut self) -> Result<cherenkov::Readback, RenderError> {
         self.frame += 1;
         self.engine.render(FrameTime::unpresented_at(
             self.start + Duration::from_millis(self.frame * 8),
         ))?;
-        Ok(self.surface.readback().expect("readback").pixels)
+        Ok(self.surface.readback().expect("readback"))
     }
 }
 
@@ -88,7 +88,7 @@ fn clear_pixel<B: Backend + ProjectiveLayers>(engine: &Engine<B>) -> [f32; 4] {
     let mut scene = Scene::<B>::new(engine, |e| {
         e.content(Picture::record(|_| {}));
     });
-    let pixels = scene.render().expect("clear");
+    let pixels = scene.render().expect("clear").pixels;
     assert_uniform(&pixels, pixels[0]);
     pixels[0]
 }
@@ -98,18 +98,9 @@ fn assert_uniform(pixels: &[[f32; 4]], want: [f32; 4]) {
     assert_close(pixels.as_flattened(), &want.repeat(pixels.len()));
 }
 
-/// A render as an image for the visual-equivalence comparison.
-fn image(pixels: &[[f32; 4]]) -> F32Image {
-    F32Image {
-        width: SIZE.0,
-        height: SIZE.1,
-        pixels: pixels.to_vec(),
-    }
-}
-
 /// Two renders are visually equivalent.
-fn assert_renders_match(reference: &[[f32; 4]], test: &[[f32; 4]]) {
-    assert_images_match(&image(reference), &image(test));
+fn assert_renders_match(reference: &cherenkov::Readback, test: &cherenkov::Readback) {
+    assert_images_match(&F32Image::from(reference), &F32Image::from(test));
 }
 
 /// An identity projection composes exactly like the affine layer, up to
@@ -153,8 +144,8 @@ pub fn hidden_and_edge_on_contribute_nothing<B: Backend + ProjectiveLayers>(
         ),
     ] {
         let mut scene = Scene::<B>::new(&engine, |e| edit(e));
-        let pixels = scene.render().expect(what);
-        assert_uniform(&pixels, clear);
+        let readback = scene.render().expect(what);
+        assert_uniform(&readback.pixels, clear);
     }
 }
 
@@ -227,7 +218,7 @@ pub fn cached_and_fresh_realizations_are_identical<B: Backend + ProjectiveLayers
     });
     let changed = warm.render().expect("changed content");
     assert_eq!(warm.engine.stats().projective_realized, 1);
-    assert_ne!(changed, again);
+    assert_ne!(changed.pixels, again.pixels);
 }
 
 /// A destructive blend keeps its operator domain — the projected layer
@@ -247,7 +238,7 @@ pub fn destructive_blend_keeps_its_operator_domain<B: Backend + ProjectiveLayers
     let a = affine.render().expect("affine");
     assert_renders_match(&a, &p);
     let clear = clear_pixel::<B>(&engine);
-    let at = |x: usize, y: usize| p[y * SIZE.0 as usize + x];
+    let at = |x: usize, y: usize| p.pixels[y * SIZE.0 as usize + x];
     // Inside the clip, below the content: cleared by the operator.
     assert_close(&at(20, 44), &[0.0; 4]);
     // Outside the clip: the parent is untouched.
@@ -338,7 +329,10 @@ pub fn image_replacement_reaches_local_images<B: Backend + ProjectiveLayers + Up
     image.replace(solid(green)).expect("replace");
     let after = replaced.render().expect("green");
     assert_eq!(replaced.engine.stats().projective_realized, 1);
-    assert_ne!(after, before, "the local image kept the replaced pixels");
+    assert_ne!(
+        after.pixels, before.pixels,
+        "the local image kept the replaced pixels"
+    );
 
     let mut fresh = Scene::<B>::new(&engine, |_| {});
     let image = engine.image(solid(green)).expect("image");
@@ -503,7 +497,7 @@ pub fn horizon_crossing_excludes_the_back_half_space<B: Backend + ProjectiveLaye
         .pivot(Vec2::new(16.0, 16.0))
         .tilt(tilt);
     });
-    let pixels = scene.render().expect("horizon");
+    let pixels = scene.render().expect("horizon").pixels;
     let clear = clear_pixel::<B>(&engine);
     // The pose, composed here from public constructors:
     // translate(16 + 16) · perspective · Ry(tilt.y) · Rx(tilt.x) ·

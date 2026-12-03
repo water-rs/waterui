@@ -2210,13 +2210,14 @@ mod macos {
     fn engine_parity(fixture: &Fixture, offscreen: &Surface<Gpu>, what: &str) {
         let engine = offscreen.readback().expect("engine composition");
         let system = fixture.system.composite(&fixture.host());
-        let image = |pixels: Vec<[f32; 4]>| cherenkov_oracle::F32Image {
-            width: SIZE.0,
-            height: SIZE.1,
-            pixels,
-        };
-        let (metrics, _) =
-            cherenkov_oracle::metrics::compare(&image(engine.pixels), &image(system));
+        let (metrics, _) = cherenkov_oracle::metrics::compare(
+            &cherenkov_oracle::F32Image::from(engine),
+            &cherenkov_oracle::F32Image {
+                width: SIZE.0,
+                height: SIZE.1,
+                pixels: system,
+            },
+        );
         assert!(
             metrics.flip_mean <= 0.05 && metrics.max_local_error <= 0.25,
             "{what} vs engine composition: {metrics:?}"

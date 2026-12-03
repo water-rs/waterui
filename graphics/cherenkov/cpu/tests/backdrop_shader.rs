@@ -84,12 +84,7 @@ fn render(engine: &Engine<Raster>, spec: BackdropSpec, effect: &Effect) -> F32Im
             .backdrop(sample(&surface));
     });
     engine.render(FrameTime::now()).expect("render");
-    let readback = surface.readback().expect("readback");
-    F32Image {
-        width: SIZE.0,
-        height: SIZE.1,
-        pixels: readback.pixels,
-    }
+    F32Image::from(surface.readback().expect("readback"))
 }
 
 fn assert_shader_matches(

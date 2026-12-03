@@ -393,14 +393,16 @@ fn exported_frame_roundtrips_through_import() -> Result<(), Box<dyn std::error::
     )?;
     draw(&reference);
     engine.render(FrameTime::now())?;
-    let expected = reference.readback()?.pixels;
+    let expected = reference.readback()?;
 
-    let image = |pixels: Vec<[f32; 4]>| cherenkov_oracle::F32Image {
-        width: SIZE,
-        height: SIZE,
-        pixels,
-    };
-    assert_images_match(&image(expected), &image(exported));
+    assert_images_match(
+        &cherenkov_oracle::F32Image::from(expected),
+        &cherenkov_oracle::F32Image {
+            width: SIZE,
+            height: SIZE,
+            pixels: exported,
+        },
+    );
 
     // The release cycle: the host returns the image with a sync file
     // (here, one that signals promptly). With one image in the pool, the
