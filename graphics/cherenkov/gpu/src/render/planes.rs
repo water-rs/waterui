@@ -123,6 +123,12 @@ pub trait Compositor {
         Self::expresses_transform(transform)
     }
 
+    /// Whether a hosted system layer clips its content to `clip`, in the
+    /// layer's own space, exactly.
+    fn hosts_clip(clip: &ShapeData) -> bool {
+        Self::expresses_clip(clip)
+    }
+
     /// Whether a hosted system layer carries an opacity below one.
     const HOSTS_OPACITY: bool;
 
@@ -887,10 +893,17 @@ fn mandatory_plane<C: Compositor>(
         if tree.projective_pose(id).is_some() || !expressed {
             return Err(Ineligible::Transform(id));
         }
+        let clip_expressed = |clip: &ShapeData| {
+            if hosted {
+                C::hosts_clip(clip)
+            } else {
+                C::expresses_clip(clip)
+            }
+        };
         if level
             .clip
             .as_ref()
-            .is_some_and(|clip| !C::expresses_clip(clip))
+            .is_some_and(|clip| !clip_expressed(clip))
         {
             return Err(Ineligible::Clip(id));
         }
