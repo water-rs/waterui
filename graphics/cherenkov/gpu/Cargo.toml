@@ -17,6 +17,7 @@ parallel = ["dep:rayon", "cherenkov/workers"]
 bench = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "1.0"
 rayon = { version = "1.12.0", default-features = false, optional = true }
 
 # Each native target renders through its one backend, the target table of
@@ -33,7 +34,6 @@ filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
 cherenkov = { version = "0.1.0", path = ".." }
 cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
 wgpu.workspace = true
-pollster = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
 kurbo = "0.13"
 skrifa = "0.48"

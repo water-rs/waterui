@@ -157,4 +157,17 @@ impl<E: crate::text::TextEngine> crate::renderer::HydrolysisRenderer<E> {
             crate::renderer::frame::duration_micros_u64(self.frame_applied_filter_effect),
         )
     }
+
+    /// Filter passes still compiling asynchronously in the last rendered frame.
+    #[cfg(hydrolysis_cherenkov)]
+    pub(crate) const fn pending_filter_count(&self) -> u32 {
+        self.frame_pending_filter_count
+    }
+
+    /// Combines the applied-filter count across staggered async-setup redraws
+    /// folded into one headless snapshot capture.
+    #[cfg(hydrolysis_cherenkov)]
+    pub(crate) const fn set_applied_filter_count(&mut self, count: u32) {
+        self.frame_applied_filter_count = count;
+    }
 }

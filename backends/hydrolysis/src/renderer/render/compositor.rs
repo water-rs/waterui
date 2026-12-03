@@ -291,6 +291,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         self.applied_filter_metrics.reset();
         let rendered = crate::engine::engine_await!(window.surface.render(self.frame_time()));
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
         self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);
         self.cherenkov_window = Some(window);
@@ -454,6 +455,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
     ) -> Result<(), FrameError> {
         let next = window.surface.completed(result)?;
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         #[cfg(feature = "frame-profile")]
         {
             let device = &context.shared_device.device;
@@ -480,6 +482,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         self.applied_filter_metrics.reset();
         let rendered = render(&mut window.surface);
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         #[cfg(feature = "frame-profile")]
         {
             let queue = &target.shared_device.queue;
@@ -552,6 +555,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         self.applied_filter_metrics.reset();
         let rendered = window.surface.render(self.frame_time()).await;
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
         self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);
         *window_slot = Some(window);
@@ -793,6 +797,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         // The raster applies each filter inside its bands: the frame reports
         // the filters it ran, with no encode leg of its own to time.
         self.frame_applied_filter_count = state.engine.stats().filters_applied;
+        self.frame_pending_filter_count = state.engine.stats().filters_pending;
         self.frame_applied_filter_effect = std::time::Duration::ZERO;
         self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
         self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);

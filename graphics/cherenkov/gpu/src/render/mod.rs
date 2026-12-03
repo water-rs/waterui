@@ -1313,7 +1313,7 @@ pub struct GpuRenderer {
     shaders: paint::Registry,
     filters: filter::Registry,
     /// The filter pipelines every registered effect on this device shares.
-    filter_pipelines: filtrate::PipelineCache,
+    filter_pipelines: std::rc::Rc<filtrate::PipelineCache>,
     /// The silhouette-morphology pipeline — `None` until a frame actually
     /// composes a shadow, so shadow-free engines pay nothing (#170).
     shadow_blur: Option<shadow::Blur>,
@@ -3172,9 +3172,9 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             backdrop_shaders: FxHashMap::default(),
             content_shaders: FxHashMap::default(),
             filters: filter::Registry::default(),
-            filter_pipelines: filtrate::PipelineCache::with_driver_cache(
+            filter_pipelines: std::rc::Rc::new(filtrate::PipelineCache::with_driver_cache(
                 pipeline_cache.handle.clone(),
-            ),
+            )),
             shadow_blur: None,
             resolve: None,
             reduce: None,
@@ -3547,7 +3547,9 @@ pub async fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineErr
         content_shaders: FxHashMap::default(),
         lazy_modules: FxHashMap::default(),
         filters: filter::Registry::default(),
-        filter_pipelines: filtrate::PipelineCache::with_driver_cache(pipeline_cache.handle.clone()),
+        filter_pipelines: std::rc::Rc::new(filtrate::PipelineCache::with_driver_cache(
+            pipeline_cache.handle.clone(),
+        )),
         shadow_blur: None,
         resolve: None,
         reduce: None,
@@ -5358,6 +5360,12 @@ impl GpuRenderer {
             // Set once the encode has consumed the filters' redraw
             // requests (`SurfaceWakes::set`).
             self.update_filter_activity();
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.filters.has_preparing() {
+                stats.filters_pending = stats
+                    .filters_pending
+                    .max(self.count_pending_filters(frame.surfaces));
+            }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
             if self.timestamps && self.frame_pass_count > 0 {
@@ -5389,6 +5397,7 @@ impl GpuRenderer {
         let origin = *self.origin.get_or_insert(instant);
         self.frame_count += 1;
         self.drain_timestamps();
+        self.filters.poll_preparing(&self.pipeline_cache);
         #[cfg(all(unix, not(target_vendor = "apple")))]
         self.flush_native_releases();
         self.plane_only.clear();
@@ -5427,6 +5436,9 @@ impl GpuRenderer {
         }
         dirty.truncate(full);
         if dirty.is_empty() {
+            if self.filters.has_preparing() {
+                stats.filters_pending = self.count_pending_filters(frame.surfaces);
+            }
             diag::set_phase("present");
             return self.present_windows(frame);
         }
@@ -5533,6 +5545,12 @@ impl GpuRenderer {
             // Set once the encode has consumed the filters' redraw
             // requests (`SurfaceWakes::set`).
             self.update_filter_activity();
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.filters.has_preparing() {
+                stats.filters_pending = stats
+                    .filters_pending
+                    .max(self.count_pending_filters(frame.surfaces));
+            }
             stats.phases.encode_seconds = t.elapsed().as_secs_f64();
             stats.frame = Some(frame.id);
             if self.timestamps && self.frame_pass_count > 0 {
@@ -5609,6 +5627,28 @@ impl GpuRenderer {
         }
         self.filters.set_surfaces(&uses);
     }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn count_pending_filters(&self, surfaces: &[cherenkov::SurfaceFrame<'_>]) -> u32 {
+        let count = surfaces
+            .iter()
+            .filter_map(|sf| self.surfaces.get(&sf.id))
+            .flat_map(|surface| {
+                surface.frame.filters.iter().map(|(_, id)| *id).chain(
+                    surface.composed.iter().flat_map(|key| {
+                        projective_entry(&surface.projective, *key)
+                            .deps
+                            .filters
+                            .iter()
+                            .copied()
+                    }),
+                )
+            })
+            .filter(|key| self.filters.is_preparing(*key))
+            .count();
+        u32::try_from(count).unwrap_or(u32::MAX)
+    }
+
     pub fn add_filter(&mut self, id: cherenkov::FilterId, source: Box<dyn filter::Source>) {
         self.filters.add(filter::FilterKey::Layer(id.raw()), source);
     }
@@ -11443,16 +11483,13 @@ impl GpuRenderer {
                         )
                     })
                 });
-                self.filters.apply(
+                match self.filters.apply(
                     *filter,
-                    &filtrate::EffectContext {
-                        device: &self.device,
-                        queue: &self.queue,
-                        input_format: capture.texture.format(),
-                        output_format: capture.texture.format(),
-                        pipelines: &self.filter_pipelines,
-                    },
+                    &self.device,
+                    &self.queue,
+                    &self.filter_pipelines,
                     filter::Scope {
+                        #[cfg(not(target_arch = "wasm32"))]
                         cache: &self.pipeline_cache,
                         target: capture,
                         size: (pass.region[2], pass.region[3]),
@@ -11461,8 +11498,16 @@ impl GpuRenderer {
                     },
                     timing,
                     &mut encoder,
-                )?;
-                stats.filters_applied += u32::from(matches!(filter, filter::FilterKey::Layer(_)));
+                )? {
+                    filter::ApplyOutcome::Applied => {
+                        stats.filters_applied +=
+                            u32::from(matches!(filter, filter::FilterKey::Layer(_)));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    filter::ApplyOutcome::Pending => {
+                        stats.filters_pending += 1;
+                    }
+                }
             }
             // A levelled group's pyramid: each level reduces the filtered
             // level above by the group's kernel (`CapturePyramid`), the

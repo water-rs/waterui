@@ -1,12 +1,16 @@
 //! Backdrop groups: bounded f16 captures sampled by member layers.
 
 use std::error::Error;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::mpsc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::Duration;
 
 use cherenkov::kurbo::{Affine, Circle, Ellipse, Rect, RoundedRect};
 use cherenkov::{__engine_fn as split_fn, __engine_test as split_test, __engine_wait as wait};
 use cherenkov::{
     BackdropOuter, BackdropShaderSource, BackdropSpec, BackdropUnion, Bytes, Draw, Engine,
-    FrameTime, Offscreen, OffscreenFormat, Pressure, RenderError, WorkingColor,
+    FrameTime, Next, Offscreen, OffscreenFormat, Pressure, RenderError, WorkingColor,
 };
 use cherenkov_gpu::{Gpu, GpuConfig};
 use cherenkov_oracle::metrics::{assert_f16_close, assert_images_match};
@@ -87,10 +91,58 @@ fn unfiltered_member_samples_what_is_behind_it() -> Result<(), Box<dyn std::erro
 }
 }
 
+struct WakeSignal {
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: mpsc::Receiver<()>,
+}
+
+fn wake_signal() -> (impl Fn() + Send + Sync + 'static, WakeSignal) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = mpsc::channel();
+        (
+            move || {
+                let _ = tx.send(());
+            },
+            WakeSignal { rx },
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (|| {}, WakeSignal {})
+    }
+}
+
+split_fn! {
+fn render_until_filters_ready(
+    engine: &Engine<Gpu>,
+    wake: &WakeSignal,
+    time: FrameTime,
+) -> Result<Next, RenderError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    while wake.rx.try_recv().is_ok() {}
+    let mut next = wait!(engine.render(time))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    while engine.stats().filters_pending > 0 {
+        if matches!(next, Next::Idle) {
+            wake.rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("async filter setup should wake the surface");
+        }
+        while wake.rx.try_recv().is_ok() {}
+        next = engine.render(time)?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = wake;
+    Ok(next)
+}
+}
+
 split_test! {
 fn blurred_backdrop_keeps_extended_range() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let group = surface.backdrop_group(
         filtrate::filters::GaussianBlur::new(4.0f32),
         cherenkov::CaptureScale::FULL,
@@ -112,7 +164,7 @@ fn blurred_backdrop_keeps_extended_range() -> Result<(), Box<dyn std::error::Err
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let readback = wait!(surface.readback())?;
     // HDR whites survive the capture, blur and sampling unclamped: the
     // blur's support stays inside the left half at x=16.
@@ -142,7 +194,8 @@ split_test! {
 /// with the group.
 fn filtered_group_reports_its_chain_targets() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let group = surface.backdrop_group(
         filtrate::filters::GaussianBlur::new(4.0f32),
         cherenkov::CaptureScale::FULL,
@@ -160,7 +213,7 @@ fn filtered_group_reports_its_chain_targets() -> Result<(), Box<dyn std::error::
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let memory = wait!(engine.memory())?;
     // footprint = ceil(4 * 4) = 16 → region (8-16..56+16) ∩ 0..64 = 64×64.
     // The chain holds an input/output pair at the capture's format plus
@@ -183,7 +236,8 @@ split_test! {
 /// the registry's io pair (#2765); the next frame recreates them.
 fn trim_drops_the_chain_targets() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let group = surface.backdrop_group(
         filtrate::filters::GaussianBlur::new(4.0f32),
         cherenkov::CaptureScale::FULL,
@@ -201,7 +255,7 @@ fn trim_drops_the_chain_targets() -> Result<(), Box<dyn std::error::Error>> {
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     // footprint = ceil(4 * 4) = 16 → region (8-16..56+16) ∩ 0..64 = 64×64.
     // The io pair alone would be two targets; the blur's shared
     // intermediate puts the chain above it.
@@ -479,7 +533,8 @@ fn member_sample_is_attenuated_by_layer_opacity() -> Result<(), Box<dyn std::err
 // clip's coverage are both observable. `filter` gives the member a
 // red↔blue swap or an identity filter.
 fn render(engine: &Engine<Gpu>, opacity: f32, filter: Option<[f32; 12]>, blend: cherenkov::BlendMode) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
-        let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), || {}))?;
+        let (wake, signal) = wake_signal();
+        let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), wake))?;
         let group = surface.backdrop_group(
             filtrate::filters::ColorMatrix(SWAP),
             cherenkov::CaptureScale::FULL,
@@ -517,7 +572,7 @@ fn render(engine: &Engine<Gpu>, opacity: f32, filter: Option<[f32; 12]>, blend: 
                 );
             }));
         });
-        wait!(engine.render(FrameTime::now()))?;
+        wait!(render_until_filters_ready(engine, &signal, FrameTime::now()))?;
         Ok(wait!(surface.readback())?)
     }
     }
@@ -1319,7 +1374,8 @@ fn reduced_capture_composes_clip_only_levels_before_resolving()
 split_test! {
 fn reduced_blur_counts_its_footprint_in_capture_texels() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let half = cherenkov::CaptureScale::new(0.5)?;
     let group = surface.backdrop_group(filtrate::filters::GaussianBlur::new(2.0f32), half);
     let glass = surface.layer();
@@ -1339,7 +1395,7 @@ fn reduced_blur_counts_its_footprint_in_capture_texels() -> Result<(), Box<dyn s
             .clip(Rect::new(8.0, 8.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let readback = wait!(surface.readback())?;
     // σ = 2 texels is 4 device pixels: HDR whites survive the resolve,
     // blur and sampling unclamped, and the step blurs to its mean.
@@ -1482,7 +1538,8 @@ fn staged_resolves_share_the_surface_staging_texture() -> Result<(), Box<dyn std
         alloc_diag: Some(sink.clone()),
         ..Default::default()
     }))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let half = cherenkov::CaptureScale::new(0.5)?;
     // Each painted group's filter swaps the capture's red and blue
     // channels, so a missing composite or a zeroed staging changes the
@@ -1546,7 +1603,7 @@ fn staged_resolves_share_the_surface_staging_texture() -> Result<(), Box<dyn std
             .clip(Rect::new(8.0, 8.0, 24.0, 24.0))
             .backdrop(small.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     assert!(engine.stats().frame.is_some(), "the frame drew");
     assert_eq!(staging_grows(&sink), vec![(0, 22 * 22 * 8)]);
     let readback = wait!(surface.readback())?;
@@ -1578,7 +1635,7 @@ fn staged_resolves_share_the_surface_staging_texture() -> Result<(), Box<dyn std
             .clip(Rect::new(4.0, 4.0, 60.0, 60.0))
             .backdrop(big.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     assert!(engine.stats().frame.is_some(), "the frame drew");
     assert_eq!(staging_grows(&sink), vec![(22 * 22 * 8, 62 * 62 * 8)]);
     // Each painted member shows what its capture saw, permuted by the
@@ -1715,7 +1772,8 @@ fn blurred_edge_rows(
     engine: &Engine<Gpu>,
     scale: f32,
 ) -> Result<EdgeRows, Box<dyn std::error::Error>> {
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let blur = || filtrate::filters::GaussianBlur::new(2.0f32);
     let spec = cherenkov::BackdropSpec::from(cherenkov::CaptureScale::new(scale)?);
     let linear = surface.backdrop_group(blur(), spec);
@@ -1744,7 +1802,7 @@ fn blurred_edge_rows(
             .clip(Rect::new(8.0, 38.0, 56.0, 62.0))
             .backdrop(encoded.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(engine, &signal, FrameTime::now()))?;
     let readback = wait!(surface.readback())?;
     let row = |y: usize| (16..48).map(|x| pixel(&readback, x, y)).collect();
     Ok((row(8), row(50)))
@@ -1806,7 +1864,8 @@ fn staged_resolves_use_one_staging_per_format() -> Result<(), Box<dyn std::error
         alloc_diag: Some(sink.clone()),
         ..Default::default()
     }))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let identity = engine.filter(filtrate::filters::ColorMatrix([
         1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
     ]));
@@ -1873,7 +1932,7 @@ fn staged_resolves_use_one_staging_per_format() -> Result<(), Box<dyn std::error
             .clip(Rect::new(36.0, 36.0, 60.0, 60.0))
             .backdrop(scratch_group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     assert!(engine.stats().frame.is_some(), "the frame drew");
     // One grow per slot: the part-copying capture's f16 staging at
     // its 22² device rect, then the scratch-copying capture's rgba8
@@ -2062,7 +2121,8 @@ fn deep_level_reads_are_independent_of_the_other_members()
 -> Result<(), Box<dyn std::error::Error>> {
     split_fn! {
 fn render(engine: &Engine<Gpu>, with_plain: bool) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
-        let surface = wait!(engine.surface(Offscreen::new((1024, 64), OffscreenFormat::LinearF16), || {}))?;
+        let (wake, signal) = wake_signal();
+        let surface = wait!(engine.surface(Offscreen::new((1024, 64), OffscreenFormat::LinearF16), wake))?;
         let spec = cherenkov::BackdropSpec::new(
             cherenkov::CaptureScale::new(0.25)?,
             cherenkov::CaptureLevels::new(5)?,
@@ -2096,7 +2156,7 @@ fn render(engine: &Engine<Gpu>, with_plain: bool) -> Result<cherenkov::Readback,
                     .backdrop(group.sample());
             }
         });
-        wait!(engine.render(FrameTime::now()))?;
+        wait!(render_until_filters_ready(engine, &signal, FrameTime::now()))?;
         Ok(wait!(surface.readback())?)
     }
     }
@@ -3242,9 +3302,10 @@ fn masked_ancestor_isolation(
     mode: u32,
 ) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let (wake, signal) = wake_signal();
     let surface = wait!(engine.surface(
         Offscreen::new((48, 40), OffscreenFormat::LinearF32),
-        || {},
+        wake,
     ))?;
     let identity = engine.filter(filtrate::filters::ColorMatrix([
         1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
@@ -3323,7 +3384,7 @@ fn masked_ancestor_isolation(
             .backdrop(group.sample())
             .opacity(0.5f32);
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     Ok(wait!(surface.readback())?)
 }
 }
@@ -4358,9 +4419,10 @@ split_fn! {
 /// the passes its frame recorded.
 fn faded_glass_reference(fade: Option<f32>) -> Result<(cherenkov::Readback, u32), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let _scene = faded_glass(&surface, fade);
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let passes = engine.stats().passes;
     Ok((wait!(surface.readback())?, passes))
 }
@@ -4371,13 +4433,14 @@ split_test! {
 /// included, and shows again when its opacity rises.
 fn a_layer_at_opacity_zero_skips_its_content_and_its_captures() -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let scene = faded_glass(&surface, Some(0.0));
     for opacity in [0.0_f32, 0.5, 0.0, 1.0] {
         surface.update(|tx| {
             tx[&scene.layer].opacity(opacity);
         });
-        wait!(engine.render(FrameTime::now()))?;
+        wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
         let passes = engine.stats().passes;
         let actual = wait!(surface.readback())?;
         // At opacity 0 the reference has no faded layer.
@@ -4397,7 +4460,8 @@ split_fn! {
 /// layer at opacity 0 when `hidden`, else left out; the second shown.
 fn hidden_capture_point(hidden: bool) -> Result<cherenkov::Readback, Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((64, 64), OffscreenFormat::LinearF16), wake))?;
     let group = surface.backdrop_group(
         filtrate::filters::GaussianBlur::new(3.0f32),
         cherenkov::CaptureScale::FULL,
@@ -4419,7 +4483,7 @@ fn hidden_capture_point(hidden: bool) -> Result<cherenkov::Readback, Box<dyn std
             .clip(Rect::new(8.0, 32.0, 56.0, 56.0))
             .backdrop(group.sample());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     Ok(wait!(surface.readback())?)
 }
 }

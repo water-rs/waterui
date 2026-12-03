@@ -550,6 +550,9 @@ pub struct Adapter<const PICTURES: bool> {
     engine: GpuEngine<Gpu>,
     shared_device: SharedDevice,
     surface: Option<Surface<Gpu>>,
+    /// Surface wake receiver so headless renders can wait for asynchronous
+    /// native filter setup to complete before readback.
+    wake_rx: Option<std::sync::mpsc::Receiver<()>>,
     /// Registered fonts per `(blob hash, face index)`.
     fonts: HashMap<(ResourceHash, u32), cherenkov::Font>,
     /// Registered images per (blob hash, declared encoding), shader paints
@@ -1816,6 +1819,7 @@ impl<const PICTURES: bool> Adapter<PICTURES> {
             engine,
             shared_device,
             surface: None,
+            wake_rx: None,
             timings: Timings::default(),
             fonts: HashMap::new(),
             resources: convert::PaintResources::default(),
@@ -1890,12 +1894,16 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             convert::missing_api(&FRONT, f)
         })?;
         let size = (input.scene.width, input.scene.height);
+        let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+        let wake = move || {
+            let _ = wake_tx.send(());
+        };
         let surface = match self.present.as_deref_mut() {
             Some(present) => {
                 let (target, textures) = TextureTarget::new(size);
                 let surface = self
                     .engine
-                    .surface(target, || {})
+                    .surface(target, wake)
                     .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?;
                 present.source =
                     Some(textures.try_recv().map_err(|e| {
@@ -1910,9 +1918,10 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             }
             None => self
                 .engine
-                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), || {})
+                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), wake)
                 .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?,
         };
+        self.wake_rx = Some(wake_rx);
         if let Some(present) = self.present.as_deref_mut() {
             // Announce the scene's declared headroom as a host display
             // would; the present pass reads it every frame (#97).
@@ -2098,6 +2107,9 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             ));
         }
         let render_at = std::time::Instant::now();
+        if let Some(rx) = &self.wake_rx {
+            while rx.try_recv().is_ok() {}
+        }
         self.timings.render_frame(
             &self.engine,
             &mut self.clock,
@@ -2105,6 +2117,25 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             readback && self.has_motion,
             render_error,
         )?;
+        while self.engine.stats().filters_pending > 0 {
+            if matches!(
+                self.surface.as_ref().map(cherenkov::Surface::next_frame),
+                Some(cherenkov::Next::Idle)
+            ) && let Some(rx) = &self.wake_rx
+            {
+                let _ = rx.recv_timeout(std::time::Duration::from_secs(30));
+            }
+            if let Some(rx) = &self.wake_rx {
+                while rx.try_recv().is_ok() {}
+            }
+            self.timings.render_frame(
+                &self.engine,
+                &mut self.clock,
+                frame,
+                readback && self.has_motion,
+                render_error,
+            )?;
+        }
         let stats = self.engine.stats();
         let render_seconds = render_at.elapsed().as_secs_f64();
         self.awaiting_completion = Some(frame);

@@ -229,6 +229,64 @@ async fn acquire_frame(
 #[cfg(hydrolysis_gpu_painter)]
 type AcquiredFrame = (SurfaceFrame, GpuGeneration, wgpu::TextureFormat);
 
+#[cfg(all(hydrolysis_gpu_painter, not(target_arch = "wasm32")))]
+struct FilterSetupWake {
+    notified: std::sync::atomic::AtomicBool,
+    waker: std::sync::Mutex<Option<core::task::Waker>>,
+}
+
+#[cfg(all(hydrolysis_gpu_painter, not(target_arch = "wasm32")))]
+impl FilterSetupWake {
+    const fn new() -> Self {
+        Self {
+            notified: std::sync::atomic::AtomicBool::new(false),
+            waker: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn clear(&self) {
+        self.notified
+            .store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    fn wake(&self) {
+        self.notified
+            .store(true, std::sync::atomic::Ordering::Release);
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+
+    async fn wait(&self) {
+        core::future::poll_fn(|cx| {
+            if self
+                .notified
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                return core::task::Poll::Ready(());
+            }
+            *self
+                .waker
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(cx.waker().clone());
+            if self
+                .notified
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                core::task::Poll::Ready(())
+            } else {
+                core::task::Poll::Pending
+            }
+        })
+        .await;
+    }
+}
+
 #[cfg(hydrolysis_gpu_painter)]
 #[expect(
     clippy::future_not_send,
@@ -242,15 +300,42 @@ async fn rasterize_gpu(
     height: u32,
 ) -> Result<Vec<u8>, RenderError> {
     let (frame, generation, format) = acquire_frame(context, surface, width, height).await?;
-    crate::engine::engine_await!(renderer.render_generation_to_texture(
-        &generation,
-        frame.texture(),
-        format,
-        (width, height),
-        cherenkov_record::WorkingColor::TRANSPARENT,
-    ))
-    .map_err(render_failure)?;
-    renderer.frame_work_counters_mut().gpu_submissions += 1;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let wake = std::sync::Arc::new(FilterSetupWake::new());
+        let signal = std::sync::Arc::clone(&wake);
+        renderer.set_host_redraw_handle(crate::renderer::HostRedraw::new(move || {
+            signal.wake();
+        }));
+        loop {
+            wake.clear();
+            crate::engine::engine_await!(renderer.render_generation_to_texture(
+                &generation,
+                frame.texture(),
+                format,
+                (width, height),
+                cherenkov_record::WorkingColor::TRANSPARENT,
+            ))
+            .map_err(render_failure)?;
+            renderer.frame_work_counters_mut().gpu_submissions += 1;
+            if renderer.pending_filter_count() == 0 {
+                break;
+            }
+            wake.wait().await;
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        crate::engine::engine_await!(renderer.render_generation_to_texture(
+            &generation,
+            frame.texture(),
+            format,
+            (width, height),
+            cherenkov_record::WorkingColor::TRANSPARENT,
+        ))
+        .map_err(render_failure)?;
+        renderer.frame_work_counters_mut().gpu_submissions += 1;
+    }
 
     let mut borrowed = surface.borrow_mut();
     let surface = borrowed
