@@ -25,7 +25,7 @@ shaders = ["dep:cherenkov-shader", "dep:filtrate"]
 cherenkov-shader = { version = "0.1.0", path = "../shader", features = ["lanes"], optional = true }
 filtrate = { version = "0.2.1", path = "../../filtrate", default-features = false, features = ["lanes"], optional = true }
 arrayvec = "0.7"
-cherenkov = { version = "0.1.0", path = "..", features = ["workers"] }
+cherenkov = { version = "0.1.0", path = "..", features = ["workers", "colr"] }
 cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
 fearless_simd = { version = "1.1", default-features = false, features = ["std"] }
 filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }

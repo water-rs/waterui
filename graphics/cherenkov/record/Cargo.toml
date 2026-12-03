@@ -14,6 +14,8 @@ categories = ["graphics", "rendering"]
 serde = ["dep:serde", "color/serde", "kurbo/serde"]
 # Compile-time and constructor-time WGSL validation for shader paints via naga.
 validate = ["dep:cherenkov-shader"]
+# Foreground-independent COLRv1 paint-graph decoding via skrifa.
+colr = ["dep:skrifa"]
 
 [dependencies]
 cherenkov-shader = { version = "0.1.0", path = "../shader", optional = true }
@@ -25,6 +27,7 @@ kurbo = "0.13.1"
 nami-core = { version = "0.6", features = ["kurbo"] }
 rustc-hash = "2"
 serde = { version = "1", features = ["derive", "rc"], optional = true }
+skrifa = { version = "0.48", optional = true }
 thiserror = "2"
 waterui-contract.workspace = true
 # The curve and spring evaluator WaterUI's core shares, so both sides sample
