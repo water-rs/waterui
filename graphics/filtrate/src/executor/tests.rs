@@ -461,8 +461,8 @@ fn the_reference_program_materializes_every_spatial_stage() {
         stages,
         [
             (0..1, None),
-            (1..2, Some(SamplerFilter::Point)),
-            (2..3, Some(SamplerFilter::Point)),
+            (1..2, Some(SamplerFilter::Filtered)),
+            (2..3, Some(SamplerFilter::Filtered)),
             (3..5, None),
         ]
     );
@@ -569,6 +569,9 @@ fn evaluate(stage: &ColorStage, params: &[f32], colour: [f32; 4]) -> [f32; 4] {
                     .map(|source| match *source {
                         ParamSource::Param(index) | ParamSource::Length(index) => {
                             Value::Float(params[index])
+                        }
+                        ParamSource::Frame { base, component } => {
+                            Value::Float(params[base + usize::from(component)])
                         }
                         ParamSource::Constant(&[value]) => Value::Float(value),
                         ParamSource::Constant(values) => Value::vec(values),
@@ -1597,27 +1600,27 @@ fn gpu_folded_chain_matches_the_unfolded_chain() {
     let size = (16, 16);
     let rgba = create_test_input_rgba(size.0, size.1);
     // A colour prefix followed by a spatial stage: the composer folds the
-    // prefix into the stage's samples — here through the `load` helper box
-    // blur samples with — so the folded program is one pass where the plain
+    // prefix into the stage's samples — here through the `load` helper sharpen
+    // samples with — so the folded program is one pass where the plain
     // one is two.
     let unfolded = run(
         &gpu,
-        filters::Brightness(0.1_f32).then(filters::Blur(1.0_f32)),
+        filters::Brightness(0.1_f32).then(filters::Sharpen(1.0_f32)),
         size,
         &rgba,
     );
-    let mut executor = Executor::new(filters::Brightness(0.1_f32).then(filters::Blur(1.0_f32)));
+    let mut executor = Executor::new(filters::Brightness(0.1_f32).then(filters::Sharpen(1.0_f32)));
     setup_folded(&gpu, &mut executor);
-    // Box blur is separable (two spatial stages): the colour prefix folds
-    // into the first; the second stays a plain segment.
+    let stages = executor
+        .gpu
+        .as_ref()
+        .expect("setup succeeded")
+        .segment_stages();
+    assert_eq!(stages.len(), 1);
     assert_eq!(
-        executor
-            .gpu
-            .as_ref()
-            .expect("setup succeeded")
-            .segment_stages(),
-        [0..2, 2..3],
-        "the colour prefix folded into the blur's samples"
+        stages[0],
+        0..2,
+        "the colour prefix folded into the spatial stage's samples"
     );
     let folded = render_rgba8(&gpu, &mut executor, size, &rgba);
     metrics::assert_unorm8_close(&folded, &unfolded);
@@ -2176,6 +2179,11 @@ const F16_ONE_PASS: f64 = 1.0;
 /// writing `Rgba16Float` once.
 const F16_SEPARABLE: f64 = 2.0;
 
+/// Steps for a separable bilinear-paired Gaussian pass in the working space:
+/// two `Rgba16Float` writes plus hardware 8-bit sub-texel bilinear phase
+/// quantization (`<= 1/512` of each adjacent-tap difference per paired sample).
+const F16_SEPARABLE_BILINEAR: f64 = 6.0;
+
 /// Steps for a separable stage in encoded sRGB. The route runs `to_srgb`,
 /// the horizontal stage, the vertical stage and `from_srgb`: three
 /// writes of encoded values, which decoding amplifies by up to sRGB's
@@ -2259,7 +2267,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
     let size = (23_usize, 17_usize);
     let input = premultiplied_input(size);
     let gaussian = filters::GaussianBlur::new(1.7_f32);
-    assert_f16_matches_cpu(&gpu, gaussian, (23, 17), &input, F16_SEPARABLE);
+    assert_f16_matches_cpu(&gpu, gaussian, (23, 17), &input, F16_SEPARABLE_BILINEAR);
     let encoded = gaussian.in_space(OperatingSpace::Srgb);
     assert_f16_matches_cpu(&gpu, encoded, (23, 17), &input, F16_SEPARABLE_SRGB);
     let box_blur = filters::Blur(2.0_f32);
@@ -2294,7 +2302,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
         (crossing - 16.0).abs() < 0.05,
         "the sRGB blur crosses encoded half at {crossing}, not at the edge"
     );
-    let blurred = assert_f16_matches_cpu(&gpu, gaussian, (32, 3), &step, F16_SEPARABLE);
+    let blurred = assert_f16_matches_cpu(&gpu, gaussian, (32, 3), &step, F16_SEPARABLE_BILINEAR);
     let crossing = encoded_half_crossing(&blurred[middle]);
     assert!(
         crossing < 15.0,
@@ -3431,4 +3439,105 @@ fn an_unstretched_frame_reads_nothing_beyond_its_own_texel() {
         filtrate_core::SpatialFilter::footprint(&filter),
         Footprint::ZERO
     );
+}
+
+#[test]
+fn overscroll_stretch_with_input_transform_matches_precomposed_frame() {
+    struct Case {
+        label: &'static str,
+        world: [f32; 6],
+        size: [f32; 2],
+        stretch: [f32; 2],
+    }
+
+    let gpu = create_test_device();
+    let local_origin = [2.0_f32, 3.0];
+    let local_frame = [1.0, 0.0, 0.0, 1.0, local_origin[0], local_origin[1]];
+    let transforms = [
+        Case {
+            label: "scaled and translated",
+            world: [2.0, 0.0, 0.0, 2.0, 4.0, 6.0],
+            size: [16.0, 30.0],
+            stretch: [0.0, 0.25],
+        },
+        Case {
+            label: "rotated and translated",
+            world: [0.0, 1.0, -1.0, 0.0, 36.0, 6.0],
+            size: [50.0, 28.0],
+            stretch: [0.2, -0.15],
+        },
+    ];
+    let image_size = (40_usize, 72_usize);
+    let tex_size = (40_u32, 72_u32);
+    let ramp = stretch_ramp(image_size);
+    let input_texture = upload_f16(&gpu, tex_size, &ramp);
+
+    for Case {
+        label,
+        world,
+        size,
+        stretch,
+    } in transforms
+    {
+        let local_filter = filters::OverscrollStretch {
+            frame: local_frame,
+            size,
+            stretch,
+        };
+        let composed_filter = filters::OverscrollStretch {
+            frame: filtrate_core::compose_affine(world, local_frame),
+            size,
+            stretch,
+        };
+        let mut local_exec = Executor::new(local_filter);
+        let mut composed_exec = Executor::new(composed_filter);
+        local_exec.set_transform(world);
+        assert_eq!(
+            local_exec.footprint((40.0, 72.0)),
+            composed_exec.footprint((40.0, 72.0)),
+            "{label}: set_transform must scale footprint identically to pre-composed frame"
+        );
+        setup_format(
+            &gpu,
+            &mut local_exec,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        setup_format(
+            &gpu,
+            &mut composed_exec,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let out_local = texture_format(
+            &gpu,
+            tex_size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let out_composed = texture_format(
+            &gpu,
+            tex_size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        local_exec
+            .render(
+                &frame_input(&gpu, &input_texture, Duration::ZERO).with_transform(world),
+                &frame_output(&gpu, &out_local),
+            )
+            .expect("local render");
+        composed_exec
+            .render(
+                &frame_input(&gpu, &input_texture, Duration::ZERO),
+                &frame_output(&gpu, &out_composed),
+            )
+            .expect("composed render");
+        let actual = readback_f16_image(&gpu, &out_local, tex_size);
+        let expected = readback_f16_image(&gpu, &out_composed, tex_size);
+        assert_eq!(
+            actual, expected,
+            "{label}: EffectInput::with_transform must match pre-composed frame bit-for-bit"
+        );
+    }
 }

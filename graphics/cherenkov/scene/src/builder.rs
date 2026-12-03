@@ -270,9 +270,22 @@ impl LayerBuilder<'_> {
         offset: [f64; 2],
         color: Color,
     ) -> &mut Self {
+        self.shadow_spread(shape, blur_sigma, 0.0, offset, color)
+    }
+
+    /// Push a [`Draw::Shadow`] item with an explicit spread radius.
+    pub fn shadow_spread(
+        &mut self,
+        shape: Shape,
+        blur_sigma: f64,
+        spread: f64,
+        offset: [f64; 2],
+        color: Color,
+    ) -> &mut Self {
         self.push(Draw::Shadow {
             shape,
             blur_sigma,
+            spread,
             offset,
             color,
         })

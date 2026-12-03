@@ -56,6 +56,7 @@
           ];
 
           desktopRpathLibs = [
+            pkgs.stdenv.cc.cc.lib
             pkgs.libgbm
             pkgs.mesa
             pkgs.libglvnd

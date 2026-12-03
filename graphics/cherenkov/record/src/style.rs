@@ -141,6 +141,24 @@ pub enum BlendSpace {
     SrgbEncoded,
 }
 
+/// The coordinate frame a layer's filter evaluates in.
+///
+/// By default ([`FilterSpace::Device`]) a filter runs in device pixels,
+/// matching the surface capture grid. [`FilterSpace::Local`] carries the
+/// layer's resolved local-to-input transform (display scale, ancestor
+/// transforms including engine-animated ones, and capture region offset) into
+/// filters that declare frame parameters (`ParamSource::Frame`), so the
+/// filter itself only needs coordinates in the layer's own local frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum FilterSpace {
+    /// Device pixels — the default coordinate frame.
+    #[default]
+    Device,
+    /// The layer's own local coordinate frame (before `scroll_offset`).
+    Local,
+}
+
 /// A filter chain registered with the render target.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]

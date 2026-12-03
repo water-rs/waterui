@@ -559,7 +559,7 @@ impl Placement {
             transform *= placement.local_transform(at);
             if let Some(shown) = placement.stretch.get() {
                 stretches.push(ResolvedStretch {
-                    params: shown.params(transform),
+                    params: shown.params_in(transform),
                     strength: waterui_graphics::backend::filtrate::filters::STRETCH_INTERPOLATION_STRENGTH,
                     viewport: crate::renderer::transformed_rect(transform, shown.viewport),
                 });

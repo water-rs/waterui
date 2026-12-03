@@ -32,8 +32,9 @@
 //! `transform` on a layer-backed view's layer, so a hosted `NSView` is
 //! placed through the view API — translation in a frame origin, scroll in
 //! `setBoundsOrigin`, a positive axis-aligned scale in `setBoundsSize`,
-//! clips through the frame plus `masksToBounds`/corner properties on the
-//! engine views' own layers, opacity through `alphaValue`. On iOS the
+//! clips through the frame plus `masksToBounds`/corner properties (or a
+//! `CAShapeLayer` `mask` for general paths) on the engine views' own layers,
+//! opacity through `alphaValue`. On iOS the
 //! whole tree keeps the single `root` layer under the host and the
 //! layer-based hosted realization.
 //!
@@ -67,6 +68,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak, mpsc};
 
 use dispatch2::{DispatchQueue, MainThreadBound};
+#[cfg(target_os = "macos")]
+use kurbo::PathEl;
 use kurbo::{Affine, Rect, Size, Vec2};
 #[cfg(target_os = "macos")]
 use objc2::MainThreadOnly;
@@ -80,16 +83,18 @@ use objc2_av_foundation::{
     AVSampleBufferDisplayLayer, AVSampleBufferDisplayLayerReadyForDisplayDidChangeNotification,
 };
 use objc2_core_foundation::{
-    CFBoolean, CFMutableDictionary, CFRetained, CFString, CGAffineTransform, CGPoint, CGRect,
-    CGSize,
+    CFBoolean, CFDictionary, CFMutableDictionary, CFRetained, CFString, CFType, CGAffineTransform,
+    CGPoint, CGRect, CGSize,
 };
+#[cfg(target_os = "macos")]
+use objc2_core_graphics::{CGMutablePath, CGPath};
 use objc2_core_media::{
     CMSampleBuffer, CMSampleTimingInfo, CMVideoFormatDescription,
     CMVideoFormatDescriptionCreateForImageBuffer, kCMSampleAttachmentKey_DisplayImmediately,
     kCMTimeInvalid,
 };
 use objc2_core_video::{
-    CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreateWithIOSurface,
+    CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferCreateWithIOSurface,
     kCVImageBufferChromaLocation_Center, kCVImageBufferChromaLocation_Left,
     kCVImageBufferChromaLocation_Top, kCVImageBufferChromaLocation_TopLeft,
     kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocationTopFieldKey,
@@ -99,8 +104,9 @@ use objc2_core_video::{
     kCVImageBufferTransferFunction_Linear, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
     kCVImageBufferTransferFunction_sRGB, kCVImageBufferTransferFunctionKey,
     kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_32BGRA,
-    kCVPixelFormatType_64RGBAHalf, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrixKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
@@ -114,14 +120,18 @@ use objc2_quartz_core::{
     CACornerMask, CALayer, CAMetalLayer, CATransaction, kCACornerCurveCircular,
     kCACornerCurveContinuous,
 };
+#[cfg(target_os = "macos")]
+use objc2_quartz_core::{CAShapeLayer, kCAFillRuleEvenOdd, kCAFillRuleNonZero};
 use rustc_hash::{FxHashMap, FxHashSet};
 
+#[cfg(target_os = "macos")]
+use cherenkov::FillRule;
 use cherenkov::{ContinuousRect, FrameTime, LayerId, RenderError, ShapeData, SurfaceError};
 
 use super::{Composition, Compositor, Level, Placement, Plane, PlaneContent, Source, SystemPlanes};
 use crate::interop::{
-    ChromaOffset, ExternalFrame, FramePlanes, FrameSync, Primaries, RgbAlpha, Transfer, YuvMatrix,
-    YuvRange,
+    ChromaOffset, ExternalFrame, FramePlanes, FrameRelease, FrameSync, Primaries, RgbAlpha,
+    Transfer, YuvMatrix, YuvRange,
 };
 use crate::render::present::{OutputRequest, WindowSurface};
 
@@ -312,13 +322,43 @@ impl std::fmt::Debug for HostedView {
     }
 }
 
+/// Flattening tolerance, in a clip's own units, for converting non-path
+/// shapes into a `CGPath` mask and hit-test path.
+#[cfg(target_os = "macos")]
+const CLIP_TOLERANCE: f64 = 0.01;
+
+/// Hit-test state for a non-rectangular clip view: `NSView::hitTest:` tests
+/// only the rectangular frame, so the clip view refuses hits outside its
+/// exact clip path before they can reach its hosted subview.
+#[cfg(target_os = "macos")]
+struct ClipHit {
+    /// The clip shape in the level's own space (before scroll).
+    path: CFRetained<CGMutablePath>,
+    /// Whether the clip uses the even-odd fill rule.
+    even_odd: bool,
+    /// The level's scroll offset: `view.bounds` is shifted by `+scroll`
+    /// relative to the level's own space.
+    scroll: Vec2,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct EngineViewIvars {
+    clip: RefCell<Option<ClipHit>>,
+    mask: RefCell<Option<Retained<CAShapeLayer>>>,
+    /// Last applied clip shape and backing-layer bounds, so steady frames
+    /// skip rebuilding `CGPath`s and mutating `CAShapeLayer`.
+    applied: RefCell<Option<(ShapeData, CGRect)>>,
+}
+
 // An `NSView` the engine places: flipped, so its coordinate space matches
 // the engine's y-down space, and transparent to clicks — `hitTest:`
-// declines the view itself while its subviews stay hittable. Parts and
-// frame planes are engine views too, so the engine never answers a hit:
-// a click over engine content reaches the hosted view below it or the
-// host view, and which content occludes a hosted view is the host's
-// decision, made in the view it hosts.
+// declines the view itself while its subviews stay hittable, and refuses
+// hits outside a non-rectangular clip shape before they reach a hosted
+// subview. Parts and frame planes are engine views too, so the engine
+// never answers a hit: a click over engine content reaches the hosted view
+// below it or the host view, and which content occludes a hosted view is
+// the host's decision, made in the view it hosts.
 #[cfg(target_os = "macos")]
 objc2::define_class!(
     // SAFETY: `NSView` has no subclassing requirements for a flipped,
@@ -327,7 +367,7 @@ objc2::define_class!(
     #[unsafe(super(NSView))]
     #[name = "CherenkovEngineView"]
     #[thread_kind = objc2::MainThreadOnly]
-    #[ivars = ()]
+    #[ivars = EngineViewIvars]
     struct EngineView;
 
     impl EngineView {
@@ -340,8 +380,30 @@ objc2::define_class!(
         /// A view that never answers a hit itself: `AppKit` walks
         /// subviews first, so a click inside a hosted view lands on it
         /// and every other click falls through to the host view below.
+        /// A clip view with a non-rectangular shape refuses hits outside
+        /// its clip path so clipped-off regions never reach the hosted
+        /// view.
         #[unsafe(method(hitTest:))]
         fn hit_test(&self, point: CGPoint) -> *mut NSView {
+            if let Some(clip) = self.ivars().clip.borrow().as_ref() {
+                // SAFETY: `superview` is a main-thread AppKit accessor.
+                let parent = unsafe { self.superview() };
+                let local = self.convertPoint_fromView(point, parent.as_deref());
+                let own = CGPoint::new(local.x - clip.scroll.x, local.y - clip.scroll.y);
+                // SAFETY: `clip.path` is a live `CGPath`; a null transform
+                // is the identity transform.
+                let inside = unsafe {
+                    CGPath::contains_point(
+                        Some(&clip.path),
+                        std::ptr::null(),
+                        own,
+                        clip.even_odd,
+                    )
+                };
+                if !inside {
+                    return std::ptr::null_mut();
+                }
+            }
             // SAFETY: `hitTest:` returns a view the hierarchy owns; a
             // borrowed pointer is what the method contract carries.
             let hit: *mut NSView = unsafe { objc2::msg_send![super(self), hitTest: point] };
@@ -356,13 +418,26 @@ objc2::define_class!(
 
 /// A new, unconfigured [`EngineView`].
 #[cfg(target_os = "macos")]
-fn new_engine_view(mtm: MainThreadMarker) -> Retained<NSView> {
-    let this = EngineView::alloc(mtm).set_ivars(());
+fn new_engine_view_typed(mtm: MainThreadMarker) -> Retained<EngineView> {
+    let this = EngineView::alloc(mtm).set_ivars(EngineViewIvars::default());
     // SAFETY: `msg_send!` to `super.init` is the designated superclass
     // initializer for a `define_class!` type.
     let view: Retained<EngineView> = unsafe { objc2::msg_send![super(this), init] };
-    let view = Retained::into_super(view);
     view.setAutoresizesSubviews(false);
+    view
+}
+
+/// A new, unconfigured [`EngineView`] as an `NSView`.
+#[cfg(target_os = "macos")]
+fn new_engine_view(mtm: MainThreadMarker) -> Retained<NSView> {
+    Retained::into_super(new_engine_view_typed(mtm))
+}
+
+/// A new engine-owned layer-backed clip view.
+#[cfg(target_os = "macos")]
+fn clip_engine_view(mtm: MainThreadMarker) -> Retained<EngineView> {
+    let view = new_engine_view_typed(mtm);
+    view.setWantsLayer(true);
     view
 }
 
@@ -574,24 +649,195 @@ fn view_rect(acc: Affine, bounds: Rect) -> CGRect {
     )
 }
 
-/// Applies the clip's corner geometry to the clip view's own layer —
-/// `masksToBounds`, `cornerRadius`, `maskedCorners` and `cornerCurve`,
-/// none of which is on a layer-backed view's restricted list.
+/// Whether every coordinate and scalar parameter of `clip` is finite.
 #[cfg(target_os = "macos")]
-fn clip_view(view: &NSView, clip: &LayerClip) {
-    let layer = view.layer().expect("a layer-backed engine view");
-    layer.setMasksToBounds(true);
-    layer.setCornerRadius(clip.radius);
-    layer.setMaskedCorners(clip.corners);
-    // SAFETY: the corner-curve constants are immutable statics.
-    let curve = unsafe {
-        if clip.continuous {
-            kCACornerCurveContinuous
-        } else {
-            kCACornerCurveCircular
-        }
+fn finite_shape(clip: &ShapeData) -> bool {
+    let radii_finite = |r: kurbo::RoundedRectRadii| {
+        [r.top_left, r.top_right, r.bottom_right, r.bottom_left]
+            .iter()
+            .all(|v| v.is_finite())
     };
-    layer.setCornerCurve(curve);
+    match clip {
+        ShapeData::Rect(rect) => rect.is_finite(),
+        ShapeData::RoundedRect(rounded) => {
+            rounded.rect().is_finite() && radii_finite(rounded.radii())
+        }
+        ShapeData::Continuous(continuous) => {
+            continuous.rect.is_finite()
+                && radii_finite(continuous.radii)
+                && continuous.smoothing.is_finite()
+        }
+        ShapeData::Circle(circle) => circle.center.is_finite() && circle.radius.is_finite(),
+        ShapeData::Ellipse(ellipse) => {
+            ellipse.center().is_finite()
+                && ellipse.radii().is_finite()
+                && ellipse.rotation().is_finite()
+        }
+        ShapeData::Line(line) => line.p0.is_finite() && line.p1.is_finite(),
+        ShapeData::Path { elements, .. } => elements.iter().all(|el| match el {
+            PathEl::MoveTo(p) | PathEl::LineTo(p) => p.is_finite(),
+            PathEl::QuadTo(c, p) => c.is_finite() && p.is_finite(),
+            PathEl::CurveTo(c1, c2, p) => c1.is_finite() && c2.is_finite() && p.is_finite(),
+            PathEl::ClosePath => true,
+        }),
+    }
+}
+
+/// Converts `shape` into a `CGMutablePath` transformed by `transform` (or
+/// identity when `None`), returning the path and whether it uses the
+/// even-odd fill rule. A line encloses nothing and produces an empty path.
+#[cfg(target_os = "macos")]
+fn cg_path(
+    shape: &ShapeData,
+    transform: Option<&CGAffineTransform>,
+) -> (CFRetained<CGMutablePath>, bool) {
+    let path = CGMutablePath::new();
+    let Some((outline, rule)) = cherenkov::lowering::shape_outline(shape, CLIP_TOLERANCE) else {
+        return (path, false);
+    };
+    let m = transform.map_or(std::ptr::null(), std::ptr::from_ref);
+    // SAFETY: `path` is a live `CGMutablePath`, and `m` is either null or a
+    // valid pointer to `CGAffineTransform` for the duration of each call.
+    unsafe {
+        for el in outline.elements() {
+            match *el {
+                PathEl::MoveTo(p) => CGMutablePath::move_to_point(Some(&path), m, p.x, p.y),
+                PathEl::LineTo(p) => CGMutablePath::add_line_to_point(Some(&path), m, p.x, p.y),
+                PathEl::QuadTo(c, p) => {
+                    CGMutablePath::add_quad_curve_to_point(Some(&path), m, c.x, c.y, p.x, p.y);
+                }
+                PathEl::CurveTo(c1, c2, p) => {
+                    CGMutablePath::add_curve_to_point(
+                        Some(&path),
+                        m,
+                        c1.x,
+                        c1.y,
+                        c2.x,
+                        c2.y,
+                        p.x,
+                        p.y,
+                    );
+                }
+                PathEl::ClosePath => CGMutablePath::close_subpath(Some(&path)),
+            }
+        }
+    }
+    (path, rule == FillRule::EvenOdd)
+}
+
+/// Applies `shape` to the clip view's layer and hit-test state.
+///
+/// Rectangles and single-radius rounded rectangles keep the fast
+/// `masksToBounds`/`cornerRadius`/`maskedCorners`/`cornerCurve` path with no
+/// mask layer; every other shape attaches a `CAShapeLayer` `mask` on the
+/// engine-owned clip view's layer (`mask` is not on `AppKit`'s restricted
+/// property list for a layer-backed view's layer). Non-rectangular clips also
+/// record a hit-test `CGPath` so points outside the shape never reach the
+/// hosted view.
+#[cfg(target_os = "macos")]
+fn clip_view(view: &EngineView, shape: &ShapeData, clip_rect: Rect, scroll: Vec2) {
+    let layer = view.layer().expect("a layer-backed engine view");
+    let layer_bounds = layer.bounds();
+    let same_clip =
+        view.ivars()
+            .applied
+            .borrow()
+            .as_ref()
+            .is_some_and(|(prev_shape, prev_bounds)| {
+                prev_shape == shape && *prev_bounds == layer_bounds
+            });
+    if same_clip {
+        if let Some(hit) = view.ivars().clip.borrow_mut().as_mut() {
+            hit.scroll = scroll;
+        }
+        return;
+    }
+    *view.ivars().applied.borrow_mut() = Some((shape.clone(), layer_bounds));
+
+    if let Some(clip) = LayerClip::of(shape) {
+        if layer.mask().is_some() {
+            // SAFETY: clearing the mask on an engine-owned layer on main.
+            unsafe { layer.setMask(None) };
+        }
+        layer.setMasksToBounds(true);
+        layer.setCornerRadius(clip.radius);
+        layer.setMaskedCorners(clip.corners);
+        // SAFETY: the corner-curve constants are immutable statics.
+        let curve = unsafe {
+            if clip.continuous {
+                kCACornerCurveContinuous
+            } else {
+                kCACornerCurveCircular
+            }
+        };
+        layer.setCornerCurve(curve);
+        *view.ivars().clip.borrow_mut() = if clip.radius > 0.0 {
+            let (path, even_odd) = cg_path(shape, None);
+            Some(ClipHit {
+                path,
+                even_odd,
+                scroll,
+            })
+        } else {
+            None
+        };
+        return;
+    }
+
+    layer.setMasksToBounds(true);
+    layer.setCornerRadius(0.0);
+    layer.setMaskedCorners(CACornerMask::empty());
+    // SAFETY: the corner-curve constant is an immutable static.
+    layer.setCornerCurve(unsafe { kCACornerCurveCircular });
+
+    let (mask_path, even_odd) = if clip_rect.width() > 0.0 && clip_rect.height() > 0.0 {
+        let sx = layer_bounds.size.width / clip_rect.width();
+        let sy = layer_bounds.size.height / clip_rect.height();
+        let transform = CGAffineTransform {
+            a: sx,
+            b: 0.0,
+            c: 0.0,
+            d: sy,
+            tx: sx.mul_add(-clip_rect.x0, layer_bounds.origin.x),
+            ty: sy.mul_add(-clip_rect.y0, layer_bounds.origin.y),
+        };
+        cg_path(shape, Some(&transform))
+    } else {
+        (CGMutablePath::new(), false)
+    };
+    let mut cached = view.ivars().mask.borrow_mut();
+    let mask = cached.get_or_insert_with(|| {
+        let mask = CAShapeLayer::new();
+        mask.setAnchorPoint(CGPoint::new(0.0, 0.0));
+        mask.setPosition(CGPoint::new(0.0, 0.0));
+        mask.setBounds(CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(0.0, 0.0)));
+        mask
+    });
+    mask.setPath(Some(&mask_path));
+    // SAFETY: the fill-rule constants are immutable statics.
+    mask.setFillRule(unsafe {
+        if even_odd {
+            kCAFillRuleEvenOdd
+        } else {
+            kCAFillRuleNonZero
+        }
+    });
+    if layer.mask().as_deref().map(std::ptr::from_ref)
+        != Some(std::ptr::from_ref::<CALayer>(&**mask))
+    {
+        // SAFETY: `mask` is an engine-owned `CAShapeLayer` on main, and
+        // `mask` is not on `AppKit`'s restricted list for a layer-backed
+        // view's layer.
+        unsafe { layer.setMask(Some(mask)) };
+    }
+    drop(cached);
+
+    let (hit_path, even_odd) = cg_path(shape, None);
+    *view.ivars().clip.borrow_mut() = Some(ClipHit {
+        path: hit_path,
+        even_odd,
+        scroll,
+    });
 }
 
 /// Adds `view` under `outer`. `AppKit` wires a layer-backed view's layer
@@ -614,7 +860,7 @@ fn add_view(view: &NSView, outer: &NSView) {
 fn place_views(
     placement: &Placement,
     container: &NSView,
-    clips: &[Option<Retained<NSView>>],
+    clips: &[Option<Retained<EngineView>>],
     node: &HostedNode,
 ) {
     // `acc` is the transform the next created view expresses: the
@@ -627,21 +873,21 @@ fn place_views(
     for (index, level) in placement.path.iter().enumerate() {
         acc = acc * level.transform * Affine::translate(-level.scroll);
         if let Some(view) = clips[index].as_ref() {
-            let clip = LayerClip::of(level.clip.as_ref().expect("a clip view has a clip"))
-                .expect("eligibility admits only clips a layer expresses");
+            let shape = level.clip.as_ref().expect("a clip view has a clip");
+            let clip_rect = LayerClip::of(shape).map_or_else(|| shape.bounds(), |clip| clip.rect);
             // The clip in the level's content space: the clip rect
             // shifted by the scroll it precedes.
             let bounds = Rect::new(
-                clip.rect.x0 + level.scroll.x,
-                clip.rect.y0 + level.scroll.y,
-                clip.rect.x1 + level.scroll.x,
-                clip.rect.y1 + level.scroll.y,
+                clip_rect.x0 + level.scroll.x,
+                clip_rect.y0 + level.scroll.y,
+                clip_rect.x1 + level.scroll.x,
+                clip_rect.y1 + level.scroll.y,
             );
             // `setFrame` rescales `bounds` proportionally, so the bounds
             // — scroll in its origin, scale in its size — goes last.
             view.setFrame(view_rect(acc, bounds));
             view.setBounds(cg_rect(bounds));
-            clip_view(view, &clip);
+            clip_view(view, shape, clip_rect, level.scroll);
             add_view(view, outer);
             outer = view;
             acc = Affine::IDENTITY;
@@ -790,6 +1036,7 @@ impl Parent {
                     rasters: FxHashMap::default(),
                     retired_rasters: Vec::new(),
                     hosted: FxHashMap::default(),
+                    sentinel_sample: None,
                 },
                 mtm,
             ),
@@ -828,9 +1075,13 @@ struct DisplayLayer {
 
 impl Drop for DisplayLayer {
     fn drop(&mut self) {
-        // SAFETY: the registration is this display's own; the scene that
-        // owns it releases it on main.
+        // SAFETY: the registration and renderer belong to this display and
+        // release on main. Flushing with image removal drops any sample buffer
+        // the renderer still retains so its producer release signal fires.
         unsafe {
+            self.display
+                .sampleBufferRenderer()
+                .flushWithRemovalOfDisplayedImage_completionHandler(true, None);
             NSNotificationCenter::defaultCenter().removeObserver_name_object(
                 AsRef::<AnyObject>::as_ref(&*self.observer),
                 Some(AVSampleBufferDisplayLayerReadyForDisplayDidChangeNotification),
@@ -867,7 +1118,7 @@ enum PlaneNodes {
     /// host's view.
     Views {
         container: Retained<NSView>,
-        clips: Vec<Option<Retained<NSView>>>,
+        clips: Vec<Option<Retained<EngineView>>>,
     },
 }
 
@@ -946,6 +1197,10 @@ struct LayerScene {
     retired_rasters: Vec<Retained<CALayer>>,
     /// The hosted objects the last composition placed, by tree layer.
     hosted: FxHashMap<LayerId, HostedNode>,
+    /// A tiny 1×1 engine-owned BGRA sample enqueued onto a parked display layer
+    /// after its probe settles and the plan rejects it, releasing the
+    /// producer's probe frame while keeping `readyForDisplay` true (#2180).
+    sentinel_sample: Option<CFRetained<CMSampleBuffer>>,
 }
 
 impl Drop for LayerScene {
@@ -1531,6 +1786,64 @@ fn color_attachments(frame: &ExternalFrame) -> Vec<(&'static CFString, &'static 
     }
 }
 
+objc2::define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements; its `FrameRelease`
+    // ivar drops on `dealloc`, which runs when the `CVPixelBuffer` (and every
+    // compositor/display-layer reference retaining it) releases its attachments.
+    #[unsafe(super(NSObject))]
+    #[name = "CherenkovFrameReleaseToken"]
+    #[ivars = FrameRelease]
+    struct FrameReleaseToken;
+
+    // SAFETY: `NSObjectProtocol` has no requirements beyond being an `NSObject`
+    // subclass, which `FrameReleaseToken` is.
+    unsafe impl NSObjectProtocol for FrameReleaseToken {}
+);
+
+impl FrameReleaseToken {
+    fn new(release: FrameRelease) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(release);
+        // SAFETY: `init` is `NSObject`'s designated initializer.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}
+
+/// A tiny 1×1 `IOSurface`-backed BGRA sample buffer owned by the engine,
+/// swapped into parked display layers so rejected candidates do not pin a
+/// producer's probe buffer while staying `readyForDisplay`.
+fn sentinel_sample() -> Result<CFRetained<CMSampleBuffer>, RenderError> {
+    let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+    // SAFETY: `kCVPixelBufferIOSurfacePropertiesKey` is an immutable static.
+    let attributes = unsafe {
+        CFDictionary::<CFString, CFType>::from_slices(
+            &[kCVPixelBufferIOSurfacePropertiesKey],
+            &[&empty],
+        )
+    };
+    let mut out = std::ptr::null_mut();
+    // SAFETY: `attributes` is a live dictionary and `out` receives a +1 buffer.
+    let status = unsafe {
+        CVPixelBufferCreate(
+            None,
+            1,
+            1,
+            kCVPixelFormatType_32BGRA,
+            Some(attributes.as_opaque()),
+            NonNull::from(&mut out),
+        )
+    };
+    let buffer = NonNull::new(out)
+        .filter(|_| status == kCVReturnSuccess)
+        .ok_or_else(|| {
+            RenderError::Render(format!(
+                "CoreVideo refused a 1×1 sentinel pixel buffer (CVReturn {status})"
+            ))
+        })?;
+    // SAFETY: the create call returned a +1 pixel buffer.
+    let buffer = unsafe { CFRetained::from_raw(buffer) };
+    sample_buffer(&buffer)
+}
+
 /// A pixel buffer over the frame's `IOSurface`, carrying the frame's
 /// colour as attachments. No pixel is copied.
 ///
@@ -1556,6 +1869,18 @@ fn pixel_buffer(frame: &ExternalFrame) -> Result<CFRetained<CVPixelBuffer>, Rend
         })?;
     // SAFETY: the create call returned a +1 pixel buffer.
     let buffer = unsafe { CFRetained::from_raw(buffer) };
+    if let Some(release) = &frame.release {
+        let key = CFString::from_static_str("dev.cherenkov.frameRelease");
+        let token = FrameReleaseToken::new(release.clone());
+        // SAFETY: every Objective-C object is toll-free bridged to `CFType`;
+        // CoreVideo retains `token` until `buffer` is deallocated, at which
+        // point `CFRelease` invokes `dealloc` and drops the held `FrameRelease`.
+        let value: &CFType = unsafe { &*Retained::as_ptr(&token).cast::<CFType>() };
+        // SAFETY: `key` is a valid `CFString` and `value` is a live `CFType`
+        // (toll-free bridged from `FrameReleaseToken`) that CoreVideo retains
+        // for the lifetime of `buffer`.
+        unsafe { buffer.set_attachment(&key, value, CVAttachmentMode::ShouldNotPropagate) };
+    }
     if let Some(attachments) = &frame.attachments {
         attachments.apply(&buffer);
     }
@@ -1871,7 +2196,7 @@ impl LayerScene {
                 clips: placement
                     .path
                     .iter()
-                    .map(|level| level.clip.as_ref().map(|_| engine_view(mtm)))
+                    .map(|level| level.clip.as_ref().map(|_| clip_engine_view(mtm)))
                     .collect(),
             }
         } else {
@@ -1991,15 +2316,52 @@ impl LayerScene {
                 unsafe { raster.setContents(None) };
             }
         }
-        // A candidate outside the plan — still probing, or demoted when
-        // its readiness was lost — parks its display beside the stack so
-        // the probe keeps the hierarchy state the signal requires.
+        // A candidate outside the plan — still probing, or demoted/rejected —
+        // parks its display beside the stack so the probe keeps the hierarchy
+        // state the signal requires. Once a parked display is already ready
+        // (i.e. rejected or demoted rather than still probing), swap in the
+        // 1×1 sentinel sample so it releases the producer's buffer while
+        // keeping `readyForDisplay` true.
+        self.park_unplaced_displays();
+        self.order(points, scale, parts);
+    }
+
+    /// Parks every display layer not in `self.planes` and releases any
+    /// producer buffer held by a ready-but-unplaced display via the 1×1
+    /// engine-owned sentinel sample.
+    fn park_unplaced_displays(&mut self) {
+        let mut release_ids = Vec::new();
         for (id, display) in &self.displays {
             if !self.planes.iter().any(|plane| plane.layer == *id) {
                 self.park(&display.display);
+                // SAFETY: `isReadyForDisplay` is read on main.
+                if display.generation.is_some() && unsafe { display.display.isReadyForDisplay() } {
+                    release_ids.push(*id);
+                }
             }
         }
-        self.order(points, scale, parts);
+        if release_ids.is_empty() {
+            return;
+        }
+        let sentinel = if let Some(sample) = &self.sentinel_sample {
+            sample.clone()
+        } else {
+            let sample = sentinel_sample().expect("1×1 sentinel sample buffer");
+            self.sentinel_sample = Some(sample.clone());
+            sample
+        };
+        for id in release_ids {
+            if let Some(display) = self.displays.get_mut(&id) {
+                // SAFETY: renderer and sentinel are live on main.
+                unsafe {
+                    display
+                        .display
+                        .sampleBufferRenderer()
+                        .enqueueSampleBuffer(&sentinel);
+                }
+                display.generation = None;
+            }
+        }
     }
 
     /// Places one plane's nodes: `points` and `pixels` are the surface's
@@ -2180,14 +2542,10 @@ impl LayerScene {
                 unsafe { raster.setContents(None) };
             }
         }
-        // A candidate outside the plan — still probing, or demoted when
-        // its readiness was lost — parks its display beside the root so
-        // the probe keeps the hierarchy state the signal requires.
-        for (id, display) in &self.displays {
-            if !self.planes.iter().any(|plane| plane.layer == *id) {
-                self.park(&display.display);
-            }
-        }
+        // A candidate outside the plan — still probing, or demoted/rejected —
+        // parks its display beside the root so the probe keeps the hierarchy
+        // state the signal requires, releasing any producer buffer once ready.
+        self.park_unplaced_displays();
         let mut order: Vec<&CALayer> = Vec::new();
         for i in 0..parts {
             let part = &self.parts[i];
@@ -2628,6 +2986,15 @@ impl Compositor for LayerPlanes {
     #[cfg(target_os = "macos")]
     fn hosts_transform(transform: Affine) -> bool {
         hosted_transform(transform)
+    }
+
+    /// A hosted view's clip views are engine-owned, so any finite shape is
+    /// expressible — rectangles and single-radius rounded rectangles through
+    /// `masksToBounds`/`cornerRadius`, everything else through a
+    /// `CAShapeLayer` `mask`.
+    #[cfg(target_os = "macos")]
+    fn hosts_clip(clip: &ShapeData) -> bool {
+        finite_shape(clip)
     }
 
     fn shows(frame: &ExternalFrame) -> bool {

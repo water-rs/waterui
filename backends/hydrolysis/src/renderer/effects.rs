@@ -163,11 +163,4 @@ impl<E: crate::text::TextEngine> crate::renderer::HydrolysisRenderer<E> {
     pub(crate) const fn pending_filter_count(&self) -> u32 {
         self.frame_pending_filter_count
     }
-
-    /// Combines the applied-filter count across staggered async-setup redraws
-    /// folded into one headless snapshot capture.
-    #[cfg(all(hydrolysis_cherenkov, not(target_arch = "wasm32")))]
-    pub(crate) const fn set_applied_filter_count(&mut self, count: u32) {
-        self.frame_applied_filter_count = count;
-    }
 }

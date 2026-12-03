@@ -63,7 +63,14 @@ impl Line {
         distance.cmp(&0).then_with(|| (bx * ad).cmp(&(ax * bd)))
     }
 
-    fn crossing(self, other: Self) -> Option<i64> {
+    /// Exact floored crossing ordinate of `self` (left) and `other` (right) if
+    /// it falls in `[y, y_limit)`. Avoids `i128::div_euclid` whenever the
+    /// crossing lies outside `[y, y_limit)`.
+    #[inline]
+    fn crossing_in_range(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
+        if y >= y_limit {
+            return None;
+        }
         let (ad, bd) = (i128::from(self.dy), i128::from(other.dy));
         let (ax, bx) = (i128::from(self.dx), i128::from(other.dx));
         let denominator = ax * bd - bx * ad;
@@ -72,6 +79,12 @@ impl Line {
         }
         let numerator = i128::from(other.x - self.x) * ad * bd + i128::from(self.y) * ax * bd
             - i128::from(other.y) * bx * ad;
+        // floor(numerator / denominator) in [y, y_limit) iff numerator in
+        // [y * denominator, y_limit * denominator) for denominator > 0.
+        if numerator < i128::from(y) * denominator || numerator >= i128::from(y_limit) * denominator
+        {
+            return None;
+        }
         Some(i64::try_from(numerator.div_euclid(denominator)).expect("crossing ordinate fits i64"))
     }
 }
@@ -494,10 +507,10 @@ impl Sweep {
         let key = if b == NONE {
             None
         } else {
+            let y_limit = self.nodes[a].bottom.min(self.nodes[b].bottom);
             self.nodes[a]
                 .line
-                .crossing(self.nodes[b].line)
-                .filter(|&at| at >= y && at < self.nodes[a].bottom.min(self.nodes[b].bottom))
+                .crossing_in_range(self.nodes[b].line, y, y_limit)
         };
         self.events.set(a, key);
     }
@@ -636,5 +649,47 @@ impl Sweep {
         self.nodes[i].visible = visible;
         self.nodes[i].incoming = incoming;
         self.nodes[i].dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crossing_exact(a: Line, b: Line) -> Option<i64> {
+        let (ad, bd) = (i128::from(a.dy), i128::from(b.dy));
+        let (ax, bx) = (i128::from(a.dx), i128::from(b.dx));
+        let denominator = ax * bd - bx * ad;
+        if denominator <= 0 {
+            return None;
+        }
+        let numerator =
+            i128::from(b.x - a.x) * ad * bd + i128::from(a.y) * ax * bd - i128::from(b.y) * bx * ad;
+        Some(i64::try_from(numerator.div_euclid(denominator)).unwrap())
+    }
+
+    #[test]
+    fn line_fast_paths_match_exact_i128_arithmetic() {
+        let edges = [
+            IntegerEdge::new(0, 0, 100 << 8, 200 << 8),
+            IntegerEdge::new(10 << 8, 0, 90 << 8, 200 << 8),
+            IntegerEdge::new(10 << 8, 0, (10 << 8) + 1, 200 << 8),
+            IntegerEdge::new(-500 << 8, -300 << 8, 700 << 8, 900 << 8),
+            IntegerEdge::new(0, -300 << 8, 0, 900 << 8),
+            IntegerEdge::new(1000 << 8, 50 << 8, -1000 << 8, 55 << 8),
+            IntegerEdge::new(1000 << 8, 50 << 8, (-1000 << 8) + 1, 55 << 8),
+        ];
+        let lines: Vec<Line> = edges.iter().copied().map(|e| Line::of(e).0).collect();
+        for &a in &lines {
+            for &b in &lines {
+                for y in [-300 << 8, 0, 50 << 8, 100 << 8, 199 << 8] {
+                    for span in [1, 10 << 8, 200 << 8, 1200 << 8] {
+                        let y_limit = y + span;
+                        let expected = crossing_exact(a, b).filter(|&at| at >= y && at < y_limit);
+                        assert_eq!(a.crossing_in_range(b, y, y_limit), expected);
+                    }
+                }
+            }
+        }
     }
 }

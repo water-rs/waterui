@@ -42,6 +42,8 @@ mod surface;
 mod text;
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
+#[cfg(feature = "colr")]
+pub use cherenkov_record::colr;
 pub use cherenkov_record::wgsl;
 #[cfg(feature = "workers")]
 pub mod workers;
@@ -109,7 +111,7 @@ pub use crate::shape::{
     ContinuousRect, EvenOdd, FillRule, PATH_TOLERANCE, PathRef, Semantic, Shape, ShapeData,
 };
 pub use crate::size::LayoutSize;
-pub use crate::style::{BlendMode, BlendSpace, FilterId, Group, Shadow};
+pub use crate::style::{BlendMode, BlendSpace, FilterId, FilterSpace, Group, Shadow};
 pub use crate::surface::{EngineQueue, Surface};
 pub use crate::text::{
     TextDecoration, TextLayout, TextLayoutBuilder, TextLayoutData, TextLayouts, TextLineBuilder,

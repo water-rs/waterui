@@ -27,6 +27,51 @@ use crate::message::FontData;
 use crate::paint::{ImageId, ShaderId};
 use crate::{Offscreen, Picture, Pressure, Uploads};
 
+impl From<Readback> for cherenkov_oracle::F32Image {
+    fn from(readback: Readback) -> Self {
+        Self {
+            width: readback.width,
+            height: readback.height,
+            pixels: readback.pixels,
+        }
+    }
+}
+
+impl From<&Readback> for cherenkov_oracle::F32Image {
+    fn from(readback: &Readback) -> Self {
+        Self {
+            width: readback.width,
+            height: readback.height,
+            pixels: readback.pixels.clone(),
+        }
+    }
+}
+
+impl Readback {
+    /// The `x` by `y` pixel window of this readback as an
+    /// [`F32Image`](cherenkov_oracle::F32Image).
+    ///
+    /// # Panics
+    /// Panics if the window dimensions exceed `u32::MAX` or the window
+    /// extends past the readback bounds.
+    #[must_use]
+    pub fn crop(
+        &self,
+        x: std::ops::Range<usize>,
+        y: std::ops::Range<usize>,
+    ) -> cherenkov_oracle::F32Image {
+        let width = self.width as usize;
+        cherenkov_oracle::F32Image {
+            width: u32::try_from(x.len()).expect("window width fits u32"),
+            height: u32::try_from(y.len()).expect("window height fits u32"),
+            pixels: y
+                .flat_map(|row| x.clone().map(move |col| (col, row)))
+                .map(|(col, row)| self.pixels[row * width + col])
+                .collect(),
+        }
+    }
+}
+
 /// A render-thread event [`Null`] reports.
 #[derive(Debug)]
 #[non_exhaustive]

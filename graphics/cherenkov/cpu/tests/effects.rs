@@ -13,9 +13,6 @@ use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 use filtrate::{CpuFilter, CpuImage, Filter, LaneProgram, ParamArray, WorkingSpace, filters};
 
-#[path = "support/visual.rs"]
-mod visual;
-
 const SIZE: (usize, usize) = (32, 96);
 
 fn engine() -> Engine<Raster> {
@@ -68,7 +65,7 @@ fn assert_matches(expected: Vec<[f32; 4]>, surface: &Surface<Raster>) {
             height: actual.height,
             pixels: expected,
         },
-        &visual::image(&actual),
+        &F32Image::from(actual),
     );
 }
 

@@ -107,7 +107,6 @@ mp4parse = { version = "0.17", optional = true }
 # Operational failures of the canvas — a refused font, an unlayoutable text —
 # are logged and skipped, with or without the GPU stack.
 tracing.workspace = true
-pollster = { workspace = true, optional = true }
 # The single publication signal [`GpuRuntime`] notifies when a rebuilt
 # context lands: `context_after` waits on it without a timer or a poll loop.
 event-listener = { version = "5", optional = true }
@@ -127,8 +126,11 @@ wgpu-external-frame = { workspace = true, optional = true }
 # its WebGPU handles `!Send` unless this feature is on; it has no effect on a
 # target with atomics. With it, content that keeps its device resources, as
 # every pipeline-owning `GpuContent` does, builds for the web.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { workspace = true, optional = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-atomic-wasm", "webgl"] }
 
 [dev-dependencies]
 # Tests record against `cherenkov::testing::Null` engines.

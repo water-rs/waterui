@@ -96,6 +96,8 @@ trait HostedView {
     fn ime_caret(&self) -> Option<kurbo::Rect>;
     /// Runs the view's per-frame UI hook before the engine pass.
     fn before_frame(&self);
+    /// Reports whether the host can currently present this view.
+    fn set_visible(&self, visible: bool);
     /// Starts building the view's engine layer on `context` — the exact
     /// generation the caller is holding for the frames this renderer
     /// presents. The creation resolves on the engine's replies, never
@@ -147,6 +149,13 @@ trait HostedRenderer {
     /// renderer and its producer stay.
     fn discard_frame(&mut self);
 
+    /// Reports whether the host can currently present this renderer's surface.
+    ///
+    /// # Errors
+    ///
+    /// [`HostedError`] when the engine rejects the visibility update.
+    fn set_visible(&mut self, visible: bool) -> Result<(), HostedError>;
+
     /// The surface's latest combined refresh-rate vote, if available.
     fn rate_vote(&self) -> Option<FrameRate> {
         None
@@ -165,6 +174,8 @@ trait LayerRenderer {
 
     fn composite(&mut self, frame: &RenderedFrame, target: &wgpu::Texture, display: Display);
 
+    fn set_visible(&mut self, visible: bool) -> Result<(), HostedLayerError>;
+
     fn rate_vote(&self) -> Option<FrameRate>;
 }
 
@@ -180,6 +191,10 @@ impl LayerRenderer for GpuContentRenderer {
 
     fn composite(&mut self, frame: &RenderedFrame, target: &wgpu::Texture, display: Display) {
         Self::composite(self, frame, target, display);
+    }
+
+    fn set_visible(&mut self, visible: bool) -> Result<(), HostedLayerError> {
+        Self::set_visible(self, visible)
     }
 
     fn rate_vote(&self) -> Option<FrameRate> {
@@ -199,6 +214,10 @@ impl LayerRenderer for ExternalFrameRenderer {
 
     fn composite(&mut self, frame: &RenderedFrame, target: &wgpu::Texture, display: Display) {
         Self::composite(self, frame, target, display);
+    }
+
+    fn set_visible(&mut self, visible: bool) -> Result<(), HostedLayerError> {
+        Self::set_visible(self, visible)
     }
 
     fn rate_vote(&self) -> Option<FrameRate> {
@@ -264,6 +283,10 @@ impl<R: LayerRenderer> HostedRenderer for Layered<R> {
         self.rendered = None;
     }
 
+    fn set_visible(&mut self, visible: bool) -> Result<(), HostedError> {
+        self.layer.set_visible(visible)
+    }
+
     fn rate_vote(&self) -> Option<FrameRate> {
         self.layer.rate_vote()
     }
@@ -311,6 +334,10 @@ impl HostedView for GpuContentLeaf {
 
     fn before_frame(&self) {
         self.frame();
+    }
+
+    fn set_visible(&self, visible: bool) {
+        Self::set_visible(self, visible);
     }
 
     fn renderer(
@@ -372,6 +399,10 @@ impl HostedView for ExternalFrameView {
 
     fn before_frame(&self) {
         self.frame();
+    }
+
+    fn set_visible(&self, visible: bool) {
+        Self::set_visible(self, visible);
     }
 
     fn renderer(
@@ -481,6 +512,8 @@ struct SurfaceState {
     /// content-scope like `bound`: set by any redraw wake, cleared by
     /// the render that answers it, alive across presentation transitions.
     dirty: Cell<bool>,
+    /// Visibility last reported to the hosted view and its engine renderer.
+    visible: Cell<bool>,
     /// Outstanding capture-suppression scopes — the presentation layer is
     /// hidden while nonzero (`beginCaptureSuppression`). The layer is the
     /// view's, not the presentation state's, so this stays a plain field.
@@ -755,19 +788,23 @@ impl SurfaceState {
                     }
                 });
             }))));
+        view.set_visible(false);
+        let mut pipeline = FramePipeline::new();
+        let _ = pipeline.set_visible(false);
         Self {
             runtime,
             presentation_time: PresentationTime::get(env),
             presentation: RefCell::new(Presentation::detached()),
             park: Rc::new(PublicationPark::new()),
             view: RefCell::new(view),
-            pipeline: RefCell::new(FramePipeline::new()),
+            pipeline: RefCell::new(pipeline),
             frame_waker,
             current_width: Cell::new(0),
             current_height: Cell::new(0),
             redraw_handle,
             wants_input_events,
             dirty: Cell::new(false),
+            visible: Cell::new(false),
             capture_suppression: Cell::new(0),
             orphaned_external_scopes: Cell::new(0),
             explicit_range,
@@ -1245,6 +1282,44 @@ fn can_render_frame(view: &Retained<SurfaceView>, first_paint_owed: bool) -> boo
     is_effectively_visible(view) || (first_paint_owed && participates_in_first_paint(view))
 }
 
+/// Whether this surface is visible to its hosted content and engine renderer:
+/// an open external-capture scope drives the surface explicitly, and otherwise
+/// onscreen presentation visibility (including an active first-paint
+/// participant whose first paint is still owed) governs it.
+fn content_visible(state: &SurfaceState, view: &Retained<SurfaceView>) -> bool {
+    let slot = state.presentation.borrow();
+    if slot.capture.is_some() {
+        return true;
+    }
+    let first_paint_owed = slot
+        .attached()
+        .is_some_and(|attached| attached.demand.first_paint_owed.get());
+    can_render_frame(view, first_paint_owed)
+}
+
+/// Synchronizes the GPU-content visibility contract (`on_frame` hooks and
+/// renderer redraw wakes) with the surface's current visibility.
+fn sync_visibility(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
+    let next = content_visible(state, view);
+    if state.visible.replace(next) == next {
+        return;
+    }
+    state.view.borrow().set_visible(next);
+    if !next {
+        // Drop any in-flight or pre-rendered frame from before hiding so
+        // becoming visible renders fresh from current state and time.
+        state.pipeline.borrow_mut().discard_frame();
+    }
+    let result = state.pipeline.borrow_mut().set_visible(next);
+    if let Err(error) = result {
+        let generation = state.pipeline.borrow().context().map_or_else(
+            || state.runtime.context().generation(),
+            |context| context.generation(),
+        );
+        settle_failed(state, view, generation, error);
+    }
+}
+
 /// Positions the presentation layer over the surface's response — where a
 /// leaf draws its content (`docs/layout-spec.md` §6) — and tells Core
 /// Animation the frames are already at device-pixel size —
@@ -1269,6 +1344,7 @@ fn initialize_gpu(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
         state.current_width.set(0);
         state.current_height.set(0);
         detach_if_attached(state);
+        sync_visibility(state, view);
         return;
     }
     let Some(scale) = view.backing_scale() else {
@@ -1446,6 +1522,7 @@ fn detach_if_attached(state: &SurfaceState) {
 /// Re-runs `initialize_gpu` once a frame could be shown again, then drives
 /// the clock and replays an owed frame — `updateDisplayLinkState`.
 fn update_presentation_demand(state: &Rc<SurfaceState>, view: &Retained<SurfaceView>) {
+    sync_visibility(state, view);
     {
         let slot = state.presentation.borrow();
         if slot.capture.is_some() || state.park.is_held() {
@@ -1457,6 +1534,7 @@ fn update_presentation_demand(state: &Rc<SurfaceState>, view: &Retained<SurfaceV
     }
     if matches!(state.presentation.borrow().epoch, Epoch::Detached) && can_present_now(view) {
         initialize_gpu(state, view);
+        sync_visibility(state, view);
     }
     // Demand is `keepRedrawing`, an owed frame or a dirty redraw — the link
     // unpauses only while all visibility gates hold and answers the demand
@@ -1611,8 +1689,10 @@ fn render_drawable(
         .is_some_and(|attached| attached.demand.first_paint_owed.get());
     if !can_render_frame(view, first_paint_pending) {
         owe_frame(state);
+        sync_visibility(state, view);
         return DrawableUse::Released;
     }
+    sync_visibility(state, view);
 
     // One context generation covers the render, the completion marker, and
     // the callback registration — a rebuild mid-frame cannot split them.
@@ -2216,6 +2296,8 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
             depth: NonZeroU32::MIN,
             owes_redraw: Cell::new(false),
         });
+        drop(slot);
+        sync_visibility(&self.state, &self.view);
     }
 
     fn end_external_rendering(&self, resume: bool) {
@@ -2244,6 +2326,7 @@ impl cocoa_ui::capture::CapturableSurface for Capturable {
                 return;
             }
         }
+        sync_visibility(&self.state, &self.view);
         if resume {
             owe_and_reschedule(&self.state, &self.view);
         }
@@ -2574,6 +2657,8 @@ impl Drop for MountGuard {
         *self.state.presentation.borrow_mut() = Presentation::detached();
         self.state.park.clear();
         self.state.visibility_watch.borrow_mut().take();
+        self.state.visible.set(false);
+        self.state.view.borrow().set_visible(false);
         self.state.view.borrow_mut().unmount();
         self.state.pipeline.borrow_mut().unbind();
         if let Some(input) = &self.input {
@@ -2770,6 +2855,7 @@ fn wire_view_handlers(platform_view: &Retained<SurfaceView>, state: &Rc<SurfaceS
         move || {
             let Some(window) = cocoa_ui::view::window(view.as_platform_view()) else {
                 detach_if_attached(&state);
+                sync_visibility(&state, &view);
                 complete_ready(&state);
                 if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
                     attached.demand.keep_redrawing.set(false);

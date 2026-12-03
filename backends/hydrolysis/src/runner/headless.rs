@@ -1885,7 +1885,6 @@ impl HeadlessRuntime {
             if capture_snapshot && result.failed.is_none() && !self.runtime.platform.device_lost() {
                 let mut any_rebuilt = result.rebuilt;
                 let mut accumulated_work = result.profile.counters().frame_work();
-                let mut accumulated_applied = self.runtime.renderer.applied_filter_stats().0;
                 let deadline = Instant::now() + Duration::from_secs(30);
                 while self.runtime.renderer.pending_filter_count() > 0 {
                     let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1903,16 +1902,12 @@ impl HeadlessRuntime {
                     );
                     any_rebuilt |= result.rebuilt;
                     accumulated_work.accumulate(result.profile.counters().frame_work());
-                    accumulated_applied += self.runtime.renderer.applied_filter_stats().0;
                     if result.failed.is_some() || self.runtime.platform.device_lost() {
                         break;
                     }
                 }
                 result.rebuilt = any_rebuilt;
                 *result.profile.counters_mut().frame_work_mut() = accumulated_work;
-                self.runtime
-                    .renderer
-                    .set_applied_filter_count(accumulated_applied);
             }
             result
         });

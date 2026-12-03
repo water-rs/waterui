@@ -51,10 +51,14 @@ impl UniformBuffers {
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        words: Vec<u32>,
+        words: &[u32],
         sequence: u64,
     ) -> usize {
-        if let Some(index) = self.entries.iter().position(|entry| entry.words == words) {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.words.as_slice() == words)
+        {
             self.entries[index].last_used = sequence;
             index
         } else if let Some((index, _)) = self
@@ -65,8 +69,9 @@ impl UniformBuffers {
             .min_by_key(|(_, entry)| entry.last_used)
         {
             let entry = &mut self.entries[index];
-            queue.write_buffer(&entry.buffer, 0, bytemuck::cast_slice(&words));
-            entry.words = words;
+            queue.write_buffer(&entry.buffer, 0, bytemuck::cast_slice(words));
+            entry.words.clear();
+            entry.words.extend_from_slice(words);
             entry.last_used = sequence;
             index
         } else {
@@ -75,7 +80,7 @@ impl UniformBuffers {
             }
             let buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
-                size: (words.len() * core::mem::size_of::<u32>()) as wgpu::BufferAddress,
+                size: core::mem::size_of_val(words) as wgpu::BufferAddress,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: true,
             });
@@ -83,10 +88,10 @@ impl UniformBuffers {
                 .slice(..)
                 .get_mapped_range_mut()
                 .expect("buffer range is mapped and not overlapping")
-                .copy_from_slice(bytemuck::cast_slice(&words));
+                .copy_from_slice(bytemuck::cast_slice(words));
             buffer.unmap();
             self.entries.push(Entry {
-                words,
+                words: words.to_vec(),
                 buffer,
                 last_used: sequence,
             });

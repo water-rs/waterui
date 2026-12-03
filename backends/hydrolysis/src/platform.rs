@@ -270,9 +270,9 @@ pub enum GpuUnavailable {
         /// The backends probed.
         backends: wgpu::Backends,
     },
-    /// The browser provides no WebGPU adapter.
+    /// The browser provides neither a usable WebGPU nor WebGL2 adapter.
     #[cfg(target_arch = "wasm32")]
-    #[error("This browser does not provide WebGPU, which this app needs to render.")]
+    #[error("This browser does not provide WebGPU or WebGL2, which this app needs to render.")]
     NoWebGpu(#[source] wgpu::RequestAdapterError),
     /// The adapter lacks features the platform's GPU backend requires.
     #[error(
@@ -3103,6 +3103,9 @@ mod adapter_selection_tests {
         assert_eq!(requested.max_compute_workgroup_size_z, 0);
         assert_eq!(requested.max_compute_workgroups_per_dimension, 0);
         assert!(compute_only(&requested).check_limits(&compute_only(&adapter_limits)));
+        assert!(requested.check_limits(&adapter_limits));
+        assert_eq!(requested.max_storage_buffers_per_shader_stage, 0);
+        assert_eq!(requested.max_storage_buffer_binding_size, 0);
     }
 
     #[test]
@@ -3647,42 +3650,16 @@ impl OffscreenSurface {
     }
 }
 
-/// The limits a host requests of its wgpu device: the WebGPU defaults with
-/// resolution and alignment taken from the adapter. The engine's raster
-/// pipeline is written against the defaults, so an adapter below them fails
-/// the device request — there is no downlevel limits fallback.
-///
-/// Compute is a device capability, not part of the floor
-/// (`cherenkov_gpu::interop::SharedDevice::has_compute` reports it for the
-/// strategies that can use it), so the compute fields ask for
-/// `min(default, adapter)` — the defaults' nonzero values would fail the
-/// request on an adapter that reports zero compute the pipeline never uses.
+/// The limits a host requests of its wgpu device: the WebGPU defaults clamped
+/// to what the adapter actually supports (including zero compute and zero
+/// storage limits on WebGL2 downlevel adapters), with resolution and alignment
+/// taken from the adapter.
 #[cfg(hydrolysis_gpu_painter)]
 fn device_limits_for(adapter_limits: &wgpu::Limits) -> wgpu::Limits {
-    let defaults = wgpu::Limits::default();
-    wgpu::Limits {
-        max_compute_workgroup_storage_size: defaults
-            .max_compute_workgroup_storage_size
-            .min(adapter_limits.max_compute_workgroup_storage_size),
-        max_compute_invocations_per_workgroup: defaults
-            .max_compute_invocations_per_workgroup
-            .min(adapter_limits.max_compute_invocations_per_workgroup),
-        max_compute_workgroup_size_x: defaults
-            .max_compute_workgroup_size_x
-            .min(adapter_limits.max_compute_workgroup_size_x),
-        max_compute_workgroup_size_y: defaults
-            .max_compute_workgroup_size_y
-            .min(adapter_limits.max_compute_workgroup_size_y),
-        max_compute_workgroup_size_z: defaults
-            .max_compute_workgroup_size_z
-            .min(adapter_limits.max_compute_workgroup_size_z),
-        max_compute_workgroups_per_dimension: defaults
-            .max_compute_workgroups_per_dimension
-            .min(adapter_limits.max_compute_workgroups_per_dimension),
-        ..defaults
-    }
-    .using_resolution(adapter_limits.clone())
-    .using_alignment(adapter_limits.clone())
+    wgpu::Limits::default()
+        .or_worse_values_from(adapter_limits)
+        .using_resolution(adapter_limits.clone())
+        .using_alignment(adapter_limits.clone())
 }
 
 /// The limits a host-provided adapter is asked for.

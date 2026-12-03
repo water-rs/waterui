@@ -23,15 +23,6 @@ const WHITE: &str = "@fragment fn main() -> @location(0) vec4<f32> { return vec4
 
 type Outcome = Result<(), Box<dyn std::error::Error>>;
 
-/// A readback as an image for the visual-equivalence comparison.
-fn image(readback: cherenkov::Readback) -> F32Image {
-    F32Image {
-        width: readback.width,
-        height: readback.height,
-        pixels: readback.pixels,
-    }
-}
-
 split_fn! {
 pub fn rejects_invalid_source<B: Backend + ShaderPaintCapability>(config: B::Config) -> Outcome {
     let engine = wait!(Engine::<B>::new(config))?;
@@ -271,7 +262,7 @@ pub fn strokes_and_degenerate_geometry_keep_coverage<B: Backend + ShaderPaintCap
             wait!(engine
                 .render(FrameTime::now()))
                 .map_err(|error| format!("geometry {geometry}: {error}"))?;
-            outputs.push(image(wait!(surface.readback())?));
+            outputs.push(F32Image::from(wait!(surface.readback())?));
         }
         assert_images_match(&outputs[0], &outputs[1]);
     }

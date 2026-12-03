@@ -40,6 +40,7 @@ pub(super) struct FrameRequest {
 /// context replaces it whole, its in-flight frame included.
 pub(super) struct FramePipeline {
     bound: Option<Bound>,
+    visible: bool,
 }
 
 struct Bound {
@@ -79,7 +80,31 @@ pub(super) enum Step {
 impl FramePipeline {
     /// A pipeline with no renderer: the first frame creates it.
     pub(super) const fn new() -> Self {
-        Self { bound: None }
+        Self {
+            bound: None,
+            visible: true,
+        }
+    }
+
+    /// Reports the host's current visibility to the live renderer, and records
+    /// it for any renderer whose creation is still in flight.
+    ///
+    /// # Errors
+    ///
+    /// [`HostedError`] when the live renderer rejects the visibility update.
+    pub(super) fn set_visible(&mut self, visible: bool) -> Result<(), HostedError> {
+        if self.visible == visible {
+            return Ok(());
+        }
+        self.visible = visible;
+        if let Some(Bound {
+            stage: Stage::Live { renderer, .. },
+            ..
+        }) = self.bound.as_mut()
+        {
+            renderer.set_visible(visible)?;
+        }
+        Ok(())
     }
 
     /// Binds to `context`. A pair bound to another generation is dropped
@@ -168,7 +193,13 @@ impl FramePipeline {
                     self.bound = None;
                     return Poll::Ready(Err(error));
                 }
-                Poll::Ready(Ok(renderer)) => {
+                Poll::Ready(Ok(mut renderer)) => {
+                    if !self.visible
+                        && let Err(error) = renderer.set_visible(false)
+                    {
+                        self.bound = None;
+                        return Poll::Ready(Err(error));
+                    }
                     bound.stage = Stage::Live {
                         renderer,
                         frame: Frame::Idle,
@@ -351,6 +382,7 @@ mod tests {
         composited: Cell<u32>,
         discarded: Cell<u32>,
         dropped: Cell<u32>,
+        visibility_updates: RefCell<Vec<bool>>,
         outcome: RefCell<Option<Result<Next, HostedError>>>,
         waker: RefCell<Option<Waker>>,
     }
@@ -394,6 +426,11 @@ mod tests {
         fn discard_frame(&mut self) {
             self.0.discarded.set(self.0.discarded.get() + 1);
             self.0.waker.borrow_mut().take();
+        }
+
+        fn set_visible(&mut self, visible: bool) -> Result<(), HostedError> {
+            self.0.visibility_updates.borrow_mut().push(visible);
+            Ok(())
         }
     }
 
@@ -658,5 +695,36 @@ mod tests {
             "nothing is owed a wake"
         );
         assert_eq!(probe.submitted.get(), 1);
+    }
+
+    /// Visibility transitions while creation is in flight land on the renderer
+    /// as soon as it settles, and live visibility updates deduplicate.
+    #[test]
+    fn visibility_applies_on_creation_settle_and_deduplicates() {
+        let context = context();
+        let probe = Rc::new(Probe::default());
+        let gate = Rc::new(Gate::default());
+        let (_woken, waker) = wakes();
+        let mut cx = Context::from_waker(&waker);
+        let mut pipeline = FramePipeline::new();
+        pipeline.bind(&context, || creation(&probe, Some(gate.clone())));
+        assert!(matches!(pipeline.poll(&mut cx), Poll::Pending));
+
+        pipeline.set_visible(false).expect("hide while creating");
+        pipeline
+            .set_visible(false)
+            .expect("duplicate hide is no-op");
+        gate.open();
+        assert!(matches!(pipeline.poll(&mut cx), Poll::Ready(Ok(true))));
+        assert_eq!(
+            *probe.visibility_updates.borrow(),
+            vec![false],
+            "newly settled renderer receives the hidden state recorded during creation"
+        );
+
+        pipeline.set_visible(true).expect("show live renderer");
+        pipeline.set_visible(true).expect("duplicate show is no-op");
+        pipeline.set_visible(false).expect("hide live renderer");
+        assert_eq!(*probe.visibility_updates.borrow(), vec![false, true, false]);
     }
 }

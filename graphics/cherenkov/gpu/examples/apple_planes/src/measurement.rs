@@ -6,7 +6,16 @@ use std::time::{Duration, Instant};
 use cherenkov_bench::energy::{Meter, ios};
 use serde::Serialize;
 
-use crate::recorded::Spec;
+/// Metadata for the scenario being measured.
+#[derive(Clone, Copy)]
+pub struct Target {
+    pub scenario: &'static str,
+    pub side: u32,
+    pub count: u32,
+    pub in_engine: bool,
+    pub paused: bool,
+    pub stalls: u64,
+}
 
 pub struct Measurement {
     run_id: String,
@@ -31,6 +40,8 @@ struct Result {
     side: u32,
     count: u32,
     in_engine: bool,
+    paused: bool,
+    stalls: u64,
     decision: String,
     frames: u32,
     energy: cherenkov_bench::report::EnergyReport,
@@ -80,7 +91,7 @@ impl Measurement {
         &mut self,
         start: Instant,
         end: Instant,
-        spec: Spec,
+        target: Target,
         decision: String,
         memory: impl FnOnce() -> cherenkov::MemoryUsage,
     ) {
@@ -99,7 +110,7 @@ impl Measurement {
             return;
         }
         assert!(
-            if spec.engine {
+            if target.in_engine {
                 decision.starts_with("TranslucentAbove")
             } else {
                 decision == "promoted"
@@ -117,10 +128,12 @@ impl Measurement {
         let memory = memory();
         let result = Result {
             run_id: self.run_id.clone(),
-            scenario: spec.name().into(),
-            side: spec.side,
-            count: spec.count,
-            in_engine: spec.engine,
+            scenario: target.scenario.into(),
+            side: target.side,
+            count: target.count,
+            in_engine: target.in_engine,
+            paused: target.paused,
+            stalls: target.stalls,
             decision,
             frames,
             energy,
