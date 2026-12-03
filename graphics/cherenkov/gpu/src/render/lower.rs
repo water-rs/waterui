@@ -2075,7 +2075,7 @@ impl LayerFilter {
         }
     }
 
-    const fn for_node(
+    fn for_node(
         id: cherenkov::FilterId,
         space: cherenkov::FilterSpace,
         layer_transform: Affine,
@@ -2085,6 +2085,7 @@ impl LayerFilter {
             transform: match space {
                 cherenkov::FilterSpace::Device => None,
                 cherenkov::FilterSpace::Local => Some(layer_transform),
+                other => unreachable!("unsupported FilterSpace variant: {other:?}"),
             },
         }
     }

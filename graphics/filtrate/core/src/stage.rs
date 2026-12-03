@@ -21,6 +21,7 @@ use crate::filter::Filter;
 
 /// Where one member of a snippet's `Params` struct takes its value from.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum ParamSource {
     /// The filter parameters starting at this index of the flattened
     /// [`Filter::Params`](crate::Filter::Params): one for an `f32` member, and
@@ -56,6 +57,7 @@ pub enum ParamSource {
 /// content's outline rather than the blurred one. Both representations have
 /// the input's size and are read with `textureLoad`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ShapeInput {
     /// The signed distance, in pixels, to the contour where the input's
     /// alpha is one half: negative inside, in the red channel. An input
@@ -70,6 +72,7 @@ pub enum ShapeInput {
 /// What an auxiliary image argument (`aux0`, `aux1`, …) of a spatial stage
 /// binds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AuxSource {
     /// Image `n` of the filter's own [`Filter::visit_images`](crate::Filter::visit_images):
     /// CPU data uploaded at its native precision, or a GPU texture bound in

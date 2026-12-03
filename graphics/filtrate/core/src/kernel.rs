@@ -22,6 +22,7 @@ pub struct CpuImage<'a> {
 
 /// Why a CPU filter could not process its image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CpuFilterError {
     /// The filter requires an auxiliary GPU image without CPU texels.
     GpuImage {

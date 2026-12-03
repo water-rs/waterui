@@ -104,6 +104,13 @@ enum Declared {
 }
 
 impl Declared {
+    const fn name(&self) -> &'static str {
+        match self {
+            Self::Color(placed) => placed.stage.name,
+            Self::Spatial(placed) => placed.stage.name,
+        }
+    }
+
     const fn space(&self) -> OperatingSpace {
         match self {
             Self::Color(placed) => placed.stage.space,
@@ -364,6 +371,15 @@ fn bind_params<'s>(
                 }
                 dynamic.insert((index, param.name().to_owned()), (first, components));
             }
+            other => {
+                return Err(mismatch(
+                    stage.name,
+                    format!(
+                        "parameter `{}` uses unsupported source `{other:?}`",
+                        param.name()
+                    ),
+                ));
+            }
         }
     }
     Ok(composed)
@@ -494,6 +510,12 @@ fn expand<F: Filter>(declared: &[Declared]) -> Result<Vec<Expanded>, PlanError> 
             let conversion = match stage.space() {
                 OperatingSpace::Working => &FROM_SRGB,
                 OperatingSpace::Srgb => &TO_SRGB,
+                other => {
+                    return Err(mismatch(
+                        stage.name(),
+                        format!("uses unsupported operating space `{other:?}`"),
+                    ));
+                }
             };
             expanded.push(Expanded::color(Placed::new(conversion)));
             space = stage.space();
@@ -559,6 +581,10 @@ fn resolve_aux<F: Filter>(
                     .to_string(),
             )),
         },
+        other => Err(mismatch(
+            placed.stage.name,
+            format!("uses unsupported auxiliary source `{other:?}`"),
+        )),
     }
 }
 

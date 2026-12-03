@@ -602,6 +602,7 @@ impl GpuPass {
         let shape_view = self.plan.shape.map(|shape| match shape {
             ShapeInput::Mask => input,
             ShapeInput::Sdf => sdf.expect("setup builds the shape field whenever a pass reads it"),
+            other => unreachable!("unsupported ShapeInput variant: {other:?}"),
         });
 
         if let Some(cached_index) = self.bind_groups.iter().position(|cached| {
@@ -1086,6 +1087,12 @@ impl ImageVisitor for Uploader<'_, '_> {
             AuxFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
             AuxFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
             AuxFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+            other => {
+                self.fail(format!(
+                    "aux image {index} uses unsupported format `{other:?}`"
+                ));
+                return;
+            }
         };
         let texel_size = u32::try_from(data.format.texel_size()).expect("a texel size fits in u32");
         let size = wgpu::Extent3d {

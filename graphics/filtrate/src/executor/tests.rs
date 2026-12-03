@@ -575,6 +575,7 @@ fn evaluate(stage: &ColorStage, params: &[f32], colour: [f32; 4]) -> [f32; 4] {
                         }
                         ParamSource::Constant(&[value]) => Value::Float(value),
                         ParamSource::Constant(values) => Value::vec(values),
+                        other => panic!("unsupported ParamSource variant: {other:?}"),
                     })
                     .collect(),
             ),

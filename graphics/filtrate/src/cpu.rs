@@ -176,6 +176,7 @@ impl<T: FilterParam> CpuFilter for GaussianBlur<T> {
                 gaussian_blur(params[0], image);
                 from_srgb(image.pixels);
             }
+            other => unreachable!("unsupported OperatingSpace variant: {other:?}"),
         }
         Ok(())
     }
@@ -755,6 +756,7 @@ pub fn aux_pixel(data: AuxData<'_>, index: usize) -> [f32; 4] {
                 ])
             })
         }
+        other => unreachable!("unsupported AuxFormat variant: {other:?}"),
     }
 }
 
