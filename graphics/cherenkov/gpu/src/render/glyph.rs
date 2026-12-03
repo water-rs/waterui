@@ -391,8 +391,8 @@ const NO_BUCKET: u8 = u8::MAX;
 /// Minimum remaining horizontal texels that can hold any 1-pixel cell with padding.
 const MIN_OPEN_REM: u32 = 1 + 2 * PAD;
 
-/// Lazy min-heap of shelf eviction candidates ordered by `(last_used, slot, epoch)`.
-type EvictHeap = BinaryHeap<Reverse<(u64, u32, u64)>>;
+/// Lazy min-heap of shelf eviction candidates ordered by `(last_used, epoch, slot)`.
+type EvictHeap = BinaryHeap<Reverse<(u64, u64, u32)>>;
 
 /// Open live shelves of one height class, bucketed by `floor(log2(rem))`
 /// where `rem = size - shelf.x` is the remaining horizontal texels.
@@ -407,12 +407,16 @@ type EvictHeap = BinaryHeap<Reverse<(u64, u32, u64)>>;
 #[derive(Clone, Copy)]
 struct ClassBuckets {
     mask: u16,
+    /// Most recently placed shelf in this height class, tried first so
+    /// consecutive allocations coalesce into one contiguous upload region.
+    last: u32,
     heads: [u32; 16],
 }
 
 impl ClassBuckets {
     const EMPTY: Self = Self {
         mask: 0,
+        last: OPEN_NONE,
         heads: [OPEN_NONE; 16],
     };
 }
@@ -473,20 +477,35 @@ impl Layout {
         }
     }
 
-    /// Clones only the placement state needed by `fits_strict`, skipping
-    /// the eviction heaps that a non-evicting check never touches.
-    fn clone_for_fit(&self) -> Self {
-        Self {
-            shelves: self.shelves.clone(),
-            vacant: self.vacant.clone(),
-            free_slots: self.free_slots.clone(),
-            open: self.open.clone(),
-            prob_heap: BinaryHeap::new(),
-            prot_heap: BinaryHeap::new(),
-            track_evict: false,
-            tops: self.tops.clone(),
-            next_epoch: self.next_epoch,
+    /// Reuses existing buffer capacities to copy placement state from `src`
+    /// without allocating on steady commits.
+    fn copy_from(&mut self, src: &Self, with_heaps: bool) {
+        self.shelves.clone_from(&src.shelves);
+        self.vacant.clone_from(&src.vacant);
+        self.free_slots.clone_from(&src.free_slots);
+        self.open.clone_from(&src.open);
+        self.tops.clone_from(&src.tops);
+        self.next_epoch = src.next_epoch;
+        self.track_evict = with_heaps;
+        if with_heaps {
+            let mut probationary = std::mem::take(&mut self.prob_heap).into_vec();
+            probationary.clear();
+            probationary.extend_from_slice(src.prob_heap.as_slice());
+            self.prob_heap = BinaryHeap::from(probationary);
+            let mut protected = std::mem::take(&mut self.prot_heap).into_vec();
+            protected.clear();
+            protected.extend_from_slice(src.prot_heap.as_slice());
+            self.prot_heap = BinaryHeap::from(protected);
+        } else {
+            self.prob_heap.clear();
+            self.prot_heap.clear();
         }
+    }
+
+    fn reset_probe(&mut self, pages: usize) {
+        self.clear(pages);
+        self.track_evict = false;
+        self.next_epoch = 0;
     }
 
     fn clear(&mut self, pages: usize) {
@@ -525,6 +544,7 @@ impl Layout {
         }
         self.open[class_idx].heads[bucket] = slot_u32;
         self.open[class_idx].mask |= 1u16 << bucket;
+        self.open[class_idx].last = slot_u32;
     }
 
     #[inline]
@@ -535,6 +555,9 @@ impl Layout {
         }
         let idx = usize::from(bucket);
         let class_idx = (self.shelves[slot].h / SHELF_QUANTUM) as usize;
+        if self.open[class_idx].last == u32::try_from(slot).expect("shelf count fits u32") {
+            self.open[class_idx].last = OPEN_NONE;
+        }
         let prev = self.shelves[slot].open_prev;
         let next = self.shelves[slot].open_next;
         if prev == OPEN_NONE {
@@ -567,32 +590,42 @@ impl Layout {
             return None;
         }
         let mut chosen = OPEN_NONE;
-        // Check a bounded prefix of the straddling bucket first when `need`
-        // is not an exact power of two so tight gaps get filled in O(1).
-        if !need.is_power_of_two() {
-            let lo = (need.ilog2() as usize).min(15);
-            if buckets.mask & (1u16 << lo) != 0 {
-                let mut cur = buckets.heads[lo];
-                let mut checked = 0usize;
-                while cur != OPEN_NONE && checked < 8 {
-                    let row = &self.shelves[cur as usize];
-                    if size.saturating_sub(row.x) >= need {
-                        chosen = cur;
-                        break;
-                    }
-                    cur = row.open_next;
-                    checked += 1;
-                }
+        // Try the height class's active shelf first so cells placed in one
+        // commit append contiguously and coalesce into a single upload.
+        if buckets.last != OPEN_NONE {
+            let row = &self.shelves[buckets.last as usize];
+            if row.live && row.h == class && size.saturating_sub(row.x) >= need {
+                chosen = buckets.last;
             }
         }
+        // Otherwise pick from the widest guaranteed-fit bucket (`>= ceil_log2(need)`)
+        // so the newly active shelf absorbs subsequent cells without scattering
+        // across small leftover gaps, falling back to scanning the straddling
+        // bucket only when no wider bucket exists so a fitting open shelf is
+        // never missed into an unnecessary eviction.
         if chosen == OPEN_NONE {
             let hi = (need.next_power_of_two().trailing_zeros() as usize).min(15);
             let avail = buckets.mask & (!0u16 << hi);
-            if avail == 0 {
+            if avail != 0 {
+                let idx = 15 - avail.leading_zeros() as usize;
+                chosen = buckets.heads[idx];
+            } else if !need.is_power_of_two() {
+                let lo = (need.ilog2() as usize).min(15);
+                if buckets.mask & (1u16 << lo) != 0 {
+                    let mut cur = buckets.heads[lo];
+                    while cur != OPEN_NONE {
+                        let row = &self.shelves[cur as usize];
+                        if size.saturating_sub(row.x) >= need {
+                            chosen = cur;
+                            break;
+                        }
+                        cur = row.open_next;
+                    }
+                }
+            }
+            if chosen == OPEN_NONE {
                 return None;
             }
-            let idx = avail.trailing_zeros() as usize;
-            chosen = buckets.heads[idx];
         }
         let slot = chosen as usize;
         let row = &mut self.shelves[slot];
@@ -608,7 +641,9 @@ impl Layout {
         } else {
             (new_rem.ilog2() as u8).min(15)
         };
-        if new_bucket != row.open_bucket {
+        if new_bucket == row.open_bucket {
+            self.open[class_idx].last = chosen;
+        } else {
             self.unlink_open(slot);
             if new_bucket != NO_BUCKET {
                 self.link_open(slot, size);
@@ -826,11 +861,19 @@ pub struct Atlas {
     dedupe_masks: rustc_hash::FxHashSet<u64>,
     plan_cells: Vec<(u32, u32)>,
     plan_all: Vec<(u32, u32)>,
+    /// Reusable dry-run layout for `fits_strict` and `plan`, avoiding per-commit
+    /// allocations when simulating placements.
+    probe_layout: Layout,
     /// Per-shelf cell counts, scatter cursors and the flat cell order
     /// for [`Self::upload_committed`], rebuilt in place each commit.
     bucket_counts: Vec<u32>,
     bucket_next: Vec<u32>,
     bucket_order: Vec<u32>,
+    /// Reusable deduplicated shelf-slot buffer for [`Self::place_path`].
+    place_slots: Vec<u32>,
+    /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
+    /// keep their `slot_keys` hash-table capacity across evictions.
+    evict_keys: Vec<u64>,
 }
 
 impl Atlas {
@@ -902,9 +945,12 @@ impl Atlas {
             dedupe_paths: rustc_hash::FxHashSet::default(),
             dedupe_masks: rustc_hash::FxHashSet::default(),
             plan_cells: Vec::new(),
+            probe_layout: Layout::new_probe(1),
             bucket_counts: Vec::new(),
             bucket_next: Vec::new(),
             bucket_order: Vec::new(),
+            place_slots: Vec::new(),
+            evict_keys: Vec::new(),
             plan_all: Vec::new(),
         }
     }
@@ -1189,14 +1235,14 @@ impl Atlas {
     /// batch exceeding the largest allowed shape reports exhaustion.
     pub fn plan(&mut self, rasters: &[&PendingRaster]) -> AtlasPlan {
         self.batch_cells(rasters);
-        let mut probe = self.layout.clone();
+        self.probe_layout.copy_from(&self.layout, true);
         let mut evicted = false;
         let fits = self.plan_cells.iter().all(|&(w, h)| {
             loop {
-                if alloc_on(&mut probe, self.size, self.tick, w, h).is_some() {
+                if alloc_on(&mut self.probe_layout, self.size, self.tick, w, h).is_some() {
                     break true;
                 }
-                if evict_layout(&mut probe, self.size, self.tick).is_none() {
+                if evict_layout(&mut self.probe_layout, self.size, self.tick).is_none() {
                     break false;
                 }
                 evicted = true;
@@ -1244,12 +1290,10 @@ impl Atlas {
                     if minimum_area > u64::from(size) * u64::from(size) * u64::from(pages) {
                         continue;
                     }
-                    let mut probe = Layout::new_probe(pages as usize);
-                    if self
-                        .plan_all
-                        .iter()
-                        .all(|&(w, h)| alloc_on(&mut probe, size, self.tick, w, h).is_some())
-                    {
+                    self.probe_layout.reset_probe(pages as usize);
+                    if self.plan_all.iter().all(|&(w, h)| {
+                        alloc_on(&mut self.probe_layout, size, self.tick, w, h).is_some()
+                    }) {
                         return AtlasPlan::Resize(size, pages);
                     }
                 }
@@ -1267,11 +1311,11 @@ impl Atlas {
         self.live_cells();
         let shapes = self.grow_shapes();
         for &(size, pages) in &shapes {
-            let mut probe = Layout::new_probe(pages as usize);
+            self.probe_layout.reset_probe(pages as usize);
             if self
                 .plan_all
                 .iter()
-                .all(|&(w, h)| alloc_on(&mut probe, size, self.tick, w, h).is_some())
+                .all(|&(w, h)| alloc_on(&mut self.probe_layout, size, self.tick, w, h).is_some())
             {
                 return AtlasPlan::Resize(size, pages);
             }
@@ -1438,10 +1482,10 @@ impl Atlas {
         if self.plan_cells.is_empty() {
             return true;
         }
-        let mut probe = self.layout.clone_for_fit();
+        self.probe_layout.copy_from(&self.layout, false);
         self.plan_cells
             .iter()
-            .all(|&(w, h)| alloc_on(&mut probe, self.size, self.tick, w, h).is_some())
+            .all(|&(w, h)| alloc_on(&mut self.probe_layout, self.size, self.tick, w, h).is_some())
     }
 
     /// Cells `rasters` still need beyond the live caches, in commit
@@ -1792,16 +1836,21 @@ impl Atlas {
         if let Some(emit) = self.paths.get(&key) {
             // Same: the hit's bands may be cold — pin them or a later
             // eviction this commit reclaims them (#119).
-            let slots: Vec<u32> = emit.cells.iter().map(|c| c.slot).collect();
-            for slot in slots {
+            let slots = emit.slots.clone();
+            for i in slots {
+                let slot = self.emit_slots[i];
                 self.touch(slot);
             }
             return Some(());
         }
         let mut emit = emit;
-        let mut slots: Vec<u32> = Vec::new();
+        let mut slots = std::mem::take(&mut self.place_slots);
+        slots.clear();
         for (cell, (w, h, texels)) in emit.cells.iter_mut().zip(cells) {
-            let (cx, cy, slot) = self.alloc(w, h)?;
+            let Some((cx, cy, slot)) = self.alloc(w, h) else {
+                self.place_slots = slots;
+                return None;
+            };
             cell.x = cx as u16;
             cell.y = cy as u16;
             cell.slot = slot as u32;
@@ -1820,6 +1869,7 @@ impl Atlas {
             });
         }
         emit.slots = self.alloc_emit_slots(&slots);
+        self.place_slots = slots;
         self.live.insert(
             key,
             LiveEntry {
@@ -2282,6 +2332,9 @@ impl Atlas {
                 shelf.base = shelf.x;
             }
         }
+        for buckets in &mut self.layout.open {
+            buckets.last = OPEN_NONE;
+        }
     }
 
     /// Identity an emission can compare in one load: texture generation
@@ -2426,7 +2479,10 @@ impl Atlas {
         self.shelf_rows[first..end].fill(None);
         let served_recently = self.layout.shelves[slot].last_used + 1 == self.tick;
         let mut bytes = 0u64;
-        for hk in std::mem::take(&mut self.slot_keys[slot]) {
+        let mut evicted_keys = std::mem::take(&mut self.evict_keys);
+        evicted_keys.clear();
+        evicted_keys.extend(self.slot_keys[slot].drain());
+        for &hk in &evicted_keys {
             let Some(live) = self.live.remove(&hk) else {
                 continue;
             };
@@ -2464,6 +2520,7 @@ impl Atlas {
                 }
             }
         }
+        self.evict_keys = evicted_keys;
         self.cpu_bytes = self.cpu_bytes.saturating_sub(bytes);
         self.clock += 1;
         self.evicted.push((bytes, served_recently));
@@ -2508,7 +2565,7 @@ fn pop_evict_victim(
     mut prot: Option<&mut EvictHeap>,
     tick: u64,
 ) -> Option<usize> {
-    while let Some(&Reverse((lu, slot_u32, epoch))) = heap.peek() {
+    while let Some(&Reverse((lu, epoch, slot_u32))) = heap.peek() {
         if lu >= tick {
             return None;
         }
@@ -2521,11 +2578,11 @@ fn pop_evict_victim(
         if let Some(prot_heap) = prot.as_deref_mut()
             && s.hits > 0
         {
-            prot_heap.push(Reverse((s.last_used, slot_u32, epoch)));
+            prot_heap.push(Reverse((s.last_used, epoch, slot_u32)));
             continue;
         }
         if s.last_used != lu {
-            heap.push(Reverse((s.last_used, slot_u32, epoch)));
+            heap.push(Reverse((s.last_used, epoch, slot_u32)));
             continue;
         }
         return Some(slot);
@@ -2714,7 +2771,7 @@ fn alloc_on(
         shelf.open_bucket = NO_BUCKET;
         let y = shelf.y + PAD;
         if layout.track_evict {
-            layout.prob_heap.push(Reverse((tick, slot_u32, epoch)));
+            layout.prob_heap.push(Reverse((tick, epoch, slot_u32)));
         }
         layout.link_open(slot, size);
         return Some((PAD, y, slot));
@@ -2745,7 +2802,7 @@ fn alloc_on(
         });
         if layout.track_evict {
             let slot_u32 = u32::try_from(i).expect("shelf count fits u32");
-            layout.prob_heap.push(Reverse((tick, slot_u32, epoch)));
+            layout.prob_heap.push(Reverse((tick, epoch, slot_u32)));
         }
         layout.link_open(i, size);
         return Some((PAD, y + PAD, i));
