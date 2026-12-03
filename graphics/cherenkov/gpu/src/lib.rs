@@ -274,6 +274,9 @@ pub struct GpuConfig {
     /// Per-engine route override for the internal differential harness.
     #[cfg(test)]
     pub(crate) coverage_route: Option<render::CoverageRoute>,
+    /// Per-engine Vulkan tile-ordering override for validation-layer tests.
+    #[cfg(all(test, unix, not(target_vendor = "apple")))]
+    pub(crate) vulkan_tile_override: Option<render::VulkanTileOverride>,
     /// Forces `ShaderDelivery::WgslNoStorage` (`FrameTable::Texture` + uniform
     /// `image_decode` + texture-backed shadow kernel) on native GPUs so tests
     /// can verify pixel parity against the storage-buffer path.
@@ -344,6 +347,8 @@ impl Default for GpuConfig {
         Self {
             #[cfg(test)]
             coverage_route: None,
+            #[cfg(all(test, unix, not(target_vendor = "apple")))]
+            vulkan_tile_override: None,
             #[cfg(test)]
             force_no_storage: false,
             device: None,
