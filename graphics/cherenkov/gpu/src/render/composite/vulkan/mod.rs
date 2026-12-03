@@ -605,12 +605,16 @@ mod tests {
         };
 
         use super::TestOverride;
-        use crate::{Gpu, GpuConfig, composition};
+        use crate::{Gpu, GpuConfig, ScratchFormat, composition};
 
-        let render_scene = |override_mode: TestOverride, with_diag: bool| {
+        let render_scene = |override_mode: Option<TestOverride>, with_diag: bool| {
             let sink = with_diag.then(composition::Sink::new);
             let config = GpuConfig {
-                vulkan_tile_override: Some(override_mode),
+                // Keep float storage on the portable reference so the
+                // comparison isolates on-chip by-region execution from
+                // compact 8-bit sRGB scratch quantization.
+                scratch_format: ScratchFormat::LinearF16,
+                vulkan_tile_override: override_mode,
                 composition_diag: sink.clone(),
                 ..GpuConfig::default()
             };
@@ -737,9 +741,9 @@ mod tests {
         };
 
         let (br1, br2, reports) = render_scene(
-            TestOverride::LocalReadByRegion {
+            Some(TestOverride::LocalReadByRegion {
                 allow_non_lazy: true,
-            },
+            }),
             true,
         );
         if reports.iter().all(|r| {
@@ -764,7 +768,7 @@ mod tests {
             "LocalReadByRegion must record by-region barriers: {reports:?}"
         );
 
-        let (ref1, ref2, _) = render_scene(TestOverride::Portable, false);
+        let (ref1, ref2, _) = render_scene(Some(TestOverride::Portable), false);
         for (label, actual, expected) in [("frame1", &br1, &ref1), ("frame2", &br2, &ref2)] {
             assert_eq!(actual.pixels.len(), expected.pixels.len());
             for (idx, (a, e)) in actual.pixels.iter().zip(&expected.pixels).enumerate() {
@@ -779,6 +783,20 @@ mod tests {
                     );
                 }
             }
+        }
+
+        // On a PerPixel tile GPU (e.g. Mali-G715 on Pixel 9 Pro), by-region
+        // execution must match PerPixel bit-for-bit.
+        let (pp1, pp2, pp_reports) = render_scene(None, true);
+        if pp_reports.iter().any(|r| !r.epochs.is_empty()) {
+            assert_eq!(
+                br1.pixels, pp1.pixels,
+                "frame1 LocalReadByRegion must be bit-identical to PerPixel"
+            );
+            assert_eq!(
+                br2.pixels, pp2.pixels,
+                "frame2 LocalReadByRegion must be bit-identical to PerPixel"
+            );
         }
     }
 }
