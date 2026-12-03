@@ -368,11 +368,19 @@ struct Slice {
     /// Runs `[first, end)` of the path's elements, or of its stroke
     /// records, each a whole number of [`InputUnit`]s.
     runs: Vec<[u32; 2]>,
+    /// Precomputed `(rows, totals)` against an empty batch, reused by `place`
+    /// whenever the slice starts a fresh batch.
+    solo: (BufferBounds, FrameTotals),
 }
 
 impl Slice {
     /// The whole of `path` at `bound`, clipped to `clip`.
-    fn whole(path: &GpuPath, bound: GpuBound, clip: [f32; 4]) -> Self {
+    fn whole(
+        path: &GpuPath,
+        bound: GpuBound,
+        clip: [f32; 4],
+        solo: (BufferBounds, FrameTotals),
+    ) -> Self {
         let inputs = path.inputs();
         let count = u32::try_from(inputs.elements.max(inputs.records)).expect("inputs fit u32");
         Self {
@@ -380,6 +388,7 @@ impl Slice {
             clip,
             inputs,
             runs: (count > 0).then_some([0, count]).into_iter().collect(),
+            solo,
         }
     }
 }
@@ -795,6 +804,14 @@ impl GpuCoverage {
             self.draws.push(Draw { key, shift });
             return Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"));
         }
+        let bound = prepared.bound;
+        if let Ok((rows, totals)) =
+            path_rows(prepared, &prepared.inputs(), &bound, FrameTotals::default())
+            && rows.fits(self.limit)
+        {
+            let whole = Slice::whole(prepared, bound, clip, (rows, totals));
+            return self.generate(draw, std::slice::from_ref(&whole), retain);
+        }
         let slices = self.slices(prepared, raster, clip)?;
         self.generate(draw, &slices, retain)
     }
@@ -889,10 +906,11 @@ impl GpuCoverage {
         clip: [f32; 4],
     ) -> Result<Vec<Slice>, RenderError> {
         let bound = prepared.bound;
-        if path_rows(prepared, &prepared.inputs(), &bound, FrameTotals::default())
-            .is_ok_and(|(rows, _)| rows.fits(self.limit))
+        if let Ok((rows, totals)) =
+            path_rows(prepared, &prepared.inputs(), &bound, FrameTotals::default())
+            && rows.fits(self.limit)
         {
-            return Ok(vec![Slice::whole(prepared, bound, clip)]);
+            return Ok(vec![Slice::whole(prepared, bound, clip, (rows, totals))]);
         }
         let [.., ty] = raster.as_coeffs();
         let strip = i32::try_from(STRIP_H).expect("strip height fits i32");
@@ -938,7 +956,7 @@ impl GpuCoverage {
             let rows = row(from)..row(to).min(bottom);
             let mut slice = prepared.row_slice(&bound, ty, rows);
             slice.segments = inputs.segments;
-            let (rows, _) = path_rows(prepared, &inputs, &slice, FrameTotals::default())?;
+            let (rows, totals) = path_rows(prepared, &inputs, &slice, FrameTotals::default())?;
             let [_, rows_top, _, rows_bottom] = slice.rect;
             Ok(rows.fits(self.limit).then(|| {
                 let slice = Slice {
@@ -951,6 +969,7 @@ impl GpuCoverage {
                     ],
                     inputs,
                     runs: Vec::new(),
+                    solo: (rows, totals),
                 };
                 (slice, rows.arena)
             }))
@@ -1003,13 +1022,7 @@ impl GpuCoverage {
     /// joins — a fresh one when it `continues` a path or does not fit the
     /// current one — add its rows to the batch's bound, and return the
     /// batch's totals with it.
-    fn place(
-        &mut self,
-        prepared: &GpuPath,
-        inputs: &InputCounts,
-        bound: &GpuBound,
-        continues: bool,
-    ) -> FrameTotals {
+    fn place(&mut self, prepared: &GpuPath, slice: &Slice, continues: bool) -> FrameTotals {
         let empty = |paths: usize| Batch {
             start: paths,
             end: paths,
@@ -1019,18 +1032,22 @@ impl GpuCoverage {
             let next = empty(self.paths.len());
             self.batches.push(std::mem::replace(&mut self.batch, next));
         }
-        let append = |batch: &Batch| {
-            let (rows, totals) = path_rows(prepared, inputs, bound, batch.totals).ok()?;
-            let mut next = batch.bound;
-            next.add(&rows);
-            next.fits(self.limit).then_some((next, totals))
+        let (next, totals) = if self.batch.start == self.batch.end {
+            slice.solo
+        } else {
+            let append = path_rows(prepared, &slice.inputs, &slice.bound, self.batch.totals)
+                .ok()
+                .and_then(|(rows, totals)| {
+                    let mut next = self.batch.bound;
+                    next.add(&rows);
+                    next.fits(self.limit).then_some((next, totals))
+                });
+            append.unwrap_or_else(|| {
+                let fresh = empty(self.paths.len());
+                self.batches.push(std::mem::replace(&mut self.batch, fresh));
+                slice.solo
+            })
         };
-        let (next, totals) = append(&self.batch).unwrap_or_else(|| {
-            let fresh = empty(self.paths.len());
-            let fits = append(&fresh).expect("a slice fits an empty batch under the binding limit");
-            self.batches.push(std::mem::replace(&mut self.batch, fresh));
-            fits
-        });
         self.batch.bound = next;
         totals
     }
@@ -1065,8 +1082,9 @@ impl GpuCoverage {
             clip,
             ref inputs,
             ref runs,
+            ..
         } = *slice;
-        let totals = self.place(prepared, inputs, bound, continues);
+        let totals = self.place(prepared, slice, continues);
         let elem_base = self.batch.element_total;
         let grid_base = self.batch.totals.columns;
         let [xx, yx, xy, yy, tx, ty] = raster.as_coeffs();
@@ -2172,7 +2190,8 @@ struct BatchPlan {
 
 impl BatchPlan {
     fn sizes(batch: Batch) -> [u64; 7] {
-        let scratch_bytes = batch.totals.coverage_words() * 4;
+        debug_assert_eq!(batch.bound.scratch, batch.totals.coverage_words() * 4);
+        let scratch_bytes = batch.bound.scratch;
         let work_header_bytes = u64::from(5 + batch.row_total) * 4;
         let strokes_bytes = (u64::from(batch.stroke_total) * u64::from(RECORD_WORDS)
             + u64::from(batch.dash_table_words))
