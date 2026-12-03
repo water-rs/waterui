@@ -374,6 +374,8 @@ waterui-controls = { workspace = true, features = ["serde"] }
 futures = { workspace = true, optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# GL serves only web browsers without WebGPU; native targets never pull wgpu/webgl.
+wgpu = { workspace = true, optional = true, features = ["webgl"] }
 # wasm32 has no stderr: without a hook a panic reaches the page as a bare
 # `RuntimeError: unreachable`, its message and location lost.
 console_error_panic_hook = { version = "0.1", optional = true }
@@ -399,6 +401,7 @@ web-sys = { version = "0.3", optional = true, features = [
     "Element",
     "Event",
     "EventTarget",
+    "HtmlCanvasElement",
     "HtmlElement",
     "HtmlInputElement",
     "IntersectionObserver",

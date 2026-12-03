@@ -10,8 +10,8 @@ use std::{
 use nami::Signal;
 use wasm_bindgen::{JsCast, closure::Closure};
 use web_sys::{
-    CompositionEvent, Document, Event, EventTarget, HtmlElement, HtmlInputElement, KeyboardEvent,
-    PointerEvent, WheelEvent, Window as BrowserHostWindow,
+    CompositionEvent, Document, Event, EventTarget, HtmlCanvasElement, HtmlElement,
+    HtmlInputElement, KeyboardEvent, PointerEvent, WheelEvent, Window as BrowserHostWindow,
 };
 
 use waterui_core::contract_violation;
@@ -113,19 +113,23 @@ struct PendingResize {
     scale_factor: f64,
 }
 
-/// The page's presentation: the WebGPU device chain the engine renders on,
-/// and the engine surface that presents its canvases and the page's hosted
-/// elements under the root element through `DomTarget`. Nothing here
-/// acquires or presents a frame; the engine does both inside its render.
+/// The page's presentation: the WebGPU or WebGL2 device chain the engine
+/// renders on, and the engine surface that presents its canvases and the
+/// page's hosted elements under the root element through `DomTarget`.
+/// Nothing here acquires or presents a frame; the engine does both inside
+/// its render.
 pub struct BrowserSurface {
     /// The live device generation and its loss budget; a lost device is
-    /// recreated on the same instance (water-rs/waterui#2742).
+    /// recreated on the root element (water-rs/waterui#2742).
     gpu: crate::platform::RecoverableGpu,
     /// The device generation this surface renders on — a clone of the
     /// context's live generation, adopted in `ensure_live`.
     handles: crate::platform::GpuGeneration,
     /// The element the engine's stacking root is appended to.
     root: HtmlElement,
+    /// On WebGL2, the `<canvas>` whose `WebGl2RenderingContext` backs the
+    /// live device; `DomTarget::canvas` adopts it as part 0. `None` on WebGPU.
+    primary_canvas: Option<HtmlCanvasElement>,
     /// The drawable size in device pixels.
     size: (u32, u32),
     /// Requested window colour-space policy, fixed at creation.
@@ -154,59 +158,132 @@ impl BrowserSurface {
         reason = "the future runs on the browser main thread via spawn_local; wgpu handles' Send bound varies with Cargo feature unification"
     )]
     pub async fn new(root: HtmlElement, width: u32, height: u32) -> Result<Self, GpuUnavailable> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let generation = Self::open_generation(&instance).await?;
+        let (generation, primary_canvas) = Self::open_generation(&root).await?;
         Ok(Self {
             gpu: crate::platform::RecoverableGpu::new(generation.clone()),
             handles: generation,
             root,
+            primary_canvas,
             size: (width.max(1), height.max(1)),
             color_space: None,
             engine_window: None,
         })
     }
 
-    /// Opens a device generation on `instance` — adapter pick, device
-    /// request, loss observation and the generation's engine. A lost
-    /// device's recreation re-runs it on the lost generation's own
-    /// instance (water-rs/waterui#2742).
+    fn create_webgl2_probe(
+        instance: &wgpu::Instance,
+        root: &HtmlElement,
+    ) -> Result<(HtmlCanvasElement, wgpu::Surface<'static>), GpuUnavailable> {
+        let canvas: HtmlCanvasElement = root
+            .owner_document()
+            .and_then(|document| document.create_element("canvas").ok())
+            .and_then(|element| element.dyn_into::<HtmlCanvasElement>().ok())
+            .ok_or_else(|| GpuUnavailable::Device {
+                context: "hydrolysis webgl2 surface",
+                adapter: String::from("webgl2"),
+                source: crate::platform::OpenDeviceError::Engine(cherenkov::EngineError::Backend(
+                    String::from("cannot create a WebGL2 canvas element"),
+                )),
+            })?;
+        let surface = instance
+            .create_surface(wgpu::SurfaceTarget::Canvas(canvas.clone()))
+            .map_err(|error| GpuUnavailable::Device {
+                context: "hydrolysis webgl2 surface",
+                adapter: String::from("webgl2"),
+                source: crate::platform::OpenDeviceError::Engine(cherenkov::EngineError::Backend(
+                    error.to_string(),
+                )),
+            })?;
+        Ok((canvas, surface))
+    }
+
+    /// Opens a device generation on one backend: requests the adapter, checks
+    /// the working-space target format, requests a device with limits derived
+    /// from `adapter.limits()`, and initializes the Cherenkov engine.
     #[allow(
         clippy::future_not_send,
         reason = "the future runs on the browser main thread via spawn_local; the engine's Rc handles never cross a thread"
     )]
-    async fn open_generation(
-        instance: &wgpu::Instance,
-    ) -> Result<crate::platform::GpuGeneration, GpuUnavailable> {
-        // Every adapter a browser hands out presents to a canvas, so the
-        // request names no surface: the engine creates its canvases on
-        // this device itself.
+    async fn open_backend(
+        backends: wgpu::Backends,
+        root: &HtmlElement,
+    ) -> Result<(crate::platform::GpuGeneration, Option<HtmlCanvasElement>), GpuUnavailable> {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends,
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let (primary_canvas, probe_surface) = if backends == wgpu::Backends::GL {
+            let (canvas, surface) = Self::create_webgl2_probe(&instance, root)?;
+            (Some(canvas), Some(surface))
+        } else {
+            (None, None)
+        };
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
+                compatible_surface: probe_surface.as_ref(),
                 force_fallback_adapter: false,
                 apply_limit_buckets: false,
             })
             .await
             .map_err(GpuUnavailable::NoWebGpu)?;
+        drop(probe_surface);
 
+        let info = adapter.get_info();
+        let required_target_usages = wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::TEXTURE_BINDING;
+        if !adapter
+            .get_texture_format_features(wgpu::TextureFormat::Rgba16Float)
+            .allowed_usages
+            .contains(required_target_usages)
+        {
+            return Err(GpuUnavailable::Device {
+                context: "hydrolysis web surface",
+                adapter: info.name,
+                source: crate::platform::OpenDeviceError::Engine(cherenkov::EngineError::Backend(
+                    String::from("adapter cannot render the Rgba16Float working-space format"),
+                )),
+            });
+        }
+        let adapter_limits = adapter.limits();
+        let required_limits = super::required_device_limits(&adapter);
+        let required_features = super::required_media_features(&adapter)?;
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("hydrolysis-web-device"),
-                required_features: super::required_media_features(&adapter)?,
-                ..Default::default()
+                required_features,
+                required_limits,
+                memory_hints: cherenkov_gpu::interop::memory_hints(info.backend),
+                experimental_features: wgpu::ExperimentalFeatures::disabled(),
+                trace: wgpu::Trace::Off,
             })
             .await
             .map_err(|source| GpuUnavailable::Device {
                 context: "hydrolysis web surface",
-                adapter: adapter.get_info().name,
+                adapter: info.name.clone(),
                 source: source.into(),
             })?;
+        tracing::info!(
+            target: "hydrolysis::gpu",
+            backend = ?info.backend,
+            adapter = %info.name,
+            device_type = ?info.device_type,
+            driver = %info.driver,
+            max_texture_dimension_2d = adapter_limits.max_texture_dimension_2d,
+            max_storage_buffers_per_shader_stage =
+                adapter_limits.max_storage_buffers_per_shader_stage,
+            max_storage_buffer_binding_size = adapter_limits.max_storage_buffer_binding_size,
+            max_compute_workgroups_per_dimension =
+                adapter_limits.max_compute_workgroups_per_dimension,
+            "hydrolysis browser GPU initialized"
+        );
         let context_id = super::next_gpu_context_id();
-        crate::platform::GpuGeneration::open(
+        let generation = crate::platform::GpuGeneration::open(
             crate::platform::DeviceLoss::observe(
                 cherenkov_gpu::interop::SharedDevice {
-                    instance: instance.clone(),
+                    instance,
                     adapter,
                     device,
                     queue,
@@ -215,7 +292,32 @@ impl BrowserSurface {
             ),
             cherenkov_gpu::GpuConfig::default(),
         )
-        .await
+        .await?;
+        Ok((generation, primary_canvas))
+    }
+
+    /// Opens a device generation — tries WebGPU first and falls back to
+    /// WebGL2 when no usable WebGPU adapter or device exists
+    /// (water-rs/waterui#2737). A lost device's recreation re-runs the same
+    /// capability-based selection (water-rs/waterui#2742).
+    #[allow(
+        clippy::future_not_send,
+        reason = "the future runs on the browser main thread via spawn_local; the engine's Rc handles never cross a thread"
+    )]
+    async fn open_generation(
+        root: &HtmlElement,
+    ) -> Result<(crate::platform::GpuGeneration, Option<HtmlCanvasElement>), GpuUnavailable> {
+        match Self::open_backend(wgpu::Backends::BROWSER_WEBGPU, root).await {
+            Ok(opened) => Ok(opened),
+            Err(webgpu_error) => {
+                tracing::info!(
+                    target: "hydrolysis::gpu",
+                    error = %webgpu_error,
+                    "WebGPU unavailable; falling back to WebGL2"
+                );
+                Self::open_backend(wgpu::Backends::GL, root).await
+            }
+        }
     }
 
     /// Adopts the context's live device generation — rebuilding it when
@@ -240,12 +342,14 @@ impl BrowserSurface {
             self.handles = self.gpu.generation();
             return Ok(true);
         };
-        let rebuilt = Self::open_generation(&dead.gpu_context().shared_device.instance)
-            .await
-            .map_err(|error| error.to_string());
+        let (rebuilt, primary_canvas) = match Self::open_generation(&self.root).await {
+            Ok((generation, canvas)) => (Ok(generation), canvas),
+            Err(error) => (Err(error.to_string()), None),
+        };
         let generation = self.gpu.finish_recovery(&dead, rebuilt)?;
         if generation.gpu_context().context_id != self.handles.gpu_context().context_id {
             self.handles = generation;
+            self.primary_canvas = primary_canvas;
         }
         Ok(!self.handles.loss().is_lost())
     }
@@ -301,6 +405,17 @@ impl crate::platform::PresentationSurface for BrowserSurface {
     }
 }
 
+type BrowserEngineWindow =
+    crate::renderer::CherenkovWindow<crate::engine::DomCherenkovSurface, crate::text::ParleyEngine>;
+
+type BrowserRenderTargets<'a> = (
+    crate::renderer::FrameRenderTarget<'a>,
+    &'a HtmlElement,
+    Option<HtmlCanvasElement>,
+    Option<waterui_backend_core::window::WindowColorSpace>,
+    &'a mut Option<BrowserEngineWindow>,
+);
+
 impl BrowserSurface {
     /// The frame's render inputs, the root element the engine presents
     /// under, and the engine window slot it presents through.
@@ -308,17 +423,7 @@ impl BrowserSurface {
         &mut self,
         display_scale: f64,
         base_color: cherenkov_record::WorkingColor,
-    ) -> (
-        crate::renderer::FrameRenderTarget<'_>,
-        &HtmlElement,
-        Option<waterui_backend_core::window::WindowColorSpace>,
-        &mut Option<
-            crate::renderer::CherenkovWindow<
-                crate::engine::DomCherenkovSurface,
-                crate::text::ParleyEngine,
-            >,
-        >,
-    ) {
+    ) -> BrowserRenderTargets<'_> {
         (
             crate::renderer::FrameRenderTarget::new(
                 &self.handles,
@@ -327,6 +432,7 @@ impl BrowserSurface {
                 base_color,
             ),
             &self.root,
+            self.primary_canvas.clone(),
             self.color_space,
             &mut self.engine_window,
         )
@@ -1224,6 +1330,7 @@ fn register_listeners(
         let pending_events = pending_events.clone();
         let redraw_requested = redraw_requested.clone();
         let schedule_frame = schedule_frame.clone();
+        let composing = composing.clone();
         listeners.push(add_event_listener(
             ime_input.as_ref(),
             "keydown",
@@ -1231,33 +1338,38 @@ fn register_listeners(
                 let Some(event) = typed_event::<KeyboardEvent>(event, "keydown") else {
                     return;
                 };
+                if composing.get() || event.is_composing() {
+                    return;
+                }
                 let modifiers = map_modifiers_from_keyboard(&event);
-                match event.key().as_str() {
-                    "Backspace" => {
-                        event.prevent_default();
-                        pending_events.borrow_mut().push(InputEvent::Key {
-                            key: KeyCode::Named("Backspace".to_string()),
-                            logical_key: keyboard_types::Key::Named(
-                                keyboard_types::NamedKey::Backspace,
-                            ),
-                            physical_code: keyboard_types::Code::Backspace,
-                            repeat: event.repeat(),
-                            state: KeyState::Pressed,
-                            modifiers,
-                        });
-                    }
-                    "Enter" => {
+                let shortcut = modifiers.control || modifiers.super_key;
+                let key_name = event.key();
+                match key_name.as_str() {
+                    "Enter" if !shortcut => {
                         event.prevent_default();
                         pending_events.borrow_mut().push(InputEvent::ImeCommit {
                             text: "\n".to_string(),
                         });
                     }
-                    "Tab" => {
+                    "Backspace" | "Delete" | "Tab" | "Escape" | "ArrowLeft" | "ArrowRight"
+                    | "ArrowUp" | "ArrowDown" | "Home" | "End" => {
                         event.prevent_default();
                         pending_events.borrow_mut().push(InputEvent::Key {
-                            key: KeyCode::Named("Tab".to_string()),
-                            logical_key: keyboard_types::Key::Named(keyboard_types::NamedKey::Tab),
-                            physical_code: keyboard_types::Code::Tab,
+                            key: map_keyboard_key(&event),
+                            logical_key: map_w3c_key(&event),
+                            physical_code: map_w3c_code(&event),
+                            repeat: event.repeat(),
+                            state: KeyState::Pressed,
+                            modifiers,
+                        });
+                    }
+                    "Control" | "Meta" | "Shift" | "Alt" => return,
+                    _ if shortcut => {
+                        event.prevent_default();
+                        pending_events.borrow_mut().push(InputEvent::Key {
+                            key: map_keyboard_key(&event),
+                            logical_key: map_w3c_key(&event),
+                            physical_code: map_w3c_code(&event),
                             repeat: event.repeat(),
                             state: KeyState::Pressed,
                             modifiers,
