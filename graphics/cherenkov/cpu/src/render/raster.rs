@@ -603,6 +603,19 @@ impl Buffers {
         buf
     }
 
+    /// A colour buffer of `len` pixels whose contents will be overwritten
+    /// before reading. Reuses existing initialized pixels without zeroing.
+    fn take_color_dirty(&mut self, len: usize) -> Vec<[f32; 4]> {
+        let mut buf = self.free.pop().unwrap_or_default();
+        if buf.len() < len {
+            buf.resize(len, [0.0; 4]);
+        } else {
+            buf.truncate(len);
+        }
+        self.meter.take(len);
+        buf
+    }
+
     /// Returns a colour buffer to the freelist.
     fn give_color(&mut self, buf: Vec<[f32; 4]>) {
         self.meter.give(buf.len());
@@ -2472,6 +2485,30 @@ impl Background {
     }
 }
 
+/// Fills a band buffer with a constant colour using wide SIMD stores for
+/// non-zero backgrounds and `slice::fill` for all-zero clears.
+fn fill_solid_band(level: fearless_simd::Level, slice: &mut [[f32; 4]], color: [f32; 4]) {
+    if color.map(f32::to_bits) == [0; 4] {
+        slice.fill([0.0; 4]);
+        return;
+    }
+    cherenkov_simd::dispatch!(level, simd => {
+        let planes = [
+            simd.splat_f32x4(color[0]),
+            simd.splat_f32x4(color[1]),
+            simd.splat_f32x4(color[2]),
+            simd.splat_f32x4(color[3]),
+        ];
+        let (groups, tail) = slice.as_chunks_mut::<4>();
+        for group in groups {
+            store_solid_block(planes, group);
+        }
+        for pixel in tail {
+            *pixel = color;
+        }
+    });
+}
+
 /// Shades one band of `slice` rows (`w * bh` pixels, cleared first),
 /// starting at device row `y0`.
 ///
@@ -2511,7 +2548,7 @@ fn shade(
         scratch.buffers.give_color(capture.buf);
     }
     scratch.buffers.meter.reset();
-    slice.fill(background.color);
+    fill_solid_band(level, slice, background.color);
     let surface = (y0, y0 + bh);
     // A surface that used no backdrop group cannot contain a `Capture`,
     // so the scan is skipped outright.
@@ -2737,8 +2774,8 @@ fn shade_windowed(
     let bh = y1 - y0;
     let win1 = win1.min(h);
     let rows = win1 - win0;
-    let mut window = scratch.buffers.take_color(w * rows);
-    window.fill(background.color);
+    let mut window = scratch.buffers.take_color_dirty(w * rows);
+    fill_solid_band(level, &mut window, background.color);
     let mut band = Band {
         fb: &mut window,
         w,
@@ -2777,7 +2814,7 @@ fn shade_windowed(
         let first = (y0 - win0) * w;
         slice.copy_from_slice(&window[first..first + w * bh]);
         for plane in scratch.stack.iter_mut() {
-            let mut cropped = scratch.buffers.take_color(w * bh);
+            let mut cropped = scratch.buffers.take_color_dirty(w * bh);
             cropped.copy_from_slice(&plane.buf[first..first + w * bh]);
             scratch
                 .buffers
@@ -3012,7 +3049,7 @@ pub fn render_bands_f16(
         meter,
         selected,
         |y0, out_slice, scratch| {
-            let mut band_px = scratch.buffers.take_color(out_slice.len());
+            let mut band_px = scratch.buffers.take_color_dirty(out_slice.len());
             let result = shade(
                 level,
                 items,
@@ -3064,7 +3101,7 @@ pub fn render_bands_stream(
     meter.record_index(index.heap_bytes());
     let meter = &*meter;
     let mut scratch = Scratch::new(Some(meter), w, index.coverage_capacity(has_backdrop));
-    let mut band_px = scratch.buffers.take_color(w * h.min(BAND_H));
+    let mut band_px = scratch.buffers.take_color_dirty(w * h.min(BAND_H));
     let mut y0 = 0;
     while y0 < h {
         let bh = (h - y0).min(BAND_H);
@@ -3092,8 +3129,11 @@ pub fn render_bands_stream(
                 pixels: BandPixels::F32(&band_px[..w * bh]),
             }),
             OffscreenFormat::LinearF16 => {
-                emit.clear();
-                emit.resize(w * bh, [half::f16::ZERO; 4]);
+                if emit.len() < w * bh {
+                    emit.resize(w * bh, [half::f16::ZERO; 4]);
+                } else {
+                    emit.truncate(w * bh);
+                }
                 store_f16(emit, &band_px[..w * bh]);
                 sink(BandOut {
                     y,
@@ -3712,7 +3752,7 @@ fn capture_band<S: Simd>(
         run_filter(filter, &mut canvas, win0 - ry0, (rw, ry1 - ry0))?;
     }
     let kept_rows = kept1 - kept0;
-    let mut buf = buffers.take_color(rw * kept_rows);
+    let mut buf = buffers.take_color_dirty(rw * kept_rows);
     buf.copy_from_slice(&canvas[(kept0 - win0) * rw..(kept0 - win0) * rw + rw * kept_rows]);
     // A levelled group's pyramid over the chain's output: `canvas` is
     // level 0, holding the `win0..win1` window.

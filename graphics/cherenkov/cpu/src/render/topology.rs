@@ -22,30 +22,65 @@ pub struct Visible {
     pub sign: i32,
 }
 
+/// Stein's binary GCD without integer division.
+#[inline]
+const fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    if a == 0 {
+        return b;
+    }
+    if b == 0 {
+        return a;
+    }
+    let shift = (a | b).trailing_zeros();
+    a >>= a.trailing_zeros();
+    loop {
+        b >>= b.trailing_zeros();
+        if a > b {
+            std::mem::swap(&mut a, &mut b);
+        }
+        b -= a;
+        if b == 0 {
+            return a << shift;
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Line {
     x: i64,
     y: i64,
     dx: i64,
     dy: i64,
+    slope: f64,
 }
 
 impl Line {
-    const fn of(e: IntegerEdge) -> (Self, i32) {
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "cached slope is used only in conservative f64 prechecks before exact i128 fallbacks"
+    )]
+    fn of(e: IntegerEdge) -> (Self, i32) {
         let (x, y, dx, dy, sign) = if e.y0 < e.y1 {
             (e.x0, e.y0, e.x1 - e.x0, e.y1 - e.y0, 1)
         } else {
             (e.x1, e.y1, e.x0 - e.x1, e.y0 - e.y1, -1)
         };
-        (Self { x, y, dx, dy }, sign)
+        let slope = dx as f64 / dy as f64;
+        (
+            Self {
+                x,
+                y,
+                dx,
+                dy,
+                slope,
+            },
+            sign,
+        )
     }
 
     fn key(self) -> (i64, i64, i128) {
-        let (mut a, mut b) = (self.dx.abs(), self.dy);
-        while b != 0 {
-            (a, b) = (b, a % b);
-        }
-        let (dx, dy) = (self.dx / a, self.dy / a);
+        let g = gcd_u64(self.dx.unsigned_abs(), self.dy.cast_unsigned()).cast_signed();
+        let (dx, dy) = (self.dx / g, self.dy / g);
         (
             dx,
             dy,
@@ -54,7 +89,30 @@ impl Line {
     }
 
     /// Order immediately before y+1, including every crossing floored to y.
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "conservative f64 precheck rejects clear ordering; ties fall back to exact i128"
+    )]
     fn compare(self, other: Self, y: i64) -> Ordering {
+        let da = (y + 1 - self.y) as f64 * self.slope;
+        let db = (y + 1 - other.y) as f64 * other.slope;
+        let xa = self.x as f64 + da;
+        let xb = other.x as f64 + db;
+        let scale = (self.x as f64).abs() + da.abs() + (other.x as f64).abs() + db.abs() + 1.0;
+        let tol = scale * 1.0e-11;
+        let diff = xa - xb;
+        if diff < -tol {
+            return Ordering::Less;
+        }
+        if diff > tol {
+            return Ordering::Greater;
+        }
+        self.compare_exact(other, y)
+    }
+
+    #[inline(never)]
+    fn compare_exact(self, other: Self, y: i64) -> Ordering {
         let (ad, bd) = (i128::from(self.dy), i128::from(other.dy));
         let (ax, bx) = (i128::from(self.dx), i128::from(other.dx));
         let distance = i128::from(self.x - other.x) * ad * bd
@@ -63,15 +121,44 @@ impl Line {
         distance.cmp(&0).then_with(|| (bx * ad).cmp(&(ax * bd)))
     }
 
-    fn crossing(self, other: Self) -> Option<i64> {
+    /// Exact floored crossing ordinate of `self` (left) and `other` (right) if
+    /// it falls in `[y, y_limit)`. Avoids `i128::div_euclid` whenever the lines
+    /// diverge or do not cross before `y_limit`.
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::suboptimal_flops,
+        reason = "conservative f64 precheck skips i128 arithmetic when lines stay separated through y_limit without software FMA"
+    )]
+    fn crossing_in_range(self, other: Self, y: i64, y_limit: i64) -> Option<i64> {
+        if y >= y_limit {
+            return None;
+        }
         let (ad, bd) = (i128::from(self.dy), i128::from(other.dy));
         let (ax, bx) = (i128::from(self.dx), i128::from(other.dx));
         let denominator = ax * bd - bx * ad;
         if denominator <= 0 {
             return None;
         }
+        // Fast conservative reject: since denominator > 0, `self` moves right
+        // faster than `other`, so if `self` is still strictly left of `other`
+        // at `y_limit` their crossing lies strictly beyond `y_limit`.
+        let da = (y_limit - self.y) as f64 * self.slope;
+        let db = (y_limit - other.y) as f64 * other.slope;
+        let xa = self.x as f64 + da;
+        let xb = other.x as f64 + db;
+        let scale = (self.x as f64).abs() + da.abs() + (other.x as f64).abs() + db.abs() + 1.0;
+        if xa + scale * 1.0e-11 < xb {
+            return None;
+        }
         let numerator = i128::from(other.x - self.x) * ad * bd + i128::from(self.y) * ax * bd
             - i128::from(other.y) * bx * ad;
+        // floor(numerator / denominator) in [y, y_limit) iff numerator in
+        // [y * denominator, y_limit * denominator) for denominator > 0.
+        if numerator < i128::from(y) * denominator || numerator >= i128::from(y_limit) * denominator
+        {
+            return None;
+        }
         Some(i64::try_from(numerator.div_euclid(denominator)).expect("crossing ordinate fits i64"))
     }
 }
@@ -494,10 +581,10 @@ impl Sweep {
         let key = if b == NONE {
             None
         } else {
+            let y_limit = self.nodes[a].bottom.min(self.nodes[b].bottom);
             self.nodes[a]
                 .line
-                .crossing(self.nodes[b].line)
-                .filter(|&at| at >= y && at < self.nodes[a].bottom.min(self.nodes[b].bottom))
+                .crossing_in_range(self.nodes[b].line, y, y_limit)
         };
         self.events.set(a, key);
     }
@@ -636,5 +723,52 @@ impl Sweep {
         self.nodes[i].visible = visible;
         self.nodes[i].incoming = incoming;
         self.nodes[i].dirty = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn crossing_exact(a: Line, b: Line) -> Option<i64> {
+        let (ad, bd) = (i128::from(a.dy), i128::from(b.dy));
+        let (ax, bx) = (i128::from(a.dx), i128::from(b.dx));
+        let denominator = ax * bd - bx * ad;
+        if denominator <= 0 {
+            return None;
+        }
+        let numerator =
+            i128::from(b.x - a.x) * ad * bd + i128::from(a.y) * ax * bd - i128::from(b.y) * bx * ad;
+        Some(i64::try_from(numerator.div_euclid(denominator)).unwrap())
+    }
+
+    #[test]
+    fn line_fast_paths_match_exact_i128_arithmetic() {
+        let edges = [
+            IntegerEdge::new(0, 0, 100 << 8, 200 << 8),
+            IntegerEdge::new(10 << 8, 0, 90 << 8, 200 << 8),
+            IntegerEdge::new(10 << 8, 0, (10 << 8) + 1, 200 << 8),
+            IntegerEdge::new(-500 << 8, -300 << 8, 700 << 8, 900 << 8),
+            IntegerEdge::new(0, -300 << 8, 0, 900 << 8),
+            IntegerEdge::new(1000 << 8, 50 << 8, -1000 << 8, 55 << 8),
+            IntegerEdge::new(1000 << 8, 50 << 8, (-1000 << 8) + 1, 55 << 8),
+        ];
+        let lines: Vec<Line> = edges.iter().copied().map(|e| Line::of(e).0).collect();
+        for &a in &lines {
+            for &b in &lines {
+                for y in [-300 << 8, 0, 50 << 8, 100 << 8, 199 << 8] {
+                    assert_eq!(a.compare(b, y), a.compare_exact(b, y));
+                    for span in [1, 10 << 8, 200 << 8, 1200 << 8] {
+                        let y_limit = y + span;
+                        let expected = crossing_exact(a, b).filter(|&at| at >= y && at < y_limit);
+                        assert_eq!(a.crossing_in_range(b, y, y_limit), expected);
+                    }
+                }
+            }
+        }
+        assert_eq!(gcd_u64(0, 256), 256);
+        assert_eq!(gcd_u64(256, 0), 256);
+        assert_eq!(gcd_u64(48 << 8, 180 << 8), 12 << 8);
+        assert_eq!(gcd_u64(997, 991), 1);
     }
 }
