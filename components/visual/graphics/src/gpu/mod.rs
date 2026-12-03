@@ -40,7 +40,7 @@ pub use crate::draw::kurbo::Rect;
 /// targets, which [`GpuContentRenderer`] and [`ExternalFrameRenderer`] take
 /// per frame, and the offscreen target and readback a content author renders
 /// a frame into to read it back.
-pub use cherenkov::{Display, FrameTime, Offscreen, OffscreenFormat, Readback};
+pub use cherenkov::{Display, FrameTime, Offscreen, OffscreenFormat, Readback, Visibility};
 /// The GPU backend [`OffscreenRenderer`](crate::OffscreenRenderer) and
 /// [`GpuRuntime`]'s engines run on.
 pub use cherenkov_gpu::Gpu;
@@ -62,6 +62,7 @@ use alloc::boxed::Box;
 use alloc::rc::Rc;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::cell::Cell;
 use core::fmt;
 use core::time::Duration;
 
@@ -386,14 +387,27 @@ pub type FrameHook = Rc<dyn Fn()>;
 pub type CaretQuery = Rc<dyn Fn() -> Option<kurbo::Rect>>;
 
 /// The UI-thread hooks a GPU-backed view carries for its host: input
-/// routing, the per-frame pump, reactive parameter watcher guards, and the
-/// caret query, shared by [`GpuView`](crate::GpuView) and [`ExternalFrameView`].
-#[derive(Default)]
+/// routing, the per-frame pump, visibility state, reactive parameter watcher
+/// guards, and the caret query, shared by [`GpuView`](crate::GpuView) and
+/// [`ExternalFrameView`].
 struct SurfaceHooks {
     input: Option<InputHandler>,
     frame: Option<FrameHook>,
     caret: Option<CaretQuery>,
     guards: Vec<BoxWatcherGuard>,
+    visible: Cell<bool>,
+}
+
+impl Default for SurfaceHooks {
+    fn default() -> Self {
+        Self {
+            input: None,
+            frame: None,
+            caret: None,
+            guards: Vec::new(),
+            visible: Cell::new(true),
+        }
+    }
 }
 
 impl SurfaceHooks {
@@ -407,8 +421,18 @@ impl SurfaceHooks {
         }
     }
 
+    fn set_visible(&self, visible: bool) {
+        self.visible.set(visible);
+    }
+
+    const fn is_visible(&self) -> bool {
+        self.visible.get()
+    }
+
     fn frame(&self) {
-        if let Some(hook) = &self.frame {
+        if self.visible.get()
+            && let Some(hook) = &self.frame
+        {
             hook();
         }
     }
@@ -761,6 +785,199 @@ mod tests {
                 ParamEvent::Update(30),
                 ParamEvent::Render(30),
             ]
+        );
+    }
+
+    struct IdleExternalSource;
+
+    impl super::ExternalFrameSource for IdleExternalSource {
+        fn start(&mut self, _output: super::FrameOutput) {}
+    }
+
+    #[test]
+    fn hidden_leaf_suppresses_on_frame_until_visible() {
+        let gpu_runs = Rc::new(Cell::new(0_usize));
+        let gpu_leaf = GpuContentLeaf::from(GpuView::new(Sized).on_frame({
+            let runs = Rc::clone(&gpu_runs);
+            move || runs.set(runs.get() + 1)
+        }));
+        assert!(gpu_leaf.is_visible());
+        gpu_leaf.frame();
+        assert_eq!(gpu_runs.get(), 1);
+
+        gpu_leaf.set_visible(false);
+        assert!(!gpu_leaf.is_visible());
+        gpu_leaf.frame();
+        gpu_leaf.frame();
+        assert_eq!(gpu_runs.get(), 1, "hidden leaf must not invoke on_frame");
+
+        gpu_leaf.set_visible(true);
+        assert!(gpu_leaf.is_visible());
+        gpu_leaf.frame();
+        assert_eq!(gpu_runs.get(), 2, "visible leaf invokes on_frame again");
+
+        let ext_runs = Rc::new(Cell::new(0_usize));
+        let ext_view = super::ExternalFrameView::new(IdleExternalSource).on_frame({
+            let runs = Rc::clone(&ext_runs);
+            move || runs.set(runs.get() + 1)
+        });
+        assert!(ext_view.is_visible());
+        ext_view.frame();
+        assert_eq!(ext_runs.get(), 1);
+
+        ext_view.set_visible(false);
+        assert!(!ext_view.is_visible());
+        ext_view.frame();
+        assert_eq!(
+            ext_runs.get(),
+            1,
+            "hidden external frame view must not invoke on_frame"
+        );
+
+        ext_view.set_visible(true);
+        ext_view.frame();
+        assert_eq!(ext_runs.get(), 2);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    struct WakingContent {
+        current: u32,
+        events: Arc<Mutex<Vec<ParamEvent>>>,
+        content_redraw: Arc<Mutex<Option<RedrawHandle>>>,
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    impl GpuContent for WakingContent {
+        type Params = u32;
+
+        fn setup(&mut self, gpu: &Context<'_>) {
+            *self
+                .content_redraw
+                .lock()
+                .expect("redraw slot lock poisoned") = Some(gpu.redraw().clone());
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Setup);
+        }
+
+        fn update(&mut self, params: u32) {
+            self.current = params;
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Update(params));
+        }
+
+        fn render(&mut self, _frame: &mut Frame<'_>) {
+            self.events
+                .lock()
+                .expect("event log lock poisoned")
+                .push(ParamEvent::Render(self.current));
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn hidden_gpu_content_suppresses_wakes_and_renders_latest_state_when_visible() {
+        use cherenkov::{Next, RenderError};
+
+        use super::HostedLayerError;
+        use crate::OffscreenSize;
+
+        let runtime =
+            pollster::block_on(GpuRuntime::new()).expect("GPU runtime opens on test hardware");
+        let param = Binding::u32(10);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let content_redraw = Arc::new(Mutex::new(None));
+        let hook_runs = Rc::new(Cell::new(0_usize));
+
+        let mut leaf = GpuContentLeaf::from(
+            GpuView::new(WakingContent {
+                current: 0,
+                events: Arc::clone(&events),
+                content_redraw: Arc::clone(&content_redraw),
+            })
+            .params(param.clone())
+            .on_frame({
+                let hook_runs = Rc::clone(&hook_runs);
+                move || hook_runs.set(hook_runs.get() + 1)
+            }),
+        );
+
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let size = OffscreenSize::try_from_pixels(16, 16).expect("non-zero test size");
+        let display = Display {
+            scale: 1.0,
+            headroom: 1.0,
+        };
+        let mut renderer = pollster::block_on(GpuContentRenderer::new(
+            &runtime,
+            runtime.context(),
+            leaf.take_engine_content(),
+            size,
+            RedrawHandle::new({
+                let wakes = Arc::clone(&wakes);
+                move || {
+                    wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            }),
+        ))
+        .expect("GPU content renderer mounts");
+
+        let take_events = || core::mem::take(&mut *events.lock().expect("event log lock poisoned"));
+
+        leaf.frame();
+        let first = pollster::block_on(renderer.render(size, display, FrameTime::now()))
+            .expect("first frame renders");
+        assert!(matches!(first, Next::Idle));
+        assert_eq!(hook_runs.get(), 1);
+        assert_eq!(
+            take_events(),
+            vec![
+                ParamEvent::Setup,
+                ParamEvent::Update(10),
+                ParamEvent::Render(10),
+            ]
+        );
+
+        let content_wake = content_redraw
+            .lock()
+            .expect("redraw slot lock poisoned")
+            .clone()
+            .expect("setup stored content redraw handle");
+
+        leaf.set_visible(false);
+        renderer.set_visible(false).expect("hide succeeds");
+        assert!(!renderer.is_visible());
+
+        let wakes_while_hidden_start = wakes.load(Ordering::SeqCst);
+        leaf.frame();
+        leaf.frame();
+        param.set(20);
+        param.set(30);
+        content_wake.request_redraw();
+        assert_eq!(hook_runs.get(), 1);
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_while_hidden_start);
+        assert!(matches!(
+            pollster::block_on(renderer.render(size, display, FrameTime::now())),
+            Err(HostedLayerError::Render(RenderError::Hidden))
+        ));
+        assert_eq!(take_events(), Vec::new());
+
+        leaf.set_visible(true);
+        renderer.set_visible(true).expect("show succeeds");
+        assert!(renderer.is_visible());
+        assert_eq!(wakes.load(Ordering::SeqCst), wakes_while_hidden_start + 1);
+
+        leaf.frame();
+        let resumed = pollster::block_on(renderer.render(size, display, FrameTime::now()))
+            .expect("visible frame renders");
+        assert!(matches!(resumed, Next::Idle));
+        assert_eq!(hook_runs.get(), 2);
+        assert_eq!(
+            take_events(),
+            vec![ParamEvent::Update(30), ParamEvent::Render(30)]
         );
     }
 }

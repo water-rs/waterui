@@ -19,7 +19,7 @@ use super::{RedrawHandle, Shared, SourceRateUpdate};
 use crate::draw::kurbo::Affine;
 use crate::offscreen::{OffscreenImage, OffscreenSize};
 use crate::{GpuContent, GpuView};
-use cherenkov::{Display, Engine, FrameTime, Layer, Next, Surface};
+use cherenkov::{Display, Engine, FrameTime, Layer, Next, Surface, Visibility};
 use cherenkov_gpu::{
     Gpu, GpuConfig,
     interop::{
@@ -1125,6 +1125,7 @@ struct LayerHost {
     textures: std::sync::mpsc::Receiver<wgpu::Texture>,
     source: wgpu::Texture,
     presenter: Presenter,
+    visible: Arc<AtomicBool>,
 }
 
 impl LayerHost {
@@ -1185,6 +1186,40 @@ impl LayerHost {
             textures,
             source,
             presenter,
+            visible: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    /// Reports whether the host can currently present this layer.
+    ///
+    /// While hidden, wakes on this layer's behalf do not fire the host's
+    /// redraw callback; becoming visible asks the host for one frame.
+    ///
+    /// # Errors
+    /// When the engine's render thread is gone.
+    fn set_visible(&self, visible: bool) -> Result<(), HostedLayerError> {
+        self.visible.store(visible, Ordering::Release);
+        let visibility = if visible {
+            Visibility::Visible
+        } else {
+            Visibility::Hidden
+        };
+        self.surface.visibility(visibility)?;
+        Ok(())
+    }
+
+    /// Whether the host last reported this layer visible.
+    fn is_visible(&self) -> bool {
+        self.visible.load(Ordering::Acquire)
+    }
+
+    /// Wraps `redraw` so requests fire only while this layer is visible.
+    fn gated_redraw(&self, redraw: RedrawHandle) -> RedrawHandle {
+        let visible = Arc::clone(&self.visible);
+        RedrawHandle::new(move || {
+            if visible.load(Ordering::Acquire) {
+                redraw.request_redraw();
+            }
         })
     }
 
@@ -1349,6 +1384,25 @@ impl GpuContentRenderer {
     #[must_use]
     pub fn rate_vote(&self) -> Option<waterui_frame_rate::FrameRate> {
         self.host.surface.rate_vote()
+    }
+
+    /// Reports whether the host can currently present this renderer's surface.
+    ///
+    /// While hidden, no redraw callback fires for content wakes or reactive
+    /// parameter updates, and submitting a frame fails with
+    /// [`cherenkov::RenderError::Hidden`]. Becoming visible wakes the host
+    /// once so one frame renders from the current state and time.
+    ///
+    /// # Errors
+    /// When the engine's render thread is gone.
+    pub fn set_visible(&self, visible: bool) -> Result<(), HostedLayerError> {
+        self.host.set_visible(visible)
+    }
+
+    /// Whether the host last reported this renderer's surface visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.host.is_visible()
     }
 
     /// Resizes the retained attachment along with the surface.
@@ -1576,7 +1630,7 @@ impl ExternalFrameRenderer {
         host.surface.update(|tx| {
             tx[host.surface.root()].push(&layer);
         });
-        let frames = stream.start(&host.context.shared_device(), redraw);
+        let frames = stream.start(&host.context.shared_device(), host.gated_redraw(redraw));
         Self {
             host,
             layer,
@@ -1602,6 +1656,26 @@ impl ExternalFrameRenderer {
     #[must_use]
     pub fn rate_vote(&self) -> Option<waterui_frame_rate::FrameRate> {
         self.host.surface.rate_vote()
+    }
+
+    /// Reports whether the host can currently present this renderer's surface.
+    ///
+    /// While hidden, frames and redraw requests published by the source keep
+    /// updating the mailbox without firing the host's redraw callback, and
+    /// submitting a frame fails with [`cherenkov::RenderError::Hidden`].
+    /// Becoming visible wakes the host once so one frame renders the newest
+    /// state.
+    ///
+    /// # Errors
+    /// When the engine's render thread is gone.
+    pub fn set_visible(&self, visible: bool) -> Result<(), HostedLayerError> {
+        self.host.set_visible(visible)
+    }
+
+    /// Whether the host last reported this renderer's surface visible.
+    #[must_use]
+    pub fn is_visible(&self) -> bool {
+        self.host.is_visible()
     }
 
     /// Resizes the surface, reports the size it presents at for `display`
