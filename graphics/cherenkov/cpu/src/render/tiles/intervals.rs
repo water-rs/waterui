@@ -84,55 +84,45 @@ pub fn visit(
     bottom: i64,
     mut emit: impl FnMut(Boundary),
 ) {
-    // Most shapes (e.g. map roads and small polygons) fit in a single block:
-    // scanning directly avoids binary search, tree loads and recursion.
-    if boundaries.len() <= BLOCK {
-        for &b in boundaries {
-            if b.top() >= bottom {
-                break;
-            }
+    if boundaries.is_empty() || boundaries[0].top() >= bottom || tree[1].cast_signed() <= top {
+        return;
+    }
+    let end = if boundaries[boundaries.len() - 1].top() < bottom {
+        boundaries.len()
+    } else {
+        boundaries.partition_point(|b| b.top() < bottom)
+    };
+    visit_node(boundaries, tree, 1, 0, tree.len() / 2, end, top, &mut emit);
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "implicit tree traversal carries the query and node range"
+)]
+fn visit_node(
+    boundaries: &[Boundary],
+    tree: &[Word],
+    node: usize,
+    first: usize,
+    blocks: usize,
+    end: usize,
+    top: i64,
+    emit: &mut impl FnMut(Boundary),
+) {
+    if blocks == 1 {
+        for b in &boundaries[first * BLOCK..((first + 1) * BLOCK).min(end)] {
             if b.bottom > top {
-                emit(b);
+                emit(*b);
             }
         }
-        return;
-    }
-    let end = boundaries.partition_point(|b| b.top() < bottom);
-    if end == 0 {
-        return;
-    }
-    let leaves = tree.len() / 2;
-    let end_block = (end - 1) / BLOCK;
-    if tree[1].cast_signed() <= top {
-        return;
-    }
-    // Iterative pre-order descent preserving exact left-to-right boundary order.
-    // A 32-deep stack covers up to 2^31 blocks (64 billion boundaries).
-    let mut stack = [(0usize, 0usize, 0usize); 32];
-    stack[0] = (1, 0, leaves);
-    let mut sp = 1usize;
-    while sp > 0 {
-        sp -= 1;
-        let (node, first, blocks) = stack[sp];
-        if blocks == 1 {
-            let lo = first * BLOCK;
-            let hi = (lo + BLOCK).min(end);
-            for &b in &boundaries[lo..hi] {
-                if b.bottom > top {
-                    emit(b);
-                }
-            }
-        } else {
-            let half = blocks >> 1;
-            let right_first = first + half;
-            if right_first <= end_block && tree[node * 2 + 1].cast_signed() > top {
-                stack[sp] = (node * 2 + 1, right_first, half);
-                sp += 1;
-            }
-            if tree[node * 2].cast_signed() > top {
-                stack[sp] = (node * 2, first, half);
-                sp += 1;
-            }
+    } else {
+        let half = blocks / 2;
+        if tree[node * 2].cast_signed() > top {
+            visit_node(boundaries, tree, node * 2, first, half, end, top, emit);
+        }
+        let right = first + half;
+        if right * BLOCK < end && tree[node * 2 + 1].cast_signed() > top {
+            visit_node(boundaries, tree, node * 2 + 1, right, half, end, top, emit);
         }
     }
 }
