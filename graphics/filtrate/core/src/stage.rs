@@ -213,9 +213,12 @@ pub const IDENTITY_AFFINE: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// Left-composes two 2D affines `[a, b, c, d, e, f]` (`lhs · rhs`), applying
 /// `rhs` first and then `lhs`.
 #[must_use]
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "filtrate-core is no_std and f32::mul_add requires std"
+#[cfg_attr(
+    feature = "std",
+    expect(
+        clippy::suboptimal_flops,
+        reason = "filtrate-core supports no_std where f32::mul_add is unavailable"
+    )
 )]
 pub const fn compose_affine(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     [
