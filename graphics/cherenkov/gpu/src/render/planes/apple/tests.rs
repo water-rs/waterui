@@ -261,6 +261,7 @@ mod hosted {
             rasters: FxHashMap::default(),
             retired_rasters: Vec::new(),
             hosted: FxHashMap::default(),
+            sentinel_sample: None,
         }
     }
 

@@ -171,8 +171,33 @@ mod macos {
             ),
         ]
         .into_iter()
+        .chain(release_trials())
         .chain(hosted_trials())
         .collect()
+    }
+
+    /// External-frame release signal cases (`#2180`).
+    fn release_trials() -> Vec<Trial> {
+        let case = |name: &str, run: fn()| {
+            Trial::test(name, move || {
+                objc2::rc::autoreleasepool(|_| run());
+                Ok(())
+            })
+        };
+        vec![
+            case(
+                "apple_external_frame_release_waits_for_metal_gpu_completion_without_poll",
+                apple_external_frame_release_waits_for_metal_gpu_completion_without_poll,
+            ),
+            case(
+                "promoted_external_frame_release_waits_for_display_layer_and_releases_surface",
+                promoted_external_frame_release_waits_for_display_layer_and_releases_surface,
+            ),
+            case(
+                "in_engine_translucent_above_releases_initial_probe_frame",
+                in_engine_translucent_above_releases_initial_probe_frame,
+            ),
+        ]
     }
 
     /// The hosted-plane cases.
@@ -4031,5 +4056,213 @@ mod macos {
                 .map(Retained::as_ptr),
             Some(Retained::as_ptr(&fixture.view))
         );
+    }
+
+    /// An in-engine composited Apple `ExternalFrame` keeps its `on_release`
+    /// hook pending while the Metal submission sampling it is blocked on a
+    /// shared event, and fires it automatically once the GPU completes — with
+    /// no `device.poll` and no further `engine.render`.
+    fn apple_external_frame_release_waits_for_metal_gpu_completion_without_poll() {
+        use cherenkov_gpu::interop::FrameSync;
+        use objc2_metal::MTLSharedEvent as _;
+
+        let metal = metal();
+        let engine = Engine::<Gpu>::new(GpuConfig {
+            device: Some(metal.shared.clone()),
+            ..GpuConfig::default()
+        })
+        .expect("engine");
+        let surface = engine
+            .surface(Offscreen::new(SIZE, OffscreenFormat::LinearF16), || {})
+            .expect("offscreen");
+        let layer = surface.layer();
+        let (video, sink) = engine.frame_producer();
+        surface.update(|tx| {
+            tx[surface.root()].push(&layer);
+            tx[&layer].content(video.at(VIDEO_SIZE));
+        });
+
+        let gate = metal.raw.newSharedEvent().expect("shared event");
+        let released = Arc::new(AtomicBool::new(false));
+        let mark = Arc::clone(&released);
+        let buf1 = bgra_buffer();
+        let frame1 = bgra(&metal, &buf1, FrameColor::SRGB)
+            .sync(FrameSync::Metal {
+                event: gate.clone(),
+                value: 1,
+            })
+            .on_release(move || mark.store(true, Ordering::Release));
+        sink.submit(frame1);
+        engine.render(FrameTime::now()).expect("render frame 1");
+
+        // Replace frame 1 in the slot and render frame 2: the slot dropped
+        // frame 1, so only the blocked GPU submission holds its release.
+        let buf2 = bgra_buffer();
+        sink.submit(bgra(&metal, &buf2, FrameColor::SRGB));
+        engine.render(FrameTime::now()).expect("render frame 2");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !released.load(Ordering::Acquire),
+            "on_release fired before the Metal submission reading frame 1 completed"
+        );
+
+        // Unblock the GPU with no device.poll and no extra engine.render.
+        gate.setSignaledValue(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "on_release did not fire after the Metal GPU submission completed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A promoted external frame's `on_release` hook stays held while
+    /// `AVSampleBufferDisplayLayer` shows its sample, fires once a newer
+    /// sample replaces it (with the underlying `IOSurface` back at its
+    /// baseline retain count), and fires for the final frame when the layer
+    /// detaches.
+    fn promoted_external_frame_release_waits_for_display_layer_and_releases_surface() {
+        let fixture = Fixture::new();
+        let layer = fixture.window.layer();
+        let (video, sink) = fixture.engine.frame_producer();
+        fixture.window.update(|tx| {
+            tx[fixture.window.root()].push(&layer);
+            tx[&layer].content(video.at(VIDEO_SIZE));
+        });
+
+        let buf1 = bgra_buffer();
+        let surface1 = CVPixelBufferGetIOSurface(Some(&buf1)).expect("surface 1");
+        let baseline1 = surface1.retain_count();
+        let released1 = Arc::new(AtomicBool::new(false));
+        let mark1 = Arc::clone(&released1);
+        sink.submit(
+            bgra(&fixture.metal, &buf1, FrameColor::SRGB)
+                .on_release(move || mark1.store(true, Ordering::Release)),
+        );
+        assert!(fixture.promote(), "frame 1 promoted");
+        let _ = fixture.system.composite(&fixture.host());
+        drain_main();
+        assert!(
+            !released1.load(Ordering::Acquire),
+            "on_release fired while frame 1 is still displayed on the plane"
+        );
+
+        // Replace with frame 2: after the display layer shows frame 2 and
+        // drops frame 1's sample, frame 1's on_release fires and surface 1's
+        // retain count returns to baseline.
+        let buf2 = bgra_buffer();
+        let surface2 = CVPixelBufferGetIOSurface(Some(&buf2)).expect("surface 2");
+        let baseline2 = surface2.retain_count();
+        let released2 = Arc::new(AtomicBool::new(false));
+        let mark2 = Arc::clone(&released2);
+        sink.submit(
+            bgra(&fixture.metal, &buf2, FrameColor::SRGB)
+                .on_release(move || mark2.store(true, Ordering::Release)),
+        );
+        fixture.render();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released1.load(Ordering::Acquire) {
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            assert!(
+                Instant::now() < deadline,
+                "frame 1 on_release never fired after frame 2 replaced it (surface1 retain_count={} baseline={})",
+                surface1.retain_count(),
+                baseline1
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fixture.system.composite(&fixture.host());
+        drain_main();
+        assert_eq!(
+            surface1.retain_count(),
+            baseline1,
+            "surface 1 still retained outside the producer when on_release fired"
+        );
+        assert!(
+            !released2.load(Ordering::Acquire),
+            "on_release fired while frame 2 is still displayed on the plane"
+        );
+
+        // Detaching the layer and retiring the producer tears down the display
+        // layer and releases frame 2 back to its baseline retain count.
+        fixture.window.update(|tx| {
+            tx[&layer].clear_content();
+        });
+        drop(video);
+        drop(sink);
+        fixture.render();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released2.load(Ordering::Acquire) {
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            assert!(
+                Instant::now() < deadline,
+                "frame 2 on_release never fired after layer detach and producer retirement (surface2 retain_count={} baseline={})",
+                surface2.retain_count(),
+                baseline2
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fixture.system.composite(&fixture.host());
+        drain_main();
+        assert_eq!(
+            surface2.retain_count(),
+            baseline2,
+            "surface 2 still retained outside the producer when on_release fired"
+        );
+    }
+
+    /// A candidate rejected by `TranslucentAbove` (the `in-engine` scenario)
+    /// releases its initial probe frame once ready and releases every
+    /// subsequent frame without pinning a producer slot.
+    fn in_engine_translucent_above_releases_initial_probe_frame() {
+        let fixture = Fixture::new();
+        let video_layer = fixture.window.layer();
+        let shade = fixture.window.layer();
+        let (video, sink) = fixture.engine.frame_producer();
+        fixture.window.update(|tx| {
+            tx[fixture.window.root()].push(&video_layer).push(&shade);
+            tx[&video_layer].content(video.at(VIDEO_SIZE));
+            tx[&shade].opacity(0.99_f32);
+        });
+
+        let mut flags = Vec::new();
+        let mut buffers = Vec::new();
+        for _ in 0..6 {
+            let buf = bgra_buffer();
+            let flag = Arc::new(AtomicBool::new(false));
+            let mark = Arc::clone(&flag);
+            sink.submit(
+                bgra(&fixture.metal, &buf, FrameColor::SRGB)
+                    .on_release(move || mark.store(true, Ordering::Release)),
+            );
+            fixture.render();
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            buffers.push(buf);
+            flags.push(flag);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if flags[..5].iter().all(|f| f.load(Ordering::Acquire)) {
+                break;
+            }
+            fixture.render();
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            assert!(
+                Instant::now() < deadline,
+                "in-engine frames failed to release: {:?}",
+                flags
+                    .iter()
+                    .map(|f| f.load(Ordering::Acquire))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(buffers);
     }
 }

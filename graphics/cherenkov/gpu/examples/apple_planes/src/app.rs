@@ -517,9 +517,6 @@ impl Run {
         }
         let idle = match self.engine.render(FrameTime::now()) {
             Ok(next) => {
-                if let Some(video) = &mut self.video {
-                    video.producer.rendered();
-                }
                 if !self.logged.first_frame {
                     self.logged.first_frame = true;
                     log::line("first engine frame rendered");

@@ -83,8 +83,8 @@ use objc2_av_foundation::{
     AVSampleBufferDisplayLayer, AVSampleBufferDisplayLayerReadyForDisplayDidChangeNotification,
 };
 use objc2_core_foundation::{
-    CFBoolean, CFMutableDictionary, CFRetained, CFString, CGAffineTransform, CGPoint, CGRect,
-    CGSize,
+    CFBoolean, CFDictionary, CFMutableDictionary, CFRetained, CFString, CFType, CGAffineTransform,
+    CGPoint, CGRect, CGSize,
 };
 #[cfg(target_os = "macos")]
 use objc2_core_graphics::{CGMutablePath, CGPath};
@@ -94,7 +94,7 @@ use objc2_core_media::{
     kCMTimeInvalid,
 };
 use objc2_core_video::{
-    CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreateWithIOSurface,
+    CVAttachmentMode, CVPixelBuffer, CVPixelBufferCreate, CVPixelBufferCreateWithIOSurface,
     kCVImageBufferChromaLocation_Center, kCVImageBufferChromaLocation_Left,
     kCVImageBufferChromaLocation_Top, kCVImageBufferChromaLocation_TopLeft,
     kCVImageBufferChromaLocationBottomFieldKey, kCVImageBufferChromaLocationTopFieldKey,
@@ -104,8 +104,9 @@ use objc2_core_video::{
     kCVImageBufferTransferFunction_Linear, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
     kCVImageBufferTransferFunction_sRGB, kCVImageBufferTransferFunctionKey,
     kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrixKey, kCVPixelFormatType_32BGRA,
-    kCVPixelFormatType_64RGBAHalf, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVImageBufferYCbCrMatrixKey,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVReturnSuccess,
@@ -129,8 +130,8 @@ use cherenkov::{ContinuousRect, FrameTime, LayerId, RenderError, ShapeData, Surf
 
 use super::{Composition, Compositor, Level, Placement, Plane, PlaneContent, Source, SystemPlanes};
 use crate::interop::{
-    ChromaOffset, ExternalFrame, FramePlanes, FrameSync, Primaries, RgbAlpha, Transfer, YuvMatrix,
-    YuvRange,
+    ChromaOffset, ExternalFrame, FramePlanes, FrameRelease, FrameSync, Primaries, RgbAlpha,
+    Transfer, YuvMatrix, YuvRange,
 };
 use crate::render::present::{OutputRequest, WindowSurface};
 
@@ -1035,6 +1036,7 @@ impl Parent {
                     rasters: FxHashMap::default(),
                     retired_rasters: Vec::new(),
                     hosted: FxHashMap::default(),
+                    sentinel_sample: None,
                 },
                 mtm,
             ),
@@ -1073,9 +1075,13 @@ struct DisplayLayer {
 
 impl Drop for DisplayLayer {
     fn drop(&mut self) {
-        // SAFETY: the registration is this display's own; the scene that
-        // owns it releases it on main.
+        // SAFETY: the registration and renderer belong to this display and
+        // release on main. Flushing with image removal drops any sample buffer
+        // the renderer still retains so its producer release signal fires.
         unsafe {
+            self.display
+                .sampleBufferRenderer()
+                .flushWithRemovalOfDisplayedImage_completionHandler(true, None);
             NSNotificationCenter::defaultCenter().removeObserver_name_object(
                 AsRef::<AnyObject>::as_ref(&*self.observer),
                 Some(AVSampleBufferDisplayLayerReadyForDisplayDidChangeNotification),
@@ -1191,6 +1197,10 @@ struct LayerScene {
     retired_rasters: Vec<Retained<CALayer>>,
     /// The hosted objects the last composition placed, by tree layer.
     hosted: FxHashMap<LayerId, HostedNode>,
+    /// A tiny 1×1 engine-owned BGRA sample enqueued onto a parked display layer
+    /// after its probe settles and the plan rejects it, releasing the
+    /// producer's probe frame while keeping `readyForDisplay` true (#2180).
+    sentinel_sample: Option<CFRetained<CMSampleBuffer>>,
 }
 
 impl Drop for LayerScene {
@@ -1776,6 +1786,64 @@ fn color_attachments(frame: &ExternalFrame) -> Vec<(&'static CFString, &'static 
     }
 }
 
+objc2::define_class!(
+    // SAFETY: `NSObject` has no subclassing requirements; its `FrameRelease`
+    // ivar drops on `dealloc`, which runs when the `CVPixelBuffer` (and every
+    // compositor/display-layer reference retaining it) releases its attachments.
+    #[unsafe(super(NSObject))]
+    #[name = "CherenkovFrameReleaseToken"]
+    #[ivars = FrameRelease]
+    struct FrameReleaseToken;
+
+    // SAFETY: `NSObjectProtocol` has no requirements beyond being an `NSObject`
+    // subclass, which `FrameReleaseToken` is.
+    unsafe impl NSObjectProtocol for FrameReleaseToken {}
+);
+
+impl FrameReleaseToken {
+    fn new(release: FrameRelease) -> Retained<Self> {
+        let this = Self::alloc().set_ivars(release);
+        // SAFETY: `init` is `NSObject`'s designated initializer.
+        unsafe { objc2::msg_send![super(this), init] }
+    }
+}
+
+/// A tiny 1×1 `IOSurface`-backed BGRA sample buffer owned by the engine,
+/// swapped into parked display layers so rejected candidates do not pin a
+/// producer's probe buffer while staying `readyForDisplay`.
+fn sentinel_sample() -> Result<CFRetained<CMSampleBuffer>, RenderError> {
+    let empty = CFDictionary::<CFString, CFType>::from_slices(&[], &[]);
+    // SAFETY: `kCVPixelBufferIOSurfacePropertiesKey` is an immutable static.
+    let attributes = unsafe {
+        CFDictionary::<CFString, CFType>::from_slices(
+            &[kCVPixelBufferIOSurfacePropertiesKey],
+            &[&empty],
+        )
+    };
+    let mut out = std::ptr::null_mut();
+    // SAFETY: `attributes` is a live dictionary and `out` receives a +1 buffer.
+    let status = unsafe {
+        CVPixelBufferCreate(
+            None,
+            1,
+            1,
+            kCVPixelFormatType_32BGRA,
+            Some(attributes.as_opaque()),
+            NonNull::from(&mut out),
+        )
+    };
+    let buffer = NonNull::new(out)
+        .filter(|_| status == kCVReturnSuccess)
+        .ok_or_else(|| {
+            RenderError::Render(format!(
+                "CoreVideo refused a 1×1 sentinel pixel buffer (CVReturn {status})"
+            ))
+        })?;
+    // SAFETY: the create call returned a +1 pixel buffer.
+    let buffer = unsafe { CFRetained::from_raw(buffer) };
+    sample_buffer(&buffer)
+}
+
 /// A pixel buffer over the frame's `IOSurface`, carrying the frame's
 /// colour as attachments. No pixel is copied.
 ///
@@ -1801,6 +1869,18 @@ fn pixel_buffer(frame: &ExternalFrame) -> Result<CFRetained<CVPixelBuffer>, Rend
         })?;
     // SAFETY: the create call returned a +1 pixel buffer.
     let buffer = unsafe { CFRetained::from_raw(buffer) };
+    if let Some(release) = &frame.release {
+        let key = CFString::from_static_str("dev.cherenkov.frameRelease");
+        let token = FrameReleaseToken::new(release.clone());
+        // SAFETY: every Objective-C object is toll-free bridged to `CFType`;
+        // CoreVideo retains `token` until `buffer` is deallocated, at which
+        // point `CFRelease` invokes `dealloc` and drops the held `FrameRelease`.
+        let value: &CFType = unsafe { &*Retained::as_ptr(&token).cast::<CFType>() };
+        // SAFETY: `key` is a valid `CFString` and `value` is a live `CFType`
+        // (toll-free bridged from `FrameReleaseToken`) that CoreVideo retains
+        // for the lifetime of `buffer`.
+        unsafe { buffer.set_attachment(&key, value, CVAttachmentMode::ShouldNotPropagate) };
+    }
     if let Some(attachments) = &frame.attachments {
         attachments.apply(&buffer);
     }
@@ -2236,15 +2316,52 @@ impl LayerScene {
                 unsafe { raster.setContents(None) };
             }
         }
-        // A candidate outside the plan — still probing, or demoted when
-        // its readiness was lost — parks its display beside the stack so
-        // the probe keeps the hierarchy state the signal requires.
+        // A candidate outside the plan — still probing, or demoted/rejected —
+        // parks its display beside the stack so the probe keeps the hierarchy
+        // state the signal requires. Once a parked display is already ready
+        // (i.e. rejected or demoted rather than still probing), swap in the
+        // 1×1 sentinel sample so it releases the producer's buffer while
+        // keeping `readyForDisplay` true.
+        self.park_unplaced_displays();
+        self.order(points, scale, parts);
+    }
+
+    /// Parks every display layer not in `self.planes` and releases any
+    /// producer buffer held by a ready-but-unplaced display via the 1×1
+    /// engine-owned sentinel sample.
+    fn park_unplaced_displays(&mut self) {
+        let mut release_ids = Vec::new();
         for (id, display) in &self.displays {
             if !self.planes.iter().any(|plane| plane.layer == *id) {
                 self.park(&display.display);
+                // SAFETY: `isReadyForDisplay` is read on main.
+                if display.generation.is_some() && unsafe { display.display.isReadyForDisplay() } {
+                    release_ids.push(*id);
+                }
             }
         }
-        self.order(points, scale, parts);
+        if release_ids.is_empty() {
+            return;
+        }
+        let sentinel = if let Some(sample) = &self.sentinel_sample {
+            sample.clone()
+        } else {
+            let sample = sentinel_sample().expect("1×1 sentinel sample buffer");
+            self.sentinel_sample = Some(sample.clone());
+            sample
+        };
+        for id in release_ids {
+            if let Some(display) = self.displays.get_mut(&id) {
+                // SAFETY: renderer and sentinel are live on main.
+                unsafe {
+                    display
+                        .display
+                        .sampleBufferRenderer()
+                        .enqueueSampleBuffer(&sentinel);
+                }
+                display.generation = None;
+            }
+        }
     }
 
     /// Places one plane's nodes: `points` and `pixels` are the surface's
@@ -2425,14 +2542,10 @@ impl LayerScene {
                 unsafe { raster.setContents(None) };
             }
         }
-        // A candidate outside the plan — still probing, or demoted when
-        // its readiness was lost — parks its display beside the root so
-        // the probe keeps the hierarchy state the signal requires.
-        for (id, display) in &self.displays {
-            if !self.planes.iter().any(|plane| plane.layer == *id) {
-                self.park(&display.display);
-            }
-        }
+        // A candidate outside the plan — still probing, or demoted/rejected —
+        // parks its display beside the root so the probe keeps the hierarchy
+        // state the signal requires, releasing any producer buffer once ready.
+        self.park_unplaced_displays();
         let mut order: Vec<&CALayer> = Vec::new();
         for i in 0..parts {
             let part = &self.parts[i];
