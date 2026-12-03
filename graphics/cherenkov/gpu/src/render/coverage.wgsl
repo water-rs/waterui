@@ -17,6 +17,9 @@ const KIND_SPAN: u32 = 5u;
 const F_INF: f32 = 3.4e38;
 const F_NINF: f32 = -3.4e38;
 
+const GROUP_WORDS: u32 = 6u;
+const SEG_MASK: u32 = 0x3fffffffu;
+
 // Encoded curve element, 3 vec4s per record:
 //   head = (kind, n, path index, segment slot base relative to path)
 //   lo   = (p0.x, p0.y, a.x, a.y)
@@ -95,7 +98,7 @@ struct Params {
     grid_total: u32,
     bin_base: u32,
     tile_prefix: u32,
-    fragment_base: u32,
+    heavy_base: u32,
     fragment_cap: u32,
     sort_a: u32,
     sort_b: u32,
@@ -116,8 +119,8 @@ struct Params {
     scan_words_base: u32,
     staging_base: u32,
     list_base: u32,
-    // Uniform structs round up to 16 bytes: the binding is 112.
-    _pad: u32,
+    // Total segment slots across all paths in the batch.
+    seg_total: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -168,7 +171,7 @@ fn cubic_deriv(p0: vec2<f32>, c0: vec2<f32>, c1: vec2<f32>, p1: vec2<f32>, t: f3
 
 // The coverage grid rect the CPU sweep derives: the segment bbox
 // inflated by 1 px and clipped to the generation frame's clip —
-// `[0, surface]` for a clipped path, the same rect shifted by −offset
+// `[0, surface]` for a clipped path, the same rect shifted by -offset
 // for a retained placement-relative one (water-rs/waterui#3081).
 fn grid_rect(pi: u32) -> vec4<f32> {
     let x0 = max(unordered(atomicLoad(&paths[pi].atom[0])) - 1.0, paths[pi].clip_lo.x);
@@ -184,12 +187,16 @@ fn grid_rect(pi: u32) -> vec4<f32> {
 
 // ---- flatten ---------------------------------------------------------------
 
-// Folds a device point into the path's reduced bounding box.
+// Folds a device point into the path's reduced bounding box. Pre-checking
+// with `atomicLoad` hits read-only L1 once the outer bounds converge,
+// avoiding global atomic RMW contention on a single cache line.
 fn reduce_bbox(pi: u32, p: vec2<f32>) {
-    atomicMin(&paths[pi].atom[0], ordered(p.x));
-    atomicMin(&paths[pi].atom[1], ordered(p.y));
-    atomicMax(&paths[pi].atom[2], ordered(p.x));
-    atomicMax(&paths[pi].atom[3], ordered(p.y));
+    let ox = ordered(p.x);
+    let oy = ordered(p.y);
+    if ox < atomicLoad(&paths[pi].atom[0]) { atomicMin(&paths[pi].atom[0], ox); }
+    if oy < atomicLoad(&paths[pi].atom[1]) { atomicMin(&paths[pi].atom[1], oy); }
+    if ox > atomicLoad(&paths[pi].atom[2]) { atomicMax(&paths[pi].atom[2], ox); }
+    if oy > atomicLoad(&paths[pi].atom[3]) { atomicMax(&paths[pi].atom[3], oy); }
 }
 
 @compute @workgroup_size(64)
@@ -200,11 +207,12 @@ fn flatten(@builtin(global_invocation_id) gid: vec3<u32>) {
     let el = elements[invocation(gid)];
     let kind = u32(el.head.x);
     let n = u32(el.head.y);
-    let path_i = u32(el.head.z);
+    let pi = u32(el.head.z);
     let slot = u32(el.head.w);
-    let pi = path_i;
     var prev = xf(pi, el.lo.xy);
-    reduce_bbox(pi, prev);
+    var bmin = prev;
+    var bmax = prev;
+    let seg_base = paths[pi].seg_base + slot;
     for (var i = 1u; i <= n; i = i + 1u) {
         let t = f32(i) / f32(n);
         var lp: vec2<f32>;
@@ -217,28 +225,56 @@ fn flatten(@builtin(global_invocation_id) gid: vec3<u32>) {
             lp = cubic_at(el.lo.xy, el.lo.zw, el.hi.xy, el.hi.zw, t);
         }
         let pt = xf(pi, lp);
-        segments[paths[pi].seg_base + slot + i - 1u] = vec4<f32>(prev, pt);
-        reduce_bbox(pi, pt);
+        segments[seg_base + i - 1u] = vec4<f32>(prev, pt);
+        bmin = min(bmin, pt);
+        bmax = max(bmax, pt);
         prev = pt;
     }
+    reduce_bbox(pi, bmin);
+    reduce_bbox(pi, bmax);
 }
 
-// Strip bins contain (path, segment, strip). Entries are bounded by the
-// control polygon's vertical variation and subdivision count on the host.
+// ---- strip binning ---------------------------------------------------------
+
+fn path_for_seg(si: u32) -> u32 {
+    var lo = 0u;
+    var hi = params.path_count;
+    while lo + 1u < hi {
+        let mid = (lo + hi) / 2u;
+        if paths[mid].seg_base <= si { lo = mid; } else { hi = mid; }
+    }
+    return lo;
+}
+
+// Strip bins contain (path, segment, strip). Each invocation batches up to 8
+// consecutive segments into a single global atomic reservation with zero
+// workgroup memory or barriers (avoiding Mali-G715 barrier & zero-init stalls).
 @compute @workgroup_size(64)
 fn bin(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if invocation(gid) >= params.element_total { return; }
-    let el = elements[invocation(gid)];
-    let pi = el.head.z;
-    bin_segments(pi, paths[pi].seg_base + el.head.w, el.head.y);
-}
-
-// Bin `count` segments of path `pi` starting at segment `first`.
-fn bin_segments(pi: u32, first: u32, count: u32) {
-    let rect = grid_rect(pi);
-    if rect.z == 0.0 || rect.w == 0.0 { return; }
-    for (var k = 0u; k < count; k += 1u) {
-        let si = first + k;
+    let base_si = invocation(gid) * 8u;
+    if base_si >= params.seg_total { return; }
+    let end_si = min(base_si + 8u, params.seg_total);
+    var total = 0u;
+    for (var si = base_si; si < end_si; si += 1u) {
+        let pi = path_for_seg(si);
+        if paths[pi].dash_entries != 0u || si >= paths[pi].seg_base + paths[pi].seg_count { continue; }
+        let rect = grid_rect(pi);
+        if rect.z == 0.0 || rect.w == 0.0 { continue; }
+        let s = segments[si];
+        let lo = max(min(s.y, s.w) - rect.y, 0.0);
+        let hi = min(max(s.y, s.w) - rect.y, rect.w);
+        if hi < lo || lo >= rect.w || hi < 0.0 { continue; }
+        let first_strip = u32(floor(lo / 4.0));
+        let last_strip = min(u32(floor(hi / 4.0)), (u32(rect.w) - 1u) / 4u);
+        total += last_strip - first_strip + 1u;
+    }
+    if total == 0u { return; }
+    var slot = atomicAdd(&work.bin_count, total);
+    for (var si = base_si; si < end_si; si += 1u) {
+        let pi = path_for_seg(si);
+        if paths[pi].dash_entries != 0u || si >= paths[pi].seg_base + paths[pi].seg_count { continue; }
+        let rect = grid_rect(pi);
+        if rect.z == 0.0 || rect.w == 0.0 { continue; }
         let s = segments[si];
         let lo = max(min(s.y, s.w) - rect.y, 0.0);
         let hi = min(max(s.y, s.w) - rect.y, rect.w);
@@ -246,14 +282,53 @@ fn bin_segments(pi: u32, first: u32, count: u32) {
         let first_strip = u32(floor(lo / 4.0));
         let last_strip = min(u32(floor(hi / 4.0)), (u32(rect.w) - 1u) / 4u);
         for (var strip = first_strip; strip <= last_strip; strip += 1u) {
-            let slot = atomicAdd(&work.bin_count, 1u);
             let base = params.bin_base + slot * 3u;
             coverage[base] = pi;
             coverage[base + 1u] = si;
             coverage[base + 2u] = strip;
+            slot += 1u;
         }
     }
 }
+
+// Bin `count` segments of path `pi` starting at segment `first`. Called by
+// `bin_dashes` (and `bin_strokes` if invoked): batches the invocation's
+// strips into a single global atomic reservation.
+fn bin_segments(pi: u32, first: u32, count: u32) {
+    let rect = grid_rect(pi);
+    if rect.z == 0.0 || rect.w == 0.0 { return; }
+    let max_strip = (u32(rect.w) - 1u) / 4u;
+    var total = 0u;
+    for (var k = 0u; k < count; k += 1u) {
+        let s = segments[first + k];
+        let lo = max(min(s.y, s.w) - rect.y, 0.0);
+        let hi = min(max(s.y, s.w) - rect.y, rect.w);
+        if hi < lo || lo >= rect.w || hi < 0.0 { continue; }
+        let first_strip = u32(floor(lo / 4.0));
+        let last_strip = min(u32(floor(hi / 4.0)), max_strip);
+        total += last_strip - first_strip + 1u;
+    }
+    if total == 0u { return; }
+    var slot = atomicAdd(&work.bin_count, total);
+    for (var k = 0u; k < count; k += 1u) {
+        let si = first + k;
+        let s = segments[si];
+        let lo = max(min(s.y, s.w) - rect.y, 0.0);
+        let hi = min(max(s.y, s.w) - rect.y, rect.w);
+        if hi < lo || lo >= rect.w || hi < 0.0 { continue; }
+        let first_strip = u32(floor(lo / 4.0));
+        let last_strip = min(u32(floor(hi / 4.0)), max_strip);
+        for (var strip = first_strip; strip <= last_strip; strip += 1u) {
+            let base = params.bin_base + slot * 3u;
+            coverage[base] = pi;
+            coverage[base + 1u] = si;
+            coverage[base + 2u] = strip;
+            slot += 1u;
+        }
+    }
+}
+
+// ---- clipping and fragment generation --------------------------------------
 
 // Clip one segment to a closed unit cell. Horizontal edges are retained:
 // their left-boundary crossing is an event in the backdrop winding.
@@ -268,151 +343,166 @@ fn clip_forward(s: vec4<f32>, lo: vec2<f32>, hi: vec2<f32>) -> vec4<f32> {
     let d = s.zw - a;
     var t0 = 0.0;
     var t1 = 1.0;
-    for (var axis = 0u; axis < 2u; axis += 1u) {
-        if d[axis] == 0.0 {
-            if a[axis] < lo[axis] || a[axis] > hi[axis] { return vec4<f32>(-2.0); }
-        } else {
-            let u = (lo[axis] - a[axis]) / d[axis];
-            let v = (hi[axis] - a[axis]) / d[axis];
-            t0 = max(t0, min(u, v));
-            t1 = min(t1, max(u, v));
-        }
+    var ux = F_INF;
+    var vx = F_INF;
+    if d.x == 0.0 {
+        if a.x < lo.x || a.x > hi.x { return vec4<f32>(-2.0); }
+    } else {
+        ux = (lo.x - a.x) / d.x;
+        vx = (hi.x - a.x) / d.x;
+        t0 = max(t0, min(ux, vx));
+        t1 = min(t1, max(ux, vx));
+    }
+    var uy = F_INF;
+    var vy = F_INF;
+    if d.y == 0.0 {
+        if a.y < lo.y || a.y > hi.y { return vec4<f32>(-2.0); }
+    } else {
+        uy = (lo.y - a.y) / d.y;
+        vy = (hi.y - a.y) / d.y;
+        t0 = max(t0, min(uy, vy));
+        t1 = min(t1, max(uy, vy));
     }
     if t1 <= t0 { return vec4<f32>(-2.0); }
     var start = clamp(a + d * t0, lo, hi);
     var end = clamp(a + d * t1, lo, hi);
     // Reconstructing a boundary by multiply/add may leave a tiny positive
     // residual. Preserve exact boundary identity for left-edge events.
-    for (var axis = 0u; axis < 2u; axis += 1u) {
-        if d[axis] != 0.0 {
-            let u = (lo[axis] - a[axis]) / d[axis];
-            let v = (hi[axis] - a[axis]) / d[axis];
-            if t0 == u { start[axis] = lo[axis]; }
-            if t0 == v { start[axis] = hi[axis]; }
-            if t1 == u { end[axis] = lo[axis]; }
-            if t1 == v { end[axis] = hi[axis]; }
-        }
+    if d.x != 0.0 {
+        if t0 == ux { start.x = lo.x; }
+        if t0 == vx { start.x = hi.x; }
+        if t1 == ux { end.x = lo.x; }
+        if t1 == vx { end.x = hi.x; }
+    }
+    if d.y != 0.0 {
+        if t0 == uy { start.y = lo.y; }
+        if t0 == vy { start.y = hi.y; }
+        if t1 == uy { end.y = lo.y; }
+        if t1 == vy { end.y = hi.y; }
     }
     return vec4<f32>(start, end);
 }
 
+// Reconstructs a fragment's unit-cell coordinates from its source segment
+// with the exact same row-then-cell clip `fragment_bins` evaluated.
+fn clip_cell(s: vec4<f32>, rect: vec4<f32>, col: u32, row: u32) -> vec4<f32> {
+    let y = f32(row);
+    let origin = vec2<f32>(f32(col), y);
+    let ab = vec4<f32>(s.xy - rect.xy, s.zw - rect.xy);
+    let piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
+    let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
+    return clipped - vec4<f32>(origin, origin);
+}
+
+// Each fragment is stored solely as a (key, payload) sort pair (8 bytes):
+//   key     = ((grid_base + strip * grid_w + col) << 2) | (row & 3)
+//   payload = segment | (crossing_code << 30)  (0 = none, 1 = +1, 2 = -1)
+// Each invocation batches up to 4 consecutive bins into a single global atomic
+// reservation with zero workgroup memory or barriers.
 @compute @workgroup_size(64)
 fn fragment_bins(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if invocation(gid) >= atomicLoad(&work.bin_count) { return; }
-    let base = params.bin_base + invocation(gid) * 3u;
-    let pi = coverage[base];
-    let segment = coverage[base + 1u];
-    let s = segments[segment];
-    let strip = coverage[base + 2u];
-    let rect = grid_rect(pi);
-    let a = s.xy - rect.xy;
-    let b = s.zw - rect.xy;
-    let d = b - a;
-    for (var row = strip * 4u; row < min(strip * 4u + 4u, u32(rect.w)); row += 1u) {
-        let y = f32(row);
-        // The edge's directed crossing of this row's top boundary. Its
-        // column is not decided from the exact crossing point: the cells
-        // read the clipped fragments below, whose column-boundary points
-        // round, and an edge passing within rounding of a pixel corner
-        // reaches the boundary on the other side of it there. A left edge
-        // event then disagrees with the carried winding by one and fills
-        // or empties the whole cell (water-rs/waterui#3158). The crossing
-        // belongs to the cell whose fragment leaves the boundary into the row.
-        let crosses = y >= min(a.y, b.y) && y < max(a.y, b.y);
-        let crossing = bitcast<u32>(select(-1i, 1i, d.y > 0.0));
-        var claimed = !crosses;
-        if max(a.y, b.y) < y || min(a.y, b.y) >= y + 1.0 { continue; }
-        // Clip to the row before traversing columns: O(touched cells),
-        // never the two-dimensional bounding box of a diagonal segment.
-        let piece = clip_piece(vec4<f32>(a, b), vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
-        if piece.x != -2.0 {
-            let first = min(u32(floor(min(piece.x, piece.z))), u32(rect.z) - 1u);
-            let last = min(u32(floor(max(piece.x, piece.z))), u32(rect.z) - 1u);
-            for (var col = first; col <= last; col += 1u) {
-                let origin = vec2<f32>(f32(col), y);
-                let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
-                if clipped.x == -2.0 { continue; }
-                let key = paths[pi].grid_base + strip * paths[pi].grid_w + col;
-                let node = atomicAdd(&work.fragment_count, 1u);
-                let dst = params.fragment_base + node * 8u;
-                let local = clipped - vec4<f32>(origin, origin);
-                // Rounding is monotone along the piece, so exactly one
-                // fragment leaves the top boundary; the ones before it lie
-                // on the boundary and carry no winding.
-                let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
-                claimed = claimed || owns;
-                coverage[dst] = bitcast<u32>(local.x);
-                coverage[dst + 1u] = bitcast<u32>(local.y);
-                coverage[dst + 2u] = bitcast<u32>(local.z);
-                coverage[dst + 3u] = bitcast<u32>(local.w);
-                coverage[dst + 5u] = segment;
-                coverage[dst + 6u] = row % 4u;
-                coverage[dst + 7u] = select(0u, crossing, owns);
-                coverage[params.sort_a + node * 2u] = key;
-                coverage[params.sort_a + node * 2u + 1u] = node + 1u;
+    let bin_total = atomicLoad(&work.bin_count);
+    let base_bin = invocation(gid) * 4u;
+    if base_bin >= bin_total { return; }
+    let end_bin = min(base_bin + 4u, bin_total);
+    var total = 0u;
+    for (var bin_idx = base_bin; bin_idx < end_bin; bin_idx += 1u) {
+        let base = params.bin_base + bin_idx * 3u;
+        let pi = coverage[base];
+        let segment = coverage[base + 1u];
+        let strip = coverage[base + 2u];
+        let s = segments[segment];
+        let rect = grid_rect(pi);
+        let ab = vec4<f32>(s.xy - rect.xy, s.zw - rect.xy);
+        let row_end = min(strip * 4u + 4u, u32(rect.w));
+        let min_y = min(ab.y, ab.w);
+        let max_y = max(ab.y, ab.w);
+        let max_col = u32(rect.z) - 1u;
+        for (var row = strip * 4u; row < row_end; row += 1u) {
+            let y = f32(row);
+            if max_y < y || min_y >= y + 1.0 { continue; }
+            let piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
+            if piece.x != -2.0 {
+                let first = min(u32(floor(min(piece.x, piece.z))), max_col);
+                let last = min(u32(floor(max(piece.x, piece.z))), max_col);
+                for (var col = first; col <= last; col += 1u) {
+                    let origin = vec2<f32>(f32(col), y);
+                    let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
+                    if clipped.x != -2.0 {
+                        total += 1u;
+                    }
+                }
             }
         }
-        if !claimed {
-            // The edge leaves the boundary outside the grid: left of it
-            // when the crossing lies at x < 0 or the in-grid piece runs
-            // along the boundary to the left edge, else right of it,
-            // where no column reads it.
-            let reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
-            let origin = select(a, b, reverse);
-            let direction = select(d, -d, reverse);
-            let x = origin.x + direction.x * ((y - origin.y) / direction.y);
-            if x < 0.0 || (piece.x != -2.0 && min(piece.x, piece.z) == 0.0) {
-                atomicAdd(&work.words[paths[pi].row_base + row], crossing);
+    }
+    var node = 0u;
+    if total > 0u {
+        node = atomicAdd(&work.fragment_count, total);
+    }
+    for (var bin_idx = base_bin; bin_idx < end_bin; bin_idx += 1u) {
+        let base = params.bin_base + bin_idx * 3u;
+        let pi = coverage[base];
+        let segment = coverage[base + 1u];
+        let strip = coverage[base + 2u];
+        let s = segments[segment];
+        let rect = grid_rect(pi);
+        let ab = vec4<f32>(s.xy - rect.xy, s.zw - rect.xy);
+        let a = ab.xy;
+        let b = ab.zw;
+        let d = b - a;
+        let row_end = min(strip * 4u + 4u, u32(rect.w));
+        let min_y = min(a.y, b.y);
+        let max_y = max(a.y, b.y);
+        let max_col = u32(rect.z) - 1u;
+        let strip_key_base = paths[pi].grid_base + strip * paths[pi].grid_w;
+        let crossing = bitcast<u32>(select(-1i, 1i, d.y > 0.0));
+        let crossing_code = select(2u, 1u, d.y > 0.0);
+
+        for (var row = strip * 4u; row < row_end; row += 1u) {
+            let y = f32(row);
+            // The edge's directed crossing of this row's top boundary belongs
+            // to the cell whose fragment leaves the boundary into the row
+            // (water-rs/waterui#3158).
+            let crosses = y >= min_y && y < max_y;
+            var claimed = !crosses;
+            if max_y < y || min_y >= y + 1.0 { continue; }
+            let piece = clip_piece(ab, vec2<f32>(0.0, y), vec2<f32>(rect.z, y + 1.0));
+            if piece.x != -2.0 {
+                let first = min(u32(floor(min(piece.x, piece.z))), max_col);
+                let last = min(u32(floor(max(piece.x, piece.z))), max_col);
+                let row_bits = row & 3u;
+                for (var col = first; col <= last; col += 1u) {
+                    let origin = vec2<f32>(f32(col), y);
+                    let clipped = clip_piece(piece, origin, origin + vec2<f32>(1.0));
+                    if clipped.x == -2.0 { continue; }
+                    let local = clipped - vec4<f32>(origin, origin);
+                    let owns = !claimed && local.y != local.w && (local.y == 0.0 || local.w == 0.0);
+                    claimed = claimed || owns;
+                    let key = ((strip_key_base + col) << 2u) | row_bits;
+                    let payload = segment | (select(0u, crossing_code, owns) << 30u);
+                    coverage[params.sort_a + node * 2u] = key;
+                    coverage[params.sort_a + node * 2u + 1u] = payload;
+                    node += 1u;
+                }
+            }
+            if !claimed {
+                let reverse = a.x > b.x || (a.x == b.x && a.y > b.y);
+                let origin = select(a, b, reverse);
+                let direction = select(d, -d, reverse);
+                let x = origin.x + direction.x * ((y - origin.y) / direction.y);
+                if x < 0.0 || (piece.x != -2.0 && min(piece.x, piece.z) == 0.0) {
+                    atomicAdd(&work.words[paths[pi].row_base + row], crossing);
+                }
             }
         }
     }
 }
 
-fn fragment(node: u32) -> vec4<f32> {
-    let base = params.fragment_base + (node - 1u) * 8u;
-    return bitcast<vec4<f32>>(vec4<u32>(coverage[base], coverage[base + 1u], coverage[base + 2u], coverage[base + 3u]));
-}
-fn segment_of(node: u32) -> u32 {
-    return coverage[params.fragment_base + (node - 1u) * 8u + 5u];
-}
-fn next_fragment(node: u32) -> u32 {
-    return coverage[params.fragment_base + (node - 1u) * 8u + 4u];
-}
+// ---- analytic cell integration ---------------------------------------------
+
 fn inside(winding: i32, rule: u32) -> f32 {
     if rule == 0u { return select(0.0, 1.0, winding != 0i); }
     return f32(u32(winding) & 1u);
-}
-fn left_winding(head: u32, seed: i32, y: f32) -> i32 {
-    var winding = seed;
-    var node = head;
-    while node != 0u {
-        let s = fragment(node);
-        // A segment entering the cell at its left edge removes one
-        // directed crossing from the left ray; leaving adds one.
-        if s.x == 0.0 && s.y > 0.0 && s.y <= y { winding -= 1i; }
-        if s.z == 0.0 && s.w > 0.0 && s.w <= y { winding += 1i; }
-        node = next_fragment(node);
-    }
-    return winding;
-}
-
-fn left_area(head: u32, seed: i32, rule: u32) -> f32 {
-    var area = 0.0;
-    var y = 0.0;
-    // Integrate the left edge's piecewise-constant inside state.
-    while y < 1.0 {
-        var end = 1.0;
-        var node = head;
-        while node != 0u {
-            let s = fragment(node);
-            if s.x == 0.0 && s.y > y { end = min(end, s.y); }
-            if s.z == 0.0 && s.w > y { end = min(end, s.w); }
-            node = next_fragment(node);
-        }
-        area += inside(left_winding(head, seed, (y + end) * 0.5), rule) * (end - y);
-        y = end;
-    }
-    return area;
 }
 
 // A non-horizontal fragment's line at the cell's top and bottom edges: the
@@ -422,19 +512,6 @@ fn line_key(s: vec4<f32>) -> vec2<f32> {
     return vec2<f32>(s.x - s.y * slope, s.x + (1.0 - s.y) * slope);
 }
 
-// Integrating each fragment's transition against the winding on its left
-// telescopes to the cell's area only when, at every height, "left of" is a
-// strict total order of the fragments there that both fragments of each
-// pair agree on. Rounding brings fragments within an ulp of each other —
-// stroke outlines retrace offset lines, so several distinct segments can
-// clip to one line — and a relation judged per fragment, or a tolerance
-// that calls two fragments one line, breaks either property: a transition
-// is then applied twice or never (water-rs/waterui#3158). Lines are
-// therefore ordered by comparing their keys, which every fragment computes
-// with the same function, so the order is transitive; equal keys are one
-// line, ordered by segment; and two lines whose order differs at the top
-// and the bottom swap at one height, computed for the pair in segment order
-// so both fragments read the same bits.
 // Integer predicates avoid mixed boolean/float aggregate casts, which crash
 // Mali pipeline compilation even in a standalone validated shader (#3372).
 struct Order {
@@ -446,9 +523,8 @@ struct Order {
     swap: f32,
 }
 
-fn order(node: u32, key: vec2<f32>, other: u32, other_key: vec2<f32>) -> Order {
-    let tie = segment_of(other) < segment_of(node);
-    // Ordered at an edge of the cell; a tie there defers to the other edge.
+fn order_seg(seg: u32, key: vec2<f32>, other_seg: u32, other_key: vec2<f32>) -> Order {
+    let tie = other_seg < seg;
     let top = select(
         other_key.x < key.x,
         other_key.y < key.y || (other_key.y == key.y && tie),
@@ -461,7 +537,6 @@ fn order(node: u32, key: vec2<f32>, other: u32, other_key: vec2<f32>) -> Order {
     );
     var swap = F_INF;
     if top != bottom {
-        // The lines cross inside the cell: solve in segment order.
         let first = select(key, other_key, tie);
         let second = select(other_key, key, tie);
         let g0 = second.x - first.x;
@@ -471,72 +546,108 @@ fn order(node: u32, key: vec2<f32>, other: u32, other_key: vec2<f32>) -> Order {
     return Order(select(0u, 1u, top), select(0u, 1u, bottom), swap);
 }
 
-// Each fragment integrates its own boundary contribution. The next dispatch
-// reduces those contributions in linked-list order.
-fn edge_area(node: u32, head: u32, seed: i32, rule: u32) -> f32 {
+// Fast closed-form analytical integration for a 1-edge cell (zero loops).
+fn cell_area_1(e: vec4<f32>, seed: i32, rule: u32) -> f32 {
+    let has_in = e.x == 0.0 && e.y > 0.0;
+    let has_out = e.z == 0.0 && e.w > 0.0;
+    var area: f32;
+    if !has_in && !has_out {
+        area = inside(seed, rule);
+    } else if has_in && !has_out {
+        area = inside(seed, rule) * e.y + inside(seed - 1i, rule) * (1.0 - e.y);
+    } else if !has_in && has_out {
+        area = inside(seed, rule) * e.w + inside(seed + 1i, rule) * (1.0 - e.w);
+    } else {
+        let ya = min(e.y, e.w);
+        let yb = max(e.y, e.w);
+        let w_mid = seed + select(-1i, 1i, e.w < e.y);
+        area = inside(seed, rule) * (1.0 - (yb - ya)) + inside(w_mid, rule) * (yb - ya);
+    }
+    let dy = e.w - e.y;
+    if dy != 0.0 {
+        let mid_x = 0.5 * (e.x + e.z);
+        let mid_y = 0.5 * (e.y + e.w);
+        var w = seed;
+        if has_in && e.y <= mid_y { w -= 1i; }
+        if has_out && e.w <= mid_y { w += 1i; }
+        let transition = select(-1i, 1i, dy > 0.0);
+        let change = inside(w + transition, rule) - inside(w, rule);
+        area += change * (1.0 - mid_x) * abs(dy);
+    }
+    return clamp(area, 0.0, 1.0);
+}
+
+fn store_local(index: u32, s: vec4<f32>) {
+    let base = params.heavy_base + index * 4u;
+    coverage[base] = bitcast<u32>(s.x);
+    coverage[base + 1u] = bitcast<u32>(s.y);
+    coverage[base + 2u] = bitcast<u32>(s.z);
+    coverage[base + 3u] = bitcast<u32>(s.w);
+}
+
+fn load_local(index: u32) -> vec4<f32> {
+    let base = params.heavy_base + index * 4u;
+    return vec4<f32>(
+        bitcast<f32>(coverage[base]),
+        bitcast<f32>(coverage[base + 1u]),
+        bitcast<f32>(coverage[base + 2u]),
+        bitcast<f32>(coverage[base + 3u]),
+    );
+}
+
+fn left_area_packed(r_start: u32, r_end: u32, seed: i32, rule: u32) -> f32 {
+    var has_left = false;
+    for (var j = r_start; j < r_end; j += 1u) {
+        let s = load_local(j);
+        if (s.x == 0.0 && s.y > 0.0) || (s.z == 0.0 && s.w > 0.0) {
+            has_left = true;
+            break;
+        }
+    }
+    if !has_left { return inside(seed, rule); }
     var area = 0.0;
-    let edge = fragment(node);
-    let a = edge.xy;
-    let d = edge.zw - a;
-    if d.y == 0.0 { return 0.0; }
-    let key = line_key(edge);
-    var t = 0.0;
-    while t < 1.0 {
+    var y = 0.0;
+    while y < 1.0 {
         var end = 1.0;
-        var other = head;
-        while other != 0u {
-            if other != node {
-                let s = fragment(other);
-                var hit = F_INF;
-                if s.y == s.w {
-                    // A horizontal edge carries no transition, but where it
-                    // crosses this one the winding on its left changes.
-                    let x = key.x + (key.y - key.x) * s.y;
-                    if x >= min(s.x, s.z) && x <= max(s.x, s.z) {
-                        hit = (s.y - a.y) / d.y;
-                    }
-                } else {
-                    let swap = order(node, key, other, line_key(s)).swap;
-                    if swap != F_INF { hit = (swap - a.y) / d.y; }
-                }
-                if hit > t && hit < end { end = hit; }
-            }
-            other = next_fragment(other);
+        for (var j = r_start; j < r_end; j += 1u) {
+            let s = load_local(j);
+            if s.x == 0.0 && s.y > y { end = min(end, s.y); }
+            if s.z == 0.0 && s.w > y { end = min(end, s.w); }
         }
-        let midpoint = a + d * ((t + end) * 0.5);
-        var winding = left_winding(head, seed, midpoint.y);
-        other = head;
-        while other != 0u {
-            if other != node {
-                let s = fragment(other);
-                if midpoint.y >= min(s.y, s.w) && midpoint.y < max(s.y, s.w) {
-                    let o = order(node, key, other, line_key(s));
-                    if select(o.below, o.above, midpoint.y < o.swap) != 0u {
-                        winding += select(-1i, 1i, s.w > s.y);
-                    }
-                }
-            }
-            other = next_fragment(other);
+        let mid_y = (y + end) * 0.5;
+        var w = seed;
+        for (var j = r_start; j < r_end; j += 1u) {
+            let s = load_local(j);
+            if s.x == 0.0 && s.y > 0.0 && s.y <= mid_y { w -= 1i; }
+            if s.z == 0.0 && s.w > 0.0 && s.w <= mid_y { w += 1i; }
         }
-        let transition = select(-1i, 1i, d.y > 0.0);
-        let change = inside(winding + transition, rule) - inside(winding, rule);
-        area += change * (1.0 - midpoint.x) * abs(d.y) * (end - t);
-        t = end;
+        area += inside(w, rule) * (end - y);
+        y = end;
     }
     return area;
 }
 
+// ---- sorted array helpers & dispatch args ----------------------------------
+
 fn sort_key(index: u32) -> u32 { return coverage[params.sorted + index * 2u]; }
-fn sort_node(index: u32) -> u32 { return coverage[params.sorted + index * 2u + 1u]; }
-fn lower_bound(key: u32) -> u32 {
-    var lo = 0u;
-    var hi = fragment_count();
+fn sort_strip_key(index: u32) -> u32 { return coverage[params.sorted + index * 2u] >> 2u; }
+fn sort_payload(index: u32) -> u32 { return coverage[params.sorted + index * 2u + 1u]; }
+
+fn lower_bound_in(strip_key: u32, lo_init: u32, hi_init: u32) -> u32 {
+    let goal = strip_key << 2u;
+    var lo = lo_init;
+    var hi = hi_init;
     while lo < hi {
         let mid = (lo + hi) / 2u;
-        if sort_key(mid) < key { lo = mid + 1u; } else { hi = mid; }
+        if sort_key(mid) < goal { lo = mid + 1u; } else { hi = mid; }
     }
     return lo;
 }
+
+fn lower_bound(strip_key: u32) -> u32 {
+    return lower_bound_in(strip_key, 0u, fragment_count());
+}
+
 fn invocation(gid: vec3<u32>) -> u32 { return gid.x + gid.y * 16384u; }
 
 fn work_item(index: u32) -> vec2<u32> {
@@ -546,194 +657,236 @@ fn work_item(index: u32) -> vec2<u32> {
 
 fn fragment_count() -> u32 { return work.fragments; }
 
-// The (x, y, 1) indirect dispatch arguments of a workgroup-64 kernel over
-// `count` invocations, at most 256 workgroups wide.
-fn write_dispatch_args(base: u32, count: u32) {
-    let groups = (count + 63u) / 64u;
+// The (x, y, 1) indirect dispatch arguments for `groups` workgroups, at most
+// 256 wide.
+fn write_workgroup_args(base: u32, groups: u32) {
     args[base] = min(groups, 256u);
     args[base + 1u] = (groups + 255u) / 256u;
     args[base + 2u] = 1u;
 }
 
+// The (x, y, 1) indirect dispatch arguments of a workgroup-64 kernel over
+// `count` invocations, at most 256 workgroups wide.
+fn write_dispatch_args(base: u32, count: u32) {
+    write_workgroup_args(base, (count + 63u) / 64u);
+}
+
 // The counters bound execution; reserved capacities only determine storage.
+//   args[0..3]  (byte  0): fragment_bins (WG 64, 4 bins per invocation)
+//   args[3..6]  (byte 12): radix_count / radix_scatter / link_groups /
+//                          integrate_edges / integrate (WG 64 over fragments)
+//   args[6..9]  (byte 24): radix_scan_blocks (blocks * 16 WGs)
+//   args[9..12] (byte 36): fill_cells (written by prepare_cells)
 @compute @workgroup_size(64)
 fn prepare_dispatch(@builtin(local_invocation_index) lane: u32) {
     if lane >= 3u { return; }
-    var count = atomicLoad(&work.bin_count);
     let fragments = atomicLoad(&work.fragment_count);
-    if lane == 1u {
+    if lane == 0u {
+        write_dispatch_args(0u, (atomicLoad(&work.bin_count) + 3u) / 4u);
+    } else if lane == 1u {
         work.fragments = fragments;
-        count = fragments;
+        write_dispatch_args(3u, fragments);
+    } else {
+        let groups = (fragments + 63u) / 64u;
+        let blocks = (groups + 63u) / 64u;
+        write_workgroup_args(6u, blocks * 16u);
     }
-    if lane == 2u { count = ((fragments + 16383u) / 16384u) * 16u * 64u; }
-    write_dispatch_args(lane * 3u, count);
 }
+
+// ---- key-bit-bounded 4-bit radix sort (448 B workgroup memory total) -------
 
 var<workgroup> radix_masks: array<atomic<u32>, 32>;
-
-// Each lane contributes one bit to its digit's mask. The masks are local
-// to a workgroup's range; completed masks become ordinary scatter input.
-@compute @workgroup_size(64)
-fn radix_count(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let i = invocation(gid);
-    let group = i / 64u;
-    if lane < 32u { atomicStore(&radix_masks[lane], 0u); }
-    workgroupBarrier();
-    if i < fragment_count() {
-        let input = select(params.sort_a, params.sort_b, (params.radix_pass & 1u) != 0u);
-        let digit = (coverage[input + i * 2u] >> (params.radix_pass * 4u)) & 15u;
-        atomicOr(&radix_masks[digit * 2u + lane / 32u], 1u << (lane % 32u));
-    }
-    workgroupBarrier();
-    if lane < 16u && group * 64u < fragment_count() {
-        let low = atomicLoad(&radix_masks[lane * 2u]);
-        let high = atomicLoad(&radix_masks[lane * 2u + 1u]);
-        coverage[params.histogram + group * 16u + lane] = countOneBits(low) + countOneBits(high);
-        let output = params.groups + group * 64u + lane * 2u;
-        coverage[output] = low;
-        coverage[output + 1u] = high;
-    }
-}
 var<workgroup> radix_sums: array<u32, 64>;
-
-@compute @workgroup_size(64)
-fn radix_scan_blocks(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
-    let groups = (fragment_count() + 63u) / 64u;
-    let blocks = (groups + 255u) / 256u;
-    let i = gid.x + gid.y * 256u;
-    let digit = i % 16u;
-    let block = i / 16u;
-    var counts = vec4<u32>(0u);
-    for (var j = 0u; j < 4u; j += 1u) {
-        let group = block * 256u + lane * 4u + j;
-        if group < groups {
-            counts[j] = coverage[params.histogram + group * 16u + digit];
-        }
-    }
-    radix_sums[lane] = counts.x + counts.y + counts.z + counts.w;
-    workgroupBarrier();
-    for (var offset = 1u; offset < 64u; offset *= 2u) {
-        var previous = 0u;
-        if lane >= offset { previous = radix_sums[lane - offset]; }
-        workgroupBarrier();
-        radix_sums[lane] += previous;
-        workgroupBarrier();
-    }
-    var sum = 0u;
-    if lane > 0u { sum = radix_sums[lane - 1u]; }
-    for (var j = 0u; j < 4u; j += 1u) {
-        let group = block * 256u + lane * 4u + j;
-        if group < groups {
-            coverage[params.histogram + group * 16u + digit] = sum;
-        }
-        sum += counts[j];
-    }
-    if lane == 63u && block < blocks {
-        coverage[params.groups + params.fragment_cap + 32u + i] = sum;
-    }
-}
 var<workgroup> radix_totals: array<u32, 16>;
 
 @compute @workgroup_size(64)
-fn radix_prefix(@builtin(local_invocation_index) digit: u32) {
-    let blocks = (fragment_count() + 16383u) / 16384u;
-    let base = params.groups + params.fragment_cap + 32u;
-    if digit < 16u {
+fn radix_count(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let n = fragment_count();
+    let i = invocation(gid);
+    let group = i / 64u;
+    let groups = (n + 63u) / 64u;
+    if group >= groups { return; }
+    if lane < 32u { atomicStore(&radix_masks[lane], 0u); }
+    workgroupBarrier();
+    if i < n {
+        let shift = params.radix_pass * 4u;
+        let digit = (coverage[params.sort_a + i * 2u] >> shift) & 15u;
+        atomicOr(&radix_masks[digit * 2u + (lane >> 5u)], 1u << (lane & 31u));
+    }
+    workgroupBarrier();
+    if lane < 32u {
+        coverage[params.histogram + group * 32u + lane] = atomicLoad(&radix_masks[lane]);
+    }
+    if lane < 16u {
+        let lo = atomicLoad(&radix_masks[lane * 2u]);
+        let hi = atomicLoad(&radix_masks[lane * 2u + 1u]);
+        coverage[params.histogram + groups * 32u + group * 16u + lane] = countOneBits(lo) + countOneBits(hi);
+    }
+}
+
+@compute @workgroup_size(64)
+fn radix_scan_blocks(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let n = fragment_count();
+    let groups = (n + 63u) / 64u;
+    let blocks = (groups + 63u) / 64u;
+    let idx = wg.x + wg.y * 256u;
+    if idx >= blocks * 16u { return; }
+    let digit = idx & 15u;
+    let block = idx >> 4u;
+    let g = block * 64u + lane;
+    let counts_base = params.histogram + groups * 32u;
+    var c = 0u;
+    if g < groups { c = coverage[counts_base + g * 16u + digit]; }
+    radix_sums[lane] = c;
+    workgroupBarrier();
+    // 8 lanes scan 8-element chunks in parallel (2 barriers total vs 12 for Hillis-Steele).
+    if lane < 8u {
+        let start = lane * 8u;
+        var acc = 0u;
+        for (var k = 0u; k < 8u; k += 1u) {
+            acc += radix_sums[start + k];
+            radix_sums[start + k] = acc;
+        }
+        radix_totals[lane] = acc;
+    }
+    workgroupBarrier();
+    let chunk = lane >> 3u;
+    var chunk_pre = 0u;
+    for (var q = 0u; q < chunk; q += 1u) {
+        chunk_pre += radix_totals[q];
+    }
+    var intra_excl = 0u;
+    if (lane & 7u) != 0u { intra_excl = radix_sums[lane - 1u]; }
+    if g < groups {
+        coverage[counts_base + g * 16u + digit] = chunk_pre + intra_excl;
+    }
+    if lane == 63u {
+        let block_base = counts_base + groups * 16u;
+        coverage[block_base + block * 16u + digit] = chunk_pre + radix_sums[63u];
+    }
+}
+
+@compute @workgroup_size(64)
+fn radix_prefix(@builtin(local_invocation_index) lane: u32) {
+    let n = fragment_count();
+    if n == 0u { return; }
+    let groups = (n + 63u) / 64u;
+    let blocks = (groups + 63u) / 64u;
+    let block_base = params.histogram + groups * 48u;
+    if lane < 16u {
         var sum = 0u;
         for (var block = 0u; block < blocks; block += 1u) {
-            let index = base + block * 16u + digit;
+            let index = block_base + block * 16u + lane;
             let count = coverage[index];
             coverage[index] = sum;
             sum += count;
         }
-        radix_totals[digit] = sum;
+        radix_totals[lane] = sum;
     }
     workgroupBarrier();
-    if digit < 16u {
+    if lane < 16u {
         var start = 0u;
-        for (var previous = 0u; previous < digit; previous += 1u) {
-            start += radix_totals[previous];
+        for (var d = 0u; d < lane; d += 1u) {
+            start += radix_totals[d];
         }
-        // Bucket starts are shared by every fragment in the scatter.
-        coverage[base + blocks * 16u + digit] = start;
+        coverage[block_base + blocks * 16u + lane] = start;
     }
 }
+
+// Zero workgroup memory and zero barriers: scatters sorted (key, payload) pairs
+// using the 64-bit per-workgroup digit bitmasks written by `radix_count`.
 @compute @workgroup_size(64)
 fn radix_scatter(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
+    let n = fragment_count();
     let i = invocation(gid);
-    let input = select(params.sort_a, params.sort_b, (params.radix_pass & 1u) != 0u);
-    let output = select(params.sort_b, params.sort_a, (params.radix_pass & 1u) != 0u);
-    var key = 0xffffffffu;
-    var node = 0u;
-    if i < fragment_count() {
-        key = coverage[input + i * 2u];
-        node = coverage[input + i * 2u + 1u];
+    if i >= n { return; }
+    let key = coverage[params.sort_a + i * 2u];
+    let val = coverage[params.sort_a + i * 2u + 1u];
+    let shift = params.radix_pass * 4u;
+    let digit = (key >> shift) & 15u;
+    let group = i / 64u;
+    let groups = (n + 63u) / 64u;
+    let blocks = (groups + 63u) / 64u;
+    let mask_base = params.histogram + group * 32u + digit * 2u;
+    let lo = coverage[mask_base];
+    let bit = 1u << (lane & 31u);
+    let before = bit - 1u;
+    var rank: u32;
+    if lane < 32u {
+        rank = countOneBits(lo & before);
+    } else {
+        let hi = coverage[mask_base + 1u];
+        rank = countOneBits(lo) + countOneBits(hi & before);
     }
-    let digit = (key >> (params.radix_pass * 4u)) & 15u;
-    if i >= fragment_count() { return; }
-    let histogram = params.histogram + (i / 64u) * 16u;
-    let masks = params.groups + (i / 64u) * 64u + digit * 2u;
-    let low = coverage[masks];
-    let high = coverage[masks + 1u];
-    let preceding = (1u << (lane % 32u)) - 1u;
-    var rank = countOneBits(low & preceding);
-    if lane >= 32u { rank = countOneBits(low) + countOneBits(high & preceding); }
-    let blocks = (fragment_count() + 16383u) / 16384u;
-    let base = params.groups + params.fragment_cap + 32u;
-    let bucket_start = coverage[base + blocks * 16u + digit];
-    let block_start = coverage[base + (i / 16384u) * 16u + digit];
-    let dst = bucket_start + block_start + coverage[histogram + digit] + rank;
-    coverage[output + dst * 2u] = key;
-    coverage[output + dst * 2u + 1u] = node;
+    let counts_base = params.histogram + groups * 32u;
+    let block_base = counts_base + groups * 16u;
+    let bucket_base = block_base + blocks * 16u;
+    let dst = coverage[bucket_base + digit]
+        + coverage[block_base + (group / 64u) * 16u + digit]
+        + coverage[counts_base + group * 16u + digit]
+        + rank;
+    coverage[params.sort_b + dst * 2u] = key;
+    coverage[params.sort_b + dst * 2u + 1u] = val;
 }
 
+// ---- group reduction, prefix winding, and integration ----------------------
+
+// Each group occupies 6 words (24 bytes):
+//   +0:     `end` (index in `sorted` of the next group)
+//   +1..+4: per-row `delta` -> tile-local `in_winding` -> final `out_winding`
+//   +5:     packed 4xR8 coverage (rows 0..3 in bytes 0..3)
 fn group_address(index: u32) -> u32 {
     var slot = index;
-    if params.grid_total < params.fragment_cap { slot = sort_key(index); }
-    return params.groups + slot * 16u;
+    if params.grid_total < params.fragment_cap { slot = sort_strip_key(index); }
+    return params.groups + slot * GROUP_WORDS;
 }
 
-// One invocation per unique boundary group: link the group's fragments
-// into per-row edge lists, record the next group's index and sum the
-// group's per-row winding change. Only the winding carry across a strip's
-// groups is left to the serial `prefix`.
+fn prev_group_address(index_before: u32) -> u32 {
+    if params.grid_total < params.fragment_cap {
+        return params.groups + sort_strip_key(index_before) * GROUP_WORDS;
+    }
+    return params.groups + lower_bound_in(sort_strip_key(index_before), 0u, index_before) * GROUP_WORDS;
+}
+
+// Zero workgroup memory and zero barriers: every fragment clips its local cell
+// geometry once into coalesced f32x4 storage (`params.heavy_base`), and each
+// unique (strip, col) group head records its group range and per-row deltas.
 @compute @workgroup_size(64)
 fn link_groups(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid);
-    if i >= fragment_count() { return; }
+    let n = fragment_count();
+    if i >= n { return; }
     let key = sort_key(i);
-    if key == 0xffffffffu { return; }
-    if i > 0u && sort_key(i - 1u) == key { return; }
+    let strip_key = key >> 2u;
+    let row = key & 3u;
+    let seg = sort_payload(i) & SEG_MASK;
+    let pi = path_for_key(strip_key);
+    let rect = grid_rect(pi);
+    let local_key = strip_key - paths[pi].grid_base;
+    let strip = local_key / paths[pi].grid_w;
+    let col = local_key % paths[pi].grid_w;
+    let pl = clip_cell(segments[seg], rect, col, strip * 4u + row);
+    store_local(i, pl);
+
+    if i > 0u && sort_strip_key(i - 1u) == strip_key { return; }
     let group = group_address(i);
-    // Radix scratch occupied this arena in earlier dispatches.
-    for (var r = 0u; r < 4u; r += 1u) {
-        coverage[group + 4u + r] = 0u;
-    }
     var delta = vec4<u32>(0u);
     var end = i;
-    while end < fragment_count() && sort_key(end) == key {
-        let node = sort_node(end);
-        let base = params.fragment_base + (node - 1u) * 8u;
-        let row = coverage[base + 6u];
-        // The frame memory bound leaves room for the two row bits.
-        // Retain the group address for integration instead of searching again.
-        coverage[base + 6u] = (group << 2u) | row;
-        let previous = coverage[group + 4u + row];
-        coverage[group + 4u + row] = node;
-        coverage[base + 4u] = previous;
-        delta[row] += coverage[base + 7u];
+    while end < n && sort_strip_key(end) == strip_key {
+        let r = sort_key(end) & 3u;
+        let code = sort_payload(end) >> 30u;
+        let crossing = bitcast<u32>(i32(code & 1u) - i32(code >> 1u));
+        delta[r] += crossing;
         end += 1u;
     }
-    // Integration moves this link to the first consumed edge-head word.
     coverage[group] = end;
-    // `prefix` replaces the change with the outgoing winding.
     for (var r = 0u; r < 4u; r += 1u) {
-        coverage[group + 12u + r] = delta[r];
+        coverage[group + 1u + r] = delta[r];
     }
 }
 
-// Local winding scans run in parallel across column tiles. Their four
-// totals occupy the radix workspace until integration consumes the carries.
+// Local winding scans run in parallel across column tiles: replaces each
+// group's per-row delta with its tile-local incoming winding.
 @compute @workgroup_size(64)
 fn prefix_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid);
@@ -748,13 +901,13 @@ fn prefix_tiles(@builtin(global_invocation_id) gid: vec3<u32>) {
     if strip * 4u < u32(rect.w) && x < u32(rect.z) {
         let key0 = paths[pi].grid_base + strip * paths[pi].grid_w;
         let limit = lower_bound(key0 + min(x + params.classify_width, u32(rect.z)));
-        var current = lower_bound(key0 + x);
+        var current = lower_bound_in(key0 + x, 0u, limit);
         while current < limit {
             let group = group_address(current);
             for (var r = 0u; r < 4u; r += 1u) {
-                coverage[group + 8u + r] = winding[r];
-                winding[r] += coverage[group + 12u + r];
-                coverage[group + 12u + r] = winding[r];
+                let d = coverage[group + 1u + r];
+                coverage[group + 1u + r] = winding[r];
+                winding[r] += d;
             }
             current = coverage[group];
         }
@@ -790,113 +943,206 @@ fn prefix(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-fn tile_carry_base(pi: u32, key: u32) -> u32 {
-    let local = key - paths[pi].grid_base;
+fn tile_carry_base(pi: u32, strip_key: u32) -> u32 {
+    let local = strip_key - paths[pi].grid_base;
     let tiles = (paths[pi].grid_w + params.classify_width - 1u) / params.classify_width;
     let tile = paths[pi].tile_base + (local / paths[pi].grid_w) * tiles
         + (local % paths[pi].grid_w) / params.classify_width;
     return params.tile_prefix + tile * 4u;
 }
 
-fn path_for_key(key: u32) -> u32 {
+fn path_for_key(strip_key: u32) -> u32 {
     var lo = 0u;
     var hi = params.path_count;
     while lo + 1u < hi {
         let mid = (lo + hi) / 2u;
-        if paths[mid].grid_base <= key { lo = mid; } else { hi = mid; }
+        if paths[mid].grid_base <= strip_key { lo = mid; } else { hi = mid; }
     }
     return lo;
 }
 
-// The directed crossing delta at fragment word 7 has been consumed by
-// link_groups and prefix. Reuse it without enlarging the coverage arena.
+// One invocation per fragment (zero workgroup memory, zero barriers, zero
+// clip_cell calls). Skips 1-edge cells (solved closed-form in `integrate`)
+// and integrates each edge of multi-edge cells from coalesced f32 local storage.
 @compute @workgroup_size(64)
 fn integrate_edges(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid);
-    if i >= fragment_count() { return; }
+    let n = fragment_count();
+    if i >= n { return; }
     let key = sort_key(i);
-    if key == 0xffffffffu { return; }
-    let node = sort_node(i);
-    let base = params.fragment_base + (node - 1u) * 8u;
-    let edge = fragment(node);
-    if edge.y == edge.w {
-        coverage[base + 7u] = 0u;
+    let prev_same = i > 0u && sort_key(i - 1u) == key;
+    let next_same = i + 1u < n && sort_key(i + 1u) == key;
+    if !prev_same && !next_same { return; }
+
+    let edge_area_base = params.heavy_base + params.fragment_cap * 4u;
+    let edge = load_local(i);
+    let a = edge.xy;
+    let d = edge.zw - a;
+    if d.y == 0.0 {
+        coverage[edge_area_base + i] = 0u;
         return;
     }
-    let location = coverage[base + 6u];
-    let row = location & 3u;
-    let group = location >> 2u;
-    let head = coverage[group + 4u + row];
-    let pi = path_for_key(key);
-    let seed = bitcast<i32>(coverage[group + 8u + row] + coverage[tile_carry_base(pi, key) + row]);
-    let value = edge_area(node, head, seed, paths[pi].rule);
-    coverage[base + 7u] = bitcast<u32>(value);
+
+    var r_start = i;
+    while r_start > 0u && sort_key(r_start - 1u) == key { r_start -= 1u; }
+    var r_end = i + 1u;
+    while r_end < n && sort_key(r_end) == key { r_end += 1u; }
+
+    let strip_key = key >> 2u;
+    let row = key & 3u;
+    let pi = path_for_key(strip_key);
+    var group_slot = strip_key;
+    if params.grid_total >= params.fragment_cap {
+        group_slot = lower_bound_in(strip_key, 0u, r_start);
+    }
+    let group = params.groups + group_slot * GROUP_WORDS;
+    let seed = bitcast<i32>(coverage[group + 1u + row] + coverage[tile_carry_base(pi, strip_key) + row]);
+    let rule = paths[pi].rule;
+    let seg = sort_payload(i) & SEG_MASK;
+    let lkey = line_key(edge);
+    let e_min_y = min(a.y, edge.w);
+    let e_max_y = max(a.y, edge.w);
+    let transition = select(-1i, 1i, d.y > 0.0);
+
+    var area = 0.0;
+    var t = 0.0;
+    while t < 1.0 {
+        var end = 1.0;
+        for (var j = r_start; j < r_end; j += 1u) {
+            if j == i { continue; }
+            let s = load_local(j);
+            if max(s.y, s.w) <= e_min_y || min(s.y, s.w) >= e_max_y { continue; }
+            var hit = F_INF;
+            if s.y == s.w {
+                let x = lkey.x + (lkey.y - lkey.x) * s.y;
+                if x >= min(s.x, s.z) && x <= max(s.x, s.z) {
+                    hit = (s.y - a.y) / d.y;
+                }
+            } else {
+                let other_seg = sort_payload(j) & SEG_MASK;
+                let swap = order_seg(seg, lkey, other_seg, line_key(s)).swap;
+                if swap != F_INF { hit = (swap - a.y) / d.y; }
+            }
+            if hit > t && hit < end { end = hit; }
+        }
+        let midpoint = a + d * ((t + end) * 0.5);
+        var winding = seed;
+        for (var j = r_start; j < r_end; j += 1u) {
+            let s = load_local(j);
+            if s.x == 0.0 && s.y > 0.0 && s.y <= midpoint.y { winding -= 1i; }
+            if s.z == 0.0 && s.w > 0.0 && s.w <= midpoint.y { winding += 1i; }
+            if j != i && midpoint.y >= min(s.y, s.w) && midpoint.y < max(s.y, s.w) {
+                let other_seg = sort_payload(j) & SEG_MASK;
+                let o = order_seg(seg, lkey, other_seg, line_key(s));
+                if select(o.below, o.above, midpoint.y < o.swap) != 0u {
+                    winding += select(-1i, 1i, s.w > s.y);
+                }
+            }
+        }
+        let change = inside(winding + transition, rule) - inside(winding, rule);
+        area += change * (1.0 - midpoint.x) * abs(d.y) * (end - t);
+        t = end;
+    }
+    coverage[edge_area_base + i] = bitcast<u32>(area);
 }
 
+// One invocation per unique (strip, col) group (zero workgroup memory, zero
+// barriers, zero clip_cell calls): solves 0/1-edge cells directly and sums
+// `integrate_edges` contributions for multi-edge cells, packing 4xR8 coverage
+// into group+5 and updating group+1..+4 with outgoing winding.
 @compute @workgroup_size(64)
 fn integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid);
-    // Token storage aliases the completed radix workspace.
     if i == 0u { atomicStore(&work.token_count, 0u); }
-    if i >= fragment_count() { return; }
-    let key = sort_key(i);
-    if key == 0xffffffffu { return; }
-    if i > 0u && sort_key(i - 1u) == key { return; }
-    let pi = path_for_key(key);
+    let n = fragment_count();
+    if i >= n { return; }
+    let strip_key = sort_strip_key(i);
+    if i > 0u && sort_strip_key(i - 1u) == strip_key { return; }
+    let pi = path_for_key(strip_key);
     let group = group_address(i);
-    let next = coverage[group];
-    let carry_base = tile_carry_base(pi, key);
+    let end = coverage[group];
+    let carry_base = tile_carry_base(pi, strip_key);
+    let edge_area_base = params.heavy_base + params.fragment_cap * 4u;
+    let rule = paths[pi].rule;
+    var cursor = i;
+    var packed = 0u;
+
     for (var row = 0u; row < 4u; row += 1u) {
-        let head = coverage[group + 4u + row];
         let carry = coverage[carry_base + row];
-        let seed = bitcast<i32>(coverage[group + 8u + row] + carry);
-        coverage[group + 12u + row] += carry;
-        var value = inside(seed, paths[pi].rule);
-        if head != 0u {
-            value = left_area(head, seed, paths[pi].rule);
-            var node = head;
-            while node != 0u {
-                value += bitcast<f32>(coverage[params.fragment_base + (node - 1u) * 8u + 7u]);
-                node = next_fragment(node);
-            }
-            value = clamp(value, 0.0, 1.0);
+        let seed_u = coverage[group + 1u + row] + carry;
+        let seed = bitcast<i32>(seed_u);
+        let r_start = cursor;
+        var delta_r = 0u;
+        while cursor < end && (sort_key(cursor) & 3u) == row {
+            let code = sort_payload(cursor) >> 30u;
+            delta_r += bitcast<u32>(i32(code & 1u) - i32(code >> 1u));
+            cursor += 1u;
         }
-        coverage[group + row] = bitcast<u32>(value);
+        coverage[group + 1u + row] = seed_u + delta_r;
+        let count = cursor - r_start;
+        var value: f32;
+        if count == 0u {
+            value = inside(seed, rule);
+        } else if count == 1u {
+            value = cell_area_1(load_local(r_start), seed, rule);
+        } else {
+            value = left_area_packed(r_start, cursor, seed, rule);
+            for (var j = r_start; j < cursor; j += 1u) {
+                value += bitcast<f32>(coverage[edge_area_base + j]);
+            }
+        }
+        let q = u32(clamp(value, 0.0, 1.0) * 255.0 + 0.5);
+        packed |= q << (row * 8u);
     }
-    // No later stage reads edge-list heads; retain the sparse traversal link.
-    coverage[group + 4u] = next;
+    coverage[group + 5u] = packed;
 }
 
-fn group_words(index: u32, offset: u32) -> vec4<u32> {
-    let base = group_address(index) + offset;
-    return vec4<u32>(coverage[base], coverage[base + 1u],
-        coverage[base + 2u], coverage[base + 3u]);
-}
-fn winding_values(winding: vec4<u32>, rule: u32) -> vec4<f32> {
-    return vec4<f32>(inside(bitcast<i32>(winding.x), rule), inside(bitcast<i32>(winding.y), rule),
-        inside(bitcast<i32>(winding.z), rule), inside(bitcast<i32>(winding.w), rule));
+// ---- sparse run classification and emission --------------------------------
+
+fn group_out_winding(group: u32) -> vec4<u32> {
+    return vec4<u32>(
+        coverage[group + 1u],
+        coverage[group + 2u],
+        coverage[group + 3u],
+        coverage[group + 4u],
+    );
 }
 
-// Tokens describe maximal stretches with one column classification. A
-// long interior gap costs one token, never width*height scratch storage.
-fn token_word(base: u32, token: u32, field: u32) -> u32 { return params.tokens + (base + token) * 3u + field; }
-fn token_get(base: u32, token: u32, field: u32) -> u32 { return coverage[token_word(base, token, field)]; }
-fn token_class(base: u32, token: u32) -> u32 { return token_get(base, token, 2u); }
-fn append_token(base: u32, count: u32, x0: u32, x1: u32, class_: u32) {
-    coverage[token_word(base, count, 0u)] = x0;
-    coverage[token_word(base, count, 1u)] = x1;
-    coverage[token_word(base, count, 2u)] = class_;
-}
-fn coverage_class(values: vec4<f32>, sh: u32) -> u32 {
+fn winding_class(winding: vec4<u32>, rule: u32, sh: u32) -> u32 {
     var empty = true;
     var full = true;
     for (var r = 0u; r < sh; r += 1u) {
-        let v = values[r];
+        let v = inside(bitcast<i32>(winding[r]), rule);
         empty = empty && v == 0.0;
         full = full && v == 1.0;
     }
     return select(select(2u, 1u, full), 0u, empty);
 }
+
+fn packed_coverage_class(packed: u32, sh: u32) -> u32 {
+    let mask = 0xffffffffu >> ((4u - sh) * 8u);
+    let masked = packed & mask;
+    return select(select(2u, 1u, masked == mask), 0u, masked == 0u);
+}
+
+// Each token is packed into one u32 word:
+//   bits  0..14: x0          (0 ..= 32767)
+//   bits 15..29: x1 - x0 - 1 (0 ..= 32767)
+//   bits 30..31: class       (0 empty, 1 full, 2 partial)
+fn token_x0(base: u32, token: u32) -> u32 { return coverage[params.tokens + base + token] & 0x7fffu; }
+fn token_x1(base: u32, token: u32) -> u32 {
+    let w = coverage[params.tokens + base + token];
+    return (w & 0x7fffu) + ((w >> 15u) & 0x7fffu) + 1u;
+}
+fn token_class(base: u32, token: u32) -> u32 { return coverage[params.tokens + base + token] >> 30u; }
+fn append_token(base: u32, count: u32, x0: u32, x1: u32, class_: u32) {
+    coverage[params.tokens + base + count] = x0 | ((x1 - x0 - 1u) << 15u) | (class_ << 30u);
+}
+fn set_token_class(base: u32, token: u32, class_: u32) {
+    let addr = params.tokens + base + token;
+    coverage[addr] = (coverage[addr] & 0x3fffffffu) | (class_ << 30u);
+}
+
 @compute @workgroup_size(64)
 fn classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     let i = invocation(gid);
@@ -912,52 +1158,56 @@ fn classify(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sy = strip * 4u;
     if width == 0u || sy >= height || tile * params.classify_width >= width { return; }
     if width <= 32u && height <= 32u {
-        if strip == 0u { emit_cell(pi, pi, rect, 0u, width, 0u, height, 0u); }
+        if strip == 0u { emit_cell_atomic(pi, rect, 0u, width, 0u, height, 0u); }
         return;
     }
     let sh = min(4u, height - sy);
     let key0 = paths[pi].grid_base + strip * paths[pi].grid_w;
-    let strip_start = lower_bound(key0);
-    let strip_limit = lower_bound(key0 + width);
+    let n = fragment_count();
     let start = lower_bound(key0 + tile * params.classify_width);
-    let limit = lower_bound(key0 + min((tile + 1u) * params.classify_width, width));
-    if start == limit && (strip_start != strip_limit || tile != 0u) { return; }
+    let limit = lower_bound_in(key0 + min((tile + 1u) * params.classify_width, width), start, n);
+    let has_later_in_strip = limit < n && sort_strip_key(limit) < key0 + width;
+    if start == limit && (tile != 0u || has_later_in_strip) { return; }
     // A chunk owns its boundary columns and the following gap, so large
     // full interiors stay single spans even when they cross many tiles.
-    if limit < strip_limit { width = sort_key(limit) - key0; }
+    if has_later_in_strip { width = sort_strip_key(limit) - key0; }
     var columns = 0u;
     var cursor = start;
     while cursor < limit {
         columns += 1u;
-        cursor = coverage[group_address(cursor) + 4u];
+        cursor = coverage[group_address(cursor)];
     }
-    let leading = u32(start == strip_start);
+    let is_strip_start = start == 0u || sort_strip_key(start - 1u) < key0;
+    let leading = u32(is_strip_start);
     let base = atomicAdd(&work.token_count, columns * 2u + leading);
     var count = 0u;
     var x = 0u;
-    if start != strip_start { x = sort_key(start) - key0; }
+    if !is_strip_start { x = sort_strip_key(start) - key0; }
     var index = start;
     var winding = vec4<u32>(0u);
-    for (var r = 0u; r < sh; r += 1u) {
-        winding[r] = atomicLoad(&work.words[paths[pi].row_base + sy + r]);
+    if is_strip_start {
+        for (var r = 0u; r < sh; r += 1u) {
+            winding[r] = atomicLoad(&work.words[paths[pi].row_base + sy + r]);
+        }
+    } else {
+        winding = group_out_winding(prev_group_address(start - 1u));
     }
-    if start > strip_start {
-        winding = group_words(lower_bound(sort_key(start - 1u)), 12u);
-    }
+    let rule = paths[pi].rule;
     while index < limit {
-        let col = sort_key(index) - key0;
+        let col = sort_strip_key(index) - key0;
         if x < col {
-            append_token(base, count, x, col, coverage_class(winding_values(winding, paths[pi].rule), sh));
+            append_token(base, count, x, col, winding_class(winding, rule, sh));
             count += 1u;
         }
-        append_token(base, count, col, col + 1u, coverage_class(bitcast<vec4<f32>>(group_words(index, 0u)), sh));
+        let grp = group_address(index);
+        append_token(base, count, col, col + 1u, packed_coverage_class(coverage[grp + 5u], sh));
         count += 1u;
         x = col + 1u;
-        winding = group_words(index, 12u);
-        index = coverage[group_address(index) + 4u];
+        winding = group_out_winding(grp);
+        index = coverage[grp];
     }
     if x < width {
-        append_token(base, count, x, width, coverage_class(winding_values(winding, paths[pi].rule), sh));
+        append_token(base, count, x, width, winding_class(winding, rule, sh));
         count += 1u;
     }
     // Demote short full runs, including runs spanning several tokens.
@@ -966,8 +1216,8 @@ fn classify(@builtin(global_invocation_id) gid: vec3<u32>) {
         if token_class(base, token) != 1u { token += 1u; continue; }
         var end = token + 1u;
         while end < count && token_class(base, end) == 1u { end += 1u; }
-        if token_get(base, end - 1u, 1u) - token_get(base, token, 0u) < 8u {
-            for (var j = token; j < end; j += 1u) { coverage[token_word(base, j, 2u)] = 2u; }
+        if token_x1(base, end - 1u) - token_x0(base, token) < 8u {
+            for (var j = token; j < end; j += 1u) { set_token_class(base, j, 2u); }
         }
         token = end;
     }
@@ -977,37 +1227,86 @@ fn classify(@builtin(global_invocation_id) gid: vec3<u32>) {
         var end = token + 1u;
         while end < count && token_class(base, end) == 0u { end += 1u; }
         if token > 0u && end < count && token_class(base, token - 1u) == 2u && token_class(base, end) == 2u
-            && token_get(base, end - 1u, 1u) - token_get(base, token, 0u) <= 8u {
-            for (var j = token; j < end; j += 1u) { coverage[token_word(base, j, 2u)] = 2u; }
+            && token_x1(base, end - 1u) - token_x0(base, token) <= 8u {
+            for (var j = token; j < end; j += 1u) { set_token_class(base, j, 2u); }
         }
         token = end;
     }
+    // Pass 1: count this tile's emitted instances and texel words so we
+    // reserve them with one atomic pair per tile instead of per instance.
+    var tile_insts = 0u;
+    var tile_words = 0u;
     token = 0u;
     while token < count {
         let class_ = token_class(base, token);
         if class_ == 0u { token += 1u; continue; }
-        let x0 = token_get(base, token, 0u);
+        let x0 = token_x0(base, token);
         var end = token + 1u;
         while end < count && token_class(base, end) == class_ { end += 1u; }
+        tile_insts += 1u;
         if class_ == 1u {
-            emit_span(pi, pi, rect, x0, token_get(base, end - 1u, 1u), sy, sh);
             token = end;
             continue;
         }
-        var interior = 0u;
-        // The CPU emission's greedy partial/full/partial merge retains
-        // exactly one full interval; it is implicit in buffer storage.
+        var interior_len = 0u;
         if end < count && token_class(base, end) == 1u {
             let full_start = end;
             var full_end = end + 1u;
             while full_end < count && token_class(base, full_end) == 1u { full_end += 1u; }
             if full_end < count && token_class(base, full_end) == 2u {
-                interior = (token_get(base, full_start, 0u) - x0) | ((token_get(base, full_end - 1u, 1u) - x0) << 16u);
+                interior_len = token_x1(base, full_end - 1u) - token_x0(base, full_start);
                 end = full_end + 1u;
                 while end < count && token_class(base, end) == 2u { end += 1u; }
             }
         }
-        emit_cell(pi, pi, rect, x0, token_get(base, end - 1u, 1u), sy, sy + sh, interior);
+        let stored_width = (token_x1(base, end - 1u) - x0) - interior_len;
+        tile_words += (stored_width * sh + 3u) / 4u;
+        token = end;
+    }
+    if tile_insts == 0u { return; }
+    var slot = atomicAdd(&paths[pi].atom[4], tile_insts);
+    var tex_off = 0u;
+    if tile_words > 0u {
+        tex_off = atomicAdd(&paths[pi].atom[6], tile_words);
+    }
+    // Pass 2: emit geometry records directly into the reserved slots.
+    token = 0u;
+    while token < count {
+        let class_ = token_class(base, token);
+        if class_ == 0u { token += 1u; continue; }
+        let x0 = token_x0(base, token);
+        var end = token + 1u;
+        while end < count && token_class(base, end) == class_ { end += 1u; }
+        if class_ == 1u {
+            let x1 = token_x1(base, end - 1u);
+            let b = vec4<f32>(rect.x + f32(x0), rect.y + f32(sy), rect.x + f32(x1), rect.y + f32(sy + sh));
+            emit_geometry(pi, slot, b, 0xffffffffu, 0u);
+            slot += 1u;
+            token = end;
+            continue;
+        }
+        var interior = 0u;
+        var interior_len = 0u;
+        if end < count && token_class(base, end) == 1u {
+            let full_start = end;
+            var full_end = end + 1u;
+            while full_end < count && token_class(base, full_end) == 1u { full_end += 1u; }
+            if full_end < count && token_class(base, full_end) == 2u {
+                let is0 = token_x0(base, full_start);
+                let is1 = token_x1(base, full_end - 1u);
+                interior = (is0 - x0) | ((is1 - x0) << 16u);
+                interior_len = is1 - is0;
+                end = full_end + 1u;
+                while end < count && token_class(base, end) == 2u { end += 1u; }
+            }
+        }
+        let x1 = token_x1(base, end - 1u);
+        let stored_width = (x1 - x0) - interior_len;
+        let words = (stored_width * sh + 3u) / 4u;
+        let b = vec4<f32>(rect.x + f32(x0), rect.y + f32(sy), rect.x + f32(x1), rect.y + f32(sy + sh));
+        emit_geometry(pi, slot, b, tex_off, interior);
+        slot += 1u;
+        tex_off += words;
         token = end;
     }
 }
@@ -1025,21 +1324,12 @@ fn emit_geometry(pi: u32, slot: u32, bounds: vec4<f32>, texel: u32, interior: u3
     arena[dst + 5u] = interior;
 }
 
-fn emit_span(pi: u32, path_i: u32, rect: vec4<f32>, x0: u32, x1: u32, sy: u32, sh: u32) {
-    let slot = atomicAdd(&paths[path_i].atom[4], 1u);
-    let b = vec4<f32>(rect.x + f32(x0), rect.y + f32(sy), rect.x + f32(x1), rect.y + f32(sy + sh));
-    emit_geometry(pi, slot, b, 0xffffffffu, 0u);
-}
-
-// Classification only reserves a cell's geometry slot and texel words;
-// `fill_cells` writes the texels with one workgroup per cell, so a strip's
-// cells no longer serialize behind its owner invocation.
-fn emit_cell(pi: u32, path_i: u32, rect: vec4<f32>, x0: u32, x1: u32, y0: u32, y1: u32, interior: u32) {
-    let slot = atomicAdd(&paths[path_i].atom[4], 1u);
+fn emit_cell_atomic(pi: u32, rect: vec4<f32>, x0: u32, x1: u32, y0: u32, y1: u32, interior: u32) {
+    let slot = atomicAdd(&paths[pi].atom[4], 1u);
     let cw = x1 - x0;
     let stored_width = cw - ((interior >> 16u) - (interior & 65535u));
     let words = (stored_width * (y1 - y0) + 3u) / 4u;
-    let tex_off = atomicAdd(&paths[path_i].atom[6], words);
+    let tex_off = atomicAdd(&paths[pi].atom[6], words);
     let b = vec4<f32>(rect.x + f32(x0), rect.y + f32(y0), rect.x + f32(x1), rect.y + f32(y1));
     emit_geometry(pi, slot, b, tex_off, interior);
 }
@@ -1054,10 +1344,7 @@ fn prepare_cells(@builtin(local_invocation_index) lane: u32) {
         atomicStore(&paths[pi].atom[7], total);
         total += atomicLoad(&paths[pi].atom[4]) - atomicLoad(&paths[pi].atom[5]);
     }
-    let base = 9u;
-    args[base] = min(total, 256u);
-    args[base + 1u] = (total + 255u) / 256u;
-    args[base + 2u] = 1u;
+    write_workgroup_args(9u, total);
 }
 
 // One workgroup per emitted instance. Spans return without writing texels.
@@ -1089,6 +1376,8 @@ fn fill_cells(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_i
     let stored_width = u32(bounds.z - bounds.x) - (interior_end - interior_start);
     let tex = paths[pi].texel_base + arena[dst + 4u];
     let words = (stored_width * ch + 3u) / 4u;
+    let n = fragment_count();
+    let rule = paths[pi].rule;
     // Each lane walks a contiguous range so adjacent writes reuse the sparse
     // cursor without traversing columns assigned to other lanes.
     var previous_row = 0xffffffffu;
@@ -1112,23 +1401,23 @@ fn fill_cells(@builtin(workgroup_id) gid: vec3<u32>, @builtin(local_invocation_i
                     key0 = paths[pi].grid_base + strip * paths[pi].grid_w;
                     index = lower_bound(key0 + x0 + col);
                     winding = atomicLoad(&work.words[paths[pi].row_base + y0 + row]);
-                    if index > 0u && sort_key(index - 1u) >= key0 {
-                        let previous = lower_bound(sort_key(index - 1u));
-                        winding = coverage[group_address(previous) + 12u + strip_row];
+                    if index > 0u && sort_strip_key(index - 1u) >= key0 {
+                        winding = coverage[prev_group_address(index - 1u) + 1u + strip_row];
                     }
                     previous_row = row;
                 }
-                let key = key0 + x0 + col;
-                while index < fragment_count() && sort_key(index) < key {
+                let strip_key = key0 + x0 + col;
+                while index < n && sort_strip_key(index) < strip_key {
                     let group = group_address(index);
-                    winding = coverage[group + 12u + strip_row];
-                    index = coverage[group + 4u];
+                    winding = coverage[group + 1u + strip_row];
+                    index = coverage[group];
                 }
-                var v = inside(bitcast<i32>(winding), paths[pi].rule);
-                if index < fragment_count() && sort_key(index) == key {
-                    v = bitcast<f32>(coverage[group_address(index) + strip_row]);
+                var q: u32;
+                if index < n && sort_strip_key(index) == strip_key {
+                    q = (coverage[group_address(index) + 5u] >> (strip_row * 8u)) & 0xffu;
+                } else {
+                    q = select(0u, 255u, inside(bitcast<i32>(winding), rule) != 0.0);
                 }
-                let q = u32(clamp(v, 0.0, 1.0) * 255.0 + 0.5);
                 packed |= q << (lane * 8u);
             }
         }
