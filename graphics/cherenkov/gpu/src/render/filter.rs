@@ -363,13 +363,23 @@ pub(super) enum ApplyOutcome {
     Pending,
 }
 
+/// Shared dirty flags for one registered filter, packed into a single `Arc`
+/// allocation so registering a filter adds no extra heap allocation.
+#[derive(Default)]
+struct DirtyFlags {
+    dirty: AtomicBool,
+    /// Set by parameter redraw callbacks only (not setup completion wakes).
+    #[cfg(not(target_arch = "wasm32"))]
+    param: AtomicBool,
+}
+
 /// Waker passed to an in-flight native setup future: when background pipeline
 /// compilation finishes, it marks the filter woken/dirty and wakes every
 /// surface currently drawing it.
 #[cfg(not(target_arch = "wasm32"))]
 struct SetupWake {
     woken: AtomicBool,
-    dirty: Arc<AtomicBool>,
+    flags: Arc<DirtyFlags>,
     wakes: Arc<SurfaceWakes>,
 }
 
@@ -381,7 +391,7 @@ impl Wake for SetupWake {
 
     fn wake_by_ref(self: &Arc<Self>) {
         self.woken.store(true, Ordering::Release);
-        if !self.dirty.swap(true, Ordering::AcqRel) {
+        if !self.flags.dirty.swap(true, Ordering::AcqRel) {
             self.wakes.wake();
         }
     }
@@ -418,10 +428,7 @@ struct Entry {
     #[cfg(target_arch = "wasm32")]
     effect: Box<dyn Runnable>,
     preserves_surface_input: bool,
-    /// Set by parameter redraw callbacks only (not setup completion wakes).
-    #[cfg(not(target_arch = "wasm32"))]
-    param_dirty: Arc<AtomicBool>,
-    dirty: Arc<AtomicBool>,
+    flags: Arc<DirtyFlags>,
     /// The wakes of the surfaces whose frames run the filter.
     wakes: Arc<SurfaceWakes>,
     again: bool,
@@ -617,10 +624,10 @@ impl Entry {
         };
         // Clear any setup-completion wake unless the effect's own redraw
         // callback fired (e.g. a parameter change or setup-time request).
-        if !self.param_dirty.load(Ordering::Acquire) {
-            self.dirty.store(false, Ordering::Release);
-            if self.param_dirty.load(Ordering::Acquire) {
-                self.dirty.store(true, Ordering::Release);
+        if !self.flags.param.load(Ordering::Acquire) {
+            self.flags.dirty.store(false, Ordering::Release);
+            if self.flags.param.load(Ordering::Acquire) {
+                self.flags.dirty.store(true, Ordering::Release);
             }
         }
     }
@@ -682,7 +689,7 @@ impl Entry {
                     Some((input_size, effect.output_size(input_size.0, input_size.1)));
                 let wake = Arc::new(SetupWake {
                     woken: AtomicBool::new(false),
-                    dirty: Arc::clone(&self.dirty),
+                    flags: Arc::clone(&self.flags),
                     wakes: Arc::clone(&self.wakes),
                 });
                 let waker = Waker::from(Arc::clone(&wake));
@@ -854,17 +861,13 @@ impl Registry {
     pub fn add(&mut self, id: FilterKey, source: Box<dyn Source>) {
         let mut effect = source.build();
         let preserves_surface_input = effect.preserves_surface_input();
-        #[cfg(not(target_arch = "wasm32"))]
-        let param_dirty = Arc::new(AtomicBool::new(false));
-        let dirty = Arc::new(AtomicBool::new(false));
+        let flags = Arc::new(DirtyFlags::default());
         let wakes = Arc::new(SurfaceWakes::default());
-        let (request, surfaces) = (Arc::clone(&dirty), Arc::clone(&wakes));
-        #[cfg(not(target_arch = "wasm32"))]
-        let param_request = Arc::clone(&param_dirty);
+        let (request, surfaces) = (Arc::clone(&flags), Arc::clone(&wakes));
         effect.set_redraw(Arc::new(move || {
             #[cfg(not(target_arch = "wasm32"))]
-            param_request.store(true, Ordering::Release);
-            if !request.swap(true, Ordering::AcqRel) {
+            request.param.store(true, Ordering::Release);
+            if !request.dirty.swap(true, Ordering::AcqRel) {
                 surfaces.wake();
             }
         }));
@@ -876,9 +879,7 @@ impl Registry {
                 #[cfg(target_arch = "wasm32")]
                 effect,
                 preserves_surface_input,
-                #[cfg(not(target_arch = "wasm32"))]
-                param_dirty,
-                dirty,
+                flags,
                 wakes,
                 again: false,
                 sequence: None,
@@ -898,10 +899,17 @@ impl Registry {
     /// Advances any in-flight native filter setup whose background compilation
     /// woke the entry, ahead of dirty-surface selection and lowering.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub(super) fn poll_preparing(&mut self, cache: &super::PipelineCache) {
         if self.preparing == 0 {
             return;
         }
+        self.poll_preparing_slow(cache);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    fn poll_preparing_slow(&mut self, cache: &super::PipelineCache) {
         for entry in self.entries.values_mut() {
             let was_preparing = matches!(entry.setup, Setup::Preparing { .. });
             entry.poll_preparing(cache);
@@ -913,6 +921,7 @@ impl Registry {
 
     /// Whether any registered filter currently has setup in flight.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     pub(super) const fn has_preparing(&self) -> bool {
         self.preparing > 0
     }
@@ -945,9 +954,10 @@ impl Registry {
     /// filter no frame runs wakes nothing.
     pub fn set_surfaces(&self, uses: &FxHashMap<FilterKey, Vec<CompletionWaker>>) {
         for (id, entry) in &self.entries {
-            entry
-                .wakes
-                .set(uses.get(id).map_or_default(Vec::as_slice), &entry.dirty);
+            entry.wakes.set(
+                uses.get(id).map_or_default(Vec::as_slice),
+                &entry.flags.dirty,
+            );
         }
     }
 
@@ -957,7 +967,7 @@ impl Registry {
             let setup_completed = entry.setup_completed;
             #[cfg(target_arch = "wasm32")]
             let setup_completed = false;
-            entry.again || setup_completed || entry.dirty.load(Ordering::Acquire)
+            entry.again || setup_completed || entry.flags.dirty.load(Ordering::Acquire)
         })
     }
 
@@ -1142,8 +1152,8 @@ impl Registry {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if !std::mem::take(&mut entry.setup_completed) {
-                    entry.param_dirty.swap(false, Ordering::AcqRel);
-                    entry.dirty.swap(false, Ordering::AcqRel);
+                    entry.flags.param.swap(false, Ordering::AcqRel);
+                    entry.flags.dirty.swap(false, Ordering::AcqRel);
                 }
                 entry.again = false;
             }
@@ -1151,7 +1161,7 @@ impl Registry {
             {
                 // Browser setup consumes the initial request before awaiting.
                 // A request arriving during setup still needs a second frame.
-                let requested = entry.dirty.swap(false, Ordering::AcqRel);
+                let requested = entry.flags.dirty.swap(false, Ordering::AcqRel);
                 entry.again = std::mem::take(&mut entry.setup_pending_frame) && requested;
             }
             entry.sequence = Some(timing.sequence());
@@ -1244,7 +1254,7 @@ impl Registry {
             .get_mut(&id)
             .ok_or_else(|| RenderError::Render(format!("unregistered filter {id:?}")))?;
         if entry.setup.is_none() {
-            entry.dirty.swap(false, Ordering::AcqRel);
+            entry.flags.dirty.swap(false, Ordering::AcqRel);
             entry.setup_pending_frame = true;
             entry.setup = Some(
                 entry
@@ -1292,9 +1302,7 @@ mod tests {
             #[cfg(target_arch = "wasm32")]
             effect,
             preserves_surface_input,
-            #[cfg(not(target_arch = "wasm32"))]
-            param_dirty: Arc::new(AtomicBool::new(false)),
-            dirty: Arc::new(AtomicBool::new(false)),
+            flags: Arc::new(DirtyFlags::default()),
             wakes: Arc::new(SurfaceWakes::default()),
             again: false,
             sequence: None,

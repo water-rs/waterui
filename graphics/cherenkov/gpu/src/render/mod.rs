@@ -5629,6 +5629,7 @@ impl GpuRenderer {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
     fn count_pending_filters(&self, surfaces: &[cherenkov::SurfaceFrame<'_>]) -> u32 {
         let count = surfaces
             .iter()

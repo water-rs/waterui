@@ -797,7 +797,8 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         // The raster applies each filter inside its bands: the frame reports
         // the filters it ran, with no encode leg of its own to time.
         self.frame_applied_filter_count = state.engine.stats().filters_applied;
-        self.frame_pending_filter_count = state.engine.stats().filters_pending;
+        self.frame_pending_filter_count =
+            crate::engine::EngineSurface::core(&window.surface).filters_pending();
         self.frame_applied_filter_effect = std::time::Duration::ZERO;
         self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
         self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);
