@@ -6305,15 +6305,45 @@ impl GpuRenderer {
             self.atlas.mask_texture_generation(),
             layer,
         );
+        let producer_id = producer.id();
         state
             .bindings
             .insert(layer, gpu_content::Binding::new(producer.clone(), size));
         state.interop += 1;
-        let producer = self.producers.get(&producer.id());
+        #[cfg(target_os = "android")]
+        let promotes = state.promotes;
+        let producer = self.producers.get(&producer_id);
         assert!(producer.is_some(), "GPU producer registered");
-        producer
-            .and_then(gpu_content::Producer::current)
-            .map(|slot| slot.frame.alpha() == crate::interop::RgbAlpha::Opaque)
+        let slot = producer.and_then(gpu_content::Producer::current);
+        #[cfg(target_os = "android")]
+        if promotes && let Some(slot) = slot {
+            Self::trace_android_frame_eligibility(layer, producer_id, &slot.frame);
+        }
+        slot.map(|slot| slot.frame.alpha() == crate::interop::RgbAlpha::Opaque)
+    }
+
+    #[cfg(target_os = "android")]
+    fn trace_android_frame_eligibility(
+        layer: LayerId,
+        producer: ProducerId,
+        frame: &crate::interop::ExternalFrame,
+    ) {
+        if !<planes::Platform as planes::Compositor>::shows(frame) {
+            let reason = match &frame.planes {
+                crate::interop::FramePlanes::Native(native) => {
+                    surface_control::planes::ineligible(native)
+                        .unwrap_or(surface_control::planes::Ineligible::NotABuffer)
+                }
+                _ => surface_control::planes::Ineligible::NotABuffer,
+            };
+            tracing::debug!(
+                target: "cherenkov::planes",
+                layer = ?layer,
+                producer = ?producer,
+                reason = ?Some(reason),
+                "external frame eligibility"
+            );
+        }
     }
 
     /// Binds a layer on `surface` to a hosted system layer at `extent` in
@@ -6428,6 +6458,8 @@ impl GpuRenderer {
         let mut bound = Vec::new();
         for (sid, state) in &mut self.surfaces {
             let mut draws = false;
+            #[cfg(target_os = "android")]
+            let start = bound.len();
             for (layer, binding) in &state.bindings {
                 if binding.producer() == id {
                     bound.push((*sid, *layer));
@@ -6440,15 +6472,10 @@ impl GpuRenderer {
                 // and the layer's plane hands the system a new buffer.
                 state.interop += 1;
                 #[cfg(target_os = "android")]
-                if state.promotes && !<planes::Platform as planes::Compositor>::shows(&frame) {
-                    let reason = match &frame.planes {
-                        crate::interop::FramePlanes::Native(native) => {
-                            surface_control::planes::ineligible(native)
-                                .unwrap_or(surface_control::planes::Ineligible::NotABuffer)
-                        }
-                        _ => surface_control::planes::Ineligible::NotABuffer,
-                    };
-                    tracing::debug!(target: "cherenkov::planes", producer = ?id, reason = ?reason, "frame producer eligibility");
+                if state.promotes {
+                    for &(_, layer) in &bound[start..] {
+                        Self::trace_android_frame_eligibility(layer, id, &frame);
+                    }
                 }
             }
         }
