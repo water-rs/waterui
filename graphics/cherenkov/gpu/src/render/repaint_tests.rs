@@ -1,10 +1,47 @@
-use std::{error::Error, sync::mpsc::Receiver};
+use std::{
+    error::Error,
+    sync::mpsc::{self, Receiver},
+    time::Duration,
+};
 
 use crate::{Gpu, GpuConfig, interop::TextureTarget};
 use cherenkov::{
-    BackdropGroup, CaptureScale, Draw, Engine, FrameTime, Layer, Recorder, Surface, WorkingColor,
-    kurbo::Rect,
+    BackdropGroup, CaptureScale, Draw, Engine, FrameTime, Layer, Next, Recorder, RenderError,
+    Surface, WorkingColor, kurbo::Rect,
 };
+
+struct WakeSignal {
+    rx: Receiver<()>,
+}
+
+fn wake_signal() -> (impl Fn() + Send + Sync + 'static, WakeSignal) {
+    let (tx, rx) = mpsc::channel();
+    (
+        move || {
+            let _ = tx.send(());
+        },
+        WakeSignal { rx },
+    )
+}
+
+fn render_until_filters_ready(
+    engine: &Engine<Gpu>,
+    wake: &WakeSignal,
+    time: FrameTime,
+) -> Result<Next, RenderError> {
+    while wake.rx.try_recv().is_ok() {}
+    let mut next = engine.render(time)?;
+    while engine.stats().filters_pending > 0 {
+        if matches!(next, Next::Idle) {
+            wake.rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("async filter setup should wake the surface");
+        }
+        while wake.rx.try_recv().is_ok() {}
+        next = engine.render(time)?;
+    }
+    Ok(next)
+}
 
 struct LiveSigma(std::sync::mpsc::Sender<filtrate_core::AnimatedCallback>);
 
@@ -29,7 +66,8 @@ fn partial_frames_follow_retained_filter_parameters() -> Result<(), Box<dyn std:
     let blur = engine.filter(filtrate::filters::GaussianBlur::new(LiveSigma(send)));
     let size = (256, 192);
     let (target, _textures) = TextureTarget::new(size);
-    let retained = engine.surface(target, || {})?;
+    let (wake, signal) = wake_signal();
+    let retained = engine.surface(target, wake)?;
     let background = WorkingColor::new([0.2, 0.3, 0.4, 0.5]);
     retained.clear_color(background);
     retained.update(|tx| {
@@ -37,7 +75,7 @@ fn partial_frames_follow_retained_filter_parameters() -> Result<(), Box<dyn std:
             paint_frame(r, Some(80.0), false, Some(blur.id()));
         }));
     });
-    engine.render(FrameTime::now())?;
+    render_until_filters_ready(&engine, &signal, FrameTime::now())?;
     let change = receive.recv_timeout(std::time::Duration::from_secs(5))?;
     let output = std::env::temp_dir().join("cherenkov-partial-live-blur");
     std::fs::create_dir_all(&output)?;
@@ -46,17 +84,18 @@ fn partial_frames_follow_retained_filter_parameters() -> Result<(), Box<dyn std:
             value: sigma,
             interpolator: None,
         });
-        engine.render(FrameTime::now())?;
+        render_until_filters_ready(&engine, &signal, FrameTime::now())?;
         let reference_blur = engine.filter(filtrate::filters::GaussianBlur::new(sigma));
         let (target, _reference_textures) = TextureTarget::new(size);
-        let reference = engine.surface(target, || {})?;
+        let (ref_wake, ref_signal) = wake_signal();
+        let reference = engine.surface(target, ref_wake)?;
         reference.clear_color(background);
         reference.update(|tx| {
             tx[reference.root()].content(reference.record(|r| {
                 paint_frame(r, Some(80.0), false, Some(reference_blur.id()));
             }));
         });
-        engine.render(FrameTime::now())?;
+        render_until_filters_ready(&engine, &ref_signal, FrameTime::now())?;
         let actual = retained.readback()?;
         let expected = reference.readback()?;
         let actual = cherenkov_oracle::F32Image {
@@ -101,7 +140,8 @@ fn compare_frames(isolated: bool, blurred: bool) -> Result<(), Box<dyn std::erro
     })?;
     let size = (256, 192);
     let (target, _textures) = TextureTarget::new(size);
-    let retained = engine.surface(target, || {})?;
+    let (wake, signal) = wake_signal();
+    let retained = engine.surface(target, wake)?;
     let background = WorkingColor::new([0.2, 0.3, 0.4, 0.5]);
     retained.clear_color(background);
     let output = std::env::temp_dir().join(if blurred {
@@ -130,12 +170,18 @@ fn compare_frames(isolated: bool, blurred: bool) -> Result<(), Box<dyn std::erro
             tx[retained.root()].content(retained.record(paint));
         });
         let (target, _reference_textures) = TextureTarget::new(size);
-        let reference = engine.surface(target, || {})?;
+        let (ref_wake, ref_signal) = wake_signal();
+        let reference = engine.surface(target, ref_wake)?;
         reference.clear_color(background);
         reference.update(|tx| {
             tx[reference.root()].content(reference.record(paint));
         });
-        engine.render(FrameTime::now())?;
+        render_until_filters_ready(&engine, &ref_signal, FrameTime::now())?;
+        // Ensure `retained`'s filter wake is also drained if `reference` did not own it.
+        while signal.rx.try_recv().is_ok() {}
+        if engine.stats().filters_pending > 0 {
+            render_until_filters_ready(&engine, &signal, FrameTime::now())?;
+        }
         let reports = diagnostics.take();
         let retained_report = reports
             .iter()
@@ -304,6 +350,7 @@ fn paint_backdrop_bars_top(r: &mut Recorder, button_color: WorkingColor) {
 
 struct BackdropBarsSurface {
     surface: Surface<Gpu>,
+    wake: WakeSignal,
     _textures: Receiver<wgpu::Texture>,
     _backdrops: [BackdropGroup; 2],
     top: Layer,
@@ -320,7 +367,8 @@ fn setup_backdrop_bars_surface(
     use filtrate::filters::GaussianBlur;
 
     let (target, textures) = TextureTarget::new(size);
-    let surface = engine.surface(target, || {})?;
+    let (wake, signal) = wake_signal();
+    let surface = engine.surface(target, wake)?;
     surface.clear_color(background);
     let top_backdrop = surface.backdrop_group(GaussianBlur::new(4.0_f32), scale);
     let bottom_backdrop = surface.backdrop_group(GaussianBlur::new(4.0_f32), scale);
@@ -365,6 +413,7 @@ fn setup_backdrop_bars_surface(
     });
     Ok(BackdropBarsSurface {
         surface,
+        wake: signal,
         _textures: textures,
         _backdrops: [top_backdrop, bottom_backdrop],
         top,
@@ -390,7 +439,7 @@ fn partial_repaint_preserves_siblings_when_backdrop_filter_expands_earlier_pass(
 
     for (scale, expect_partial) in [(CaptureScale::FULL, true), (CaptureScale::new(0.5)?, false)] {
         let retained = setup_backdrop_bars_surface(&engine, size, background, scale, idle)?;
-        engine.render(FrameTime::now())?;
+        render_until_filters_ready(&engine, &retained.wake, FrameTime::now())?;
         let _ = diagnostics.take();
 
         // Frame 1: change ONLY the small top-left button inside `top`.
@@ -402,6 +451,7 @@ fn partial_repaint_preserves_siblings_when_backdrop_filter_expands_earlier_pass(
             );
         });
         engine.render(FrameTime::now())?;
+        assert_eq!(engine.stats().filters_pending, 0);
 
         if expect_partial {
             let reports = diagnostics.take();
@@ -420,7 +470,7 @@ fn partial_repaint_preserves_siblings_when_backdrop_filter_expands_earlier_pass(
         }
 
         let reference = setup_backdrop_bars_surface(&engine, size, background, scale, pressed)?;
-        engine.render(FrameTime::now())?;
+        render_until_filters_ready(&engine, &reference.wake, FrameTime::now())?;
         let _ = diagnostics.take();
 
         let actual = retained.surface.readback()?;
