@@ -2304,6 +2304,75 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
     }
 }
 
+/// Shades one positive coverage source under the dispatched CPU level without
+/// enum dispatch, used by glyph (`&[u8]`) and silhouette (`&[f32]`) masks.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_sign_loss,
+    reason = "integer crop inlines into the caller in release; each pixel kernel has its own SIMD boundary"
+)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "integer crop inlines into the caller in release; each pixel kernel has its own SIMD boundary"
+    ),
+    inline(always)
+)]
+fn shade_source<S: Simd, C: Source>(
+    simd: S,
+    dst: &mut [[f32; 4]],
+    cov: C,
+    range: Range<usize>,
+    py: usize,
+    w: usize,
+    paint: &PaintData,
+    clip: Option<&ClipCoverage<'_>>,
+    space: cherenkov::BlendSpace,
+    src: &mut [MaybeUninit<[f32; 4]>],
+) {
+    let (range, cov, clip) = if let Some(ClipCoverage::Rect(rect)) = clip {
+        if py < rect.y0.max(0) as usize || py >= rect.y1.max(0) as usize {
+            return;
+        }
+        let start = range.start.max(rect.x0.max(0) as usize);
+        let end = range.end.min(rect.x1.max(0) as usize);
+        if start >= end {
+            return;
+        }
+        let cov = cov.slice(start - range.start..end - range.start);
+        (start..end, cov, None)
+    } else {
+        (range, cov, clip)
+    };
+    if let PaintData::Solid(color) = paint {
+        let clip = ClipRun::new(clip, w, range.start, py);
+        let dst = &mut dst[range];
+        let color = *color;
+        simd.vectorize(
+            #[inline(always)]
+            move || composite_solid(simd, dst, cov, clip, color, space),
+        );
+        return;
+    }
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let mut x = range.start;
+            while x < range.end {
+                let n = (range.end - x).min(SPAN_CHUNK);
+                let src = paint.eval_span(simd, x, py, &mut src[..n]);
+                let clip = ClipRun::new(clip, w, x, py);
+                let dst = &mut dst[x..x + n];
+                let slice = cov.slice(x - range.start..x - range.start + n);
+                composite_span(simd, dst, src, slice, clip, space);
+                x += n;
+            }
+        },
+    );
+}
+
 /// Shades one positive compiler run under the dispatched CPU level.
 #[expect(
     clippy::too_many_arguments,
@@ -2357,7 +2426,6 @@ fn shade_run<S: Simd>(
                 Run::Uniform(c) => composite_solid(simd, dst, c, clip, color, space),
                 Run::Samples(c) => composite_solid(simd, dst, c, clip, color, space),
                 Run::Slice(c) => composite_solid(simd, dst, c, clip, color, space),
-                Run::Bytes(c) => composite_solid(simd, dst, c, clip, color, space),
             },
         );
         return;
@@ -2375,7 +2443,6 @@ fn shade_run<S: Simd>(
                     Run::Uniform(c) => composite_span(simd, dst, src, c, clip, space),
                     Run::Samples(c) => composite_span(simd, dst, src, c, clip, space),
                     Run::Slice(c) => composite_span(simd, dst, src, c, clip, space),
-                    Run::Bytes(c) => composite_span(simd, dst, src, c, clip, space),
                 }
                 x += n;
             }
@@ -4571,10 +4638,10 @@ impl Band<'_> {
                     end += 1;
                 }
                 if start < end {
-                    shade_run(
+                    shade_source(
                         simd,
                         &mut dst[y * self.w..(y + 1) * self.w],
-                        Run::Bytes(&cov[start..end]),
+                        &cov[start..end],
                         x_lo + start..x_lo + end,
                         py,
                         self.w,
@@ -4634,10 +4701,10 @@ impl Band<'_> {
                     end += 1;
                 }
                 if start < end {
-                    shade_run(
+                    shade_source(
                         simd,
                         &mut dst[y * self.w..(y + 1) * self.w],
-                        Run::Slice(&cov[start..end]),
+                        &cov[start..end],
                         x_lo + start..x_lo + end,
                         py,
                         self.w,

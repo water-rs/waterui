@@ -113,7 +113,6 @@ pub enum Run<'a> {
     Uniform(Uniform),
     Samples(Samples<'a>),
     Slice(&'a [f32]),
-    Bytes(&'a [u8]),
 }
 
 impl Run<'_> {
@@ -122,7 +121,6 @@ impl Run<'_> {
             Self::Uniform(c) => c.at(i),
             Self::Samples(c) => c.at(i),
             Self::Slice(c) => c.at(i),
-            Self::Bytes(c) => c.at(i),
         }
     }
     pub fn slice(self, range: Range<usize>) -> Self {
@@ -130,7 +128,6 @@ impl Run<'_> {
             Self::Uniform(c) => Self::Uniform(c),
             Self::Samples(c) => Self::Samples(c.slice(range)),
             Self::Slice(c) => Self::Slice(c.slice(range)),
-            Self::Bytes(c) => Self::Bytes(c.slice(range)),
         }
     }
 }
@@ -458,8 +455,10 @@ impl Compiler {
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::suboptimal_flops,
-        reason = "surface dimensions fit u16; band-local ordinates fit i32"
+        clippy::inline_always,
+        reason = "surface dimensions fit u16; inlines cleanly into prepare/prepare_boundaries with zero dispatch overhead"
     )]
+    #[inline(always)]
     fn prepare_with<S: BoundarySource + ?Sized>(
         &mut self,
         source: &S,

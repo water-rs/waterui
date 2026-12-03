@@ -431,10 +431,24 @@ fn rasterize_edges_u8(
         scratch.compiler.rows(rows, |y, range, run| {
             let row = &mut mask[(y0 + y) * w..(y0 + y + 1) * w];
             match run {
-                Run::Uniform(u) => {
-                    let q = quantize_u8(u.0);
-                    if q != 0 {
-                        row[range].fill(q);
+                Run::Uniform(uniform) => {
+                    let alpha = quantize_u8(uniform.0);
+                    if alpha != 0 {
+                        let dst = &mut row[range];
+                        if dst.len() >= 32 {
+                            dst.fill(alpha);
+                        } else {
+                            let mut pos = 0;
+                            let word = [alpha; 4];
+                            while pos + 4 <= dst.len() {
+                                dst[pos..pos + 4].copy_from_slice(&word);
+                                pos += 4;
+                            }
+                            while pos < dst.len() {
+                                dst[pos] = alpha;
+                                pos += 1;
+                            }
+                        }
                     }
                 }
                 _ => {
