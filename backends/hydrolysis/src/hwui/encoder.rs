@@ -973,17 +973,33 @@ impl Encoder {
             if !self.effects.takes_pose(wire) {
                 continue;
             }
-            let world = flat_affine(self.world_rows(LayerId::new(raw))?).ok_or_else(|| {
-                HwuiError::Unsupported {
-                    layer: raw,
-                    what: "draws an overscroll stretch under a projective pose".to_owned(),
+            let node = match self.tree.layer(LayerId::new(raw)).filter_space {
+                cherenkov_record::FilterSpace::Device => {
+                    let world =
+                        flat_affine(self.world_rows(LayerId::new(raw))?).ok_or_else(|| {
+                            HwuiError::Unsupported {
+                                layer: raw,
+                                what: "draws an overscroll stretch under a projective pose"
+                                    .to_owned(),
+                            }
+                        })?;
+                    // The node spans `density` pixels per unit of the layer's space,
+                    // and its transform scales by the inverse.
+                    world
+                        * Affine::translate((
+                            f64::from(state.origin[0]),
+                            f64::from(state.origin[1]),
+                        ))
+                        * Affine::scale(1.0 / density)
                 }
-            })?;
-            // The node spans `density` pixels per unit of the layer's space,
-            // and its transform scales by the inverse.
-            let node = world
-                * Affine::translate((f64::from(state.origin[0]), f64::from(state.origin[1])))
-                * Affine::scale(1.0 / density);
+                cherenkov_record::FilterSpace::Local => {
+                    // A layer-local filter's frame is already in the layer's own
+                    // coordinates; only the node origin and density separate it from
+                    // the RenderNode's pixels.
+                    Affine::translate((f64::from(state.origin[0]), f64::from(state.origin[1])))
+                        * Affine::scale(1.0 / density)
+                }
+            };
             if node.determinant() != 0.0 {
                 moved |= self.effects.set_pose(wire, node);
             }

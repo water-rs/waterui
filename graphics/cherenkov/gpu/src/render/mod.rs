@@ -11883,6 +11883,20 @@ impl GpuRenderer {
                         )
                     })
                 });
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "filter transforms are f32 on the GPU"
+                )]
+                let transform = surf.frame.filter_transform(i).map_or(
+                    filtrate_core::IDENTITY_AFFINE,
+                    |layer_transform| {
+                        let local_to_input = kurbo::Affine::translate((
+                            -f64::from(pass.region[0]),
+                            -f64::from(pass.region[1]),
+                        )) * layer_transform;
+                        local_to_input.as_coeffs().map(|c| c as f32)
+                    },
+                );
                 self.filters.apply(
                     *filter,
                     &filtrate::EffectContext {
@@ -11897,6 +11911,7 @@ impl GpuRenderer {
                         target: capture,
                         size: (pass.region[2], pass.region[3]),
                         length_scale: surf.display.scale as f32,
+                        transform,
                         encoded: convert,
                     },
                     timing,

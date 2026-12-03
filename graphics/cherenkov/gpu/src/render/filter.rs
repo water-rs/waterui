@@ -428,6 +428,10 @@ pub(super) struct Scope<'a> {
     /// The display scale the frame encodes at — device pixels per point,
     /// handed to the effect as its `EffectInput::length_scale`.
     pub length_scale: f32,
+    /// The 2D affine `[a, b, c, d, e, f]` mapping layer-local coordinates into
+    /// the filter's input texture pixels (`IDENTITY_AFFINE` for device-space
+    /// filters).
+    pub transform: [f32; 6],
     pub encoded: Option<&'a mut super::space_convert::Pipelines>,
 }
 
@@ -766,7 +770,8 @@ impl Registry {
             entry.targets_index(device, input_size, output_size, format, timing.sequence());
         let targets = &mut entry.io[targets_index].1;
         targets.load(device, encoder, &mut scope, format);
-        let input = EffectInput::new(device, queue, &targets.input.0, timing, scope.length_scale);
+        let input = EffectInput::new(device, queue, &targets.input.0, timing, scope.length_scale)
+            .with_transform(scope.transform);
         let output = EffectOutput::new(device, queue, &targets.output.0);
         entry.again |= entry
             .effect

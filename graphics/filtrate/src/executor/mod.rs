@@ -62,7 +62,16 @@ pub struct Executor<F: Filter, S = fn(u32, u32) -> (u32, u32)> {
     /// [`Self::encode_render`] applies it to the values. `1.0` until the
     /// first encode.
     length_scale: f32,
-    /// Scratch buffer for length-scaled parameters during `encode_render`.
+    /// Starting flattened-parameter indices of every 6-float affine frame
+    /// ([`ParamSource::Frame`](filtrate_core::ParamSource::Frame)): each block
+    /// `[base..base + 6]` is left-composed with `transform` before the GPU
+    /// sees it.
+    frame_bases: Vec<usize>,
+    /// The layer-local-to-input-pixel affine of the most recent frame.
+    /// Identity until set or encoded with [`EffectInput::with_transform`].
+    transform: [f32; 6],
+    /// Scratch buffer for length-scaled and frame-composed parameters during
+    /// `encode_render`.
     scaled_values: Vec<f32>,
     gpu: Option<Gpu>,
     /// Sticky setup error: once set, rendering fails fast.
@@ -94,6 +103,10 @@ impl<F: Filter> Executor<F> {
         // is scaled exactly once.
         length_indices.sort_unstable();
         length_indices.dedup();
+        let mut frame_bases = Vec::new();
+        filtrate_core::visit_frames(&filter, |base| frame_bases.push(base));
+        frame_bases.sort_unstable();
+        frame_bases.dedup();
         Self {
             filter,
             output_size: |width, height| (width, height),
@@ -102,6 +115,8 @@ impl<F: Filter> Executor<F> {
             animator,
             length_indices,
             length_scale: 1.0,
+            frame_bases,
+            transform: filtrate_core::IDENTITY_AFFINE,
             scaled_values: alloc::vec![0.0; <F::Params as ParamArray>::LEN],
             gpu: None,
             setup_error: None,
@@ -110,13 +125,27 @@ impl<F: Filter> Executor<F> {
 }
 
 impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
-    /// `values`, with the length-indexed parameters scaled into device
-    /// pixels — the space every downstream consumer (footprint, uniforms,
-    /// intermediate sizing) works in.
+    /// `values`, with length-indexed parameters scaled into device pixels and
+    /// frame-indexed affines composed with `self.transform` — the space every
+    /// downstream consumer (footprint, uniforms, intermediate sizing) works in.
     fn pixel_params(&self, values: &[f32]) -> Vec<f32> {
         let mut values = values.to_vec();
         for &index in &self.length_indices {
             values[index] *= self.length_scale;
+        }
+        if self.transform != filtrate_core::IDENTITY_AFFINE {
+            for &base in &self.frame_bases {
+                let local = [
+                    values[base],
+                    values[base + 1],
+                    values[base + 2],
+                    values[base + 3],
+                    values[base + 4],
+                    values[base + 5],
+                ];
+                let composed = filtrate_core::compose_affine(self.transform, local);
+                values[base..base + 6].copy_from_slice(&composed);
+            }
         }
         values
     }
@@ -143,6 +172,8 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
             animator: self.animator,
             length_indices: self.length_indices,
             length_scale: self.length_scale,
+            frame_bases: self.frame_bases,
+            transform: self.transform,
             scaled_values: self.scaled_values,
             gpu: None,
             setup_error: None,
@@ -165,6 +196,7 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
             second: filter,
         });
         next.length_scale = self.length_scale;
+        next.transform = self.transform;
         let next = Executor {
             output_size: self.output_size,
             resizes_output: self.resizes_output,
@@ -173,6 +205,8 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
             animator: next.animator,
             length_indices: next.length_indices,
             length_scale: next.length_scale,
+            frame_bases: next.frame_bases,
+            transform: next.transform,
             scaled_values: next.scaled_values,
             gpu: next.gpu,
             setup_error: next.setup_error,
@@ -198,6 +232,13 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
     /// eventual encode.
     pub const fn set_length_scale(&mut self, scale: f32) {
         self.length_scale = scale;
+    }
+
+    /// Sets the layer-local-to-input-pixel affine the next `pixel_params`,
+    /// `param_bounds` and `footprint` answers compose onto declared frame
+    /// parameters.
+    pub const fn set_transform(&mut self, transform: [f32; 6]) {
+        self.transform = transform;
     }
 
     /// The largest distance, in pixels, between an output pixel and any
@@ -337,10 +378,25 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Effect for Executor<F, 
         }
         let needs_redraw = self.animator.update(input.timing().delta());
         self.length_scale = input.length_scale();
+        self.transform = input.transform();
         let current = self.animator.current_values();
         self.scaled_values.copy_from_slice(current);
         for &index in &self.length_indices {
             self.scaled_values[index] *= self.length_scale;
+        }
+        if self.transform != filtrate_core::IDENTITY_AFFINE {
+            for &base in &self.frame_bases {
+                let local = [
+                    self.scaled_values[base],
+                    self.scaled_values[base + 1],
+                    self.scaled_values[base + 2],
+                    self.scaled_values[base + 3],
+                    self.scaled_values[base + 4],
+                    self.scaled_values[base + 5],
+                ];
+                let composed = filtrate_core::compose_affine(self.transform, local);
+                self.scaled_values[base..base + 6].copy_from_slice(&composed);
+            }
         }
         let gpu = self.gpu.as_mut().ok_or(EffectRenderError::NotSetUp)?;
         gpu.encode(input, output, encoder, &self.scaled_values)?;

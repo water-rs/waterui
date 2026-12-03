@@ -17,7 +17,7 @@ use crate::content_effect::ContentShaderEffect;
 use crate::display_list::{Edit, Picture, SlotUpdate};
 use crate::projective::Projective;
 use crate::shape::ShapeData;
-use crate::style::{BlendMode, BlendSpace, FilterId};
+use crate::style::{BlendMode, BlendSpace, FilterId, FilterSpace};
 
 /// Identifier of a surface.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -335,6 +335,8 @@ pub enum LayerOp {
     BlendSpace(LayerId, Option<BlendSpace>),
     /// Set or clear the filter.
     Filter(LayerId, Option<FilterId>),
+    /// Set the coordinate frame the layer's filter runs in.
+    FilterSpace(LayerId, FilterSpace),
     /// Set or clear the content effect applied to the layer's isolated
     /// subtree; a set animates from the effect the layer shows.
     ContentEffect(LayerId, Option<Retarget<ContentShaderEffect>>),
@@ -401,6 +403,7 @@ impl LayerOp {
             | Self::Blend(id, _)
             | Self::BlendSpace(id, _)
             | Self::Filter(id, _)
+            | Self::FilterSpace(id, _)
             | Self::ContentEffect(id, _)
             | Self::Backdrop(id, _)
             | Self::HostWindow(id, _)

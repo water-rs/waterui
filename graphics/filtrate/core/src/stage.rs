@@ -31,6 +31,18 @@ pub enum ParamSource {
     /// `EffectInput::length_scale` — the host's display scale — so a radius
     /// or offset declared in points lands on the shader in device pixels.
     Length(usize),
+    /// One coefficient of a 6-float affine frame `[a, b, c, d, e, f]`
+    /// (`x' = a·x + c·y + e`, `y' = b·x + d·y + f`) starting at `base` in the
+    /// flattened [`Filter::Params`](crate::Filter::Params). The executor
+    /// left-composes `EffectInput::transform` onto the 6-float affine
+    /// (`transform · frame`) before the shader sees it, carrying a frame
+    /// declared in layer-local coordinates into the filter's input pixels.
+    Frame {
+        /// Starting index of the six affine coefficients `[a, b, c, d, e, f]`.
+        base: usize,
+        /// Which coefficient (`0..6`) this shader parameter reads.
+        component: u8,
+    },
     /// A constant. The composer specializes it into the shader, so it costs
     /// no uniform space. Its length is the member's component count.
     Constant(&'static [f32]),
@@ -193,6 +205,64 @@ pub fn visit_lengths<F: Filter>(filter: &F, visit: impl FnMut(usize)) {
     }
 
     filter.collect_stages(&mut Lengths(visit));
+}
+
+/// The identity 2D affine `[a, b, c, d, e, f]` (`x' = x`, `y' = y`).
+pub const IDENTITY_AFFINE: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
+/// Left-composes two 2D affines `[a, b, c, d, e, f]` (`lhs · rhs`), applying
+/// `rhs` first and then `lhs`.
+#[must_use]
+#[cfg_attr(
+    feature = "std",
+    expect(
+        clippy::suboptimal_flops,
+        reason = "filtrate-core supports no_std where f32::mul_add is unavailable"
+    )
+)]
+pub const fn compose_affine(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
+    [
+        lhs[0] * rhs[0] + lhs[2] * rhs[1],
+        lhs[1] * rhs[0] + lhs[3] * rhs[1],
+        lhs[0] * rhs[2] + lhs[2] * rhs[3],
+        lhs[1] * rhs[2] + lhs[3] * rhs[3],
+        lhs[0] * rhs[4] + lhs[2] * rhs[5] + lhs[4],
+        lhs[1] * rhs[4] + lhs[3] * rhs[5] + lhs[5],
+    ]
+}
+
+/// Visits the starting flattened-parameter index of every 6-float affine frame
+/// (`ParamSource::Frame`) declared by `filter`'s stages.
+///
+/// The indices are into the flattened [`Filter::Params`](crate::Filter::Params):
+/// the six consecutive values `[base..base + 6]` an executor left-composes
+/// with the frame's `EffectInput::transform` before any consumer reads them.
+/// A frame declared across six scalar members or shared by multiple stages may
+/// be visited multiple times; callers should sort and deduplicate the bases.
+pub fn visit_frames<F: Filter>(filter: &F, visit: impl FnMut(usize)) {
+    struct Frames<V>(V);
+
+    impl<V: FnMut(usize)> Frames<V> {
+        fn collect(&mut self, params: &[ParamSource], param_base: usize) {
+            for source in params {
+                if let ParamSource::Frame { base, component: 0 } = source {
+                    (self.0)(param_base + base);
+                }
+            }
+        }
+    }
+
+    impl<V: FnMut(usize)> StageCollector for Frames<V> {
+        fn color(&mut self, stage: Placed<ColorStage>) {
+            self.collect(stage.stage.params, stage.param_base);
+        }
+
+        fn spatial(&mut self, stage: Placed<SpatialStage>) {
+            self.collect(stage.stage.params, stage.param_base);
+        }
+    }
+
+    filter.collect_stages(&mut Frames(visit));
 }
 
 /// One link of a filter chain, as a backend sees it: the concrete filter,

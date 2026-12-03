@@ -110,7 +110,7 @@ pub use param::{AnimatedCallback, AnimatedTarget, FilterParam, Interpolator, Wat
 pub use params::ParamArray;
 pub use space::{OperatingSpace, WorkingSpace};
 pub use stage::{
-    AuxSource, ColorStage, FilterLink, LinkVisitor, ParamSource, Placed, ShapeInput, SpatialStage,
-    StageCollector, visit_lengths,
+    AuxSource, ColorStage, FilterLink, IDENTITY_AFFINE, LinkVisitor, ParamSource, Placed,
+    ShapeInput, SpatialStage, StageCollector, compose_affine, visit_frames, visit_lengths,
 };
 pub use visitor::SignalVisitor;

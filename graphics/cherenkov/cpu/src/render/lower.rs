@@ -1981,7 +1981,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 if let std::collections::hash_map::Entry::Vacant(e) = aprons.entry(scope) {
                     let node = tree.layer(scope);
                     let filter = node.filter.expect("a scope is a filtered layer");
-                    let (_, _, footprint) = filters.prepare(filter, self.frame, (self.width, h))?;
+                    let (_, _, footprint) = filters.prepare(
+                        filter,
+                        self.frame,
+                        (self.width, h),
+                        filtrate_core::IDENTITY_AFFINE,
+                    )?;
                     if !footprint.is_finite() || footprint < 0.0 {
                         return Err(RenderError::Render(format!(
                             "filter {} has invalid CPU footprint {footprint}",
@@ -2349,9 +2354,25 @@ impl<'a, 'b> Lowering<'a, 'b> {
         result
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "filtrate filter transforms are f32"
+    )]
+    fn layer_filter_transform(space: cherenkov::FilterSpace, transform: Affine) -> [f32; 6] {
+        match space {
+            cherenkov::FilterSpace::Device => filtrate_core::IDENTITY_AFFINE,
+            cherenkov::FilterSpace::Local => transform.as_coeffs().map(|c| c as f32),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the filter isolation carries its id, coordinate frame, style, clip and body"
+    )]
     fn filter_isolate(
         &mut self,
         id: cherenkov::FilterId,
+        transform: [f32; 6],
         opacity: f32,
         blend: (BlendMode, cherenkov::BlendSpace),
         clip: Option<ClipRef>,
@@ -2362,7 +2383,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             .filters
             .as_deref_mut()
             .ok_or_else(|| RenderError::Render(format!("unregistered filter {}", id.raw())))?
-            .prepare(id, self.frame, (self.width, self.height))?;
+            .prepare(id, self.frame, (self.width, self.height), transform)?;
         if !footprint.is_finite() || footprint < 0.0 {
             return Err(RenderError::Render(format!(
                 "filter {} has invalid CPU footprint {footprint}",
@@ -2539,6 +2560,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     let inner_clip = s.clip.clone();
                     s.filter_isolate(
                         filter,
+                        Self::layer_filter_transform(node.filter_space, transform),
                         1.0,
                         (BlendMode::Normal, blend.1),
                         inner_clip,
@@ -2720,6 +2742,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         let clip = s.clip.clone();
                         s.filter_isolate(
                             filter,
+                            Self::layer_filter_transform(node.filter_space, transform),
                             1.0,
                             (BlendMode::Normal, blend.1),
                             clip,
@@ -2739,6 +2762,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         let clip = s.clip.clone();
                         s.filter_isolate(
                             filter,
+                            Self::layer_filter_transform(node.filter_space, transform),
                             opacity,
                             blend,
                             clip,
@@ -3066,6 +3090,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     if let Some(filter) = filter {
                         self.filter_isolate(
                             *filter,
+                            filtrate_core::IDENTITY_AFFINE,
                             *opacity,
                             (*blend, space),
                             clip,
