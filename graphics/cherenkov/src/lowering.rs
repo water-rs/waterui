@@ -1392,6 +1392,15 @@ impl Active {
         self.chunks[c].prefix_dirty = true;
         if self.chunks[c].els.len() > 2 * CHUNK {
             let tail = self.chunks[c].els.split_off(CHUNK);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "CHUNK is 64, which fits in u8"
+            )]
+            {
+                // Elements at `CHUNK..` moved into the new tail chunk; clamp
+                // the prefix's moved span so `moved_start >= CHUNK` collapses.
+                self.chunks[c].moved_end = self.chunks[c].moved_end.min(CHUNK as u8);
+            }
             let live = tail
                 .iter()
                 .filter(|entry| self.state[entry.segment as usize].run.is_live())
@@ -1791,7 +1800,6 @@ impl Active {
                     && ch.live == 0
                     && (base + f64::from(ch.mn) > 0.0 || base + f64::from(ch.mx) < 0.0);
                 let range = if buried {
-                    let _ = ch.take_moved();
                     0..0
                 } else if ch.base == base {
                     ch.changed.start.min(ch.els.len())..ch.changed.end.min(ch.els.len())
@@ -1801,7 +1809,9 @@ impl Active {
                 ch.dirty = false;
                 ch.base = base;
                 base += ch.ds;
-                if !range.is_empty() {
+                if range.is_empty() {
+                    let _ = ch.take_moved();
+                } else {
                     changed.push((c, range));
                 }
                 c += 1;
@@ -2696,8 +2706,11 @@ fn sweep(prepared: disjoint::Prepared, rule: FillRule) -> Option<Vec<(f32, f32, 
             if ch.live == 0 || moved_start >= moved_end {
                 continue;
             }
-            let lo = usize::from(moved_start);
+            let lo = usize::from(moved_start).min(ch.els.len());
             let hi = usize::from(moved_end).min(ch.els.len());
+            if lo >= hi {
+                continue;
+            }
             let chunk_id = ch.id;
             for (offset, entry) in ch.els[lo..hi].iter().enumerate() {
                 let i = entry.segment as usize;
@@ -3038,6 +3051,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn chunk_split_after_late_mark_moved_keeps_join_positions_valid() {
+        // 64 active rectangles fill one chunk to capacity (`2 * CHUNK == 128`).
+        // The first two overlap (`[0, 3]` and `[1, 4]`) so the sweep runs and
+        // live boundary runs populate both halves; the rightmost rectangle also
+        // continues across `y = 10` so `JoinIndex` must track its moved chunk.
+        let mut segs = square(0.0, 0.0, 3.0, 10.0);
+        segs.extend(square(1.0, 0.0, 4.0, 10.0));
+        for i in 2..63u16 {
+            let x = f32::from(i) * 4.0;
+            segs.extend(square(x, 0.0, x + 2.0, 10.0));
+        }
+        let last_x = 63.0 * 4.0;
+        segs.extend(square(last_x, 0.0, last_x + 2.0, 10.0));
+        // Collinear continuation for the rightmost rectangle across `y = 10`,
+        // plus an insertion at `y = 5` past offset `CHUNK` that splits the
+        // full chunk after `mark_moved` recorded `moved_start >= CHUNK`.
+        segs.extend(square(last_x, 10.0, last_x + 2.0, 15.0));
+        segs.extend(square(last_x + 10.0, 5.0, last_x + 12.0, 10.0));
+
+        let resolved = resolve_winding(&segs, FillRule::NonZero)
+            .into_resolved()
+            .expect("initial rectangles overlap");
+        // Union area: `[0, 4] x [0, 10]` (40) + 61 `[x, x+2] x [0, 10]` (61*20)
+        // + `[last_x, last_x+2] x [0, 15]` (30) + `[last_x+10, last_x+12] x [5, 10]` (10).
+        let expected_area = 1300.0;
+        assert!(
+            (area(&resolved).abs() - expected_area).abs() < 1e-3,
+            "union area {} != {expected_area}",
+            area(&resolved).abs()
+        );
+        // The moved rightmost rectangle's left and right edges merge across
+        // `y = 10` into full `[0, 15]` segments via `JoinIndex`.
+        assert!(
+            resolved.iter().any(|&(x0, y0, x1, y1)| {
+                (x0 - last_x).abs() < 1e-5 && (x1 - last_x).abs() < 1e-5 && (y0 - y1).abs() > 14.0
+            }),
+            "moved tail edge did not join across y = 10: {resolved:?}"
+        );
     }
 }
 
