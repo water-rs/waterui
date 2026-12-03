@@ -8866,34 +8866,6 @@ impl GpuRenderer {
         }
     }
 
-    /// What this engine's tile executor can hold, or why there is none
-    /// to plan for (issues #2549, #2191).
-    ///
-    /// Both executors bind four slots — slot zero stores the epoch's
-    /// output, the other three carry live intermediates — in
-    /// `Rgba16Float`, and both order a slot's accesses per pixel within
-    /// a pass, so a frame whose isolation scratches are stored in
-    /// another format can never place one on chip and is not planned at
-    /// all. An `Rgba32Float` surface is planned: the planner keeps its
-    /// parts out of every epoch for [`composition::Materialization::Format`]. What differs is what makes the executor available:
-    ///
-    /// - Apple's shaders come from the prebuilt metallib (#57), so a
-    ///   build that delivers WGSL has no executor to plan for.
-    /// - Vulkan's need the device to have been opened with per-pixel
-    ///   attachment access and to have lazily allocated memory for the
-    ///   slots; [`GpuRenderer::tile_mirror`] holds the mirror exactly
-    ///   when both hold, and otherwise the capability that is missing.
-    ///
-    /// The error is the reason the frame's images are attributed to, so
-    /// a census distinguishes "this build has no executor" from "this
-    /// device cannot run one".
-    #[cfg_attr(
-        not(unix),
-        expect(
-            clippy::unused_self,
-            reason = "tile executor state exists only on Unix"
-        )
-    )]
     #[cfg_attr(
         not(all(unix, not(target_vendor = "apple"))),
         expect(clippy::unused_self, reason = "only Vulkan checks self.tile_mirror")
@@ -8909,6 +8881,35 @@ impl GpuRenderer {
         }
     }
 
+    /// What this engine's tile executor can hold, or why there is none
+    /// to plan for (issues #2549, #2191).
+    ///
+    /// Both executors bind four slots — slot zero stores the epoch's
+    /// output, the other three carry live intermediates — in
+    /// `Rgba16Float`, and both order a slot's accesses per pixel within
+    /// a pass, so a frame whose isolation scratches are stored in
+    /// another format can never place one on chip and is not planned at
+    /// all. An `Rgba32Float` surface is planned: the planner keeps its
+    /// parts out of every epoch for [`composition::Materialization::Format`]. What differs is what makes the executor available:
+    ///
+    /// - Apple's shaders come from the prebuilt metallib (#57), so a
+    ///   build that delivers WGSL has no executor to plan for.
+    /// - Vulkan's need the device to have been opened with local read
+    ///   (per-pixel attachment access or by-region barriers, #2570) and to
+    ///   have lazily allocated memory for the slots;
+    ///   [`GpuRenderer::tile_mirror`] holds the mirror exactly when both
+    ///   hold, and otherwise the capability that is missing.
+    ///
+    /// The error is the reason the frame's images are attributed to, so
+    /// a census distinguishes "this build has no executor" from "this
+    /// device cannot run one".
+    #[cfg_attr(
+        not(unix),
+        expect(
+            clippy::unused_self,
+            reason = "tile executor state exists only on Unix"
+        )
+    )]
     fn tile_limits(&self) -> Result<composite::plan::Limits, composition::Materialization> {
         // Which executor this target has, and whether it is installed.
         // The mirror is absent only because the Vulkan device declined,

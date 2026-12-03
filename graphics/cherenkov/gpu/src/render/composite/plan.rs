@@ -28,6 +28,10 @@ pub enum Ordering {
     /// so a draw reads exactly what the epoch's earlier draws wrote into
     /// the slot — Apple's `raster_order_group(0)` or Vulkan's
     /// `VK_EXT_rasterization_order_attachment_access`.
+    #[cfg_attr(
+        not(any(unix, test)),
+        expect(dead_code, reason = "constructed by unix tile executors")
+    )]
     PerPixel,
     /// A draw can read a slot an earlier draw wrote, as an input
     /// attachment, when an explicit by-region barrier separates them;
@@ -158,30 +162,14 @@ pub struct Read {
 #[derive(Clone, Debug)]
 pub struct TileOp {
     pub pass: usize,
-    #[cfg_attr(
-        not(any(unix, test)),
-        expect(dead_code, reason = "read by native tile executors")
-    )]
     pub target: u8,
     pub sources: Vec<Option<u8>>,
-    #[cfg_attr(
-        not(any(unix, test)),
-        expect(dead_code, reason = "read by native tile executors")
-    )]
     pub begin: bool,
     /// Where a `begin` whose slot still holds a dead image has to clear:
     /// every region this epoch writes that image over, and every region
     /// it reads the image from, so the slot reads transparent everywhere
     /// the image's own clear would have. Only `begin` consults it.
-    #[cfg_attr(
-        not(any(unix, test)),
-        expect(dead_code, reason = "read by native tile executors")
-    )]
     pub clear_region: [u32; 4],
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "read by native tile executors; no test reads it")
-    )]
     pub backdrop: Option<ReadKind>,
 }
 
