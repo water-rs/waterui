@@ -86,10 +86,13 @@ fn scratch_generations_do_not_alias_lifetimes() {
     assert_eq!(plan.images[second.0].generation, 1);
     assert_eq!(plan.materialization(1), None);
     assert_eq!(plan.materialization(3), None);
-    // Both generations store into the same part image, back to back, so
-    // one native pass carries them and the second reuses the first's slot.
-    let epoch = plan.epoch_at(1).expect("one epoch covers both generations");
-    assert_eq!(epoch.passes, 1..5);
+    // Leading Part(0) and both scratch generations store into the same part
+    // image, so one native pass carries the whole frame and the second
+    // generation reuses the first's slot.
+    let epoch = plan
+        .epoch_at(0)
+        .expect("one epoch covers part and both generations");
+    assert_eq!(epoch.passes, 0..5);
     assert_eq!(epoch.slots, 2);
     let op = |pass: usize| {
         epoch
@@ -98,14 +101,17 @@ fn scratch_generations_do_not_alias_lifetimes() {
             .find(|op| op.pass == pass)
             .expect("every pass of the epoch has an op")
     };
+    assert_eq!(op(0).target, 0);
+    assert!(op(0).begin);
     assert_eq!(op(1).target, op(3).target);
     assert!(op(3).begin);
 }
 
 /// Intervals that store into the same logical image back to back are one
 /// native pass: the output never leaves the executor's slot zero between
-/// them. A clear of that output ends the image, and the pass that clears
-/// it is portable, so neither condition holds across it.
+/// them. A clear of that output starts a new logical image generation, so
+/// the two epochs stay separate passes even though each absorbs its own
+/// leading clear pass.
 #[test]
 fn a_cleared_output_separates_two_native_passes() {
     let frame = frame(vec![
@@ -122,10 +128,9 @@ fn a_cleared_output_separates_two_native_passes() {
         Ok(limits(4)),
     );
     assert_ne!(plan.targets[2], plan.targets[5]);
-    assert_eq!(plan.epoch_at(1).expect("first epoch").passes, 1..3);
-    assert_eq!(plan.epoch_at(4).expect("second epoch").passes, 4..6);
+    assert_eq!(plan.epoch_at(0).expect("first epoch").passes, 0..3);
+    assert_eq!(plan.epoch_at(3).expect("second epoch").passes, 3..6);
     assert_eq!(plan.epochs().count(), 2);
-    assert!(!plan.contains_native_pass(3));
 }
 
 /// A slot a coalesced epoch reuses still holds the previous image's
@@ -155,8 +160,10 @@ fn a_reused_slot_clears_every_region_its_image_covers() {
         formats(wgpu::TextureFormat::Rgba16Float),
         Ok(limits(4)),
     );
-    let epoch = plan.epoch_at(1).expect("one epoch covers both generations");
-    assert_eq!(epoch.passes, 1..6);
+    let epoch = plan
+        .epoch_at(0)
+        .expect("one epoch covers part and both generations");
+    assert_eq!(epoch.passes, 0..6);
     let op = |pass: usize| {
         epoch
             .ops
@@ -188,7 +195,9 @@ fn attachment_budget_materializes_outer_image_without_recomputing() {
     );
     assert_eq!(plan.materialization(1), Some(Materialization::SlotLimit));
     assert_eq!(plan.materialization(2), None);
-    assert_eq!(plan.epoch_at(2).unwrap().passes, 2..4);
+    // Pass 1 opens Scratch(0) (materialized for SlotLimit) and is absorbed as
+    // slot 0 of the inner epoch storing into Scratch(0).
+    assert_eq!(plan.epoch_at(1).unwrap().passes, 1..4);
     let plan = ExecutionPlan::build(
         &frame,
         formats(wgpu::TextureFormat::Rgba16Float),
@@ -196,7 +205,7 @@ fn attachment_budget_materializes_outer_image_without_recomputing() {
     );
     assert_eq!(plan.materialization(1), None);
     assert_eq!(plan.materialization(2), None);
-    assert_eq!(plan.epoch_at(1).unwrap().passes, 1..5);
+    assert_eq!(plan.epoch_at(0).unwrap().passes, 0..5);
 }
 
 /// A nested group's slot is free the moment it composites into its
@@ -218,8 +227,8 @@ fn sibling_groups_reuse_one_slot() {
         formats(wgpu::TextureFormat::Rgba16Float),
         Ok(limits(4)),
     );
-    let epoch = plan.epoch_at(1).expect("one epoch covers the whole tree");
-    assert_eq!(epoch.passes, 1..7);
+    let epoch = plan.epoch_at(0).expect("one epoch covers the whole tree");
+    assert_eq!(epoch.passes, 0..7);
     // Slot zero stores the part; the parent group and the two siblings
     // in turn occupy the other two.
     assert_eq!(epoch.slots, 3);
@@ -335,7 +344,7 @@ fn neighborhood_reads_and_overlapping_snapshots_materialize() {
         formats(wgpu::TextureFormat::Rgba16Float),
         Ok(limits(4)),
     );
-    assert!(plan.epoch_at(1).is_some());
+    assert!(plan.epoch_at(0).is_some());
     frame.instances.push(frame.instances[2]);
     frame.passes[2].ranges[0].instances.end = 4;
     let plan = ExecutionPlan::build(
@@ -343,6 +352,7 @@ fn neighborhood_reads_and_overlapping_snapshots_materialize() {
         formats(wgpu::TextureFormat::Rgba16Float),
         Ok(limits(4)),
     );
+    assert!(plan.epoch_at(0).is_none());
     assert!(plan.epoch_at(1).is_none());
     assert_eq!(
         plan.materialization(1),
@@ -366,12 +376,13 @@ fn cached_paint_updates_preserve_lifetimes_and_motion_rechecks_locality() {
     frame.instances[2].params[1] = 0.5;
     assert!(!cache.update(&mut plan, &frame, format, Ok(limits(2))));
     assert_eq!(plan.targets[1], image);
-    assert!(plan.epoch_at(1).is_some());
+    assert!(plan.epoch_at(0).is_some());
     // The read no longer corresponds to this framebuffer pixel. Reusing
     // the old epoch would fetch a different pixel than the canonical path.
     frame.instances[2].grad[0] = 1.0;
     assert!(!cache.update(&mut plan, &frame, format, Ok(limits(2))));
     assert_eq!(plan.targets[1], image);
+    assert!(plan.epoch_at(0).is_none());
     assert!(plan.epoch_at(1).is_none());
     assert_eq!(
         plan.materialization(1),
@@ -379,7 +390,7 @@ fn cached_paint_updates_preserve_lifetimes_and_motion_rechecks_locality() {
     );
     frame.instances[2].grad[0] = 0.0;
     assert!(!cache.update(&mut plan, &frame, format, Ok(limits(2))));
-    assert!(plan.epoch_at(1).is_some());
+    assert!(plan.epoch_at(0).is_some());
     assert!(cache.update(&mut plan, &frame, format, Err(Materialization::NoExecutor)));
     assert_eq!(plan.epochs().count(), 0);
     assert_eq!(plan.targets[1], image);
@@ -523,7 +534,7 @@ fn frame_report_attributes_the_epoch_and_the_traffic_around_it() {
 
     assert_eq!((report.frame, report.surface, report.passes), (7, 3, 3));
     assert_eq!(report.epochs.len(), 1);
-    assert_eq!(report.epochs[0].passes, 1..3);
+    assert_eq!(report.epochs[0].passes, 0..3);
     assert_eq!(report.epochs[0].slots, 2);
     assert_eq!(report.epochs[0].on_chip_images, 1);
     // The scratch stays in a slot; only the part reaches memory.
@@ -1080,16 +1091,19 @@ fn by_region_inserts_raw_barrier_between_producer_and_consumer() {
     let plan = ExecutionPlan::build(&frame, formats(format), Ok(by_region_limits(4)));
     assert_eq!(plan.materialization(1), None);
     let epoch = plan
-        .epoch_at(1)
+        .epoch_at(0)
         .expect("epoch forms under LocalReadByRegion");
+    assert_eq!(epoch.passes, 0..3);
     let schedule = epoch
         .by_region
         .as_ref()
         .expect("by-region schedule present");
-    assert_eq!(schedule.steps.len(), 2);
+    // Steps: pass 0 draw (slot 0), pass 1 draw (slot 1), [RAW] pass 2 composite (slot 0).
+    assert_eq!(schedule.steps.len(), 3);
     assert_eq!(schedule.steps[0].barrier, ByRegionBarrier::NONE);
+    assert_eq!(schedule.steps[1].barrier, ByRegionBarrier::NONE);
     assert_eq!(
-        schedule.steps[1].barrier,
+        schedule.steps[2].barrier,
         ByRegionBarrier {
             raw: true,
             war: false,
@@ -1148,10 +1162,10 @@ fn by_region_batches_disjoint_slot_reuse_without_war_and_barriers_overlapping() 
     f.instances[4].grad[..2].copy_from_slice(&[8.0, 0.0]);
 
     let plan = ExecutionPlan::build(&f, formats(format), Ok(by_region_limits(4)));
-    let epoch = plan.epoch_at(1).expect("disjoint generations coalesce");
-    assert_eq!(epoch.passes, 1..5);
+    let epoch = plan.epoch_at(0).expect("disjoint generations coalesce");
+    assert_eq!(epoch.passes, 0..5);
     let schedule = epoch.by_region.as_ref().expect("by-region schedule");
-    // Steps: pass 1 draw, [RAW] pass 2 draw, pass 3 clear (disjoint -> no WAR!),
+    // Steps: pass 0 draw, pass 1 draw, [RAW] pass 2 draw, pass 3 clear (disjoint -> no WAR!),
     // pass 3 draw, [RAW] pass 4 draw.
     assert_eq!(schedule.war_barriers, 0);
     assert_eq!(schedule.raw_barriers, 2);
@@ -1164,7 +1178,7 @@ fn by_region_batches_disjoint_slot_reuse_without_war_and_barriers_overlapping() 
     f.instances[4].bounds = [4.0, 0.0, 16.0, 16.0];
     f.instances[4].grad[..2].copy_from_slice(&[4.0, 0.0]);
     let plan = ExecutionPlan::build(&f, formats(format), Ok(by_region_limits(4)));
-    let epoch = plan.epoch_at(1).expect("overlapping generations coalesce");
+    let epoch = plan.epoch_at(0).expect("overlapping generations coalesce");
     let schedule = epoch.by_region.as_ref().expect("by-region schedule");
     assert_eq!(schedule.war_barriers, 1);
     assert_eq!(schedule.raw_barriers, 2);
@@ -1232,7 +1246,7 @@ fn by_region_respects_conservative_aa_footprint_for_analytic_shapes() {
 
     let plan = ExecutionPlan::build(&f2, formats(format), Ok(by_region_limits(4)));
     let schedule = plan
-        .epoch_at(1)
+        .epoch_at(0)
         .expect("epoch forms")
         .by_region
         .as_ref()
@@ -1246,7 +1260,7 @@ fn by_region_respects_conservative_aa_footprint_for_analytic_shapes() {
     f2.instances[3].bounds = [9.0, 0.0, 16.0, 16.0];
     let plan = ExecutionPlan::build(&f2, formats(format), Ok(by_region_limits(4)));
     let schedule = plan
-        .epoch_at(1)
+        .epoch_at(0)
         .expect("epoch forms")
         .by_region
         .as_ref()
@@ -1292,7 +1306,7 @@ fn by_region_splits_self_overlapping_draw_reading_target_and_rejects_excessive_b
     // 64×64 f16 scratch saves ~98 KiB DRAM traffic, easily paying for 3 barriers.
     let plan = ExecutionPlan::build(&f, formats(format), Ok(by_region_limits(4)));
     assert_eq!(plan.materialization(1), None);
-    let epoch = plan.epoch_at(1).expect("large epoch admitted");
+    let epoch = plan.epoch_at(0).expect("large epoch admitted");
     let schedule = epoch.by_region.as_ref().expect("schedule");
     let pass2_steps: Vec<_> = schedule
         .steps
@@ -1345,6 +1359,7 @@ fn by_region_splits_self_overlapping_draw_reading_target_and_rejects_excessive_b
     small.passes[2].ranges[0].instances = 2..6;
     small.passes[3].ranges[0].instances = 6..7;
     let plan = ExecutionPlan::build(&small, formats(format), Ok(by_region_limits(4)));
+    assert!(plan.epoch_at(0).is_none());
     assert!(plan.epoch_at(1).is_none());
     assert_eq!(plan.materialization(1), Some(Materialization::BarrierCost));
 }
@@ -1371,7 +1386,7 @@ fn by_region_cache_replans_when_instance_geometry_moves() {
     let mut plan = ExecutionPlan::default();
     assert!(cache.update(&mut plan, &f, formats(format), Ok(by_region_limits(4))));
     assert_eq!(
-        plan.epoch_at(1)
+        plan.epoch_at(0)
             .unwrap()
             .by_region
             .as_ref()
@@ -1385,7 +1400,7 @@ fn by_region_cache_replans_when_instance_geometry_moves() {
     f.instances[3].bounds = [4.0, 0.0, 16.0, 16.0];
     assert!(!cache.update(&mut plan, &f, formats(format), Ok(by_region_limits(4))));
     assert_eq!(
-        plan.epoch_at(1)
+        plan.epoch_at(0)
             .unwrap()
             .by_region
             .as_ref()
@@ -1393,4 +1408,73 @@ fn by_region_cache_replans_when_instance_geometry_moves() {
             .war_barriers,
         1
     );
+}
+
+#[test]
+fn output_pass_fusion_absorbs_leading_intervening_and_trailing_part_passes() {
+    let format = wgpu::TextureFormat::Rgba16Float;
+    // Pass 0: Part(0) clear (leading)
+    // Pass 1..3: Scratch(0) -> Part(0)
+    // Pass 3: Part(0) load (intervening plain draw)
+    // Pass 4..6: Scratch(0) -> Part(0)
+    // Pass 6: Part(0) load (trailing plain draw)
+    let f = frame(vec![
+        pass(Target::Part(0), true, None, 0),
+        pass(Target::Scratch(0), true, None, 1),
+        pass(Target::Part(0), false, Some(Source::Scratch(0)), 2),
+        pass(Target::Part(0), false, None, 3),
+        pass(Target::Scratch(0), true, None, 4),
+        pass(Target::Part(0), false, Some(Source::Scratch(0)), 5),
+        pass(Target::Part(0), false, None, 6),
+    ]);
+    for ord in [Ordering::PerPixel, Ordering::LocalReadByRegion] {
+        let lim = Limits {
+            slots: 4,
+            format,
+            ordering: ord,
+        };
+        let plan = ExecutionPlan::build(&f, formats(format), Ok(lim));
+        assert_eq!(plan.epochs().count(), 1, "all 7 passes fuse under {ord:?}");
+        let epoch = plan.epoch_at(0).expect("fused epoch starts at pass 0");
+        assert_eq!(epoch.passes, 0..7);
+        assert_eq!(epoch.slots, 2);
+        for p in 0..7 {
+            assert!(plan.contains_native_pass(p));
+        }
+        assert_eq!(epoch.ops[0].pass, 0);
+        assert_eq!(epoch.ops[0].target, 0);
+        assert!(epoch.ops[0].begin);
+        assert_eq!(epoch.ops[3].pass, 3);
+        assert_eq!(epoch.ops[3].target, 0);
+        assert!(!epoch.ops[3].begin);
+        assert_eq!(epoch.ops[6].pass, 6);
+        assert_eq!(epoch.ops[6].target, 0);
+        assert!(!epoch.ops[6].begin);
+    }
+}
+
+#[test]
+fn output_pass_fusion_preserves_dense_coverage_order_pass() {
+    let format = wgpu::TextureFormat::Rgba16Float;
+    // Pass 0 has 65 plain SrcOver+Simple fills (> DENSE_COVERAGE_INSTANCE_THRESHOLD),
+    // so it keeps its portable coverage-order depth prepass while epoch 1..3 still forms.
+    let mut p0 = pass(Target::Part(0), true, None, 0);
+    p0.ranges[0].variant = ShaderVariant::Simple;
+    p0.ranges[0].instances = 0..65;
+    let p1 = pass(Target::Scratch(0), true, None, 65);
+    let p2 = pass(Target::Part(0), false, Some(Source::Scratch(0)), 66);
+    let mut f = Frame::default();
+    for _ in 0..65 {
+        f.instances.push(Instance::new(KIND_SPAN));
+    }
+    f.instances.push(Instance::new(KIND_SPAN));
+    let mut comp = Instance::new(KIND_SPAN);
+    comp.meta[1] = PAINT_TEXTURE;
+    f.instances.push(comp);
+    f.passes = vec![p0, p1, p2];
+
+    let plan = ExecutionPlan::build(&f, formats(format), Ok(limits(4)));
+    assert!(!plan.contains_native_pass(0));
+    let epoch = plan.epoch_at(1).expect("epoch still starts at pass 1");
+    assert_eq!(epoch.passes, 1..3);
 }

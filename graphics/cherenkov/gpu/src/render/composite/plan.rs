@@ -665,7 +665,7 @@ impl ExecutionPlan {
                 Err(Materialization::SlotLimit)
             };
             match attempt {
-                Ok(epoch) => {
+                Ok(mut epoch) => {
                     for op in &epoch.ops {
                         let id = plan.targets[op.pass];
                         if id != epoch.output {
@@ -683,6 +683,60 @@ impl ExecutionPlan {
                             } else {
                                 Materialization::Persistent
                             });
+                    }
+                    // Absorb eligible leading passes targeting `epoch.output`
+                    // from the tail of the immediately preceding portable
+                    // segment (#5428). This lets the epoch clear or populate
+                    // slot zero directly instead of paying a full-surface DRAM
+                    // store and reload across the pass boundary.
+                    if let Some(Segment::Portable(range)) = plan.segments.last()
+                        && range.end == epoch.passes.start
+                    {
+                        let mut lead_start = range.end;
+                        while lead_start > range.start
+                            && plan.admits_output_pass(frame, lead_start - 1, epoch.output, limits)
+                        {
+                            lead_start -= 1;
+                        }
+                        if lead_start < epoch.passes.start {
+                            let mut combined_ops = Vec::with_capacity(
+                                (epoch.passes.start - lead_start) + epoch.ops.len(),
+                            );
+                            for pass_idx in lead_start..epoch.passes.start {
+                                combined_ops.push(plan.output_op(frame, pass_idx, epoch.output));
+                            }
+                            combined_ops.extend_from_slice(&epoch.ops);
+                            let lead_schedule = if limits.ordering == Ordering::LocalReadByRegion {
+                                plan.schedule_by_region(
+                                    frame,
+                                    formats,
+                                    epoch.output,
+                                    epoch.region,
+                                    epoch.slots,
+                                    &combined_ops,
+                                )
+                                .ok()
+                            } else {
+                                None
+                            };
+                            if limits.ordering != Ordering::LocalReadByRegion
+                                || lead_schedule.is_some()
+                            {
+                                epoch.ops = combined_ops;
+                                epoch.passes.start = lead_start;
+                                if let Some(schedule) = lead_schedule {
+                                    epoch.by_region = Some(schedule);
+                                }
+                                let Some(Segment::Portable(range)) = plan.segments.last_mut()
+                                else {
+                                    unreachable!("the segment just matched portable")
+                                };
+                                range.end = lead_start;
+                                if range.start == range.end {
+                                    plan.segments.pop();
+                                }
+                            }
+                        }
                     }
                     // Adjacent intervals that store into the same logical
                     // image are one native pass: nothing between them
@@ -749,7 +803,63 @@ impl ExecutionPlan {
                     } else {
                         plan.segments.push(Segment::NativeEpoch(epoch));
                     }
-                    plan.native[passes].fill(Some(plan.segments.len() - 1));
+                    let seg_index = plan.segments.len() - 1;
+                    plan.native[passes].fill(Some(seg_index));
+
+                    // Absorb eligible trailing passes targeting the same
+                    // logical output image (#5428). When another epoch
+                    // targeting the same output follows immediately after,
+                    // coalescing on the next iteration fuses them into one
+                    // render pass as well.
+                    let (output_id, epoch_region, epoch_slots) = match plan.segments.last() {
+                        Some(Segment::NativeEpoch(last)) => (last.output, last.region, last.slots),
+                        _ => unreachable!("the segment just pushed or updated is a native epoch"),
+                    };
+                    let mut trail_end = index;
+                    while trail_end < frame.passes.len()
+                        && plan.admits_output_pass(frame, trail_end, output_id, limits)
+                    {
+                        trail_end += 1;
+                    }
+                    if trail_end > index {
+                        let trail_ops: Vec<TileOp> = (index..trail_end)
+                            .map(|pass_idx| plan.output_op(frame, pass_idx, output_id))
+                            .collect();
+                        let trail_schedule = if limits.ordering == Ordering::LocalReadByRegion {
+                            let Some(Segment::NativeEpoch(last)) = plan.segments.last() else {
+                                unreachable!("the segment is a native epoch")
+                            };
+                            let mut combined_ops =
+                                Vec::with_capacity(last.ops.len() + trail_ops.len());
+                            combined_ops.extend_from_slice(&last.ops);
+                            combined_ops.extend_from_slice(&trail_ops);
+                            plan.schedule_by_region(
+                                frame,
+                                formats,
+                                output_id,
+                                epoch_region,
+                                epoch_slots,
+                                &combined_ops,
+                            )
+                            .ok()
+                        } else {
+                            None
+                        };
+                        if limits.ordering != Ordering::LocalReadByRegion
+                            || trail_schedule.is_some()
+                        {
+                            let Some(Segment::NativeEpoch(last)) = plan.segments.last_mut() else {
+                                unreachable!("the segment is a native epoch")
+                            };
+                            last.passes.end = trail_end;
+                            last.ops.extend(trail_ops);
+                            if let Some(schedule) = trail_schedule {
+                                last.by_region = Some(schedule);
+                            }
+                            plan.native[index..trail_end].fill(Some(seg_index));
+                            index = trail_end;
+                        }
+                    }
                 }
                 Err(reason) => {
                     // The reason belongs to the attempt that opens the image;
@@ -766,6 +876,45 @@ impl ExecutionPlan {
                     index += 1;
                 }
             }
+        }
+    }
+
+    /// Whether `pass_idx` is an eligible pass writing the epoch's own logical
+    /// `output` image that can be absorbed into slot zero of an adjacent
+    /// [`TileEpoch`] without adding slots or sampling external intermediates
+    /// (#5428).
+    fn admits_output_pass(
+        &self,
+        frame: &Frame,
+        pass_idx: usize,
+        output: LogicalImageId,
+        limits: Limits,
+    ) -> bool {
+        if self.targets[pass_idx] != output {
+            return false;
+        }
+        if !self.reads[pass_idx].iter().all(Option::is_none) {
+            return false;
+        }
+        let pass = &frame.passes[pass_idx];
+        if dense_coverage_pass(pass) {
+            return false;
+        }
+        self.admits(frame, pass_idx, &self.images[output.0], limits)
+            .is_ok()
+    }
+
+    /// Builds the slot-zero [`TileOp`] for an absorbed output pass (#5428).
+    fn output_op(&self, frame: &Frame, pass_idx: usize, output: LogicalImageId) -> TileOp {
+        let pass = &frame.passes[pass_idx];
+        let destination = &self.images[output.0];
+        TileOp {
+            pass: pass_idx,
+            target: 0,
+            sources: vec![None; pass.ranges.len()],
+            begin: destination.producer == Some(pass_idx),
+            clear_region: destination.region,
+            backdrop: pass.backdrop_copy.map(|_| ReadKind::FrozenSnapshot),
         }
     }
 
@@ -1265,6 +1414,26 @@ impl ExecutionPlan {
                 .saturating_add(image_bytes.saturating_mul(1 + reads_in_epoch))
                 .saturating_add(PASS_SWITCH_EQUIV_BYTES);
         }
+        // Absorbed plain output passes (#5428) eliminate one full-output DRAM
+        // store and one DRAM reload (`loadOp = LOAD`) plus one render-pass
+        // boundary each.
+        let absorbed_output_passes = ops
+            .iter()
+            .filter(|op| op.target == 0 && op.sources.iter().all(Option::is_none))
+            .count() as u64;
+        if absorbed_output_passes > 0 {
+            let output_image = &self.images[output.0];
+            let output_bytes = u64::from(output_image.region[2])
+                * u64::from(output_image.region[3])
+                * super::super::texel_bytes(output_image.format);
+            saved_bytes = saved_bytes.saturating_add(
+                absorbed_output_passes.saturating_mul(
+                    output_bytes
+                        .saturating_mul(2)
+                        .saturating_add(PASS_SWITCH_EQUIV_BYTES),
+                ),
+            );
+        }
         let barrier_cost = u64::from(raw_barriers)
             .saturating_mul(RAW_BARRIER_EQUIV_BYTES)
             .saturating_add(u64::from(war_barriers).saturating_mul(WAR_BARRIER_EQUIV_BYTES));
@@ -1393,6 +1562,26 @@ pub(super) fn requires_extended_range(frame: &Frame, index: usize) -> bool {
                     Some(ImageSource::Content(_) | ImageSource::Shader(_))
                 )
         })
+}
+
+/// Maximum instance count for absorbing a plain `coverage_order`-eligible
+/// surface pass into an adjacent tile epoch (#5428). Dense opaque surface
+/// passes keep their early-Z coverage-order depth pass; empty clears and light
+/// background/chrome passes fuse into slot zero to avoid a full-surface DRAM
+/// store and reload.
+const DENSE_COVERAGE_INSTANCE_THRESHOLD: usize = 64;
+
+/// Whether `pass` is a dense opaque `coverage_order` pass whose early-Z depth
+/// prepass should stay outside tile epochs (#5428).
+pub(super) fn dense_coverage_pass(pass: &super::super::lower::Pass) -> bool {
+    if !super::super::coverage_order(pass) {
+        return false;
+    }
+    if pass.tier_ranges.iter().any(|range| !range.is_empty()) {
+        return true;
+    }
+    let instances: usize = pass.ranges.iter().map(|range| range.instances.len()).sum();
+    instances > DENSE_COVERAGE_INSTANCE_THRESHOLD
 }
 
 pub fn materialization_boundary(frame: &Frame, index: usize) -> bool {

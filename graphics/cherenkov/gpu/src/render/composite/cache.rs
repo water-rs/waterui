@@ -16,10 +16,10 @@ struct Draw {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PassShape {
     target: Target,
-    clear: bool,
     capture: Option<Target>,
-    backdrop: bool,
-    boundary: bool,
+    /// Bit 0: clear, bit 1: `backdrop_copy`, bit 2: materialization boundary,
+    /// bit 3: dense coverage-order pass.
+    flags: u8,
     ranges: usize,
 }
 
@@ -78,11 +78,12 @@ impl Cache {
                 .enumerate()
                 .map(|(index, pass)| PassShape {
                     target: pass.target,
-                    clear: pass.clear.is_some(),
                     capture: pass.capture.map(|capture| capture.copy_from),
-                    backdrop: pass.backdrop_copy.is_some(),
+                    flags: u8::from(pass.clear.is_some())
+                        | (u8::from(pass.backdrop_copy.is_some()) << 1)
+                        | (u8::from(super::plan::materialization_boundary(frame, index)) << 2)
+                        | (u8::from(super::plan::dense_coverage_pass(pass)) << 3),
                     ranges: pass.ranges.len(),
-                    boundary: super::plan::materialization_boundary(frame, index),
                 })
         };
         let draws = || {

@@ -75,7 +75,14 @@ fn multiply_blends_the_overlap() -> Result<(), Box<dyn std::error::Error>> {
         assert!(c.abs() < 1e-2, "multiply overlap: {px:?}");
     }
     assert!((px[3] - 1.0).abs() < 1e-2, "multiply overlap: {px:?}");
-    assert!(passes >= 2, "a blend layer must isolate: passes {passes}");
+    assert!(
+        if cfg!(target_vendor = "apple") {
+            passes == 1
+        } else {
+            passes >= 2
+        },
+        "a blend layer must isolate (1 fused tile epoch on Metal, >=2 passes portably): passes {passes}"
+    );
     Ok(())
 }
 }
