@@ -16,7 +16,8 @@ use cherenkov::{
 };
 use filtrate_core::{
     AnimatedTarget, AnimationTrack, CpuFilter, CpuFilterError, CpuImage, Filter, Footprint,
-    ParamArray, SignalVisitor, WatchGuard, WorkingSpace, visit_lengths,
+    IDENTITY_AFFINE, ParamArray, SignalVisitor, WatchGuard, WorkingSpace, compose_affine,
+    visit_frames, visit_lengths,
 };
 
 pub(super) trait Erased: Send + Sync {
@@ -193,6 +194,10 @@ struct Entry {
     /// The flattened parameters the filter's stages declare as lengths,
     /// in points: [`Entry::pixels`] scales them into device pixels.
     lengths: Vec<usize>,
+    /// Starting flattened-parameter indices of every 6-float affine frame
+    /// (`ParamSource::Frame`): [`Entry::pixels`] left-composes each block
+    /// with the layer-local-to-input transform.
+    frame_bases: Vec<usize>,
     /// The described filter the entry's kernel was compiled from, owned
     /// for the entry's life as the GPU executor owns its filter: the
     /// parameters it holds feed the entry's subscriptions.
@@ -210,34 +215,49 @@ struct Entry {
 }
 
 impl Entry {
-    /// `values`, with the length parameters scaled from points into device
-    /// pixels at `scale` — what every footprint and kernel reads, as the
-    /// GPU executor's `pixel_params`.
-    fn pixels(&self, values: &[f32], scale: f32) -> Vec<f32> {
+    /// `values`, with length parameters scaled from points into device pixels
+    /// at `scale` and frame affines left-composed with `transform` — what
+    /// every footprint and kernel reads, as the GPU executor's `pixel_params`.
+    fn pixels(&self, values: &[f32], scale: f32, transform: [f32; 6]) -> Vec<f32> {
         let mut values = values.to_vec();
         for &index in &self.lengths {
             values[index] *= scale;
+        }
+        if transform != IDENTITY_AFFINE {
+            for &base in &self.frame_bases {
+                let local = [
+                    values[base],
+                    values[base + 1],
+                    values[base + 2],
+                    values[base + 3],
+                    values[base + 4],
+                    values[base + 5],
+                ];
+                let composed = compose_affine(transform, local);
+                values[base..base + 6].copy_from_slice(&composed);
+            }
         }
         values
     }
 
     /// The parameters' largest magnitudes over their running animations,
-    /// in device pixels at `scale`.
-    fn bounds(&self, scale: f32) -> Vec<f32> {
+    /// in device pixels at `scale` and `transform`.
+    fn bounds(&self, scale: f32, transform: [f32; 6]) -> Vec<f32> {
         let magnitudes: Vec<f32> = self
             .tracks
             .iter()
             .map(AnimationTrack::magnitude_bound)
             .collect();
-        self.pixels(&magnitudes, scale)
+        self.pixels(&magnitudes, scale, transform)
     }
 
-    /// The frame's parameters in device pixels at `scale`.
-    fn pixel_params(&self, scale: f32) -> Arc<[f32]> {
-        if self.lengths.is_empty() {
+    /// The frame's parameters in device pixels at `scale` and `transform`.
+    fn pixel_params(&self, scale: f32, transform: [f32; 6]) -> Arc<[f32]> {
+        if self.lengths.is_empty() && (self.frame_bases.is_empty() || transform == IDENTITY_AFFINE)
+        {
             Arc::clone(&self.params)
         } else {
-            self.pixels(&self.params, scale).into()
+            self.pixels(&self.params, scale, transform).into()
         }
     }
 
@@ -337,6 +357,10 @@ impl Registry {
         // Stages sharing one length scale it once.
         lengths.sort_unstable();
         lengths.dedup();
+        let mut frame_bases = Vec::new();
+        visit_frames(filter, |base| frame_bases.push(base));
+        frame_bases.sort_unstable();
+        frame_bases.dedup();
         let mut initial = vec![0.0; F::Params::LEN];
         filter.params().write_to(&mut initial);
         let initial: Arc<[f32]> = initial.into();
@@ -353,6 +377,7 @@ impl Registry {
         Entry {
             filter: kernel,
             lengths,
+            frame_bases,
             #[cfg(feature = "shaders")]
             source: None,
             tracks: initial.iter().copied().map(AnimationTrack::new).collect(),
@@ -522,6 +547,7 @@ impl Registry {
         id: FilterId,
         sequence: FrameId,
         size: (usize, usize),
+        transform: [f32; 6],
     ) -> Result<Prepared, RenderError> {
         let entry = self
             .entries
@@ -530,10 +556,10 @@ impl Registry {
         entry.prepare(sequence, self.delta);
         let footprint = entry
             .filter
-            .footprint(&entry.bounds(self.length_scale), size);
+            .footprint(&entry.bounds(self.length_scale, transform), size);
         Ok((
             Arc::clone(&entry.filter),
-            entry.pixel_params(self.length_scale),
+            entry.pixel_params(self.length_scale, transform),
             footprint,
         ))
     }
@@ -577,8 +603,13 @@ impl Registry {
         entry.prepare(sequence, self.delta);
         let scale = self.length_scale;
         Ok(PreparedBackdrop {
-            filter: Some((Arc::clone(&entry.filter), entry.pixel_params(scale))),
-            footprint: entry.filter.footprint_bound(&entry.bounds(scale)),
+            filter: Some((
+                Arc::clone(&entry.filter),
+                entry.pixel_params(scale, IDENTITY_AFFINE),
+            )),
+            footprint: entry
+                .filter
+                .footprint_bound(&entry.bounds(scale, IDENTITY_AFFINE)),
             spec,
         })
     }

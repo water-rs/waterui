@@ -570,6 +570,9 @@ fn evaluate(stage: &ColorStage, params: &[f32], colour: [f32; 4]) -> [f32; 4] {
                         ParamSource::Param(index) | ParamSource::Length(index) => {
                             Value::Float(params[index])
                         }
+                        ParamSource::Frame { base, component } => {
+                            Value::Float(params[base + usize::from(component)])
+                        }
                         ParamSource::Constant(&[value]) => Value::Float(value),
                         ParamSource::Constant(values) => Value::vec(values),
                     })
@@ -3431,4 +3434,105 @@ fn an_unstretched_frame_reads_nothing_beyond_its_own_texel() {
         filtrate_core::SpatialFilter::footprint(&filter),
         Footprint::ZERO
     );
+}
+
+#[test]
+fn overscroll_stretch_with_input_transform_matches_precomposed_frame() {
+    struct Case {
+        label: &'static str,
+        world: [f32; 6],
+        size: [f32; 2],
+        stretch: [f32; 2],
+    }
+
+    let gpu = create_test_device();
+    let local_origin = [2.0_f32, 3.0];
+    let local_frame = [1.0, 0.0, 0.0, 1.0, local_origin[0], local_origin[1]];
+    let transforms = [
+        Case {
+            label: "scaled and translated",
+            world: [2.0, 0.0, 0.0, 2.0, 4.0, 6.0],
+            size: [16.0, 30.0],
+            stretch: [0.0, 0.25],
+        },
+        Case {
+            label: "rotated and translated",
+            world: [0.0, 1.0, -1.0, 0.0, 36.0, 6.0],
+            size: [50.0, 28.0],
+            stretch: [0.2, -0.15],
+        },
+    ];
+    let image_size = (40_usize, 72_usize);
+    let tex_size = (40_u32, 72_u32);
+    let ramp = stretch_ramp(image_size);
+    let input_texture = upload_f16(&gpu, tex_size, &ramp);
+
+    for Case {
+        label,
+        world,
+        size,
+        stretch,
+    } in transforms
+    {
+        let local_filter = filters::OverscrollStretch {
+            frame: local_frame,
+            size,
+            stretch,
+        };
+        let composed_filter = filters::OverscrollStretch {
+            frame: filtrate_core::compose_affine(world, local_frame),
+            size,
+            stretch,
+        };
+        let mut local_exec = Executor::new(local_filter);
+        let mut composed_exec = Executor::new(composed_filter);
+        local_exec.set_transform(world);
+        assert_eq!(
+            local_exec.footprint((40.0, 72.0)),
+            composed_exec.footprint((40.0, 72.0)),
+            "{label}: set_transform must scale footprint identically to pre-composed frame"
+        );
+        setup_format(
+            &gpu,
+            &mut local_exec,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        setup_format(
+            &gpu,
+            &mut composed_exec,
+            wgpu::TextureFormat::Rgba16Float,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let out_local = texture_format(
+            &gpu,
+            tex_size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        let out_composed = texture_format(
+            &gpu,
+            tex_size,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            wgpu::TextureFormat::Rgba16Float,
+        );
+        local_exec
+            .render(
+                &frame_input(&gpu, &input_texture, Duration::ZERO).with_transform(world),
+                &frame_output(&gpu, &out_local),
+            )
+            .expect("local render");
+        composed_exec
+            .render(
+                &frame_input(&gpu, &input_texture, Duration::ZERO),
+                &frame_output(&gpu, &out_composed),
+            )
+            .expect("composed render");
+        let actual = readback_f16_image(&gpu, &out_local, tex_size);
+        let expected = readback_f16_image(&gpu, &out_composed, tex_size);
+        assert_eq!(
+            actual, expected,
+            "{label}: EffectInput::with_transform must match pre-composed frame bit-for-bit"
+        );
+    }
 }

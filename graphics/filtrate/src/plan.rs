@@ -333,9 +333,9 @@ fn bind_params<'s>(
                 })?;
                 composed = composed.constant(param.name(), value);
             }
-            // A length binds the same flattened parameter as `Param`; the
-            // point-to-pixel scaling happens on the values the encode sees,
-            // upstream of this slot.
+            // A length or frame component binds the same flattened parameter as
+            // `Param`; point-to-pixel scaling and frame composition happen on
+            // the values the encode sees, upstream of this slot.
             ParamSource::Param(offset) | ParamSource::Length(offset) => {
                 let first = stage.param_base + offset;
                 if first + components > param_count {
@@ -343,6 +343,20 @@ fn bind_params<'s>(
                         stage.name,
                         format!(
                             "parameter `{}` reads filter parameters {first}..{}, but the filter has {param_count}",
+                            param.name(),
+                            first + components
+                        ),
+                    ));
+                }
+                dynamic.insert((index, param.name().to_owned()), (first, components));
+            }
+            ParamSource::Frame { base, component } => {
+                let first = stage.param_base + base + usize::from(component);
+                if stage.param_base + base + 6 > param_count || first + components > param_count {
+                    return Err(mismatch(
+                        stage.name,
+                        format!(
+                            "parameter `{}` reads frame component {component} at filter parameters {first}..{}, but the filter has {param_count}",
                             param.name(),
                             first + components
                         ),

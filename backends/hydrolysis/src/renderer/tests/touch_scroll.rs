@@ -747,11 +747,11 @@ fn inner_stretch(
 }
 
 /// While the content stretches, the inner layer draws through HWUI's
-/// stretch shader in the viewport's frame: the window's display transform
-/// over the committed layers' composition, from the viewport's origin,
-/// across its extent, in `stretch`'s direction.
+/// stretch shader in its own layer-local frame (`FilterSpace::Local`): the
+/// viewport's origin, extent and stretch direction, leaving display scale and
+/// ancestor transforms to the engine.
 fn assert_draws_the_stretch(runtime: &HeadlessRuntime, stretch: kurbo::Vec2) {
-    let (probe, world) = inner_stretch(runtime);
+    let (probe, _world) = inner_stretch(runtime);
     let (filter, params) = probe
         .stretch
         .expect("a stretch registers the inner layer's filter");
@@ -760,10 +760,13 @@ fn assert_draws_the_stretch(runtime: &HeadlessRuntime, stretch: kurbo::Vec2) {
         Some(filter),
         "the inner layer draws through it"
     );
+    assert_eq!(
+        probe.filter_space,
+        cherenkov_record::FilterSpace::Local,
+        "the inner layer's stretch filter runs in the layer's local frame"
+    );
     let viewport = probe.clip.expect("the inner layer clips to its viewport");
-    let frame = runtime.renderer().window_display_transform
-        * world
-        * kurbo::Affine::translate(viewport.origin().to_vec2());
+    let frame = kurbo::Affine::translate(viewport.origin().to_vec2());
     let expected = frame.as_coeffs().into_iter().chain([
         viewport.width(),
         viewport.height(),
@@ -1346,11 +1349,10 @@ fn a_platform_view_in_a_stretching_scroll_view_carries_the_stretch() {
             placement.stretches()
         );
     };
-    // The engine's frame is the display transform of the host's.
-    let display = runtime.renderer().window_display_transform;
-    let host_frame = (display.inverse()
-        * kurbo::Affine::new(std::array::from_fn(|i| f64::from(engine[i]))))
-    .as_coeffs();
+    // The host's frame carries the inner layer's local stretch frame through
+    // the scroll node's window transform.
+    let host_frame =
+        (world * kurbo::Affine::new(std::array::from_fn(|i| f64::from(engine[i])))).as_coeffs();
     let near = |what: &str, actual: f32, expected: f64| {
         assert!(
             (f64::from(actual) - expected).abs() <= 1e-4 * expected.abs().max(1.0),

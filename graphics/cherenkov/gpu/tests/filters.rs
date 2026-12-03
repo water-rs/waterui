@@ -964,3 +964,129 @@ fn nested_filters_and_srgb_scope_preserve_order_and_sizes() -> Result<(), Box<dy
     Ok(())
 }
 }
+
+split_test! {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "small exact test coordinates and millisecond offsets fit in f32/f64"
+)]
+fn local_filter_space_tracks_animated_ancestor_transform_without_recommit()
+-> Result<(), Box<dyn Error>> {
+    use cherenkov::kurbo::{Affine, Vec2};
+    use cherenkov::{Animation, Curve, Display, FilterSpace};
+    use filtrate::filters::OverscrollStretch;
+
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let size = (128_u32, 128_u32);
+    let scale = 2.0_f64;
+    let viewport = Rect::new(4.0, 6.0, 36.0, 54.0);
+    let stretch = [0.0_f32, 0.35_f32];
+    let local_filter = engine.filter(OverscrollStretch {
+        frame: [1.0_f32, 0.0, 0.0, 1.0, viewport.x0 as f32, viewport.y0 as f32],
+        size: [viewport.width() as f32, viewport.height() as f32],
+        stretch,
+    });
+
+    let surface_local = wait!(engine.surface(
+        Offscreen::new(size, OffscreenFormat::LinearF32),
+        || {},
+    ))?;
+    surface_local.display(Display {
+        scale,
+        ..Display::default()
+    })?;
+    let ancestor = surface_local.layer();
+    let child = surface_local.layer();
+    let start = Instant::now();
+    let duration = Duration::from_millis(200);
+    let anim = Animation::Curve(Curve::linear(duration));
+    let draw_stripes = |surface: &cherenkov::Surface<Gpu>| {
+        surface.record(|r| {
+            for row in 0..8 {
+                let y0 = f64::mul_add(f64::from(row), 6.0, viewport.y0);
+                let color = if row % 2 == 0 {
+                    WorkingColor::new([0.9, 0.2, 0.1, 1.0])
+                } else {
+                    WorkingColor::new([0.1, 0.4, 0.9, 1.0])
+                };
+                r.fill(Rect::new(viewport.x0, y0, viewport.x1, y0 + 6.0), color);
+            }
+        })
+    };
+    surface_local.update(|tx| {
+        tx[surface_local.root()]
+            .transform(Affine::scale(scale))
+            .push(&ancestor);
+        tx[&ancestor].translation(Vec2::new(4.0, 2.0)).push(&child);
+        tx[&child]
+            .clip(viewport)
+            .filter(local_filter.id())
+            .filter_space(FilterSpace::Local)
+            .content(draw_stripes(&surface_local));
+    });
+    wait!(engine.render(FrameTime::presented_at(start)))?;
+    // Animate the ancestor's translation on the engine side without touching
+    // the child's local-space stretch filter at all.
+    surface_local.update(|tx| {
+        tx[&ancestor]
+            .translation(Vec2::new(20.0, 10.0))
+            .animation(anim);
+    });
+
+    for elapsed_ms in [0_u64, 100, 200] {
+        let t = elapsed_ms as f64 / 200.0;
+        let tx_now = f64::mul_add(20.0 - 4.0, t, 4.0);
+        let ty_now = f64::mul_add(10.0 - 2.0, t, 2.0);
+        let at = start + Duration::from_millis(elapsed_ms);
+        wait!(engine.render(FrameTime::presented_at(at)))?;
+        let actual = wait!(surface_local.readback())?.pixels;
+
+        // Compare against a device-space reference whose frame is manually
+        // pre-composed at the exact animated transform of this instant.
+        let world = Affine::scale(scale) * Affine::translate((tx_now, ty_now));
+        let device_frame = world * Affine::translate(viewport.origin().to_vec2());
+        let coeffs = device_frame.as_coeffs().map(|c| c as f32);
+        let device_filter = engine.filter(OverscrollStretch {
+            frame: coeffs,
+            size: [viewport.width() as f32, viewport.height() as f32],
+            stretch,
+        });
+        let surface_ref = wait!(engine.surface(
+            Offscreen::new(size, OffscreenFormat::LinearF32),
+            || {},
+        ))?;
+        surface_ref.display(Display {
+            scale,
+            ..Display::default()
+        })?;
+        let ref_ancestor = surface_ref.layer();
+        let ref_child = surface_ref.layer();
+        surface_ref.update(|tx| {
+            tx[surface_ref.root()]
+                .transform(Affine::scale(scale))
+                .push(&ref_ancestor);
+            tx[&ref_ancestor]
+                .translation(Vec2::new(tx_now, ty_now))
+                .push(&ref_child);
+            tx[&ref_child]
+                .clip(viewport)
+                .filter(device_filter.id())
+                .content(draw_stripes(&surface_ref));
+        });
+        wait!(engine.render(FrameTime::presented_at(at)))?;
+        let expected = wait!(surface_ref.readback())?.pixels;
+
+        let max_diff = actual
+            .iter()
+            .zip(&expected)
+            .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff <= 1e-3,
+            "elapsed {elapsed_ms}ms: local FilterSpace differed from pre-composed Device frame by {max_diff}"
+        );
+    }
+    Ok(())
+}
+}

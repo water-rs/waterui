@@ -91,6 +91,7 @@ struct LayerProps {
     blend_space: Option<BlendSpace>,
     clip: Option<ShapeData>,
     filter: Option<FilterId>,
+    filter_space: cherenkov_record::FilterSpace,
     scroll: kurbo::Vec2,
     /// Live properties, written over `transform` and in place of `opacity`.
     live: ScopeLive,
@@ -160,6 +161,7 @@ impl LayerProps {
         blend_space: None,
         clip: None,
         filter: None,
+        filter_space: cherenkov_record::FilterSpace::Device,
         scroll: kurbo::Vec2::ZERO,
         live: ScopeLive::NONE,
         motion: FrameMotion::NONE,
@@ -296,6 +298,9 @@ fn write_props<T: LayerTarget<E>, E: crate::text::TextEngine>(
             None => edit.clear_filter(),
         };
     }
+    if written.filter_space != props.filter_space {
+        edit.filter_space(props.filter_space);
+    }
     if written.scroll != props.scroll {
         edit.scroll_offset(props.scroll);
     }
@@ -311,6 +316,8 @@ pub struct InnerStretchProbe {
     pub clip: Option<kurbo::Rect>,
     /// The filter the inner layer carries.
     pub filter: Option<FilterId>,
+    /// The coordinate frame the inner layer's filter runs in.
+    pub filter_space: cherenkov_record::FilterSpace,
     /// The registered stretch filter and its last written parameters.
     pub stretch: Option<(FilterId, [f32; 10])>,
 }
@@ -538,6 +545,7 @@ impl<E: crate::text::TextEngine> NodeLayers<E> {
         Some(InnerStretchProbe {
             clip: props.clip.as_ref().map(ShapeData::bounds),
             filter: props.filter,
+            filter_space: props.filter_space,
             stretch: self
                 .inner_stretch
                 .as_ref()
@@ -1250,18 +1258,6 @@ pub fn commit_cell<T: LayerTarget<E>, E: crate::text::TextEngine>(
             ..layers.frame_props.clone()
         };
         write_props(cx.tx, &layers.frame, &mut layers.frame_props, props);
-        // A stretch the inner layer shows follows the node's device
-        // transform, which can move without the node re-lowering.
-        if let (Some((inner, inner_props)), Some(stretch)) =
-            (layers.inner.as_mut(), layers.inner_stretch.as_mut())
-        {
-            let world = cx.window_transform * cell.placement().resolved_transform(false);
-            let props = LayerProps {
-                filter: stretch.follow(world),
-                ..inner_props.clone()
-            };
-            write_props(cx.tx, inner, inner_props, props);
-        }
         // No program staged: the last lowered request still governs the
         // frame's material membership — re-key it when the mount's terms
         // (display scale) changed without a re-flush.
@@ -1382,7 +1378,6 @@ fn lower_program<T: LayerTarget<E>, E: crate::text::TextEngine>(
     let mut scopes_new = Vec::new();
     lower_inner(
         cx,
-        cell,
         layers,
         inner.as_ref(),
         &mut scopes_old,
@@ -1478,7 +1473,6 @@ fn commit_material<T: LayerTarget<E>, E: crate::text::TextEngine>(
 /// stretch in the viewport's frame — or retires it when the node has none.
 fn lower_inner<T: LayerTarget<E>, E: crate::text::TextEngine>(
     cx: &mut CommitCx<'_, '_, '_, T, E>,
-    cell: &Rc<NodeCell<E>>,
     layers: &mut NodeLayers<E>,
     inner: Option<&InnerProgram<E>>,
     scopes_old: &mut Vec<ScopeLayer<E>>,
@@ -1494,18 +1488,14 @@ fn lower_inner<T: LayerTarget<E>, E: crate::text::TextEngine>(
                 viewport: inner.viewport,
                 direction,
             };
-            let world = cx.window_transform * cell.placement().resolved_transform(false);
             match &mut layers.inner_stretch {
-                Some(stretch) => stretch.show(shown, world),
+                Some(stretch) => stretch.show(shown),
                 None => {
-                    layers.inner_stretch = StretchFilter::new::<T, E>(cx.host, shown, world);
+                    layers.inner_stretch = StretchFilter::new::<T, E>(cx.host, shown);
                 }
             }
             layers.inner_stretch.as_ref().map(StretchFilter::id)
         } else {
-            if let Some(stretch) = &mut layers.inner_stretch {
-                stretch.rest();
-            }
             None
         };
         let (inner_layer, inner_props) = layers
@@ -1518,9 +1508,12 @@ fn lower_inner<T: LayerTarget<E>, E: crate::text::TextEngine>(
             inner_props,
             LayerProps {
                 // The stretch filter warps the content inside the clip; the
-                // viewport itself never moves.
+                // viewport itself never moves. Running it in `Local` space lets
+                // the engine compose display scale and ancestor transforms
+                // directly without per-commit frame resolution.
                 clip: Some(ShapeData::of(&inner.viewport)),
                 filter,
+                filter_space: cherenkov_record::FilterSpace::Local,
                 scroll: inner.offset,
                 ..LayerProps::DEFAULT
             },

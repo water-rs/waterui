@@ -284,6 +284,9 @@ pub struct Frame {
     /// order — rendered and submitted alike.
     pub external: Vec<ProducerId>,
     pub filters: Vec<(usize, FilterKey)>,
+    /// Layer-local-to-target transforms for passes whose layer filter runs in
+    /// [`cherenkov::FilterSpace::Local`], keyed by pass index.
+    pub filter_transforms: Vec<(usize, Affine)>,
     /// Declared `(width, height)` output dimensions for filtered passes
     /// (`(pass_index, (output_width, output_height))`), resolved before
     /// execution planning and allocation.
@@ -342,6 +345,7 @@ struct FrameSnapshot {
     stops: usize,
     passes: usize,
     filters: usize,
+    filter_transforms: usize,
     filter_outputs: usize,
     filter_scopes: usize,
     shadows: usize,
@@ -358,6 +362,7 @@ impl Frame {
             stops: self.stops.len(),
             passes: self.passes.len(),
             filters: self.filters.len(),
+            filter_transforms: self.filter_transforms.len(),
             filter_outputs: self.filter_outputs.len(),
             filter_scopes: self.filter_scopes.len(),
             shadows: self.shadows.len(),
@@ -374,6 +379,7 @@ impl Frame {
         self.passes.truncate(snap.passes);
         self.reduces.retain(|&(pass, _)| pass < snap.passes);
         self.filters.truncate(snap.filters);
+        self.filter_transforms.truncate(snap.filter_transforms);
         self.filter_outputs.truncate(snap.filter_outputs);
         self.filter_scopes.truncate(snap.filter_scopes);
         self.shadows.truncate(snap.shadows);
@@ -405,6 +411,7 @@ impl Frame {
         self.passes.remove(i);
         shift(&mut self.shadows, i);
         shift(&mut self.filters, i);
+        shift(&mut self.filter_transforms, i);
         shift(&mut self.filter_outputs, i);
         shift(&mut self.mips, i);
         shift(&mut self.reduces, i);
@@ -449,6 +456,7 @@ impl Frame {
         self.content.clear();
         self.external.clear();
         self.filters.clear();
+        self.filter_transforms.clear();
         self.filter_outputs.clear();
         self.filter_scopes.clear();
         self.shadows.clear();
@@ -466,6 +474,16 @@ impl Frame {
             .iter()
             .find(|&&(index, _)| index == pass_index)
             .map(|&(_, size)| size)
+    }
+
+    /// Returns the layer-local-to-target transform for `pass_index` if its
+    /// filter runs in [`cherenkov::FilterSpace::Local`].
+    #[must_use]
+    pub fn filter_transform(&self, pass_index: usize) -> Option<Affine> {
+        self.filter_transforms
+            .iter()
+            .find(|&&(index, _)| index == pass_index)
+            .map(|&(_, transform)| transform)
     }
 
     /// Resolves declared output dimensions for every filtered layer scope
@@ -2039,10 +2057,43 @@ impl AnchorScratch {
 /// declared composite inputs (enough to reopen it identically), the
 /// scratch depth it draws into, and the enclosing state its tail
 /// restores.
+/// A layer or group filter carried on an open [`Isolation`].
+#[derive(Clone, Copy)]
+struct LayerFilter {
+    id: cherenkov::FilterId,
+    /// Layer-local-to-target transform when the filter runs in
+    /// [`cherenkov::FilterSpace::Local`]; `None` for
+    /// [`cherenkov::FilterSpace::Device`].
+    transform: Option<Affine>,
+}
+
+impl LayerFilter {
+    const fn device(id: cherenkov::FilterId) -> Self {
+        Self {
+            id,
+            transform: None,
+        }
+    }
+
+    const fn for_node(
+        id: cherenkov::FilterId,
+        space: cherenkov::FilterSpace,
+        layer_transform: Affine,
+    ) -> Self {
+        Self {
+            id,
+            transform: match space {
+                cherenkov::FilterSpace::Device => None,
+                cherenkov::FilterSpace::Local => Some(layer_transform),
+            },
+        }
+    }
+}
+
 struct Isolation {
     /// The clip the scope's body draws under.
     inner_clip: Option<DeviceClip>,
-    filter: Option<cherenkov::FilterId>,
+    filter: Option<LayerFilter>,
     opacity: f32,
     blend: cherenkov::BlendMode,
     /// The scope's declared space; `storage` resolves it at open.
@@ -2084,7 +2135,7 @@ impl Isolation {
     /// and the scratch covers the surface).
     fn splittable(&self) -> bool {
         self.filter
-            .is_none_or(cherenkov::FilterId::is_coordinate_remap)
+            .is_none_or(|filter| filter.id.is_coordinate_remap())
             && self.opacity >= 1.0
             && self.blend == cherenkov::BlendMode::Normal
             && self.storage == cherenkov::BlendSpace::Linear
@@ -3368,7 +3419,7 @@ impl<'a> Lowering<'a> {
     fn isolate(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -3399,7 +3450,7 @@ impl<'a> Lowering<'a> {
     fn isolate_direct(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -3418,7 +3469,7 @@ impl<'a> Lowering<'a> {
     fn open_isolation(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -3511,7 +3562,7 @@ impl<'a> Lowering<'a> {
         let bounds = self.isolation_scope_bounds(&entry, inner_capture, destructive);
         let last_pass = self.frame.passes.len() - 1;
         let filter_pass = entry.filter.map(|_| last_pass);
-        let filter_key = entry.filter.map(|f| FilterKey::Layer(f.raw()));
+        let filter_key = entry.filter.map(|f| FilterKey::Layer(f.id.raw()));
         let region = self.isolation_region(filter_key, bounds, &entry);
         if region[2] == 0 || region[3] == 0 {
             debug_assert!(!inner_capture);
@@ -3615,6 +3666,9 @@ impl<'a> Lowering<'a> {
         let last_pass = self.frame.passes.len() - 1;
         if let Some(key) = filter_key {
             self.frame.filters.push((last_pass, key));
+            if let Some(transform) = entry.filter.and_then(|filter| filter.transform) {
+                self.frame.filter_transforms.push((last_pass, transform));
+            }
             return [0, 0, self.width as u32, self.height as u32];
         }
         match bounds {
@@ -4612,10 +4666,14 @@ impl<'a> Lowering<'a> {
         ),
         isolates: bool,
     ) -> Result<(), RenderError> {
+        let layer_transform = self.transform;
+        let layer_filter = node
+            .filter
+            .map(|filter| LayerFilter::for_node(filter, node.filter_space, layer_transform));
         // A filtered member whose opacity, blend or space is not a no-op
         // composites in two nested member scopes; the scope carries the
         // member's sample and filter by type.
-        let member_scope = node.backdrop.as_ref().zip(node.filter).filter(|_| {
+        let member_scope = node.backdrop.as_ref().zip(layer_filter).filter(|_| {
             opacity < 1.0
                 || blend != cherenkov::BlendMode::Normal
                 || declared_space.is_some_and(|space| space != self.current_space())
@@ -4710,7 +4768,7 @@ impl<'a> Lowering<'a> {
                             let inner = s.clip;
                             s.isolate(
                                 inner,
-                                node.filter,
+                                layer_filter,
                                 opacity,
                                 blend,
                                 s.resolve_space(declared_space),
@@ -4921,6 +4979,11 @@ impl<'a> Lowering<'a> {
         let has_descendant_filters = self.frame.filter_scopes.len() > filters_start;
         let scratch_region = if let Some(key) = filter_key {
             self.frame.filters.push((last_pass, key));
+            if node.filter_space == cherenkov::FilterSpace::Local {
+                self.frame
+                    .filter_transforms
+                    .push((last_pass, layer_transform));
+            }
             [0, 0, self.width as u32, self.height as u32]
         } else if inner_capture {
             [0, 0, self.width as u32, self.height as u32]
@@ -5103,7 +5166,7 @@ impl<'a> Lowering<'a> {
         content_space: Affine,
         (opacity, blend, space): (f32, cherenkov::BlendMode, cherenkov::BlendSpace),
         sample: &cherenkov::BackdropSample,
-        filter: cherenkov::FilterId,
+        filter: LayerFilter,
     ) -> Result<(), RenderError> {
         // The member scope's contents: the sample at full strength —
         // outside the filter — beside a nested filter scope over the
@@ -5416,7 +5479,7 @@ impl<'a> Lowering<'a> {
                     let space = space.unwrap_or(self.current_space());
                     self.isolate(
                         None,
-                        *filter,
+                        filter.map(LayerFilter::device),
                         *opacity,
                         *blend,
                         space,

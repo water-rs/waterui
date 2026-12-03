@@ -807,3 +807,106 @@ fn deeply_nested_filtered_groups_render_without_stack_overflow() {
     let pixel = surface.readback().expect("readback").pixels[16 * 32 + 16];
     assert_close(&pixel, &[0.4_f32, 0.6, 0.8, 1.0]);
 }
+
+#[test]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "small exact test coordinates fit in f32"
+)]
+fn local_filter_space_matches_precomposed_device_frame() {
+    use cherenkov::kurbo::{Affine, Vec2};
+    use cherenkov::{Display, FilterSpace};
+
+    let engine = engine();
+    let size = (128_u32, 128_u32);
+    let scale = 2.0_f64;
+    let offset = Vec2::new(10.0, 6.0);
+    let viewport = Rect::new(4.0, 6.0, 36.0, 54.0);
+    let stretch = [0.0_f32, 0.35_f32];
+
+    let local_filter = engine.filter(filters::OverscrollStretch {
+        frame: [
+            1.0_f32,
+            0.0,
+            0.0,
+            1.0,
+            viewport.x0 as f32,
+            viewport.y0 as f32,
+        ],
+        size: [viewport.width() as f32, viewport.height() as f32],
+        stretch,
+    });
+    let world = Affine::scale(scale) * Affine::translate(offset);
+    let device_frame = (world * Affine::translate(viewport.origin().to_vec2()))
+        .as_coeffs()
+        .map(|c| c as f32);
+    let device_filter = engine.filter(filters::OverscrollStretch {
+        frame: device_frame,
+        size: [viewport.width() as f32, viewport.height() as f32],
+        stretch,
+    });
+
+    let draw_stripes = |surface: &cherenkov::Surface<Raster>| {
+        surface.record(|r| {
+            for row in 0..8 {
+                let y0 = f64::mul_add(f64::from(row), 6.0, viewport.y0);
+                let color = if row % 2 == 0 {
+                    WorkingColor::new([0.9, 0.2, 0.1, 1.0])
+                } else {
+                    WorkingColor::new([0.1, 0.4, 0.9, 1.0])
+                };
+                r.fill(Rect::new(viewport.x0, y0, viewport.x1, y0 + 6.0), color);
+            }
+        })
+    };
+
+    let surface_local = engine
+        .surface(Offscreen::new(size, OffscreenFormat::LinearF32), || {})
+        .expect("local surface");
+    surface_local
+        .display(Display {
+            scale,
+            ..Display::default()
+        })
+        .expect("local display");
+    let ancestor = surface_local.layer();
+    let child = surface_local.layer();
+    surface_local.update(|tx| {
+        tx[surface_local.root()]
+            .transform(Affine::scale(scale))
+            .push(&ancestor);
+        tx[&ancestor].translation(offset).push(&child);
+        tx[&child]
+            .clip(viewport)
+            .filter(local_filter.id())
+            .filter_space(FilterSpace::Local)
+            .content(draw_stripes(&surface_local));
+    });
+
+    let surface_ref = engine
+        .surface(Offscreen::new(size, OffscreenFormat::LinearF32), || {})
+        .expect("ref surface");
+    surface_ref
+        .display(Display {
+            scale,
+            ..Display::default()
+        })
+        .expect("ref display");
+    let ref_ancestor = surface_ref.layer();
+    let ref_child = surface_ref.layer();
+    surface_ref.update(|tx| {
+        tx[surface_ref.root()]
+            .transform(Affine::scale(scale))
+            .push(&ref_ancestor);
+        tx[&ref_ancestor].translation(offset).push(&ref_child);
+        tx[&ref_child]
+            .clip(viewport)
+            .filter(device_filter.id())
+            .content(draw_stripes(&surface_ref));
+    });
+
+    engine.render(FrameTime::now()).expect("render");
+    let actual = surface_local.readback().expect("local readback");
+    let expected = surface_ref.readback().expect("ref readback");
+    assert_images_match(&visual::image(&expected), &visual::image(&actual));
+}
