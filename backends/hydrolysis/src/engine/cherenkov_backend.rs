@@ -1147,6 +1147,7 @@ impl DomCherenkovSurface {
     pub(crate) async fn new(
         engine: Rc<GpuEngine>,
         root: web_sys::HtmlElement,
+        primary_canvas: Option<web_sys::HtmlCanvasElement>,
         size: (u32, u32),
         color_space: Option<waterui_backend_core::window::WindowColorSpace>,
         wake: impl Fn() + Send + Sync + 'static,
@@ -1188,7 +1189,11 @@ impl DomCherenkovSurface {
                 ))
             }
         };
-        let target = cherenkov_gpu::interop::web::DomTarget::new(root, size).color_space(request);
+        let mut target =
+            cherenkov_gpu::interop::web::DomTarget::new(root, size).color_space(request);
+        if let Some(canvas) = primary_canvas {
+            target = target.canvas(canvas);
+        }
         let surface = match engine.surface(target, wake).await {
             Ok(surface) => surface,
             Err(cherenkov::SurfaceError::UnsupportedTarget(reason)) if color_space.is_some() => {

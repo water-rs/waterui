@@ -7,7 +7,7 @@ use std::sync::Arc;
 use cherenkov::FontData;
 use rustc_hash::FxHashMap;
 
-use super::colr::Node;
+use cherenkov::colr::{Brush, Node};
 
 /// The `COLRv1` cache key: an exact structural key — the glyph index and
 /// the run's normalized coordinates. No hashing of floats or strings.
@@ -60,7 +60,7 @@ impl Font {
                     if let Some(shape) = shape {
                         bytes += size_of_val(shape.elements()) as u64;
                     }
-                    if let super::colr::Brush::Gradient(g) = brush {
+                    if let Brush::Gradient(g) = brush {
                         bytes += size_of_val(g.stops.as_slice()) as u64;
                     }
                 }

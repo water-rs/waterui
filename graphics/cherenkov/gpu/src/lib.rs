@@ -277,6 +277,11 @@ pub struct GpuConfig {
     /// Per-engine Vulkan tile-ordering override for validation-layer tests.
     #[cfg(all(test, unix, not(target_vendor = "apple")))]
     pub(crate) vulkan_tile_override: Option<render::VulkanTileOverride>,
+    /// Forces `ShaderDelivery::WgslNoStorage` (`FrameTable::Texture` + uniform
+    /// `image_decode` + texture-backed shadow kernel) on native GPUs so tests
+    /// can verify pixel parity against the storage-buffer path.
+    #[cfg(test)]
+    pub(crate) force_no_storage: bool,
     /// Uses an existing host device. Handles must share one creation chain.
     /// Device limits and enabled features govern engine capabilities.
     pub device: Option<interop::SharedDevice>,
@@ -344,6 +349,8 @@ impl Default for GpuConfig {
             coverage_route: None,
             #[cfg(all(test, unix, not(target_vendor = "apple")))]
             vulkan_tile_override: None,
+            #[cfg(test)]
+            force_no_storage: false,
             device: None,
             backends: REQUIRED_BACKEND
                 .map_or_else(wgpu::Backends::all, |required| required.backends),
@@ -838,5 +845,157 @@ impl cherenkov::ContentShaders for Gpu {
 
     fn remove_content_shader(r: &mut Self::Renderer, id: cherenkov::ContentShaderId) {
         r.remove_content_shader(id);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod no_storage_parity_tests {
+    use cherenkov::{
+        BackdropShaderSource, CaptureScale, ContentShaderSource, Draw, Engine, FrameTime,
+        ImageColorSpace, ImageData, LinearGradient, Offscreen, OffscreenFormat, RadialGradient,
+        Rgba8, Sampling, Shadow, WorkingColor,
+    };
+    use cherenkov_oracle::image::F32Image;
+    use cherenkov_oracle::metrics::assert_images_match;
+    use kurbo::{BezPath, Rect, RoundedRect, Stroke};
+
+    use super::{Gpu, GpuConfig};
+
+    fn srgb_test_image() -> ImageData<Rgba8> {
+        let mut img_bytes = Vec::with_capacity(16 * 16 * 4);
+        for y in 0u8..16 {
+            for x in 0u8..16 {
+                img_bytes.extend_from_slice(&[x * 16, y * 16, 180, 255]);
+            }
+        }
+        ImageData::<Rgba8>::new(16, 16, img_bytes)
+            .expect("image data")
+            .color_space(ImageColorSpace::Srgb)
+    }
+
+    fn render_rich_scene(config: GpuConfig) -> F32Image {
+        let engine = Engine::<Gpu>::new(config).expect("GPU engine initializes");
+        let backdrop_shader = engine
+            .backdrop_shader(BackdropShaderSource::wgsl(
+                "fn backdrop_effect(px: BackdropPixel, _params: array<vec4<f32>, 16>) -> vec4<f32> {
+                    let s = backdrop_sample(px.p);
+                    return vec4<f32>(s.rgb * vec3<f32>(0.9, 1.0, 1.05), s.a);
+                }",
+            ))
+            .expect("backdrop shader compiles");
+        let content_shader = engine
+            .content_shader(ContentShaderSource::wgsl(
+                "fn content_effect(px: ContentPixel, _params: array<vec4<f32>, 16>) -> vec4<f32> {
+                    let s = content_sample(px.p);
+                    return vec4<f32>(s.bgr, s.a);
+                }",
+            ))
+            .expect("content shader compiles");
+
+        let image = engine.image(srgb_test_image()).expect("image registers");
+
+        let surface = engine
+            .surface(
+                Offscreen::new((160, 160), OffscreenFormat::LinearF16),
+                || {},
+            )
+            .expect("offscreen surface");
+
+        let base_layer = surface.layer();
+        let backdrop_group = surface.backdrop_group_unfiltered(CaptureScale::FULL);
+        let backdrop_layer = surface.layer();
+        let content_layer = surface.layer();
+
+        surface.update(|tx| {
+            tx[surface.root()].push(&base_layer);
+            tx[surface.root()].push(&backdrop_layer);
+            tx[surface.root()].push(&content_layer);
+
+            tx[&base_layer].content(surface.record(|r| {
+                // Solid background.
+                r.fill(
+                    Rect::new(0.0, 0.0, 160.0, 160.0),
+                    WorkingColor::new([0.12, 0.14, 0.18, 1.0]),
+                );
+                // Multi-stop linear gradient (exercises `stops` table).
+                let mut linear = LinearGradient::new((8.0, 8.0), (152.0, 56.0));
+                for i in 0u8..10 {
+                    let t = f32::from(i) / 9.0;
+                    linear = linear.stop(
+                        t,
+                        WorkingColor::new([
+                            t,
+                            t.mul_add(-0.5, 1.0),
+                            0.7f32.mul_add(1.0 - t, 0.3),
+                            1.0,
+                        ]),
+                    );
+                }
+                r.fill(RoundedRect::new(8.0, 8.0, 152.0, 56.0, 10.0), linear);
+                // Radial gradient + stroke.
+                r.fill(
+                    kurbo::Circle::new((44.0, 104.0), 28.0),
+                    RadialGradient::new((44.0, 104.0), 28.0)
+                        .stop(0.0, WorkingColor::new([1.0, 0.9, 0.3, 1.0]))
+                        .stop(1.0, WorkingColor::new([0.8, 0.1, 0.2, 1.0])),
+                );
+                r.stroke(
+                    RoundedRect::new(10.0, 66.0, 78.0, 144.0, 12.0),
+                    Stroke::new(3.0),
+                    WorkingColor::new([0.95, 0.95, 1.0, 0.9]),
+                );
+                // 8-bit sRGB image (exercises `image_decode` uniform table).
+                r.image(
+                    image.id(),
+                    Rect::new(88.0, 68.0, 144.0, 124.0),
+                    Sampling::Linear,
+                );
+                // Silhouette shadow with blur + spread (exercises `SHADOW_GROUP0_NO_STORAGE`).
+                let mut star = BezPath::new();
+                star.move_to((116.0, 96.0));
+                star.line_to((144.0, 108.0));
+                star.line_to((132.0, 146.0));
+                star.line_to((96.0, 134.0));
+                star.close_path();
+                r.shadow(
+                    star.clone(),
+                    Shadow::new(4.0, WorkingColor::new([0.05, 0.05, 0.1, 0.85])).spread(2.0),
+                );
+                r.fill(star, WorkingColor::new([0.3, 0.75, 0.95, 1.0]));
+            }));
+
+            // Backdrop shader over the upper-left corner.
+            tx[&backdrop_layer].clip(RoundedRect::new(20.0, 20.0, 90.0, 80.0, 12.0));
+            tx[&backdrop_layer]
+                .backdrop(backdrop_group.sample_with(backdrop_shader.effect(vec![])));
+
+            // Content shader over a clipped rounded card.
+            tx[&content_layer].clip(RoundedRect::new(82.0, 100.0, 150.0, 150.0, 8.0));
+            tx[&content_layer].content(surface.record(|r| {
+                r.fill(
+                    Rect::new(82.0, 100.0, 150.0, 150.0),
+                    WorkingColor::new([0.2, 0.6, 0.9, 0.85]),
+                );
+            }));
+            tx[&content_layer].content_effect(content_shader.effect(vec![]));
+        });
+
+        engine.render(FrameTime::now()).expect("render succeeds");
+        let pixels = surface.readback().expect("readback succeeds").pixels;
+        F32Image {
+            width: 160,
+            height: 160,
+            pixels,
+        }
+    }
+
+    #[test]
+    fn no_storage_matches_storage_gpu_rendering() {
+        let storage = render_rich_scene(GpuConfig::default());
+        let no_storage = render_rich_scene(GpuConfig {
+            force_no_storage: true,
+            ..GpuConfig::default()
+        });
+        assert_images_match(&storage, &no_storage);
     }
 }

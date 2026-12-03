@@ -23,16 +23,19 @@
 //!   sRGB-encoded group, an encoded backdrop member's sample) inside it
 //!   therefore blends against the content beneath, as it would at the
 //!   root.
-//! - **Shadows** convolve the shape's exact coverage with a Gaussian in
-//!   `f64` and fill it with the colour. Axis-aligned rectangles, rounded
+//! - **Shadows** expand or erode the shape by `spread` in local shape units
+//!   (`Rect`, `RoundedRect`, `Circle` keep sharp `r == 0` corners under
+//!   axis-aligned transforms; other shapes and transforms run local-space disk
+//!   morphology before blurring), convolve the coverage with a Gaussian in
+//!   `f64`, and fill it with the colour. Axis-aligned rectangles, rounded
 //!   rectangles and circles without clips keep the legacy analytic
 //!   reference: the offset shape's unclipped coverage blurred separably
 //!   on the viewport grid. Every other shape or placement uses the
 //!   general silhouette reference: coverage captured on a canvas padded
-//!   by a six-sigma halo — off-viewport coverage still contributes —
-//!   blurred with the shape-space covariance, the enclosing clip applied
-//!   to the completed shadow. Offsetting the edges before integration is
-//!   exact because convolution commutes with translation.
+//!   by the spread and six-sigma halo — off-viewport coverage still
+//!   contributes — blurred with the shape-space covariance, the enclosing clip
+//!   applied to the completed shadow. Offsetting the edges before integration
+//!   is exact because convolution commutes with translation.
 //! - **Strokes** expand with `kurbo`'s stroker; glyph outlines come from
 //!   `skrifa`, unhinted ([`crate::glyphs`]).
 //!
@@ -82,7 +85,7 @@ use cherenkov_scene::{
     BackdropFilter, BackdropGroup, BlendMode, BlendSpace, CapturePyramid, Draw, FillRule, Group,
     GroupItem, Item, Layer, LayerFilter, Paint, Scene, Shape,
 };
-use kurbo::{Affine, Point, Rect, Vec2};
+use kurbo::{Affine, Circle, Point, Rect, RoundedRect, RoundedRectRadii, Vec2};
 
 use crate::blend::{blend, src_over};
 use crate::clip::{Segment, intersect_edges};
@@ -1527,20 +1530,24 @@ impl Renderer {
         &self,
         shape: &Shape,
         sigma: f64,
+        spread: f64,
         offset: [f64; 2],
         tf: Affine,
         clips: &[Vec<Segment>],
     ) -> Vec<f64> {
         let [a, b, c, d, _, _] = tf.as_coeffs();
-        let px = (6.0 * sigma).mul_add(a.hypot(c), 2.0).ceil().max(0.0) as usize;
-        let py = (6.0 * sigma).mul_add(b.hypot(d), 2.0).ceil().max(0.0) as usize;
+        let reach = 6.0f64.mul_add(sigma, spread.abs());
+        let px = reach.mul_add(a.hypot(c), 2.0).ceil().max(0.0) as usize;
+        let py = reach.mul_add(b.hypot(d), 2.0).ceil().max(0.0) as usize;
         let (width, height) = (self.width + 2 * px, self.height + 2 * py);
         let renderer = Self::new(width, height);
         let place = Affine::translate((px as f64, py as f64))
             * tf
             * Affine::translate(Vec2::new(offset[0], offset[1]));
         let coverage = renderer.shape_coverage(shape, FillRule::NonZero, place, &[]);
-        let blurred = crate::shadow::affine_blur(&coverage, width, height, sigma, [a, b, c, d]);
+        let spread_cov =
+            crate::shadow::morph_spread(&coverage, width, height, spread, [a, b, c, d]);
+        let blurred = crate::shadow::affine_blur(&spread_cov, width, height, sigma, [a, b, c, d]);
         let clip = (!clips.is_empty()).then(|| {
             self.shape_coverage(
                 &Shape::Rect(self.scene_rect),
@@ -1693,31 +1700,18 @@ impl Renderer {
             Draw::Shadow {
                 shape,
                 blur_sigma,
+                spread,
                 offset,
                 color,
             } => {
-                // Exact: shift the shape edges by the offset before coverage,
-                // then blur (convolution commutes with translation).
-                let tf_off = tf * Affine::translate(Vec2::new(offset[0], offset[1]));
-                let blurred = if matches!(
-                    shape,
-                    Shape::Rect(_) | Shape::RoundedRect(_) | Shape::Circle(_)
-                ) && tf.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0]
-                    && clips.is_empty()
-                {
-                    // Preserve the established separable reference's exact arithmetic.
-                    let coverage = self.shape_coverage(shape, FillRule::NonZero, tf_off, clips);
-                    gaussian_blur(&coverage, self.width, self.height, *blur_sigma)
-                } else {
-                    self.silhouette_coverage(shape, *blur_sigma, *offset, tf, clips)
-                };
+                let blurred = self.shadow_coverage(shape, *blur_sigma, *spread, *offset, tf, clips);
                 let src = to_working(color);
                 let space = chain.last().map_or(BlendSpace::Linear, |l| l.space);
-                for (px, &c) in top(chain).pixels.iter_mut().zip(&blurred) {
-                    if c > 0.0 {
+                for (px, &cov) in top(chain).pixels.iter_mut().zip(&blurred) {
+                    if cov > 0.0 {
                         *px = src_over(
                             *px,
-                            move_space(src.map(|v| v * c), BlendSpace::Linear, space),
+                            move_space(src.map(|v| v * cov), BlendSpace::Linear, space),
                         );
                     }
                 }
@@ -2300,6 +2294,103 @@ fn box_weights(len: usize, texels: usize, scale: f64) -> Vec<Vec<(usize, f64)>> 
                 .collect()
         })
         .collect()
+}
+
+enum BoxSpread {
+    Analytic(Shape),
+    Collapsed,
+    Silhouette,
+}
+
+impl Renderer {
+    fn shadow_coverage(
+        &self,
+        shape: &Shape,
+        blur_sigma: f64,
+        spread: f64,
+        offset: [f64; 2],
+        tf: Affine,
+        clips: &[Vec<Segment>],
+    ) -> Vec<f64> {
+        let [a, b, c, d, _, _] = tf.as_coeffs();
+        let axis_aligned = (b == 0.0 && c == 0.0) || (a == 0.0 && d == 0.0);
+        if axis_aligned {
+            match spread_box_shape(shape, spread) {
+                BoxSpread::Analytic(boxed) => {
+                    if tf.as_coeffs()[..4] == [1.0, 0.0, 0.0, 1.0] && clips.is_empty() {
+                        let tf_off = tf * Affine::translate(Vec2::new(offset[0], offset[1]));
+                        let coverage =
+                            self.shape_coverage(&boxed, FillRule::NonZero, tf_off, clips);
+                        return gaussian_blur(&coverage, self.width, self.height, blur_sigma);
+                    }
+                    return self.silhouette_coverage(&boxed, blur_sigma, 0.0, offset, tf, clips);
+                }
+                BoxSpread::Collapsed => return Vec::new(),
+                BoxSpread::Silhouette => {}
+            }
+        }
+        self.silhouette_coverage(shape, blur_sigma, spread, offset, tf, clips)
+    }
+}
+
+/// Adjust an analytic box/circle shape by `spread` in local shape units.
+fn spread_box_shape(shape: &Shape, spread: f64) -> BoxSpread {
+    match shape {
+        Shape::Rect(r) => {
+            if spread == 0.0 {
+                return BoxSpread::Analytic(Shape::Rect(*r));
+            }
+            let (hx, hy) = (r.width() / 2.0 + spread, r.height() / 2.0 + spread);
+            if hx <= 0.0 || hy <= 0.0 {
+                return BoxSpread::Collapsed;
+            }
+            BoxSpread::Analytic(Shape::Rect(Rect::new(
+                r.x0 - spread,
+                r.y0 - spread,
+                r.x1 + spread,
+                r.y1 + spread,
+            )))
+        }
+        Shape::RoundedRect(rr) => {
+            if spread == 0.0 {
+                return BoxSpread::Analytic(Shape::RoundedRect(*rr));
+            }
+            let r = rr.rect();
+            let (hx, hy) = (r.width() / 2.0 + spread, r.height() / 2.0 + spread);
+            if hx <= 0.0 || hy <= 0.0 {
+                return BoxSpread::Collapsed;
+            }
+            let limit = hx.min(hy);
+            let map_r = |rad: f64| {
+                if rad > 0.0 {
+                    (rad + spread).clamp(0.0, limit)
+                } else {
+                    0.0
+                }
+            };
+            let rad = rr.radii();
+            BoxSpread::Analytic(Shape::RoundedRect(RoundedRect::from_rect(
+                Rect::new(r.x0 - spread, r.y0 - spread, r.x1 + spread, r.y1 + spread),
+                RoundedRectRadii::new(
+                    map_r(rad.top_left),
+                    map_r(rad.top_right),
+                    map_r(rad.bottom_right),
+                    map_r(rad.bottom_left),
+                ),
+            )))
+        }
+        Shape::Circle(c) => {
+            if spread == 0.0 {
+                return BoxSpread::Analytic(Shape::Circle(*c));
+            }
+            let radius = c.radius + spread;
+            if radius <= 0.0 {
+                return BoxSpread::Collapsed;
+            }
+            BoxSpread::Analytic(Shape::Circle(Circle::new(c.center, radius)))
+        }
+        _ => BoxSpread::Silhouette,
+    }
 }
 
 /// Apply one backdrop-group filter to a captured canvas, in place.

@@ -14,9 +14,6 @@ use skrifa::MetadataProvider;
 use skrifa::bitmap::{BitmapData, BitmapFormat, BitmapStrikes, Origin};
 use skrifa::raw::TableProvider;
 
-#[path = "support/visual.rs"]
-mod visual;
-
 const CBDT_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../scenes/fonts/NotoColorEmojiSubset.ttf"
@@ -220,7 +217,7 @@ fn equivalent(
     let actual = actual.readback().expect("actual readback");
     let reference = reference.readback().expect("reference readback");
     assert!(actual.pixels.iter().any(|pixel| pixel[3] > 0.0));
-    assert_images_match(&visual::image(&reference), &visual::image(&actual));
+    assert_images_match(&F32Image::from(reference), &F32Image::from(actual));
 }
 
 #[expect(
@@ -594,7 +591,7 @@ fn render_static_bitmap(
     font: FontId,
     glyph: u32,
     transform: Affine,
-) -> Vec<[f32; 4]> {
+) -> cherenkov::Readback {
     let surface = engine
         .surface(Offscreen::new((64, 64), OffscreenFormat::LinearF32), || {})
         .expect("surface");
@@ -614,7 +611,7 @@ fn render_static_bitmap(
     engine
         .render(FrameTime::now())
         .expect("render static glyph");
-    surface.readback().expect("readback").pixels
+    surface.readback().expect("readback")
 }
 
 /// Bit patterns for the checks that the placement is *not* the unsnapped
@@ -622,14 +619,6 @@ fn render_static_bitmap(
 /// taken on the pixels themselves.
 fn bitmap_pixel_bits(pixels: &[[f32; 4]]) -> Vec<[u32; 4]> {
     pixels.iter().map(|pixel| pixel.map(f32::to_bits)).collect()
-}
-
-fn bitmap_image(pixels: &[[f32; 4]]) -> F32Image {
-    F32Image {
-        width: 64,
-        height: 64,
-        pixels: pixels.to_vec(),
-    }
 }
 
 /// Animated bitmap placement follows the layer's quarter-pixel snap and
@@ -671,7 +660,7 @@ fn an_animating_layer_places_bitmap_glyphs_on_the_quarter_pixel_grid() {
     engine
         .render(FrameTime::unpresented_at(start))
         .expect("animation start");
-    let at_start = surface.readback().expect("start readback").pixels;
+    let at_start = surface.readback().expect("start readback");
     assert!(matches!(
         engine
             .render(FrameTime::unpresented_at(
@@ -680,14 +669,14 @@ fn an_animating_layer_places_bitmap_glyphs_on_the_quarter_pixel_grid() {
             .expect("quarter-pixel frame"),
         cherenkov::Next::At { .. }
     ));
-    let quarter = surface.readback().expect("quarter-pixel readback").pixels;
+    let quarter = surface.readback().expect("quarter-pixel readback");
     assert_eq!(
         engine
             .render(FrameTime::unpresented_at(start + Duration::from_secs(2)))
             .expect("settled frame"),
         cherenkov::Next::Idle
     );
-    let settled = surface.readback().expect("settled readback").pixels;
+    let settled = surface.readback().expect("settled readback");
 
     let identity = render_static_bitmap(&engine, font.id(), glyph, Affine::IDENTITY);
     let quarter_static =
@@ -697,9 +686,15 @@ fn an_animating_layer_places_bitmap_glyphs_on_the_quarter_pixel_grid() {
         render_static_bitmap(&engine, font.id(), glyph, Affine::translate((1.2, 0.0)));
     let off_settled =
         render_static_bitmap(&engine, font.id(), glyph, Affine::translate((1.25, 0.0)));
-    assert_images_match(&bitmap_image(&identity), &bitmap_image(&at_start));
-    assert_images_match(&bitmap_image(&quarter_static), &bitmap_image(&quarter));
-    assert_ne!(bitmap_pixel_bits(&quarter), bitmap_pixel_bits(&off_grid));
-    assert_images_match(&bitmap_image(&settled_static), &bitmap_image(&settled));
-    assert_ne!(bitmap_pixel_bits(&settled), bitmap_pixel_bits(&off_settled));
+    assert_images_match(&F32Image::from(identity), &F32Image::from(at_start));
+    assert_images_match(&F32Image::from(quarter_static), &F32Image::from(&quarter));
+    assert_ne!(
+        bitmap_pixel_bits(&quarter.pixels),
+        bitmap_pixel_bits(&off_grid.pixels)
+    );
+    assert_images_match(&F32Image::from(settled_static), &F32Image::from(&settled));
+    assert_ne!(
+        bitmap_pixel_bits(&settled.pixels),
+        bitmap_pixel_bits(&off_settled.pixels)
+    );
 }

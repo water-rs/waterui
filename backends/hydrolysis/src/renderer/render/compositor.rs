@@ -513,6 +513,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         &mut self,
         target: &FrameRenderTarget<'_>,
         root: &web_sys::HtmlElement,
+        primary_canvas: Option<web_sys::HtmlCanvasElement>,
         color_space: Option<waterui_backend_core::window::WindowColorSpace>,
         window_slot: &mut Option<
             CherenkovWindow<crate::engine::DomCherenkovSurface, crate::text::ParleyEngine>,
@@ -530,6 +531,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
             let surface = crate::engine::DomCherenkovSurface::new(
                 Rc::clone(&target.engine.engine),
                 root.clone(),
+                primary_canvas,
                 (target.width, target.height),
                 color_space,
                 self.host_wake(),

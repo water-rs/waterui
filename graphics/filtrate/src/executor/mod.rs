@@ -62,6 +62,8 @@ pub struct Executor<F: Filter, S = fn(u32, u32) -> (u32, u32)> {
     /// [`Self::encode_render`] applies it to the values. `1.0` until the
     /// first encode.
     length_scale: f32,
+    /// Scratch buffer for length-scaled parameters during `encode_render`.
+    scaled_values: Vec<f32>,
     gpu: Option<Gpu>,
     /// Sticky setup error: once set, rendering fails fast.
     setup_error: Option<EffectSetupError>,
@@ -100,6 +102,7 @@ impl<F: Filter> Executor<F> {
             animator,
             length_indices,
             length_scale: 1.0,
+            scaled_values: alloc::vec![0.0; <F::Params as ParamArray>::LEN],
             gpu: None,
             setup_error: None,
         }
@@ -140,6 +143,7 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
             animator: self.animator,
             length_indices: self.length_indices,
             length_scale: self.length_scale,
+            scaled_values: self.scaled_values,
             gpu: None,
             setup_error: None,
         }
@@ -169,6 +173,7 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
             animator: next.animator,
             length_indices: next.length_indices,
             length_scale: next.length_scale,
+            scaled_values: next.scaled_values,
             gpu: next.gpu,
             setup_error: next.setup_error,
         };
@@ -332,9 +337,13 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Effect for Executor<F, 
         }
         let needs_redraw = self.animator.update(input.timing().delta());
         self.length_scale = input.length_scale();
-        let values = self.pixel_params(self.animator.current_values());
+        let current = self.animator.current_values();
+        self.scaled_values.copy_from_slice(current);
+        for &index in &self.length_indices {
+            self.scaled_values[index] *= self.length_scale;
+        }
         let gpu = self.gpu.as_mut().ok_or(EffectRenderError::NotSetUp)?;
-        gpu.encode(input, output, encoder, &values)?;
+        gpu.encode(input, output, encoder, &self.scaled_values)?;
         self.animator.mark_rendered();
         Ok(needs_redraw)
     }

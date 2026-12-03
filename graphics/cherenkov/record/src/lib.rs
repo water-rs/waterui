@@ -32,6 +32,8 @@
 pub mod animation;
 pub mod backdrop;
 pub mod color;
+#[cfg(feature = "colr")]
+pub mod colr;
 pub mod content_effect;
 pub mod display_list;
 pub mod error;

@@ -100,18 +100,7 @@ pub fn component_animation<B: Backend>(config: B::Config) {
         }
         let a = wait!(actual.readback()).expect("animated");
         let b = wait!(reference.readback()).expect("reference");
-        assert_images_match(
-            &F32Image {
-                width: b.width,
-                height: b.height,
-                pixels: b.pixels,
-            },
-            &F32Image {
-                width: a.width,
-                height: a.height,
-                pixels: a.pixels,
-            },
-        );
+        assert_images_match(&F32Image::from(b), &F32Image::from(a));
     }
     // Count only the wakes from here on: the animation woke the host
     // while it ran.
@@ -188,18 +177,7 @@ pub fn nested_rotation_composes_without_intermediate_snapping<B: Backend>(config
         .expect("frame");
         let a = wait!(single.readback()).expect("single");
         let b = wait!(nested.readback()).expect("nested");
-        assert_images_match(
-            &F32Image {
-                width: a.width,
-                height: a.height,
-                pixels: a.pixels,
-            },
-            &F32Image {
-                width: b.width,
-                height: b.height,
-                pixels: b.pixels,
-            },
-        );
+        assert_images_match(&F32Image::from(a), &F32Image::from(b));
     }
 }
 }
