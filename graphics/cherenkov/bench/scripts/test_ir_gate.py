@@ -414,6 +414,13 @@ class Roots(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'expected one run_transaction symbol'):
             ir_gate.one_symbol([prepare], suffix, parts, 't', 'run_transaction')
 
+    def test_one_symbol_ignores_nc_inside_crate_hash(self):
+        encode = '_RINvMs1_NtCs1NCa_16cherenkov_record7surfaceINtB6_6SharedNtCsNC9_13cherenkov_gpu3GpuE15run_transactionNCNvXs7_NtCs2NCb_15cherenkov_bench12cherenkov_adNtB1Y_9CherenkovNtB20_6Engine6encodes_0EB20_'
+        suffix, parts = ir_gate.ROOTS['run_transaction']
+        self.assertEqual(ir_gate.one_symbol([encode], suffix, parts, 't', 'run_transaction'), encode)
+        adapter = '_RNvXs7_NtCsNC0_15cherenkov_bench12cherenkov_adINtB5_7AdapterKb0_ENtB7_6Engine6encodeB7_'
+        self.assertEqual(ir_gate.one_symbol([adapter], *ir_gate.ROOTS['encode'], 't', 'encode'), adapter)
+
 
 class CpuFrames(unittest.TestCase):
     def samples(self, run):

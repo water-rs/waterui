@@ -746,8 +746,13 @@ def one_symbol(symbols, suffix, parts, tag, what):
         # path, ahead of the `NC`-delimited instantiation suffix
         # (`…Shared<Gpu>E15run_transactionNC<closure>`), or ahead of its
         # generic arguments (`…13apply_messageNtCs…_13cherenkov_cpu6RasterE…`):
-        # match the name there instead.
-        hits = list(dict.fromkeys(s for s in symbols if suffix in s.split('NC', 1)[0] and all(part in s for part in parts)))
+        # match the name there instead, stripping crate disambiguators (`Cs…_`)
+        # so a crate hash containing `NC` never truncates the path early.
+        def head(symbol):
+            cleaned = re.sub(r'((?:^_R|N[A-Za-z]|I)C)s[0-9A-Za-z]+_(?=[1-9])', r'\1_', symbol)
+            return cleaned.split('NC', 1)[0]
+
+        hits = list(dict.fromkeys(s for s in symbols if suffix in head(s) and all(part in s for part in parts)))
     if len(hits) != 1:
         raise RuntimeError(f'{tag}: expected one {what} symbol, found {hits}. '
                            'Build with CARGO_PROFILE_RELEASE_DEBUG=1 and CARGO_PROFILE_RELEASE_STRIP=false.')
