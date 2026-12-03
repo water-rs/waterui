@@ -2317,6 +2317,75 @@ fn composite_solid_in<S: Simd, C: Source, const CLIPPED: bool>(
     }
 }
 
+/// Shades one positive coverage source under the dispatched CPU level without
+/// enum dispatch, used by glyph (`&[u8]`) and silhouette (`&[f32]`) masks.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::cast_sign_loss,
+    reason = "integer crop inlines into the caller in release; each pixel kernel has its own SIMD boundary"
+)]
+#[cfg_attr(debug_assertions, inline(never))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        clippy::inline_always,
+        reason = "integer crop inlines into the caller in release; each pixel kernel has its own SIMD boundary"
+    ),
+    inline(always)
+)]
+fn shade_source<S: Simd, C: Source>(
+    simd: S,
+    dst: &mut [[f32; 4]],
+    cov: C,
+    range: Range<usize>,
+    py: usize,
+    w: usize,
+    paint: &PaintData,
+    clip: Option<&ClipCoverage<'_>>,
+    space: cherenkov::BlendSpace,
+    src: &mut [MaybeUninit<[f32; 4]>],
+) {
+    let (range, cov, clip) = if let Some(ClipCoverage::Rect(rect)) = clip {
+        if py < rect.y0.max(0) as usize || py >= rect.y1.max(0) as usize {
+            return;
+        }
+        let start = range.start.max(rect.x0.max(0) as usize);
+        let end = range.end.min(rect.x1.max(0) as usize);
+        if start >= end {
+            return;
+        }
+        let cov = cov.slice(start - range.start..end - range.start);
+        (start..end, cov, None)
+    } else {
+        (range, cov, clip)
+    };
+    if let PaintData::Solid(color) = paint {
+        let clip = ClipRun::new(clip, w, range.start, py);
+        let dst = &mut dst[range];
+        let color = *color;
+        simd.vectorize(
+            #[inline(always)]
+            move || composite_solid(simd, dst, cov, clip, color, space),
+        );
+        return;
+    }
+    simd.vectorize(
+        #[inline(always)]
+        move || {
+            let mut x = range.start;
+            while x < range.end {
+                let n = (range.end - x).min(SPAN_CHUNK);
+                let src = paint.eval_span(simd, x, py, &mut src[..n]);
+                let clip = ClipRun::new(clip, w, x, py);
+                let dst = &mut dst[x..x + n];
+                let slice = cov.slice(x - range.start..x - range.start + n);
+                composite_span(simd, dst, src, slice, clip, space);
+                x += n;
+            }
+        },
+    );
+}
+
 /// Shades one positive compiler run under the dispatched CPU level.
 #[expect(
     clippy::too_many_arguments,
@@ -3540,13 +3609,11 @@ fn run<S: Simd>(
                 );
                 band.project(simd, stack, item, clip);
             }
-            Item::Silhouette { slot, paint, clip } => {
-                band.glyph(
+            Item::Silhouette { mask, paint, clip } => {
+                band.silhouette(
                     simd,
                     stack,
-                    slot,
-                    0,
-                    0,
+                    mask,
                     paint,
                     clips
                         .prepare(
@@ -4531,6 +4598,33 @@ impl Band<'_> {
         }
     }
 
+    /// Clipped mask bounds inside the current band: `(mx0, my0, x_lo..x_hi, y_lo..y_hi)`.
+    #[expect(
+        clippy::cast_possible_wrap,
+        reason = "mask dimensions are bounded by surface/glyph sizes"
+    )]
+    #[inline]
+    fn mask_bounds(
+        &self,
+        mx0: i32,
+        my0: i32,
+        mw: u32,
+        mh: u32,
+    ) -> Option<(Range<usize>, Range<usize>)> {
+        let bh = self.fb.len() / self.w;
+        let x_lo = usize::try_from(mx0).unwrap_or(0).min(self.w);
+        let x_hi = usize::try_from(mx0 + mw as i32).unwrap_or(0).min(self.w);
+        let y_lo = usize::try_from(my0)
+            .unwrap_or(0)
+            .saturating_sub(self.y0)
+            .min(bh);
+        let y_hi = usize::try_from(my0 + mh as i32)
+            .unwrap_or(0)
+            .saturating_sub(self.y0)
+            .min(bh);
+        (y_lo < y_hi && x_lo < x_hi).then_some((x_lo..x_hi, y_lo..y_hi))
+    }
+
     /// Rasterizes one glyph mask instance: `mask` rows intersecting the
     /// band composite `paint * mask * clipcov`.
     #[expect(
@@ -4562,34 +4656,80 @@ impl Band<'_> {
         clip: Option<&ClipCoverage<'_>>,
     ) {
         let Some(mask) = slot.get() else { return };
-        let bh = self.fb.len() / self.w;
         let (mx0, my0) = (ox + mask.left, oy + mask.top);
-        let (x_lo, x_hi) = (
-            usize::try_from(mx0).unwrap_or(0).min(self.w),
-            usize::try_from(mx0 + mask.w as i32)
-                .unwrap_or(0)
-                .min(self.w),
-        );
-        let (y_lo, y_hi) = (
-            usize::try_from(my0)
-                .unwrap_or(0)
-                .saturating_sub(self.y0)
-                .min(bh),
-            usize::try_from(my0 + mask.h as i32)
-                .unwrap_or(0)
-                .saturating_sub(self.y0)
-                .min(bh),
-        );
-        if y_lo >= y_hi || x_lo >= x_hi {
+        let Some((x_range, y_range)) = self.mask_bounds(mx0, my0, mask.w, mask.h) else {
             return;
-        }
+        };
+        let (x_lo, x_hi) = (x_range.start, x_range.end);
         let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
         let mut src = [const { MaybeUninit::<[f32; 4]>::uninit() }; SPAN_CHUNK];
-        for y in y_lo..y_hi {
+        let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+        for y in y_range {
             let py = self.y0 + y;
             let row = usize::try_from(py as i32 - my0).unwrap_or(0) * mask.w as usize;
-            // The mask columns under `x_lo..x_hi`, indexed `x - mx0`.
-            let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+            let cov = &mask.cov[row + m_lo..row + m_lo + (x_hi - x_lo)];
+            let mut start = 0;
+            while start < cov.len() {
+                while start < cov.len() && cov[start] == 0 {
+                    start += 1;
+                }
+                let mut end = start;
+                while end < cov.len() && cov[end] != 0 {
+                    end += 1;
+                }
+                if start < end {
+                    shade_source(
+                        simd,
+                        &mut dst[y * self.w..(y + 1) * self.w],
+                        &cov[start..end],
+                        x_lo + start..x_lo + end,
+                        py,
+                        self.w,
+                        paint,
+                        clip,
+                        space,
+                        &mut src,
+                    );
+                }
+                start = end;
+            }
+        }
+    }
+
+    /// Rasterizes one `f32` convolved silhouette shadow mask.
+    #[expect(
+        clippy::cast_possible_wrap,
+        clippy::cast_possible_truncation,
+        reason = "mask coordinates and pixel indices are small"
+    )]
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(
+        not(debug_assertions),
+        expect(
+            clippy::inline_always,
+            reason = "compiled under the dispatched CPU level so mul_add is one instruction"
+        ),
+        inline(always)
+    )]
+    fn silhouette<S: Simd>(
+        &mut self,
+        simd: S,
+        stack: &mut Vec<Plane>,
+        mask: &crate::render::lower::SilhouetteMask,
+        paint: &PaintData,
+        clip: Option<&ClipCoverage<'_>>,
+    ) {
+        let (mx0, my0) = (mask.left, mask.top);
+        let Some((x_range, y_range)) = self.mask_bounds(mx0, my0, mask.w, mask.h) else {
+            return;
+        };
+        let (x_lo, x_hi) = (x_range.start, x_range.end);
+        let (dst, space) = top(&mut *self.fb, self.space, stack.as_mut_slice());
+        let mut src = [const { MaybeUninit::<[f32; 4]>::uninit() }; SPAN_CHUNK];
+        let m_lo = usize::try_from(x_lo as i32 - mx0).unwrap_or(0);
+        for y in y_range {
+            let py = self.y0 + y;
+            let row = usize::try_from(py as i32 - my0).unwrap_or(0) * mask.w as usize;
             let cov = &mask.cov[row + m_lo..row + m_lo + (x_hi - x_lo)];
             let mut start = 0;
             while start < cov.len() {
@@ -4601,10 +4741,10 @@ impl Band<'_> {
                     end += 1;
                 }
                 if start < end {
-                    shade_run(
+                    shade_source(
                         simd,
                         &mut dst[y * self.w..(y + 1) * self.w],
-                        Run::Slice(&cov[start..end]),
+                        &cov[start..end],
                         x_lo + start..x_lo + end,
                         py,
                         self.w,
@@ -4803,6 +4943,16 @@ pub fn coverage_mask(edges: &[Edge], rule: FillRule, w: usize, h: usize) -> Vec<
 pub fn boundary_mask(edges: &[super::tiles::IntegerEdge], w: usize, h: usize) -> Vec<f32> {
     let edges = EdgeTiles::from_boundaries(edges);
     let mut mask = vec![0.0; w * h];
+    if h <= BAND_H {
+        let mut compiler = Compiler::default();
+        compiler.prepare(&edges, super::tiles::Fixed::default(), 0..h, w);
+        compiler.rows(h, |y, range, run| {
+            for (i, x) in range.enumerate() {
+                mask[y * w + x] = run.at(i);
+            }
+        });
+        return mask;
+    }
     mask.par_chunks_mut(BAND_H * w).enumerate().for_each_init(
         Compiler::default,
         |compiler, (band, slice)| {

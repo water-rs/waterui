@@ -2,6 +2,7 @@
 //! of rasterization [`Item`]s in device space.
 
 mod silhouette;
+pub use silhouette::SilhouetteMask;
 
 use cherenkov::lowering::hidden::HiddenLayers;
 use cherenkov::lowering::{Realization, shape_outline};
@@ -207,7 +208,7 @@ pub enum Item {
     /// footprint within the surface, positioned by its `left` and `top`.
     Silhouette {
         /// Completed immutable coverage, retained with its command.
-        slot: crate::render::glyph::GlyphSlot,
+        mask: Arc<silhouette::SilhouetteMask>,
         /// Premultiplied shadow colour.
         paint: PaintData,
         /// Clip applied after convolution.
@@ -3648,12 +3649,10 @@ pub fn silhouette_bytes(content: &ContentData) -> u64 {
             data.output
                 .iter()
                 .filter_map(|item| {
-                    let Item::Silhouette { slot, .. } = item else {
+                    let Item::Silhouette { mask, .. } = item else {
                         return None;
                     };
-                    slot.get().map(|mask| {
-                        u64::try_from(mask.cov.capacity() * size_of::<f32>()).unwrap_or(u64::MAX)
-                    })
+                    Some(u64::try_from(mask.cov.capacity() * size_of::<f32>()).unwrap_or(u64::MAX))
                 })
                 .sum::<u64>()
         })
@@ -3889,10 +3888,9 @@ mod tests {
             items
         };
         let items = lower((512.0, 512.0));
-        let [Item::Silhouette { slot, .. }] = items.as_slice() else {
+        let [Item::Silhouette { mask, .. }] = items.as_slice() else {
             unreachable!("one silhouette");
         };
-        let mask = slot.get().expect("mask is set");
         let (left, top) = (i64::from(mask.left), i64::from(mask.top));
         let (w, h) = (i64::from(mask.w), i64::from(mask.h));
         assert!(left >= 0 && top >= 0 && left + w <= 1024 && top + h <= 1024);

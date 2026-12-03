@@ -1372,10 +1372,12 @@ impl RasterRenderer {
     }
 
     /// Fills every glyph request's slot: cache hits resolve directly;
-    /// misses are rasterized in parallel on the worker pool, then
-    /// inserted into the cache under its byte budget.
+    /// misses are deduplicated by key, rasterized in parallel on the worker
+    /// pool with one reusable scratch per worker, and inserted into the cache
+    /// under its byte budget.
     fn resolve_glyphs(&mut self, reqs: &[lower::GlyphReq]) -> Result<(), RenderError> {
         use rayon::prelude::*;
+        use skrifa::raw::TableProvider as _;
         let mut missing = Vec::new();
         for req in reqs {
             if let Some(mask) = self.glyph_cache.get(&req.key) {
@@ -1387,22 +1389,59 @@ impl RasterRenderer {
         if missing.is_empty() {
             return Ok(());
         }
-        let fonts = &self.fonts;
+        let mut unique: Vec<&lower::GlyphReq> = Vec::with_capacity(missing.len());
+        let mut extras: Vec<(usize, &glyph::GlyphSlot)> = Vec::new();
+        let mut seen: FxHashMap<glyph::GlyphKey, usize> =
+            FxHashMap::with_capacity_and_hasher(missing.len(), rustc_hash::FxBuildHasher);
+        for req in missing {
+            match seen.entry(req.key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    let index = unique.len();
+                    entry.insert(index);
+                    unique.push(req);
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    extras.push((*entry.get(), &req.slot));
+                }
+            }
+        }
+        let mut parsed: FxHashMap<u64, (skrifa::FontRef<'_>, u16)> = FxHashMap::default();
+        for req in &unique {
+            if parsed.contains_key(&req.font) {
+                continue;
+            }
+            let font = self
+                .fonts
+                .get(&req.font)
+                .ok_or_else(|| RenderError::Font(format!("unregistered font {}", req.font)))?;
+            let font_ref = skrifa::FontRef::from_index(&font.data.data, font.data.index)
+                .map_err(|e| RenderError::Font(format!("{e}")))?;
+            let upem = font_ref
+                .head()
+                .map_err(|e| RenderError::Font(format!("head: {e}")))?
+                .units_per_em();
+            if upem == 0 {
+                return Err(RenderError::Font("zero units_per_em".into()));
+            }
+            parsed.insert(req.font, (font_ref, upem));
+        }
         let pool = &self.pool;
-        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> =
-            pool.install(|| {
-                missing
-                    .par_iter()
-                    .map(|req| {
-                        let font = fonts.get(&req.font).ok_or_else(|| {
-                            RenderError::Font(format!("unregistered font {}", req.font))
-                        })?;
-                        let mask = std::sync::Arc::new(glyph::rasterize_mask(&font.data, req)?);
-                        let _ = req.slot.set(mask.clone());
-                        Ok((req.key, mask))
-                    })
-                    .collect::<Result<Vec<_>, RenderError>>()
-            })?;
+        let masks: Vec<(glyph::GlyphKey, std::sync::Arc<glyph::GlyphMask>)> = pool.install(|| {
+            unique
+                .par_iter()
+                .map_init(glyph::GlyphScratch::default, |scratch, req| {
+                    let (font_ref, upem) = &parsed[&req.font];
+                    let mask = std::sync::Arc::new(glyph::rasterize_mask_with_scratch(
+                        font_ref, *upem, req, scratch,
+                    ));
+                    let _ = req.slot.set(mask.clone());
+                    (req.key, mask)
+                })
+                .collect()
+        });
+        for (index, slot) in extras {
+            let _ = slot.set(masks[index].1.clone());
+        }
         self.glyph_cache.insert_batch(masks);
         Ok(())
     }
