@@ -157,6 +157,7 @@ fn a_path_shadow_renders() -> Result<(), Box<dyn std::error::Error>> {
         .push(cherenkov_scene::Item::Draw(cherenkov_scene::Draw::Shadow {
             shape: cherenkov_scene::Shape::Path { path },
             blur_sigma: 4.0,
+            spread: 0.0,
             offset: [0.0; 2],
             color: cherenkov_scene::Color::new(
                 cherenkov_scene::ColorSpace::LinearP3,

@@ -189,12 +189,10 @@ impl State<'_> {
                     i += 1;
                 }
                 Command::Shadow { shape, shadow } => {
-                    if shadow.spread != 0.0 {
-                        return Err(CaptureError::Unsupported("shadow spread"));
-                    }
                     items.push(Item::Draw(Draw::Shadow {
                         shape: Self::shape(shape)?.0,
                         blur_sigma: shadow.sigma,
+                        spread: shadow.spread,
                         offset: [shadow.offset.x, shadow.offset.y],
                         color: color(&shadow.color),
                     }));
