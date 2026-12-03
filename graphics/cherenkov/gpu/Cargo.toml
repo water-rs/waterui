@@ -30,7 +30,7 @@ wgpu = { workspace = true, features = ["vulkan"] }
 [dependencies]
 filtrate = { version = "0.2.1", path = "../../filtrate" }
 filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
-cherenkov = { version = "0.1.0", path = ".." }
+cherenkov = { version = "0.1.0", path = "..", features = ["colr"] }
 cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
 wgpu.workspace = true
 pollster = "1.0"

@@ -13,6 +13,7 @@ categories = ["graphics", "rendering"]
 [features]
 workers = []
 testing = []
+colr = ["cherenkov-record/colr"]
 
 [dependencies]
 arc-swap = "1"
