@@ -249,8 +249,8 @@ schemars = { version = "1.2", features = ["derive"] }
 smallvec = "1.16"
 # `default-features = false` keeps `waterui-core --no-default-features` free of
 # `nami/timer` (`async-io`, `polling`, `rustix`); `derive` is a `no_std` proc-macro.
-nami = { version = "0.13", default-features = false, features = ["derive"] }
-nami-core = "0.5"
+nami = { version = "0.14", default-features = false, features = ["derive"] }
+nami-core = "0.6"
 # The 2D engine WaterUI's self-drawn content records and renders through
 # (water-rs/hydrolysis#205, water-rs/waterui#1449): recording, resource
 # registration, the layer tree and GPU content. The whole `cherenkov` family
@@ -294,8 +294,8 @@ waterui-navigation = { version = "0.5.1", path = "components/foundation/navigati
 waterui-webview = { version = "0.5.1", path = "components/platform/webview" }
 waterui-widgets = { version = "0.5.1", path = "components/platform/widgets" }
 waterui-chromium = { version = "0.5.1", path = "components/platform/chromium" }
-waterui-browser-cef = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
-waterui-browser-wpe = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "main", default-features = false }
+waterui-browser-cef = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "deps/nami-0-14", default-features = false }
+waterui-browser-wpe = { version = "0.1.0", git = "https://github.com/water-rs/browsers", branch = "deps/nami-0-14", default-features = false }
 wgpu-external-frame = "0.4.0"
 waterui-icon = { version = "0.5.1", path = "components/foundation/icon" }
 waterui-icons-material-icon = { version = "0.5.1", path = "components/icon/material" }
@@ -683,14 +683,9 @@ lto = "thin"
 # xcb 1.7.0 still builds with vulnerable quick-xml 0.30. Upstream has migrated
 # to quick-xml 0.41, but has not released that change yet.
 [patch.crates-io]
-# `SignalExt` derived signals capture only their source (water-rs/nami#77),
-# which generic containers and modifiers need; unreleased.
-nami = { git = "https://github.com/water-rs/nami", branch = "main" }
-nami-core = { git = "https://github.com/water-rs/nami", branch = "main" }
-nami-derive = { git = "https://github.com/water-rs/nami", branch = "main" }
 # The macro contract snapshots name a dependency's source as a registry path;
-# this normalizes a git checkout of the same package, such as the nami patch
-# above, to that form (dtolnay/trybuild has no such normalization).
+# this normalizes a git checkout of the same package, such as the git patches
+# in this table, to that form (dtolnay/trybuild has no such normalization).
 trybuild = { git = "https://github.com/lexoliu/trybuild", branch = "normalize-git-checkouts" }
 shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
 # Extracted crates on crates.io (waterui-chart #188, …) depend on the
@@ -742,7 +737,7 @@ waterui-watcher-set = { path = "utils/watcher-set" }
 # once a release has these changes.
 hydrolysis = { path = "backends/hydrolysis" }
 hydrolysis-style = { path = "backends/hydrolysis-style" }
-hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "main" }
+hydrolysis-m3 = { git = "https://github.com/water-rs/hydrolysis-m3", branch = "deps/nami-0-14" }
 # The waterkit family follows waterkit's `dev` so the framework consumes its
 # unreleased changes; the patches apply only while the `[workspace.dependencies]`
 # requirements admit `dev`'s version (0.3). Every waterkit crate the
@@ -811,10 +806,10 @@ wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame",
 
 # Split component repositories, the waterkit family and suiteki follow their
 # `main` branch; `Cargo.lock` records the exact commit.
-waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "main" }
-waterui-chart = { git = "https://github.com/water-rs/chart", branch = "main" }
-waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "main" }
-waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "main" }
+waterui-barcode = { git = "https://github.com/water-rs/barcode", branch = "deps/nami-0-14" }
+waterui-chart = { git = "https://github.com/water-rs/chart", branch = "deps/nami-0-14" }
+waterui-map-gpu = { git = "https://github.com/water-rs/map-gpu", branch = "deps/nami-0-14" }
+waterui-video-gpu = { git = "https://github.com/water-rs/video-gpu", branch = "deps/nami-0-14" }
 waterui-particle = { git = "https://github.com/water-rs/particle", branch = "main" }
 waterui-image = { git = "https://github.com/water-rs/image", branch = "main" }
 waterui-svg = { git = "https://github.com/water-rs/svg", branch = "main" }
@@ -838,9 +833,9 @@ waterkit-video-core = { git = "https://github.com/water-rs/waterkit", branch = "
 waterkit-video-processing = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-video-player = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", branch = "main" }
-waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
+waterui-math = { git = "https://github.com/water-rs/math", branch = "deps/nami-0-14" }
 # suiteki 0.1.1 on crates.io implements nami-core 0.3's `Signal`; suiteki's
-# `dev` implements 0.5's (water-rs/suiteki#29). Drop once a release carries
+# `main` implements 0.6's (water-rs/suiteki#35). Drop once a release carries
 # it.
 suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
 # `homedir` (via axoupdater) pins `windows` 0.61 — inside gpu-allocator's

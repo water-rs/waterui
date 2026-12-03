@@ -45,7 +45,7 @@ wasm-bindgen-test = "0.3"
 
 [dev-dependencies]
 cherenkov-oracle = { path = "oracle" }
-nami = { version = "0.13", default-features = false, features = ["std", "kurbo"] }
+nami = { version = "0.14", default-features = false, features = ["std", "kurbo"] }
 
 [lints]
 workspace = true
