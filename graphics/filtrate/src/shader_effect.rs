@@ -712,7 +712,7 @@ impl Effect for ShaderEffect {
         let uniforms = pipeline.uniforms.select(
             input.device(),
             input.queue(),
-            uniform_words(&self.animator, input, output).to_vec(),
+            &uniform_words(&self.animator, input, output),
             sequence,
         );
         let input_view = pipeline.views.view(input.texture(), sequence);
