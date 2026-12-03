@@ -30,7 +30,7 @@ wgpu = { workspace = true, features = ["vulkan"] }
 [dependencies]
 filtrate = { version = "0.2.1", path = "../../filtrate" }
 filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
-cherenkov = { version = "0.1.0", path = ".." }
+cherenkov = { version = "0.1.0", path = "..", features = ["colr"] }
 cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
 wgpu.workspace = true
 pollster = "1.0"
@@ -71,6 +71,8 @@ objc2-core-video = { version = "0.3", default-features = false, features = ["std
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-quartz-core", "NSResponder", "NSView", "NSWindow", "NSGraphics", "objc2-core-foundation"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGPath"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "CAShapeLayer"] }
 
 [target.'cfg(all(target_vendor = "apple", not(target_os = "macos")))'.dependencies]
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "objc2-quartz-core", "UIResponder", "UIView"] }
