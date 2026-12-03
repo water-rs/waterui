@@ -12,8 +12,11 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::F2Dot14;
 
+use crate::render::coverage::{Compiler, Run};
 use crate::render::lower::GlyphReq;
-use crate::render::raster::{Edge, coverage_mask};
+use crate::render::raster::{BAND_H, Edge};
+use crate::render::tiles::{Boundary, IntegerEdge};
+use crate::render::topology::Sweep;
 use cherenkov::{FontData, RenderError};
 
 /// A glyph cache key.
@@ -34,7 +37,8 @@ pub struct GlyphKey {
 }
 
 /// A rasterized coverage mask: `w * h` cells anchored at `left`/`top`
-/// relative to the glyph's integer device origin.
+/// relative to the glyph's integer device origin, stored as compact 8-bit
+/// coverage (`0..=255` mapping linearly to `0.0..=1.0`).
 #[derive(Debug)]
 pub struct GlyphMask {
     /// Mask's left edge offset from the integer origin.
@@ -46,7 +50,7 @@ pub struct GlyphMask {
     /// Mask height in cells.
     pub h: u32,
     /// Coverage, `w * h` cells.
-    pub cov: Vec<f32>,
+    pub cov: Box<[u8]>,
 }
 
 /// A resolved glyph mask awaiting the band pass.
@@ -104,7 +108,7 @@ impl GlyphCache {
             if self.map.contains_key(&key) {
                 continue;
             }
-            let bytes = u64::from(mask.w) * u64::from(mask.h) * 4;
+            let bytes = u64::from(mask.w) * u64::from(mask.h);
             if bytes > self.budget {
                 continue;
             }
@@ -127,9 +131,8 @@ pub fn outline(
     let Some(glyph) = outlines.get(skrifa::GlyphId::new(id)) else {
         return Ok(None);
     };
-    let mut pen = PathPen {
-        path: kurbo::BezPath::new(),
-    };
+    let mut path = kurbo::BezPath::new();
+    let mut pen = PathPen { path: &mut path };
     glyph
         .draw(
             DrawSettings::unhinted(
@@ -139,7 +142,7 @@ pub fn outline(
             &mut pen,
         )
         .map_err(|e| RenderError::Font(format!("glyph {id}: {e}")))?;
-    Ok(Some(pen.path))
+    Ok(Some(path))
 }
 
 /// A per-glyph transform must be finite and invertible.
@@ -293,12 +296,12 @@ pub fn glyph_key(run: &GlyphRun, glyph: u32, subpixel: (f32, f32), transform: Af
     }
 }
 
-/// An [`OutlinePen`] collecting a glyph outline into a `kurbo::BezPath`.
-struct PathPen {
-    path: kurbo::BezPath,
+/// An [`OutlinePen`] collecting a glyph outline into a reusable `kurbo::BezPath`.
+struct PathPen<'a> {
+    path: &'a mut kurbo::BezPath,
 }
 
-impl OutlinePen for PathPen {
+impl OutlinePen for PathPen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         self.path.move_to((f64::from(x), f64::from(y)));
     }
@@ -327,50 +330,163 @@ impl OutlinePen for PathPen {
     }
 }
 
+/// Reusable per-worker scratch for parallel glyph mask rasterization.
+/// One instance lives per Rayon worker across an entire `resolve_glyphs`
+/// batch, avoiding per-glyph heap allocations and nested Rayon dispatch.
+#[derive(Default)]
+pub struct GlyphScratch {
+    location: Vec<F2Dot14>,
+    path: kurbo::BezPath,
+    edges: Vec<Edge>,
+    raw: Vec<IntegerEdge>,
+    boundaries: Vec<Boundary>,
+    sweep: Sweep,
+    compiler: Compiler,
+}
+
+/// Quantizes coverage in `[0.0, 1.0]` to an 8-bit mask texel without a libm
+/// `roundf` call.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::suboptimal_flops,
+    reason = "clamped non-negative value lies in 0.5..=255.5; avoids software FMA and roundf libcalls"
+)]
+fn quantize_u8(c: f32) -> u8 {
+    (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
 /// An empty mask (missing glyph, empty outline).
-const fn empty() -> GlyphMask {
+fn empty() -> GlyphMask {
     GlyphMask {
         left: 0,
         top: 0,
         w: 0,
         h: 0,
-        cov: Vec::new(),
+        cov: Box::new([]),
     }
 }
 
-/// Rasterizes one glyph's coverage mask, like the GPU's
-/// `glyph::rasterize`: the outline is drawn at `Size::unscaled` in font
-/// units, y flipped, scaled by `size / upem`, transformed by the run's
-/// 2x2, offset by the quantized subpixel, and flattened to 0.05 device
-/// px before exact-area accumulation over the glyph's own bbox.
+/// Compiles mask-space edges in `scratch` into visible boundaries and
+/// rasterizes them band-by-band into a compact 8-bit `w * h` mask.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::suboptimal_flops,
+    reason = "shifted mask coordinates are >= 1.0 and small; avoids software FMA and roundf libcalls"
+)]
+fn rasterize_edges_u8(
+    scratch: &mut GlyphScratch,
+    left: i32,
+    top: i32,
+    w: usize,
+    h: usize,
+) -> Box<[u8]> {
+    let (ox, oy) = (left as f32, top as f32);
+    scratch.raw.clear();
+    for e in &mut scratch.edges {
+        e.x0 -= ox;
+        e.x1 -= ox;
+        e.y0 -= oy;
+        e.y1 -= oy;
+        let at = |v: f32| (f64::from(v) * 65536.0 + 0.5) as i64;
+        scratch
+            .raw
+            .push(IntegerEdge::new(at(e.x0), at(e.y0), at(e.x1), at(e.y1)));
+    }
+    scratch.boundaries.clear();
+    if cherenkov::lowering::proves_disjoint(&scratch.edges) {
+        scratch.boundaries.extend(
+            scratch
+                .raw
+                .iter()
+                .copied()
+                .filter(|e| e.top < e.bottom)
+                .map(Boundary::new),
+        );
+    } else {
+        scratch
+            .sweep
+            .compile(&scratch.raw, cherenkov::FillRule::NonZero);
+        scratch
+            .boundaries
+            .extend(scratch.sweep.output.iter().map(|visible| {
+                let mut e = scratch.raw[visible.source];
+                if (e.y0 < e.y1) != (visible.sign > 0) {
+                    std::mem::swap(&mut e.x0, &mut e.x1);
+                    std::mem::swap(&mut e.y0, &mut e.y1);
+                }
+                e.top = visible.top;
+                e.bottom = visible.bottom;
+                Boundary::new(e)
+            }));
+    }
+    let mut mask = vec![0u8; w * h];
+    for y0 in (0..h).step_by(BAND_H) {
+        let rows = (h - y0).min(BAND_H);
+        scratch
+            .compiler
+            .prepare_boundaries(&scratch.boundaries, y0..y0 + rows, w);
+        scratch.compiler.rows(rows, |y, range, run| {
+            let row = &mut mask[(y0 + y) * w..(y0 + y + 1) * w];
+            match run {
+                Run::Uniform(u) => {
+                    let q = quantize_u8(u.0);
+                    if q != 0 {
+                        row[range].fill(q);
+                    }
+                }
+                _ => {
+                    for (i, x) in range.enumerate() {
+                        row[x] = quantize_u8(run.at(i));
+                    }
+                }
+            }
+        });
+    }
+    mask.into_boxed_slice()
+}
+
+/// Rasterizes one glyph's compact 8-bit coverage mask using reusable worker
+/// scratch, without nested parallelism or a throwaway `EdgeTiles` tree.
+///
+/// The outline is drawn at `Size::unscaled` in font units, y flipped, scaled
+/// by `size / upem`, transformed by the run's 2x2, offset by the subpixel
+/// position, flattened to 0.05 device px, and integrated over the glyph's own
+/// bbox.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
     clippy::many_single_char_names,
     reason = "glyph mask coordinates are small; a/b/c/d/m are affine names"
 )]
-pub fn rasterize_mask(font: &FontData, req: &GlyphReq) -> Result<GlyphMask, RenderError> {
-    let font_ref = skrifa::FontRef::from_index(&font.data, font.index)
-        .map_err(|e| RenderError::Font(format!("{e}")))?;
-    let upem = font_ref
-        .head()
-        .map_err(|e| RenderError::Font(format!("head: {e}")))?
-        .units_per_em();
+pub fn rasterize_mask_with_scratch(
+    font_ref: &skrifa::FontRef<'_>,
+    upem: u16,
+    req: &GlyphReq,
+    scratch: &mut GlyphScratch,
+) -> GlyphMask {
     let outlines = font_ref.outline_glyphs();
     let Some(outline) = outlines.get(skrifa::GlyphId::new(req.glyph_id)) else {
-        return Ok(empty());
+        return empty();
     };
-    let location: Vec<F2Dot14> = req.coords.iter().map(|c| F2Dot14::from_bits(*c)).collect();
+    scratch.location.clear();
+    if !req.coords.is_empty() {
+        scratch
+            .location
+            .extend(req.coords.iter().map(|c| F2Dot14::from_bits(*c)));
+    }
+    scratch.path.truncate(0);
     let mut pen = PathPen {
-        path: kurbo::BezPath::new(),
+        path: &mut scratch.path,
     };
     let settings = DrawSettings::unhinted(
         skrifa::instance::Size::unscaled(),
-        skrifa::instance::LocationRef::new(&location),
+        skrifa::instance::LocationRef::new(&scratch.location),
     );
-    if outline.draw(settings, &mut pen).is_err() || pen.path.is_empty() {
-        return Ok(empty());
+    if outline.draw(settings, &mut pen).is_err() || scratch.path.is_empty() {
+        return empty();
     }
     // Font units to device pixels: y flips, scale is size per em, then
     // the run's transform's linear part.
@@ -386,7 +502,7 @@ pub fn rasterize_mask(font: &FontData, req: &GlyphReq) -> Result<GlyphMask, Rend
     ]) * Affine::scale_non_uniform(scale, -scale);
     let (fx, fy) = req.subpixel;
     let offset = Vec2::new(f64::from(fx), f64::from(fy));
-    let mut edges: Vec<Edge> = Vec::new();
+    scratch.edges.clear();
     let mut bbox = kurbo::Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut last = Point::ORIGIN;
     let mut start = Point::ORIGIN;
@@ -397,7 +513,7 @@ pub fn rasterize_mask(font: &FontData, req: &GlyphReq) -> Result<GlyphMask, Rend
         let a = m * p0 + offset;
         let b = m * p1 + offset;
         bbox = bbox.union_pt(a).union_pt(b);
-        edges.push(Edge {
+        scratch.edges.push(Edge {
             x0: a.x as f32,
             y0: a.y as f32,
             x1: b.x as f32,
@@ -405,7 +521,7 @@ pub fn rasterize_mask(font: &FontData, req: &GlyphReq) -> Result<GlyphMask, Rend
         });
     };
     // Every subpath is closed: an open contour is closed implicitly.
-    kurbo::flatten(&pen.path, 0.05 / scale.max(1e-6), |el| match el {
+    kurbo::flatten(&scratch.path, 0.05 / scale.max(1e-6), |el| match el {
         PathEl::MoveTo(p) => {
             line(last, start);
             start = p;
@@ -422,30 +538,22 @@ pub fn rasterize_mask(font: &FontData, req: &GlyphReq) -> Result<GlyphMask, Rend
         }
     });
     line(last, start);
-    if edges.is_empty() || bbox.width() <= 0.0 || bbox.height() <= 0.0 {
-        return Ok(empty());
+    if scratch.edges.is_empty() || bbox.width() <= 0.0 || bbox.height() <= 0.0 {
+        return empty();
     }
     let left = bbox.x0.floor() as i32 - 1;
     let top = bbox.y0.floor() as i32 - 1;
     let right = bbox.x1.ceil() as i32 + 1;
     let bottom = bbox.y1.ceil() as i32 + 1;
     let (w, h) = ((right - left) as usize, (bottom - top) as usize);
-    // Rasterize in mask space.
-    let (ox, oy) = (left as f32, top as f32);
-    for e in &mut edges {
-        e.x0 -= ox;
-        e.x1 -= ox;
-        e.y0 -= oy;
-        e.y1 -= oy;
-    }
-    let cov = coverage_mask(&edges, cherenkov::FillRule::NonZero, w, h);
-    Ok(GlyphMask {
+    let cov = rasterize_edges_u8(scratch, left, top, w, h);
+    GlyphMask {
         left,
         top,
         w: w as u32,
         h: h as u32,
         cov,
-    })
+    }
 }
 
 #[cfg(test)]
@@ -466,14 +574,26 @@ mod budget_tests {
             top: 0,
             w: 2,
             h: 2,
-            cov: vec![1.0; 4],
+            cov: vec![255u8; 4].into_boxed_slice(),
         });
-        let mut cache = GlyphCache::new(16);
+        let mut cache = GlyphCache::new(4);
         cache.insert_batch(vec![(key, mask.clone()), (key, mask.clone())]);
-        assert_eq!(cache.bytes(), 16);
-        cache.set_budget(8);
+        assert_eq!(cache.bytes(), 4);
+        cache.set_budget(2);
         assert_eq!(cache.bytes(), 0);
         cache.insert_batch(vec![(key, mask)]);
         assert_eq!(cache.bytes(), 0);
+    }
+
+    #[test]
+    fn quantize_u8_matches_rounded_unit_interval() {
+        assert_eq!(quantize_u8(-0.1), 0);
+        assert_eq!(quantize_u8(0.0), 0);
+        assert_eq!(quantize_u8(1.0), 255);
+        assert_eq!(quantize_u8(1.5), 255);
+        for v in 0..=255u8 {
+            let f = f32::from(v) / 255.0;
+            assert_eq!(quantize_u8(f), v);
+        }
     }
 }

@@ -16,7 +16,7 @@ use cherenkov::FillRule;
 
 #[cfg(test)]
 use super::tiles::IntegerEdge;
-use super::tiles::{EdgeTiles, Fixed, ONE};
+use super::tiles::{Boundary, EdgeTiles, Fixed, ONE};
 
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,21 @@ impl Source for &[f32] {
     }
     fn at(self, i: usize) -> f32 {
         self[i]
+    }
+    fn full(self) -> bool {
+        false
+    }
+    fn slice(self, range: Range<usize>) -> Self {
+        &self[range]
+    }
+}
+
+impl Source for &[u8] {
+    fn check_len(self, len: usize) {
+        assert_eq!(self.len(), len, "composite coverage length mismatch");
+    }
+    fn at(self, i: usize) -> f32 {
+        f32::from(self[i]) * (1.0 / 255.0)
     }
     fn full(self) -> bool {
         false
@@ -98,6 +113,7 @@ pub enum Run<'a> {
     Uniform(Uniform),
     Samples(Samples<'a>),
     Slice(&'a [f32]),
+    Bytes(&'a [u8]),
 }
 
 impl Run<'_> {
@@ -106,6 +122,7 @@ impl Run<'_> {
             Self::Uniform(c) => c.at(i),
             Self::Samples(c) => c.at(i),
             Self::Slice(c) => c.at(i),
+            Self::Bytes(c) => c.at(i),
         }
     }
     pub fn slice(self, range: Range<usize>) -> Self {
@@ -113,6 +130,7 @@ impl Run<'_> {
             Self::Uniform(c) => Self::Uniform(c),
             Self::Samples(c) => Self::Samples(c.slice(range)),
             Self::Slice(c) => Self::Slice(c.slice(range)),
+            Self::Bytes(c) => Self::Bytes(c.slice(range)),
         }
     }
 }
@@ -334,6 +352,28 @@ pub struct Compiler {
     verticals: Table<Vertical>,
 }
 
+trait BoundarySource {
+    fn visit_range(&self, top: i64, bottom: i64, emit: impl FnMut(Boundary));
+}
+
+impl BoundarySource for EdgeTiles {
+    #[inline]
+    fn visit_range(&self, top: i64, bottom: i64, emit: impl FnMut(Boundary)) {
+        self.visit(top, bottom, emit);
+    }
+}
+
+impl BoundarySource for [Boundary] {
+    #[inline]
+    fn visit_range(&self, top: i64, bottom: i64, mut emit: impl FnMut(Boundary)) {
+        for &edge in self {
+            if edge.top() < bottom && edge.bottom > top {
+                emit(edge);
+            }
+        }
+    }
+}
+
 impl Compiler {
     /// Allocated compiler scratch, including row cells and edge selection.
     pub const fn heap_bytes(&self) -> u64 {
@@ -390,6 +430,28 @@ impl Compiler {
     }
 
     /// Query only visible intervals intersecting the actual translated rows.
+    pub fn prepare(&mut self, source: &EdgeTiles, offset: Fixed, rows: Range<usize>, width: usize) {
+        self.prepare_with(
+            source,
+            source.vertical_capacity(rows.len() > 16),
+            offset,
+            rows,
+            width,
+        );
+    }
+
+    /// Rasterize a transient boundary slice directly without building an
+    /// [`EdgeTiles`] allocation or interval index.
+    pub fn prepare_boundaries(
+        &mut self,
+        boundaries: &[Boundary],
+        rows: Range<usize>,
+        width: usize,
+    ) {
+        let verticals = boundaries.iter().filter(|b| b.slope == 0.0).count();
+        self.prepare_with(boundaries, verticals, Fixed::default(), rows, width);
+    }
+
     #[expect(
         clippy::cast_possible_wrap,
         clippy::cast_precision_loss,
@@ -398,8 +460,15 @@ impl Compiler {
         clippy::suboptimal_flops,
         reason = "surface dimensions fit u16; band-local ordinates fit i32"
     )]
-    pub fn prepare(&mut self, source: &EdgeTiles, offset: Fixed, rows: Range<usize>, width: usize) {
-        self.reserve(width, source.vertical_capacity(rows.len() > 16), rows.len());
+    fn prepare_with<S: BoundarySource + ?Sized>(
+        &mut self,
+        source: &S,
+        vertical_capacity: usize,
+        offset: Fixed,
+        rows: Range<usize>,
+        width: usize,
+    ) {
+        self.reserve(width, vertical_capacity, rows.len());
         #[cfg(not(feature = "bounded-bins"))]
         self.verticals.clear();
         for cells in &mut self.cells[..rows.len()] {
@@ -408,7 +477,7 @@ impl Compiler {
         let [ox, oy] = offset.units();
         let top = rows.start as i64 * ONE;
         let bottom = rows.end as i64 * ONE;
-        source.visit(top - oy, bottom - oy, |edge| {
+        source.visit_range(top - oy, bottom - oy, |edge| {
             let ya = (edge.top() + oy).max(top);
             let yb = (edge.bottom + oy).min(bottom);
             let dir = edge.sign();
@@ -470,7 +539,7 @@ impl Compiler {
             deposit(edge);
         }
         #[cfg(feature = "bounded-bins")]
-        source.visit(top - oy, bottom - oy, |edge| {
+        source.visit_range(top - oy, bottom - oy, |edge| {
             if edge.slope == 0.0 && edge.x + (ox as f64) < width as f64 * 65536.0 {
                 deposit(&Vertical {
                     x: (edge.x + ox as f64) as i64,
@@ -805,6 +874,17 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn u8_coverage_source_endpoints_and_scale_are_exact() {
+        let all: [u8; 256] = std::array::from_fn(|i| u8::try_from(i).unwrap());
+        let src: &[u8] = &all;
+        assert_eq!(src.at(0), 0.0);
+        assert_eq!(src.at(255), 1.0);
+        for (i, &value) in all.iter().enumerate() {
+            assert!((src.at(i) - f32::from(value) / 255.0).abs() <= 1e-7);
         }
     }
 }
