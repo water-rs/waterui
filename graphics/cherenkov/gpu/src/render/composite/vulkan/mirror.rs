@@ -63,7 +63,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use ash::vk;
 use rustc_hash::FxHashMap;
 
-use super::Eligible;
+use super::{Access, Eligible};
+use crate::render::composite::plan::{ByRegionBarrier, Ordering as TileOrdering};
 use crate::render::shaders::spirv;
 
 use crate::render::bindings::{
@@ -270,6 +271,16 @@ enum Rendering {
     Khr(ash::khr::dynamic_rendering::Device),
 }
 
+/// How in-pass by-region barriers are recorded under
+/// `VK_KHR_dynamic_rendering_local_read`: `vkCmdPipelineBarrier2` when
+/// `synchronization2` is enabled (core 1.3 or `VK_KHR_synchronization2`),
+/// otherwise Vulkan 1.0 `vkCmdPipelineBarrier`.
+enum Barrier {
+    Sync2Core,
+    Sync2Khr(ash::khr::synchronization2::Device),
+    Legacy,
+}
+
 /// The executor's mirror of the engine's bind groups, pipeline layout
 /// and pipelines, plus the transient attachments it owns.
 ///
@@ -277,6 +288,7 @@ enum Rendering {
 pub struct Mirror {
     device: ash::Device,
     rendering: Rendering,
+    barrier: Barrier,
     local_read: ash::khr::dynamic_rendering_local_read::Device,
     /// The eligibility the mirror was built on, which carries the
     /// device's lazily allocated memory types.
@@ -348,9 +360,9 @@ impl Mirror {
             return Err(MirrorError::NotVulkan);
         };
         let vk_device = raw.raw_device().clone();
-        let has_khr_dynamic_rendering = raw
-            .enabled_device_extensions()
-            .contains(&ash::khr::dynamic_rendering::NAME);
+        let enabled_exts = raw.enabled_device_extensions();
+        let has_khr_dynamic_rendering = enabled_exts.contains(&ash::khr::dynamic_rendering::NAME);
+        let has_khr_sync2 = enabled_exts.contains(&ash::khr::synchronization2::NAME);
         drop(raw);
 
         let rendering = if api_version >= vk::make_api_version(0, 1, 3, 0) {
@@ -364,6 +376,15 @@ impl Mirror {
                 "vkCmdBeginRendering",
                 vk::Result::ERROR_EXTENSION_NOT_PRESENT,
             ));
+        };
+        let barrier = if api_version >= vk::make_api_version(0, 1, 3, 0) {
+            Barrier::Sync2Core
+        } else if has_khr_sync2 {
+            Barrier::Sync2Khr(ash::khr::synchronization2::Device::new(
+                &instance, &vk_device,
+            ))
+        } else {
+            Barrier::Legacy
         };
         let local_read = ash::khr::dynamic_rendering_local_read::Device::new(&instance, &vk_device);
 
@@ -386,6 +407,7 @@ impl Mirror {
         Ok(Self {
             device: vk_device,
             rendering,
+            barrier,
             local_read,
             eligible,
             modules: built.modules,
@@ -406,6 +428,12 @@ impl Mirror {
     #[must_use]
     pub const fn device(&self) -> &ash::Device {
         &self.device
+    }
+
+    /// The planner ordering tier this mirror's device supports.
+    #[must_use]
+    pub const fn ordering(&self) -> TileOrdering {
+        self.eligible.ordering()
     }
 
     /// The pipeline layout every tile draw binds its sets to.
@@ -529,9 +557,7 @@ impl Mirror {
             .values()
             .filter(|entry| entry.used)
             .flat_map(|entry| entry.slots.iter())
-            // SAFETY: each `slot.memory` was allocated on
-            // `self.device` by this mirror and is live.
-            .map(|slot| unsafe { self.device.get_device_memory_commitment(slot.memory) })
+            .map(|slot| self.slot_committed_bytes(slot))
             .sum()
     }
 
@@ -572,10 +598,21 @@ impl Mirror {
         self.attachments
             .values()
             .flat_map(|entry| entry.slots.iter())
-            // SAFETY: each `slot.memory` was allocated on
-            // `self.device` by this mirror and is live.
-            .map(|slot| unsafe { self.device.get_device_memory_commitment(slot.memory) })
+            .map(|slot| self.slot_committed_bytes(slot))
             .sum()
+    }
+
+    fn slot_committed_bytes(&self, slot: &Slot) -> u64 {
+        if !self.eligible.is_lazy() {
+            // `vkGetDeviceMemoryCommitment` requires `LAZILY_ALLOCATED` memory
+            // (`VUID-vkGetDeviceMemoryCommitment-memory-00690`); validation-layer
+            // test overrides on non-tile GPUs use ordinary `DEVICE_LOCAL` memory,
+            // which is fully committed up front.
+            return slot.size;
+        }
+        // SAFETY: `slot.memory` was allocated on `self.device` from a
+        // `LAZILY_ALLOCATED` memory type and is live.
+        unsafe { self.device.get_device_memory_commitment(slot.memory) }
     }
 
     /// Retires attachment sizes this frame did not use, so animated
@@ -1098,14 +1135,19 @@ impl Mirror {
                 }
             })
             .collect();
-        // Rasterization-order attachment access is the guarantee that
-        // makes a draw's read of its own slot see the fragments of
-        // earlier draws — and of earlier primitives of the same draw —
-        // at the same pixel, which is Metal's raster-order group.
+        // Under `Access::PerPixel`, rasterization-order attachment access
+        // orders reads and writes to the same pixel across primitives and
+        // draws without barriers. Under `Access::PerDraw`, the device does not
+        // enable that feature — setting the flag would violate
+        // `VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06463` —
+        // and explicit by-region barriers supply the ordering instead (#2570).
+        let blend_flags = if self.eligible.access() == Access::PerPixel {
+            vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT
+        } else {
+            vk::PipelineColorBlendStateCreateFlags::empty()
+        };
         let blend = vk::PipelineColorBlendStateCreateInfo::default()
-            .flags(
-                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
-            )
+            .flags(blend_flags)
             .attachments(&attachments);
         let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
         let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
@@ -1167,6 +1209,82 @@ impl Mirror {
             Rendering::Core => unsafe { self.device.cmd_end_rendering(cb) },
             // SAFETY: the caller's contract.
             Rendering::Khr(khr) => unsafe { khr.cmd_end_rendering(cb) },
+        }
+    }
+
+    /// Records a framebuffer-local by-region barrier inside an active
+    /// `vkCmdBeginRendering` scope (`VK_KHR_dynamic_rendering_local_read`, #2570).
+    ///
+    /// # Safety
+    /// `cb` must be recording inside a rendering scope opened on a device with
+    /// `dynamicRenderingLocalRead` enabled.
+    pub unsafe fn by_region_barrier(&self, cb: vk::CommandBuffer, barrier: ByRegionBarrier) {
+        if !barrier.any() {
+            return;
+        }
+        match &self.barrier {
+            Barrier::Sync2Core | Barrier::Sync2Khr(_) => {
+                let mut barriers = [vk::MemoryBarrier2::default(); 2];
+                let mut count = 0;
+                if barrier.raw {
+                    barriers[count] = vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .src_access_mask(vk::AccessFlags2::COLOR_ATTACHMENT_WRITE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .dst_access_mask(vk::AccessFlags2::INPUT_ATTACHMENT_READ);
+                    count += 1;
+                }
+                if barrier.war {
+                    barriers[count] = vk::MemoryBarrier2::default()
+                        .src_stage_mask(vk::PipelineStageFlags2::FRAGMENT_SHADER)
+                        .src_access_mask(vk::AccessFlags2::NONE)
+                        .dst_stage_mask(vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT)
+                        .dst_access_mask(vk::AccessFlags2::NONE);
+                    count += 1;
+                }
+                let dep = vk::DependencyInfo::default()
+                    .dependency_flags(vk::DependencyFlags::BY_REGION)
+                    .memory_barriers(&barriers[..count]);
+                match &self.barrier {
+                    // SAFETY: the caller's contract; `dep` and `barriers` live across the call.
+                    Barrier::Sync2Core => unsafe { self.device.cmd_pipeline_barrier2(cb, &dep) },
+                    // SAFETY: the caller's contract; `dep` and `barriers` live across the call.
+                    Barrier::Sync2Khr(khr) => unsafe { khr.cmd_pipeline_barrier2(cb, &dep) },
+                    Barrier::Legacy => unreachable!(),
+                }
+            }
+            Barrier::Legacy => {
+                let mut src_stage = vk::PipelineStageFlags::empty();
+                let mut dst_stage = vk::PipelineStageFlags::empty();
+                let mut mem = [vk::MemoryBarrier::default(); 1];
+                let mem_count = if barrier.raw {
+                    src_stage |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+                    dst_stage |= vk::PipelineStageFlags::FRAGMENT_SHADER;
+                    mem[0] = vk::MemoryBarrier::default()
+                        .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                        .dst_access_mask(vk::AccessFlags::INPUT_ATTACHMENT_READ);
+                    1
+                } else {
+                    0
+                };
+                if barrier.war {
+                    src_stage |= vk::PipelineStageFlags::FRAGMENT_SHADER;
+                    dst_stage |= vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+                }
+                // SAFETY: the caller's contract; only framebuffer-space stages
+                // and `BY_REGION` are passed inside the rendering scope.
+                unsafe {
+                    self.device.cmd_pipeline_barrier(
+                        cb,
+                        src_stage,
+                        dst_stage,
+                        vk::DependencyFlags::BY_REGION,
+                        &mem[..mem_count],
+                        &[],
+                        &[],
+                    );
+                }
+            }
         }
     }
 

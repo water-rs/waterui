@@ -274,6 +274,9 @@ pub struct GpuConfig {
     /// Per-engine route override for the internal differential harness.
     #[cfg(test)]
     pub(crate) coverage_route: Option<render::CoverageRoute>,
+    /// Per-engine Vulkan tile-ordering override for validation-layer tests.
+    #[cfg(all(test, unix, not(target_vendor = "apple")))]
+    pub(crate) vulkan_tile_override: Option<render::VulkanTileOverride>,
     /// Uses an existing host device. Handles must share one creation chain.
     /// Device limits and enabled features govern engine capabilities.
     pub device: Option<interop::SharedDevice>,
@@ -339,6 +342,8 @@ impl Default for GpuConfig {
         Self {
             #[cfg(test)]
             coverage_route: None,
+            #[cfg(all(test, unix, not(target_vendor = "apple")))]
+            vulkan_tile_override: None,
             device: None,
             backends: REQUIRED_BACKEND
                 .map_or_else(wgpu::Backends::all, |required| required.backends),

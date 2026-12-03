@@ -74,6 +74,11 @@ pub enum Materialization {
     /// between passes, so no draw may read what an earlier draw of the
     /// same pass wrote and no epoch can form.
     Ordering,
+    /// Under [`crate::render::composite::plan::Ordering::LocalReadByRegion`],
+    /// the epoch's explicit by-region barriers cost more than the
+    /// intermediate memory traffic and pass switches they would save, so
+    /// the image stays materialized (#2570).
+    BarrierCost,
     /// This target has no tile executor at all, so the frame is never
     /// planned and every logical image is materialized (issue #2549).
     NoExecutor,
@@ -81,14 +86,12 @@ pub enum Materialization {
     /// with the capabilities it needs, so the engine installed none and
     /// the frame is never planned.
     ///
-    /// On Vulkan the executor needs a rendering scope's colour
-    /// attachments to be readable per pixel — `dynamicRendering`,
-    /// `VK_KHR_dynamic_rendering_local_read` and rasterization-order
-    /// attachment access together. A device missing local read offers
-    /// no attachment read at all; one missing ordered access offers it
-    /// only between draws, which cannot carry the engine's
-    /// same-pass read-after-write (#2191). Both land here, because the
-    /// distinction is the device's, not the plan's.
+    /// On Vulkan the executor needs at least
+    /// `VK_KHR_dynamic_rendering_local_read` (together with
+    /// `dynamicRendering`): with rasterization-order attachment access it
+    /// composes per pixel (#2191), and without it through explicit
+    /// by-region barriers (#2570). A device missing local read offers no
+    /// attachment read at all and lands here.
     DeviceAccess,
     /// The device's attachment access would let an epoch run, but it
     /// has no lazily allocated memory to keep the epoch's slots in, so
@@ -115,6 +118,7 @@ impl Materialization {
             Self::SlotLimit => "slot-limit",
             Self::UnsupportedOp => "unsupported-op",
             Self::Ordering => "ordering",
+            Self::BarrierCost => "barrier-cost",
             Self::NoExecutor => "no-executor",
             Self::DeviceAccess => "device-access",
             Self::TransientMemory => "transient-memory",
@@ -484,6 +488,9 @@ fn traffic(lowered: &super::lower::Frame, plan: &super::composite::plan::Executi
                 traffic.barriers += 1;
             }
         }
+    }
+    for epoch in plan.epochs() {
+        traffic.barriers += epoch.barrier_count();
     }
     traffic
 }

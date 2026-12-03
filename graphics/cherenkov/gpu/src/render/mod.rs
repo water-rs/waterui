@@ -9,6 +9,8 @@ mod bitmap;
 mod capabilities;
 mod colr;
 mod composite;
+#[cfg(all(test, unix, not(target_vendor = "apple")))]
+pub use composite::vulkan::TestOverride as VulkanTileOverride;
 pub mod composition;
 mod content_range;
 mod damage;
@@ -3122,17 +3124,27 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
         // #2689). Once the device is eligible, a mirror that fails to
         // build is an engine failure.
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        let tile_mirror = match composite::vulkan::device_eligibility(&device, &adapter) {
-            Ok(eligible) => Ok(composite::vulkan::Mirror::new(
+        let tile_mirror = {
+            #[cfg(test)]
+            let eligible = composite::vulkan::device_eligibility_with_override(
                 &device,
                 &adapter,
-                eligible,
-                config.pipeline_cache.as_deref(),
-            )
-            .map_err(|e| EngineError::Backend(format!("tile composition: {e}")))?),
-            Err(declined) => {
-                tracing::info!(?declined, "vulkan tile composition unavailable");
-                Err(declined)
+                config.vulkan_tile_override,
+            );
+            #[cfg(not(test))]
+            let eligible = composite::vulkan::device_eligibility(&device, &adapter);
+            match eligible {
+                Ok(eligible) => Ok(composite::vulkan::Mirror::new(
+                    &device,
+                    &adapter,
+                    eligible,
+                    config.pipeline_cache.as_deref(),
+                )
+                .map_err(|e| EngineError::Backend(format!("tile composition: {e}")))?),
+                Err(declined) => {
+                    tracing::info!(?declined, "vulkan tile composition unavailable");
+                    Err(declined)
+                }
             }
         };
         let gpu_cov = gpu_cov::GpuCoverage::new(
@@ -8831,18 +8843,18 @@ impl GpuRenderer {
         // Apple build and a target with no executor at all share
         // `NoExecutor`.
         #[cfg(target_vendor = "apple")]
-        let (slots, available) = (
+        let (slots, ordering) = (
             composite::metal::SLOTS,
             (self.shader_delivery == shaders::ShaderDelivery::Metallib)
-                .then_some(())
+                .then_some(composite::plan::Ordering::PerPixel)
                 .ok_or(composition::Materialization::NoExecutor),
         );
         #[cfg(all(unix, not(target_vendor = "apple")))]
-        let (slots, available) = (
+        let (slots, ordering) = (
             composite::vulkan::SLOTS,
             self.tile_mirror
                 .as_ref()
-                .map(|_| ())
+                .map(composite::vulkan::Mirror::ordering)
                 .map_err(|declined| match declined {
                     composite::vulkan::Declined::Access(_) => {
                         composition::Materialization::DeviceAccess
@@ -8853,13 +8865,12 @@ impl GpuRenderer {
                 }),
         );
         #[cfg(not(unix))]
-        let (slots, available) = (0, Err(composition::Materialization::NoExecutor));
+        let (slots, ordering) = (0, Err(composition::Materialization::NoExecutor));
 
-        available?;
         Ok(composite::plan::Limits {
             slots,
             format: WORKING_FORMAT,
-            ordering: composite::plan::Ordering::PerPixel,
+            ordering: ordering?,
         })
     }
 

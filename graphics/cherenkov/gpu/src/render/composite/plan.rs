@@ -13,8 +13,12 @@ use std::ops::Range;
 use crate::render::present::ColorRange;
 
 use super::super::composition::Materialization;
-use super::super::instance::{PAINT_PROJECTIVE, PAINT_TEXTURE, composite_blend_code};
-use super::super::lower::{DrawRange, Frame, ImageSource, PipelineKind, Source, Target};
+use super::super::instance::{
+    FLAG_BLEND_SRC, KIND_GLYPH, PAINT_PROJECTIVE, PAINT_TEXTURE, composite_blend_code,
+};
+use super::super::lower::{
+    DrawRange, Frame, ImageSource, PipelineKind, Source, Target, device_bbox,
+};
 
 /// How a tile executor orders two accesses to one pixel of one
 /// attachment slot within a single pass.
@@ -22,8 +26,15 @@ use super::super::lower::{DrawRange, Frame, ImageSource, PipelineKind, Source, T
 pub enum Ordering {
     /// Fragments covering the same pixel are ordered against each other,
     /// so a draw reads exactly what the epoch's earlier draws wrote into
-    /// the slot — Apple's `raster_order_group(0)`.
+    /// the slot — Apple's `raster_order_group(0)` or Vulkan's
+    /// `VK_EXT_rasterization_order_attachment_access`.
     PerPixel,
+    /// A draw can read a slot an earlier draw wrote, as an input
+    /// attachment, when an explicit by-region barrier separates them;
+    /// overlapping fragments within one draw that both read and write the
+    /// same slot are unordered (`VK_KHR_dynamic_rendering_local_read`
+    /// without rasterization-order attachment access, #2570).
+    LocalReadByRegion,
     /// Accesses are ordered only at pass granularity: a draw that reads
     /// a slot an earlier draw of the same pass wrote is undefined, so no
     /// epoch can carry a destination or slot read.
@@ -174,6 +185,87 @@ pub struct TileOp {
     pub backdrop: Option<ReadKind>,
 }
 
+/// Which attachment hazards a by-region barrier inside a dynamic rendering
+/// pass must order under [`Ordering::LocalReadByRegion`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ByRegionBarrier {
+    /// Prior colour-attachment writes (`COLOR_ATTACHMENT_OUTPUT`) become
+    /// visible to subsequent input-attachment reads (`FRAGMENT_SHADER`).
+    pub raw: bool,
+    /// Prior input-attachment reads (`FRAGMENT_SHADER`) complete before
+    /// subsequent colour-attachment writes (`COLOR_ATTACHMENT_OUTPUT`).
+    pub war: bool,
+}
+
+impl ByRegionBarrier {
+    /// No hazard between adjacent steps; both stay in the same run.
+    #[cfg(any(
+        all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")),
+        test
+    ))]
+    pub const NONE: Self = Self {
+        raw: false,
+        war: false,
+    };
+
+    /// Whether any hazard requires a barrier before the step.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.raw || self.war
+    }
+
+    /// Combines two barriers so skipping a culled draw never drops the
+    /// hazards that subsequent visible draws rely on.
+    #[cfg(any(
+        all(unix, not(target_vendor = "apple"), not(target_arch = "wasm32")),
+        test
+    ))]
+    #[must_use]
+    pub const fn merge(self, other: Self) -> Self {
+        Self {
+            raw: self.raw || other.raw,
+            war: self.war || other.war,
+        }
+    }
+}
+
+/// One atomic draw or slot-reuse clear in a [`Ordering::LocalReadByRegion`]
+/// schedule.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TileStepKind {
+    /// Reused-slot clear (`tile_clear` over `op.clear_region`).
+    Clear,
+    /// One contiguous sub-range of `pass.ranges[range]` whose instances are
+    /// safe to issue in one draw without internal by-region barriers.
+    Draw { range: usize, instances: Range<u32> },
+}
+
+/// One scheduled step of a [`Ordering::LocalReadByRegion`] epoch, in
+/// submission order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TileStep {
+    /// By-region barrier to record immediately before this step, if any.
+    pub barrier: ByRegionBarrier,
+    /// Index into [`TileEpoch::ops`].
+    pub op: usize,
+    /// The slot clear or instance sub-draw this step executes.
+    pub kind: TileStepKind,
+}
+
+/// Explicit run/barrier schedule for a [`Ordering::LocalReadByRegion`] epoch.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ByRegionSchedule {
+    /// Ordered steps, with self-overlapping target-reading draws split and
+    /// by-region barriers attached to the step that opens each dependent run.
+    pub steps: Vec<TileStep>,
+    /// Total by-region barrier commands emitted inside the rendering scope.
+    pub barriers: u32,
+    /// Number of barriers carrying a RAW (`COLOR_ATTACHMENT_OUTPUT` → `FRAGMENT_SHADER`) hazard.
+    pub raw_barriers: u32,
+    /// Number of barriers carrying a WAR (`FRAGMENT_SHADER` → `COLOR_ATTACHMENT_OUTPUT`) hazard.
+    pub war_barriers: u32,
+}
+
 /// Slot zero is the persistent output. Other slots have no device-memory
 /// backing and are cleared at each logical image's original begin point.
 ///
@@ -188,6 +280,17 @@ pub struct TileEpoch {
     pub region: [u32; 4],
     pub slots: u8,
     pub ops: Vec<TileOp>,
+    /// Present only under [`Ordering::LocalReadByRegion`]; `None` under
+    /// [`Ordering::PerPixel`], which orders fragments implicitly.
+    pub by_region: Option<ByRegionSchedule>,
+}
+
+impl TileEpoch {
+    /// Number of explicit in-pass by-region barriers this epoch records.
+    #[must_use]
+    pub fn barrier_count(&self) -> u32 {
+        self.by_region.as_ref().map_or(0, |s| s.barriers)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -253,6 +356,9 @@ impl ExecutionPlan {
                                 .iter()
                                 .map(|op| op.sources.capacity() * std::mem::size_of::<Option<u8>>())
                                 .sum::<usize>()
+                            + epoch.by_region.as_ref().map_or(0, |schedule| {
+                                schedule.steps.capacity() * std::mem::size_of::<TileStep>()
+                            })
                     }
                 })
                 .sum::<usize>()) as u64
@@ -351,7 +457,7 @@ impl ExecutionPlan {
                 .2 = Some(index);
         }
         plan.classify_ranges(frame);
-        plan.partition(frame, limits);
+        plan.partition(frame, formats, limits);
         plan.assign_backing(frame, formats);
         plan
     }
@@ -412,7 +518,7 @@ impl ExecutionPlan {
         }
         self.classify_ranges(frame);
         self.segments.clear();
-        self.partition(frame, limits);
+        self.partition(frame, formats, limits);
         self.assign_backing(frame, formats);
     }
 
@@ -533,7 +639,16 @@ impl ExecutionPlan {
         }
     }
 
-    fn partition(&mut self, frame: &Frame, limits: Result<Limits, Materialization>) {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "epoch admission, coalescing and portable fallback loop"
+    )]
+    fn partition(
+        &mut self,
+        frame: &Frame,
+        formats: Formats,
+        limits: Result<Limits, Materialization>,
+    ) {
         let plan = self;
         plan.native.clear();
         plan.native.resize(frame.passes.len(), None);
@@ -557,7 +672,7 @@ impl ExecutionPlan {
             let attempt = if limits.ordering == Ordering::PerPass {
                 Err(Materialization::Ordering)
             } else if limits.slots >= 2 {
-                plan.epoch(frame, index, limits)
+                plan.epoch(frame, formats, index, limits)
             } else {
                 Err(Materialization::SlotLimit)
             };
@@ -590,7 +705,7 @@ impl ExecutionPlan {
                     // slots are free again at its end (an image living past
                     // it is `External`), which is what lets the next one
                     // reuse them under the same attachment binding.
-                    let coalesce = match plan.segments.last() {
+                    let can_coalesce = match plan.segments.last() {
                         Some(Segment::NativeEpoch(last)) => {
                             let stores_the_same_image = last.output == epoch.output;
                             let adjacent = last.passes.end == epoch.passes.start;
@@ -598,6 +713,35 @@ impl ExecutionPlan {
                         }
                         _ => false,
                     };
+                    // Under `LocalReadByRegion`, coalescing re-schedules
+                    // the combined ops so any WAR/RAW hazard across the
+                    // seam gets its explicit by-region barrier and the
+                    // combined barrier cost is checked before committing.
+                    let combined_schedule = if can_coalesce
+                        && limits.ordering == Ordering::LocalReadByRegion
+                    {
+                        let Some(Segment::NativeEpoch(last)) = plan.segments.last() else {
+                            unreachable!("the segment just matched a native epoch")
+                        };
+                        let mut combined_ops = Vec::with_capacity(last.ops.len() + epoch.ops.len());
+                        combined_ops.extend_from_slice(&last.ops);
+                        combined_ops.extend_from_slice(&epoch.ops);
+                        let combined_slots = last.slots.max(epoch.slots);
+                        plan.schedule_by_region(
+                            frame,
+                            formats,
+                            epoch.output,
+                            last.region,
+                            combined_slots,
+                            &combined_ops,
+                        )
+                        .ok()
+                    } else {
+                        None
+                    };
+                    let coalesce = can_coalesce
+                        && (limits.ordering != Ordering::LocalReadByRegion
+                            || combined_schedule.is_some());
                     let passes = epoch.passes.clone();
                     index = passes.end;
                     if coalesce {
@@ -611,6 +755,9 @@ impl ExecutionPlan {
                         last.passes.end = epoch.passes.end;
                         last.slots = last.slots.max(epoch.slots);
                         last.ops.extend(epoch.ops);
+                        if let Some(schedule) = combined_schedule {
+                            last.by_region = Some(schedule);
+                        }
                     } else {
                         plan.segments.push(Segment::NativeEpoch(epoch));
                     }
@@ -719,9 +866,14 @@ impl ExecutionPlan {
 
     /// The epoch rooted at `start`, or why the image that pass produces is
     /// materialized instead.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "slot assignment, read validation and optional by-region scheduling"
+    )]
     fn epoch(
         &self,
         frame: &Frame,
+        formats: Formats,
         start: usize,
         limits: Limits,
     ) -> Result<TileEpoch, Materialization> {
@@ -817,13 +969,318 @@ impl ExecutionPlan {
                 backdrop: pass.backdrop_copy.map(|_| ReadKind::FrozenSnapshot),
             });
         }
+        let by_region = if limits.ordering == Ordering::LocalReadByRegion {
+            Some(self.schedule_by_region(
+                frame,
+                formats,
+                output,
+                destination.region,
+                slots,
+                &ops,
+            )?)
+        } else {
+            None
+        };
         Ok(TileEpoch {
             passes: start..end + 1,
             output,
             region: destination.region,
             slots,
             ops,
+            by_region,
         })
+    }
+
+    /// Batches `ops` into dependency-free runs separated by by-region
+    /// barriers for [`Ordering::LocalReadByRegion`], splits any
+    /// self-overlapping draw that reads its own target slot, and rejects
+    /// epochs whose barrier cost exceeds the intermediate traffic and
+    /// pass-switch overhead they save (#2570).
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one sequential hazard tracker and admission cost check"
+    )]
+    fn schedule_by_region(
+        &self,
+        frame: &Frame,
+        formats: Formats,
+        output: LogicalImageId,
+        epoch_region: [u32; 4],
+        slots: u8,
+        ops: &[TileOp],
+    ) -> Result<ByRegionSchedule, Materialization> {
+        let slot_count = usize::from(slots);
+        let mut written = vec![RegionSet::EMPTY; slot_count];
+        let mut read = vec![RegionSet::EMPTY; slot_count];
+        let mut used = vec![false; slot_count];
+        let epoch_box = region_to_box(epoch_region);
+
+        // `vkCmdBeginRendering`'s `loadOp = CLEAR` executes in
+        // `COLOR_ATTACHMENT_OUTPUT` inside the rendering scope: every
+        // transient slot opens with `CLEAR`, and slot zero does when the
+        // first output op clears it. Tracking those initial writes ensures
+        // even a direct input-attachment read of a freshly cleared slot
+        // receives a RAW barrier.
+        if let Some(first_output) = ops.iter().find(|op| op.target == 0)
+            && frame.passes[first_output.pass].clear.is_some()
+        {
+            written[0].insert(epoch_box);
+        }
+        for slot in written.iter_mut().skip(1) {
+            slot.insert(epoch_box);
+        }
+
+        let mut steps = Vec::new();
+        let mut barriers = 0u32;
+        let mut raw_barriers = 0u32;
+        let mut war_barriers = 0u32;
+
+        let record_barrier = |barrier: ByRegionBarrier,
+                              written: &mut [RegionSet],
+                              read: &mut [RegionSet],
+                              barriers: &mut u32,
+                              raw_barriers: &mut u32,
+                              war_barriers: &mut u32| {
+            if barrier.any() {
+                *barriers += 1;
+            }
+            if barrier.raw {
+                *raw_barriers += 1;
+                for region in written.iter_mut() {
+                    region.clear();
+                }
+            }
+            if barrier.war {
+                *war_barriers += 1;
+                for region in read.iter_mut() {
+                    region.clear();
+                }
+            }
+        };
+
+        for (op_idx, op) in ops.iter().enumerate() {
+            let target = usize::from(op.target);
+            if op.begin && used[target] {
+                let clear_box = region_to_box(op.clear_region);
+                let barrier = ByRegionBarrier {
+                    raw: false,
+                    war: read[target].overlaps_box(clear_box),
+                };
+                record_barrier(
+                    barrier,
+                    &mut written,
+                    &mut read,
+                    &mut barriers,
+                    &mut raw_barriers,
+                    &mut war_barriers,
+                );
+                steps.push(TileStep {
+                    barrier,
+                    op: op_idx,
+                    kind: TileStepKind::Clear,
+                });
+                written[target].insert(clear_box);
+            }
+            used[target] = true;
+
+            let pass = &frame.passes[op.pass];
+            for (range_idx, (range, source)) in pass.ranges.iter().zip(&op.sources).enumerate() {
+                let reads_target = *source == Some(op.target)
+                    || op.backdrop.is_some()
+                    || frame.instances
+                        [range.instances.start as usize..range.instances.end as usize]
+                        .iter()
+                        .any(|inst| {
+                            inst.meta[1] == PAINT_TEXTURE
+                                && (composite_blend_code(inst.meta[3]) != 0
+                                    || ((inst.meta[3] >> 24) & FLAG_BLEND_SRC) != 0)
+                        });
+                let src_slot = source.map(usize::from);
+
+                if !reads_target {
+                    // Fixed-function writes/blends to `target` are strictly
+                    // rasterization-ordered by Vulkan, and reading a distinct
+                    // `src_slot` is read-only, so instances within this draw
+                    // never conflict with each other.
+                    let mut draw_regions = RegionSet::EMPTY;
+                    for inst in &frame.instances
+                        [range.instances.start as usize..range.instances.end as usize]
+                    {
+                        if let Some(rect) = pixel_footprint(inst, pass.region) {
+                            draw_regions.insert(rect);
+                        }
+                    }
+                    let barrier = ByRegionBarrier {
+                        raw: src_slot.is_some_and(|src| written[src].overlaps_set(&draw_regions)),
+                        war: read[target].overlaps_set(&draw_regions),
+                    };
+                    record_barrier(
+                        barrier,
+                        &mut written,
+                        &mut read,
+                        &mut barriers,
+                        &mut raw_barriers,
+                        &mut war_barriers,
+                    );
+                    steps.push(TileStep {
+                        barrier,
+                        op: op_idx,
+                        kind: TileStepKind::Draw {
+                            range: range_idx,
+                            instances: range.instances.clone(),
+                        },
+                    });
+                    written[target].union_from(&draw_regions);
+                    if let Some(src) = src_slot {
+                        read[src].union_from(&draw_regions);
+                    }
+                    continue;
+                }
+
+                // This draw both reads `target` via input attachment and
+                // writes `target`. Without rasterization-order attachment
+                // access, two overlapping instances in the same draw are
+                // unordered; split greedily in painter order whenever an
+                // instance's conservative footprint overlaps the current
+                // sub-draw's footprints.
+                let mut batch_start = range.instances.start;
+                let mut batch_regions = RegionSet::EMPTY;
+                let flush = |batch: Range<u32>,
+                             batch_regions: &RegionSet,
+                             written: &mut [RegionSet],
+                             read: &mut [RegionSet],
+                             steps: &mut Vec<TileStep>,
+                             barriers: &mut u32,
+                             raw_barriers: &mut u32,
+                             war_barriers: &mut u32| {
+                    let barrier = ByRegionBarrier {
+                        raw: written[target].overlaps_set(batch_regions)
+                            || src_slot.is_some_and(|src| written[src].overlaps_set(batch_regions)),
+                        war: read[target].overlaps_set(batch_regions),
+                    };
+                    record_barrier(barrier, written, read, barriers, raw_barriers, war_barriers);
+                    steps.push(TileStep {
+                        barrier,
+                        op: op_idx,
+                        kind: TileStepKind::Draw {
+                            range: range_idx,
+                            instances: batch,
+                        },
+                    });
+                    written[target].union_from(batch_regions);
+                    read[target].union_from(batch_regions);
+                    if let Some(src) = src_slot {
+                        read[src].union_from(batch_regions);
+                    }
+                };
+
+                for inst_idx in range.instances.clone() {
+                    let rect = pixel_footprint(&frame.instances[inst_idx as usize], pass.region);
+                    if let Some(rect) = rect {
+                        if inst_idx > batch_start && batch_regions.overlaps_box(rect) {
+                            flush(
+                                batch_start..inst_idx,
+                                &batch_regions,
+                                &mut written,
+                                &mut read,
+                                &mut steps,
+                                &mut barriers,
+                                &mut raw_barriers,
+                                &mut war_barriers,
+                            );
+                            batch_start = inst_idx;
+                            batch_regions.clear();
+                        }
+                        batch_regions.insert(rect);
+                    }
+                }
+                if batch_start < range.instances.end {
+                    flush(
+                        batch_start..range.instances.end,
+                        &batch_regions,
+                        &mut written,
+                        &mut read,
+                        &mut steps,
+                        &mut barriers,
+                        &mut raw_barriers,
+                        &mut war_barriers,
+                    );
+                }
+            }
+        }
+
+        if self.by_region_cost_exceeds_savings(formats, output, ops, raw_barriers, war_barriers) {
+            return Err(Materialization::BarrierCost);
+        }
+
+        Ok(ByRegionSchedule {
+            steps,
+            barriers,
+            raw_barriers,
+            war_barriers,
+        })
+    }
+
+    /// Admission cost model (#2570): compares the epoch's in-pass by-region
+    /// barriers against the DRAM traffic and off-chip render-pass switches
+    /// the portable path would pay for its on-chip intermediates.
+    fn by_region_cost_exceeds_savings(
+        &self,
+        formats: Formats,
+        output: LogicalImageId,
+        ops: &[TileOp],
+        raw_barriers: u32,
+        war_barriers: u32,
+    ) -> bool {
+        let mut on_chip_images: Vec<LogicalImageId> = Vec::new();
+        for op in ops {
+            let id = self.targets[op.pass];
+            if id != output && !on_chip_images.contains(&id) {
+                on_chip_images.push(id);
+            }
+        }
+        let mut saved_bytes = 0u64;
+        for &id in &on_chip_images {
+            let image = &self.images[id.0];
+            let blended = self
+                .reads
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|r| r.image == id && r.combine == Combine::Blend);
+            let portable_format = if formats.content
+                && image.color_range != ColorRange::HighDynamicRange
+                && image.space == cherenkov::BlendSpace::Linear
+                && !blended
+                && !self.captures.iter().flatten().any(|r| r.image == id)
+            {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                image.format
+            };
+            let image_bytes = u64::from(image.region[2])
+                * u64::from(image.region[3])
+                * super::super::texel_bytes(portable_format);
+            // One DRAM store when produced, plus one DRAM read per consumer
+            // range inside the epoch.
+            let reads_in_epoch = ops
+                .iter()
+                .map(|op| {
+                    self.reads[op.pass]
+                        .iter()
+                        .flatten()
+                        .filter(|r| r.image == id)
+                        .count() as u64
+                })
+                .sum::<u64>();
+            saved_bytes = saved_bytes
+                .saturating_add(image_bytes.saturating_mul(1 + reads_in_epoch))
+                .saturating_add(PASS_SWITCH_EQUIV_BYTES);
+        }
+        let barrier_cost = u64::from(raw_barriers)
+            .saturating_mul(RAW_BARRIER_EQUIV_BYTES)
+            .saturating_add(u64::from(war_barriers).saturating_mul(WAR_BARRIER_EQUIV_BYTES));
+        barrier_cost > saved_bytes
     }
 
     /// Whether a dependency graph exists for this frame — logical
@@ -1003,6 +1460,148 @@ const fn source_target(source: Source) -> Target {
         Source::Scratch(i) => Target::Scratch(i),
         Source::Backdrop { group, region } => Target::Backdrop { group, region },
         Source::Projected(key) => Target::Projected(key),
+    }
+}
+
+/// By-region barrier cost equivalents in DRAM bytes on mobile tile GPUs
+/// (Adreno 740/750, Mali-G715, ~30–50 GB/s effective LPDDR5X, #2570):
+/// - `RAW_BARRIER_EQUIV_BYTES`: tile-local `COLOR_ATTACHMENT_OUTPUT` → `FRAGMENT_SHADER`
+///   drain across active tiles (~0.1–0.2 µs ≈ 4 KiB).
+/// - `WAR_BARRIER_EQUIV_BYTES`: execution-only `FRAGMENT_SHADER` → `COLOR_ATTACHMENT_OUTPUT`
+///   drain with no cache flush/invalidate (~half a RAW barrier ≈ 2 KiB).
+/// - `PASS_SWITCH_EQUIV_BYTES`: off-chip render-pass binning/setup avoided per
+///   eliminated intermediate pass (≥ 4 KiB).
+const RAW_BARRIER_EQUIV_BYTES: u64 = 4096;
+const WAR_BARRIER_EQUIV_BYTES: u64 = 2048;
+const PASS_SWITCH_EQUIV_BYTES: u64 = 4096;
+
+/// Converts `[x, y, w, h]` to a half-open `[x0, y0, x1, y1]` pixel box.
+const fn region_to_box(region: [u32; 4]) -> [u32; 4] {
+    [
+        region[0],
+        region[1],
+        region[0].saturating_add(region[2]),
+        region[1].saturating_add(region[3]),
+    ]
+}
+
+/// Whether two half-open `[x0, y0, x1, y1]` integer pixel boxes overlap.
+const fn box_overlaps(a: [u32; 4], b: [u32; 4]) -> bool {
+    a[0] < a[2]
+        && a[1] < a[3]
+        && b[0] < b[2]
+        && b[1] < b[3]
+        && a[0] < b[2]
+        && a[2] > b[0]
+        && a[1] < b[3]
+        && a[3] > b[1]
+}
+
+/// Conservative integer pixel box `[x0, y0, x1, y1]` covering every fragment
+/// an instance can read or write, including a 1-pixel analytic AA guard band
+/// for local-space shapes (`meta[0] < KIND_GLYPH`), clamped to `pass_region`.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "device pixel coordinates fit u32/f32 and are clamped to non-negative pass_region bounds"
+)]
+fn pixel_footprint(
+    inst: &super::super::instance::Instance,
+    pass_region: [u32; 4],
+) -> Option<[u32; 4]> {
+    let [rx, ry, rw, rh] = pass_region;
+    if rw == 0 || rh == 0 {
+        return None;
+    }
+    let pass_box = region_to_box(pass_region);
+    let [x0, y0, x1, y1] = device_bbox(inst);
+    if !x0.is_finite() || !y0.is_finite() || !x1.is_finite() || !y1.is_finite() {
+        return Some(pass_box);
+    }
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    // Analytic AA shapes (`FILL`, `STROKE_*`, `SHADOW`) add a 1 px conservative
+    // halo around their transformed quad; device-space pixel quads (`GLYPH`,
+    // `SPAN`, `REGION`) already carry exact rasterized pixel bounds, and
+    // `floor`/`ceil` keeps a ≥0.5 px guard around pixel centres while keeping
+    // integer-adjacent spans disjoint.
+    let pad = if inst.meta[0] < KIND_GLYPH { 1.0 } else { 0.0 };
+    let min_x = (x0.floor() - pad).max(rx as f32);
+    let min_y = (y0.floor() - pad).max(ry as f32);
+    let max_x = (x1.ceil() + pad).min(pass_box[2] as f32);
+    let max_y = (y1.ceil() + pad).min(pass_box[3] as f32);
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    Some([min_x as u32, min_y as u32, max_x as u32, max_y as u32])
+}
+
+/// Inline set of up to 16 half-open `[x0, y0, x1, y1]` pixel boxes on one
+/// attachment slot, collapsing to its bounding box only beyond 16 entries.
+#[derive(Clone, Copy, Debug)]
+struct RegionSet {
+    rects: [[u32; 4]; 16],
+    len: u8,
+}
+
+impl RegionSet {
+    const EMPTY: Self = Self {
+        rects: [[0; 4]; 16],
+        len: 0,
+    };
+
+    const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    fn slice(&self) -> &[[u32; 4]] {
+        &self.rects[..usize::from(self.len)]
+    }
+
+    fn insert(&mut self, rect: [u32; 4]) {
+        if rect[0] >= rect[2] || rect[1] >= rect[3] {
+            return;
+        }
+        let len = usize::from(self.len);
+        // Drop redundant boxes already covered by an existing entry.
+        if self.rects[..len]
+            .iter()
+            .any(|r| r[0] <= rect[0] && r[1] <= rect[1] && r[2] >= rect[2] && r[3] >= rect[3])
+        {
+            return;
+        }
+        if len < self.rects.len() {
+            self.rects[len] = rect;
+            self.len += 1;
+        } else {
+            let mut merged = rect;
+            for r in &self.rects[..len] {
+                merged[0] = merged[0].min(r[0]);
+                merged[1] = merged[1].min(r[1]);
+                merged[2] = merged[2].max(r[2]);
+                merged[3] = merged[3].max(r[3]);
+            }
+            self.rects[0] = merged;
+            self.len = 1;
+        }
+    }
+
+    fn union_from(&mut self, other: &Self) {
+        for &rect in other.slice() {
+            self.insert(rect);
+        }
+    }
+
+    fn overlaps_box(&self, rect: [u32; 4]) -> bool {
+        self.slice().iter().any(|&r| box_overlaps(r, rect))
+    }
+
+    fn overlaps_set(&self, other: &Self) -> bool {
+        self.slice()
+            .iter()
+            .any(|&a| other.slice().iter().any(|&b| box_overlaps(a, b)))
     }
 }
 
