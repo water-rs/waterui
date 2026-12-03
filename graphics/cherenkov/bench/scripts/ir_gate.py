@@ -187,6 +187,13 @@ ALLOCATOR = ([(f'*___rust_{name}', kind) for name, kind in
              + [('*___rust_no_alloc_shim_is_unstable*', None)]
              + [(name, 'allocs') for name in ('malloc', 'calloc', 'posix_memalign', 'aligned_alloc', 'memalign', 'valloc', 'pvalloc')]
              + [('realloc', 'reallocs'), ('free', 'deallocs')])
+# `gpu_allocator::FreeListAllocator` stores chunks in hashbrown maps keyed by
+# `DefaultHashBuilder` (foldhash's random per-process seed). Unrelated binary
+# layout changes shift which frame hits `growth_left == 0` and runs a
+# tombstone-clearing `reserve_rehash` (`malloc` + `memset` + `free`), so
+# Callgrind separates `RawTable::reserve_rehash` by caller chain and the gate
+# subtracts only `gpu_allocator`'s instantiations, keeping engine/wgpu rehashes gated.
+HASHBROWN_REHASH = '*9hashbrown3raw*14reserve_rehash*'
 MEMORY = [pattern for name in ('memcpy', 'memmove', 'mempcpy', 'memset', 'memcmp', 'bcmp')
           for pattern in (name, f'{name}_*', f'__{name}', f'__{name}_*')]
 # The CPU leg's cross-thread synchronization, by module path: rayon handing a
@@ -280,6 +287,8 @@ def subtracted(function, sync=()):
     for pattern, kind in ALLOCATOR:
         if fnmatch.fnmatchcase(function, pattern):
             return 'alloc', kind
+    if fnmatch.fnmatchcase(function, HASHBROWN_REHASH) and '13gpu_allocator' in function:
+        return 'alloc', None
     if any(fnmatch.fnmatchcase(function, pattern) for pattern in MEMORY):
         return 'mem', None
     if any(fnmatch.fnmatchcase(function, pattern) for pattern in sync):
@@ -347,7 +356,8 @@ def function_options(roots, sync=(), before=(), marker=None):
     """The Callgrind options that key every subtracted function by its caller
     chain and cut a dump at every return of a root (`roots`), at every entry of
     a root (`before`) and at every return of `marker`; each names one function."""
-    named = [(f'--separate-callers{CALLERS}', pattern) for pattern in [p for p, _ in ALLOCATOR] + MEMORY + list(sync)]
+    named = [(f'--separate-callers{CALLERS}', pattern)
+             for pattern in [p for p, _ in ALLOCATOR] + [HASHBROWN_REHASH] + MEMORY + list(sync)]
     named += [('--dump-after', symbol) for symbol in roots]
     named += [('--dump-before', symbol) for symbol in before]
     if marker is not None:

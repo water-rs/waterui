@@ -80,6 +80,21 @@ CPU_RUN = {
 }
 
 
+GPU_ALLOC_REHASH_CHUNKS = (
+    '_RINvMs6_NtCs1_9hashbrown3rawINtB6_8RawTableTINtNtNtCsi1_4core3num7nonzero7NonZeroy'
+    'ENtNtNtCs2_13gpu_allocator9allocator19free_list_allocator11MemoryChunkEE14reserve_rehash'
+    'NCINvNtB8_3map11make_hasherBQ_B1C_NtNtB8_6hasher18DefaultHashBuilderE0EB1I_'
+)
+GPU_ALLOC_REHASH_FREE = (
+    '_RINvMs6_NtCs1_9hashbrown3rawINtB6_8RawTableTINtNtNtCsi1_4core3num7nonzero7NonZeroyEuEE'
+    '14reserve_rehashNCINvNtB8_3map11make_hasherBQ_uNtNtB8_6hasher18DefaultHashBuilderE0ECs2_13gpu_allocator'
+)
+ENGINE_REHASH = (
+    '_RINvMs6_NtCs1_9hashbrown3rawINtB6_8RawTableTNtNtCs3_16cherenkov_record3ops9SurfaceIduEE'
+    '14reserve_rehashNCINvNtB8_3map11make_hasherBQ_uNtCs4_10rustc_hash13FxBuildHasherE0ECs5_13cherenkov_gpu'
+)
+
+
 class Host(unittest.TestCase):
     def write_icd(self, directory, name, library='libvulkan_lvp.so'):
         path = directory / name
@@ -298,7 +313,8 @@ class Sampling(unittest.TestCase):
         functions = [ALLOC, '_RNvCs1_7___rustc19___rust_alloc_zeroed', '_RNvCs1_7___rustc14___rust_realloc',
                      '_RNvCs1_7___rustc14___rust_dealloc', '_RNvCs1_7___rustc11___rdl_alloc', 'malloc', 'realloc',
                      'free', 'posix_memalign', 'memcpy', '__memcpy_avx_unaligned_erms', '__memset_avx2_unaligned_erms',
-                     'bcmp', '__memcmp_evex_movbe', LATCH, WAIT, f'{FUTEX}14lock_contended', f'{FUTEX}4wake',
+                     'bcmp', '__memcmp_evex_movbe', GPU_ALLOC_REHASH_CHUNKS, GPU_ALLOC_REHASH_FREE,
+                     LATCH, WAIT, f'{FUTEX}14lock_contended', f'{FUTEX}4wake',
                      '_RNvMs4_NtCs1_10rayon_core8registryNtB5_8Registry6inject',
                      '_RNvMNtCs1_10rayon_core5sleepNtB2_5Sleep16wake_any_threads',
                      '_RNvMs0_NtCs1_17crossbeam_channel5wakerNtB5_9SyncWaker6notify',
@@ -331,12 +347,40 @@ class Sampling(unittest.TestCase):
                  '_RNvCs1_7___rustc11___rdl_alloc': ('alloc', None),
                  'free': ('alloc', 'deallocs'), 'posix_memalign': ('alloc', 'allocs'),
                  '__memcpy_avx_unaligned_erms': ('mem', None), 'bcmp': ('mem', None),
+                 GPU_ALLOC_REHASH_CHUNKS: ('alloc', None),
+                 GPU_ALLOC_REHASH_FREE: ('alloc', None),
+                 ENGINE_REHASH: None,
                  'freelist': None, '_RNvCs1_5alloc10deallocate': None}
         for name, share in cases.items():
             self.assertEqual(ir_gate.subtracted(name), share, name)
         options = ir_gate.function_options([])
         self.assertIn(f'--separate-callers{ir_gate.CALLERS}=*___rust_dealloc', options)
         self.assertIn(f'--separate-callers{ir_gate.CALLERS}=__memset_*', options)
+        self.assertIn(f'--separate-callers{ir_gate.CALLERS}={ir_gate.HASHBROWN_REHASH}', options)
+
+    def test_gpu_allocator_reserve_rehash_is_subtracted_while_engine_rehash_remains_gated(self):
+        commit = '_RNvCs1_13cherenkov_gpu14commit_rasters'
+        caller = '_RNvCs1_5batch10lower_batch'
+        command = ir_gate.function_options([commit])
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            write_dump(root, 1, ('after', commit), [
+                (caller, commit, 1, 5000),
+                (commit, chain(GPU_ALLOC_REHASH_CHUNKS, commit), 1, 2600),
+                (GPU_ALLOC_REHASH_CHUNKS, chain('malloc', GPU_ALLOC_REHASH_CHUNKS, commit), 1, 340),
+                (GPU_ALLOC_REHASH_CHUNKS, chain('free', GPU_ALLOC_REHASH_CHUNKS, commit), 1, 180),
+                (GPU_ALLOC_REHASH_CHUNKS, chain('__memset_avx2_unaligned_erms', GPU_ALLOC_REHASH_CHUNKS, commit), 1, 26),
+                (commit, chain(ENGINE_REHASH, commit), 1, 1000),
+                (ENGINE_REHASH, chain('malloc', ENGINE_REHASH, commit), 1, 300),
+                (ENGINE_REHASH, chain('free', ENGINE_REHASH, commit), 1, 150),
+                (ENGINE_REHASH, chain('memcpy', ENGINE_REHASH, commit), 1, 40),
+            ])
+            ir_gate.check_separated(command, root, 'cpu')
+            [sample] = ir_gate.call_samples(root, 'cpu', commit, [1], count=1, allow_inflight=False)
+            self.assertEqual(sample['alloc_ir'], 2600 + 300 + 150)
+            self.assertEqual((sample['allocs'], sample['reallocs'], sample['deallocs']), (1, 0, 1))
+            self.assertEqual((sample['mem_ir'], sample['mem_calls']), (40, 1))
+            self.assertEqual(sample['rust_ir'], 5000 - (2600 + 300 + 150 + 40))
 
 
 class Comparison(unittest.TestCase):
