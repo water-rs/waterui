@@ -716,6 +716,124 @@ fn an_idle_device_loss_recovers_through_context_publication() {
     );
 }
 
+fn flat_nv12_frame(
+    device: &wgpu::Device,
+    dimensions: (usize, usize),
+    ycbcr: [u16; 3],
+) -> (ExternalFrame, [waterui_graphics::gpu::wgpu::Texture; 2]) {
+    let buffer = pixel_buffer(Layout::Nv12, dimensions);
+    fill(&buffer, Layout::Nv12, dimensions, flat(ycbcr));
+    frame(
+        device,
+        &buffer,
+        Layout::Nv12,
+        dimensions,
+        FrameColor::BT709_VIDEO,
+    )
+}
+
+/// While hidden, an external-frame view runs no `on_frame` hooks and its
+/// renderer fires zero host redraw callbacks even as the producer publishes
+/// replacement frames, updates its cadence, or asks for redraws. Superseded
+/// frames still release while hidden, and becoming visible wakes the host
+/// once so the next frame presents the latest published frame and cadence.
+#[test]
+fn hidden_external_frame_suppresses_wakes_and_presents_latest_when_visible() {
+    use std::cell::Cell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use cherenkov::RenderError;
+    use waterui_frame_rate::FrameRate;
+    use waterui_graphics::gpu::HostedLayerError;
+
+    let runtime = runtime();
+    let context = runtime.context();
+    let device = context.device().clone();
+    let dimensions = (64, 32);
+
+    let (base_view, outputs) = producer_view();
+    let hook_runs = Rc::new(Cell::new(0_usize));
+    let view = base_view.on_frame({
+        let hook_runs = Rc::clone(&hook_runs);
+        move || hook_runs.set(hook_runs.get() + 1)
+    });
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let mut renderer = pollster::block_on(ExternalFrameRenderer::new(
+        &runtime,
+        context.clone(),
+        &view.stream(),
+        size(dimensions.0, dimensions.1),
+        RedrawHandle::new({
+            let wakes = Arc::clone(&wakes);
+            move || {
+                wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        }),
+    ))
+    .expect("external frame renderer creates");
+
+    let target = host_target(&device, dimensions);
+    let output = outputs.borrow()[0].clone();
+
+    let (red, _red_planes) = flat_nv12_frame(&device, dimensions, RED);
+    output.present(red).expect("initial frame presents");
+    view.frame();
+    pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
+        .expect("initial visible frame presents");
+    assert_eq!(hook_runs.get(), 1);
+
+    view.set_visible(false);
+    renderer.set_visible(false).expect("hide succeeds");
+    assert!(!renderer.is_visible());
+
+    let wakes_before = wakes.load(Ordering::SeqCst);
+    view.frame();
+    assert_eq!(hook_runs.get(), 1, "hidden view must not invoke on_frame");
+
+    let superseded_released = Arc::new(AtomicUsize::new(0));
+    let (superseded, _superseded_planes) = flat_nv12_frame(&device, dimensions, RED);
+    let superseded = superseded.on_release({
+        let released = Arc::clone(&superseded_released);
+        move || {
+            released.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let (blue, _blue_planes) = flat_nv12_frame(&device, dimensions, BLUE);
+
+    let cinema = FrameRate::fixed(24.0);
+    output
+        .present(superseded)
+        .expect("first hidden frame accepted");
+    output
+        .present(blue)
+        .expect("second hidden frame supersedes");
+    output.set_source_rate(Some(cinema));
+    output.request_redraw();
+
+    assert_eq!(superseded_released.load(Ordering::SeqCst), 1);
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before);
+    let hidden_result = pollster::block_on(renderer.present(&target, SDR, FrameTime::now()));
+    assert!(matches!(
+        hidden_result,
+        Err(HostedLayerError::Render(RenderError::Hidden))
+    ));
+
+    view.set_visible(true);
+    renderer.set_visible(true).expect("show succeeds");
+    assert!(renderer.is_visible());
+    assert_eq!(wakes.load(Ordering::SeqCst), wakes_before + 1);
+
+    view.frame();
+    assert_eq!(hook_runs.get(), 2);
+    pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
+        .expect("resumed frame presents");
+    let shown = read(&device, context.queue(), &target).pixel(32, 16);
+    assert!(shown[2] > 200 && shown[0] < 40, "got {shown:?}");
+    assert_eq!(renderer.rate_vote(), Some(cinema));
+}
+
 /// The linear-light colours the gallery frames encode, as linear BT.709:
 /// eight bars over a sixteen-step grey ramp even in sRGB.
 fn target_color(x: usize, y: usize) -> [f64; 3] {
