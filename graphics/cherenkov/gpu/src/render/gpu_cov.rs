@@ -653,7 +653,7 @@ impl GpuCoverage {
     fn generation_sizes(&self) -> [u64; 7] {
         let mut sizes = [0; 7];
         for &batch in self.batches.iter().chain(std::iter::once(&self.batch)) {
-            for (peak, size) in sizes.iter_mut().zip(BatchPlan::new(batch).sizes) {
+            for (peak, size) in sizes.iter_mut().zip(BatchPlan::sizes(batch)) {
                 *peak = (*peak).max(size);
             }
         }
@@ -1677,39 +1677,39 @@ impl GpuCoverage {
             }
         }
         let tile_total = u32::try_from(self.work.len()).expect("work count fits u32") - strip_total;
+        let plan = BatchPlan::new(batch);
         let BatchPlan {
             params,
-            pass_params,
             work_header_bytes,
             radix_pass_count,
             ..
-        } = BatchPlan::new(batch);
+        } = plan;
         let stroke_total = params[18];
         let dash_total = params[19];
         let dash_blocks = params[21];
         let buffers = self.buffers.as_ref().expect("coverage buffers sized");
 
         let mut upload = BatchUpload::new(self.staging_chunk());
-        for (radix_pass, block) in pass_params[..radix_pass_count.max(1) as usize]
-            .iter()
-            .enumerate()
-        {
+        for radix_pass in 0..radix_pass_count.max(1) {
+            let block = plan.radix_pass_block(radix_pass);
             upload.write_buffer(
                 &buffers.params,
-                u64::from(u32::try_from(radix_pass).expect("radix pass fits u32") * PARAMS_STRIDE),
-                bytemuck::cast_slice(block),
+                u64::from(radix_pass * PARAMS_STRIDE),
+                bytemuck::cast_slice(&block),
             );
         }
         // The two scan operations of the dash passes read their operation
         // from a block of their own (design section 7.4.2).
-        for op in 0..2 {
-            let mut block = params;
-            block[22] = op;
-            upload.write_buffer(
-                &buffers.params,
-                u64::from((SCAN_PARAMS_BLOCK + op) * PARAMS_STRIDE),
-                bytemuck::cast_slice(&block),
-            );
+        if dash_total > 0 {
+            for op in 0..2 {
+                let mut block = params;
+                block[22] = op;
+                upload.write_buffer(
+                    &buffers.params,
+                    u64::from((SCAN_PARAMS_BLOCK + op) * PARAMS_STRIDE),
+                    bytemuck::cast_slice(&block),
+                );
+            }
         }
         // Each record reads the runs of its source's inputs that reach its
         // rows, renumbered as one range (water-rs/waterui#4131): a slot or
@@ -2161,15 +2161,35 @@ impl BatchUpload {
 
 struct BatchPlan {
     params: [u32; PARAMS_WORDS],
-    /// Per-radix-pass `Params` blocks (at most 8 for 4-bit radix over u32 keys).
-    /// Block 0 also configures `fragment_bins`, `bin`, `link_groups`, etc.
-    pass_params: [[u32; PARAMS_WORDS]; 8],
+    #[cfg(test)]
     sizes: [u64; 7],
     work_header_bytes: u64,
     radix_pass_count: u32,
+    pass0_in: u32,
+    fragments: u32,
+    odd: bool,
 }
 
 impl BatchPlan {
+    fn sizes(batch: Batch) -> [u64; 7] {
+        let scratch_bytes = batch.totals.coverage_words() * 4;
+        let work_header_bytes = u64::from(5 + batch.row_total) * 4;
+        let strokes_bytes = (u64::from(batch.stroke_total) * u64::from(RECORD_WORDS)
+            + u64::from(batch.dash_table_words))
+            * 4;
+        let work_bytes =
+            work_header_bytes + u64::from(batch.totals.strips + batch.totals.tiles) * 8;
+        [
+            scratch_bytes,
+            u64::from(batch.element_total) * 48,
+            strokes_bytes,
+            (batch.end - batch.start) as u64 * PATH_WORDS as u64 * 4,
+            u64::from(batch.seg_total) * 16,
+            DISPATCH_ARGS_WORDS * 4,
+            work_bytes,
+        ]
+    }
+
     fn new(batch: Batch) -> Self {
         let FrameTotals {
             strips: strip_total,
@@ -2251,59 +2271,39 @@ impl BatchPlan {
             list_base,
             batch.seg_total,
         ];
-        let pass_params = build_radix_pass_params(params, odd, pass0_in, fragments);
-        let cov_words = batch.totals.coverage_words();
-        let scratch_bytes = cov_words * 4;
         let work_header_bytes = u64::from(5 + batch.row_total) * 4;
-        let strokes_bytes = (u64::from(stroke_total) * u64::from(RECORD_WORDS)
-            + u64::from(batch.dash_table_words))
-            * 4;
-        let work_bytes = work_header_bytes + u64::from(strip_total + tile_total) * 8;
-        let sizes = [
-            scratch_bytes,
-            u64::from(batch.element_total) * 48,
-            strokes_bytes,
-            (batch.end - batch.start) as u64 * PATH_WORDS as u64 * 4,
-            u64::from(batch.seg_total) * 16,
-            DISPATCH_ARGS_WORDS * 4,
-            work_bytes,
-        ];
         Self {
             params,
-            pass_params,
-            sizes,
+            #[cfg(test)]
+            sizes: Self::sizes(batch),
             work_header_bytes,
             radix_pass_count,
+            pass0_in,
+            fragments,
+            odd,
         }
     }
-}
 
-/// Builds the up-to-eight `Params` blocks for the 4-bit radix passes, routing
-/// ping-pong buffers so the final pass always lands at offset `0`.
-fn build_radix_pass_params(
-    base: [u32; PARAMS_WORDS],
-    odd: bool,
-    pass0_in: u32,
-    fragments: u32,
-) -> [[u32; PARAMS_WORDS]; 8] {
-    let mut pass_params = [base; 8];
-    for (p, block) in pass_params.iter_mut().enumerate() {
-        block[17] = u32::try_from(p).expect("pass index fits u32");
-        if odd && p == 0 {
-            block[11] = pass0_in;
+    /// Builds the `Params` block for 4-bit radix pass `p`, routing ping-pong
+    /// buffers so the final pass always lands at offset `0`.
+    const fn radix_pass_block(&self, p: u32) -> [u32; PARAMS_WORDS] {
+        let mut block = self.params;
+        block[17] = p;
+        if self.odd && p == 0 {
+            block[11] = self.pass0_in;
             block[12] = 0;
-            block[13] = pass0_in + fragments * 2;
-        } else if (p % 2 == 1) == odd {
+            block[13] = self.pass0_in + self.fragments * 2;
+        } else if (p % 2 == 1) == self.odd {
             block[11] = 0;
-            block[12] = fragments * 2;
-            block[13] = fragments * 4;
+            block[12] = self.fragments * 2;
+            block[13] = self.fragments * 4;
         } else {
-            block[11] = fragments * 2;
+            block[11] = self.fragments * 2;
             block[12] = 0;
-            block[13] = fragments * 4;
+            block[13] = self.fragments * 4;
         }
+        block
     }
-    pass_params
 }
 
 /// Where the compute stroker's scratch regions sit at the start of the
@@ -2531,10 +2531,15 @@ fn path_rows(
         + to64(bound.instance_cap) * u64::from(GEOMETRY_WORDS)
         + to64(bound.texels.div_ceil(4) + bound.cell_cap))
     .next_multiple_of(u64::from(GEOMETRY_WORDS));
+    let before_words = if before.fragments == 0 && before.stroke_total == 0 {
+        0
+    } else {
+        before.coverage_words()
+    };
     let mut bounds = BufferBounds {
         elements: to64(inputs.elements) * (std::mem::size_of::<GpuElement>() as u64),
         segments: to64(bound.segments) * 16,
-        scratch: (after.coverage_words() - before.coverage_words()) * 4,
+        scratch: (after.coverage_words() - before_words) * 4,
         work: to64(rows) * 4 + (to64(strips) + to64(tiles)) * 8,
         paths: (PATH_WORDS as u64) * 4,
         arena: arena_words * 4,
