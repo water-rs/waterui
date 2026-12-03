@@ -212,7 +212,20 @@ fn deposit_row(row: usize, d: f32, x: f32, xnext: f32, grid_len: usize, put: &mu
     reason = "the clamped, rounded value lies in 0..=255"
 )]
 pub fn texel(c: f32) -> u8 {
-    (c.clamp(0.0, 1.0) * 255.0).round() as u8
+    let scaled = c.clamp(0.0, 1.0) * 255.0;
+    // AArch64 (`frinta`) and SSE4.1 (`roundss`) execute `f32::round` in one
+    // vectorizable instruction; on targets without a hardware round instruction
+    // (such as baseline x86_64 SSE2), widening to `f64` holds the 24-bit `f32`
+    // product with 29 bits to spare so `+ 0.5` + truncate is bit-identical to
+    // `f32::round() as u8` without emitting a libm `roundf` call per pixel.
+    #[cfg(any(target_arch = "aarch64", target_feature = "sse4.1"))]
+    {
+        scaled.round() as u8
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_feature = "sse4.1")))]
+    {
+        (f64::from(scaled) + 0.5) as u8
+    }
 }
 
 /// The least coverage [`texel`] stores as nonzero: every smaller value
@@ -934,6 +947,55 @@ mod tests {
         assert_eq!(texel(TEXEL_NONZERO), 1);
         assert_eq!(texel(TEXEL_FULL.next_down()), u8::MAX - 1);
         assert_eq!(texel(TEXEL_FULL), u8::MAX);
+    }
+
+    #[test]
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "reference comparison against f32::round across 0..=255 boundaries"
+    )]
+    fn texel_matches_f32_round_at_every_half_step_and_edge() {
+        let reference = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let f64_fallback = |c: f32| (f64::from(c.clamp(0.0, 1.0) * 255.0) + 0.5) as u8;
+        for edge in [
+            f32::NAN,
+            f32::NEG_INFINITY,
+            f32::INFINITY,
+            -1.0,
+            -0.0,
+            0.0,
+            f32::MIN_POSITIVE,
+            1.0,
+            1.0_f32.next_up(),
+            2.0,
+        ] {
+            assert_eq!(texel(edge), reference(edge), "edge {edge:?}");
+            assert_eq!(f64_fallback(edge), reference(edge), "f64 edge {edge:?}");
+        }
+        for k in 0..255u32 {
+            let mid = (k as f32 + 0.5) / 255.0;
+            for sample in [
+                mid.next_down().next_down(),
+                mid.next_down(),
+                mid,
+                mid.next_up(),
+            ] {
+                assert_eq!(
+                    texel(sample),
+                    reference(sample),
+                    "half-step {k} sample {sample:?} (bits {:#x})",
+                    sample.to_bits()
+                );
+                assert_eq!(
+                    f64_fallback(sample),
+                    reference(sample),
+                    "f64 half-step {k} sample {sample:?} (bits {:#x})",
+                    sample.to_bits()
+                );
+            }
+        }
     }
 
     #[test]
