@@ -1440,6 +1440,15 @@ pub struct GpuRenderer {
     /// registration, never at idle, a surface's own format at its first
     /// external draw).
     external_pipes: FormatCells<Option<wgpu::RenderPipeline>>,
+    /// Shared Metal event and monotonic signal counter used to retire
+    /// [`crate::interop::FrameRelease`] handles once GPU submissions sampling
+    /// external frames finish on Apple (#2180), without requiring `device.poll`.
+    #[cfg(target_vendor = "apple")]
+    apple_release_event: Option<
+        objc2::rc::Retained<objc2::runtime::ProtocolObject<dyn objc2_metal::MTLSharedEvent>>,
+    >,
+    #[cfg(target_vendor = "apple")]
+    apple_release_value: u64,
     /// The Vulkan native external-frame context (issue #166): descriptors,
     /// render passes and pipelines for multiplanar and external-format
     /// frames, built when the first native frame is registered (#170).
@@ -3207,6 +3216,10 @@ pub fn init(config: GpuConfig) -> Result<(GpuRenderer, GpuInfo), EngineError> {
             dummy_uint_view,
             ext_layout: None,
             external_pipes: Default::default(),
+            #[cfg(target_vendor = "apple")]
+            apple_release_event: None,
+            #[cfg(target_vendor = "apple")]
+            apple_release_value: 0,
             #[cfg(all(unix, not(target_vendor = "apple")))]
             native: None,
             #[cfg(all(unix, not(target_vendor = "apple")))]
@@ -7712,6 +7725,7 @@ impl GpuRenderer {
         let candidates = plane_candidates(surface, sf.tree, &currents, &mut self.candidates);
         let installed = plane_frames(surface, &currents, &mut self.candidate_frames);
         planes::SystemPlanes::prepare(system, candidates, installed, &mut self.ready);
+        self.candidate_frames.clear();
         if let Some(frames) = sf.plane_frames {
             return planes::frames_only::<planes::Platform>(
                 &surface.plan,
@@ -7798,6 +7812,7 @@ impl GpuRenderer {
             let candidates = plane_candidates(surface, sf.tree, &currents, &mut self.candidates);
             let frames = plane_frames(surface, &currents, &mut self.candidate_frames);
             planes::SystemPlanes::groom_with_frames(system, candidates, frames);
+            self.candidate_frames.clear();
             if surface.plan_dirty || planes::SystemPlanes::wants_plan(system) {
                 dirty.push(sf);
             }
@@ -7836,6 +7851,7 @@ impl GpuRenderer {
                 ready.clear();
                 ready.extend(candidates.keys().copied());
             }
+            candidate_frames.clear();
         }
     }
 
@@ -11665,6 +11681,44 @@ impl GpuRenderer {
                 native.releases = releases;
             }
         }
+        // Collect Apple external-frame release handles sampled in this
+        // submission so they remain held until the GPU finishes reading their
+        // planes (#2180).
+        #[cfg(target_vendor = "apple")]
+        let apple_releases: Vec<crate::interop::FrameRelease> = surf
+            .frame
+            .external
+            .iter()
+            .filter_map(|id| {
+                self.producers
+                    .get(id)
+                    .and_then(gpu_content::Producer::current)
+                    .and_then(|slot| slot.frame.release.clone())
+            })
+            .collect();
+        #[cfg(target_vendor = "apple")]
+        let apple_release_signal = if apple_releases.is_empty() {
+            None
+        } else {
+            use objc2_metal::MTLDevice as _;
+            let event = if let Some(event) = &self.apple_release_event {
+                event.clone()
+            } else {
+                // SAFETY: `self.device` is a Metal device on Apple targets;
+                // the HAL guard drops immediately after creating the event.
+                let event = unsafe { self.device.as_hal::<wgpu::hal::metal::Api>() }
+                    .expect("the engine device is Metal")
+                    .raw_device()
+                    .newSharedEvent()
+                    .ok_or_else(|| {
+                        RenderError::Render("Metal refused an external-frame release event".into())
+                    })?;
+                self.apple_release_event = Some(event.clone());
+                event
+            };
+            self.apple_release_value += 1;
+            Some((event, self.apple_release_value, apple_releases))
+        };
         let submission = {
             #[cfg(all(unix, not(target_vendor = "apple")))]
             let _submit = self.submit_lock.lock().expect("submit guard");
@@ -11678,6 +11732,18 @@ impl GpuRenderer {
                 diag::submit(&self.device, &self.queue, "upload staging");
                 submission
             });
+            #[cfg(target_vendor = "apple")]
+            if let Some((event, value, _)) = &apple_release_signal {
+                // SAFETY: `self.queue` is a Metal queue; the signal attaches
+                // to the last command buffer of `self.queue.submit(buffers)`
+                // directly below, after `upload_buffer` has already submitted.
+                unsafe {
+                    self.queue
+                        .as_hal::<wgpu::hal::metal::Api>()
+                        .expect("the engine queue is Metal")
+                        .add_signal_event(event.clone(), *value);
+                }
+            }
             #[cfg(all(unix, not(target_vendor = "apple")))]
             if let Some(native) = self.native.as_mut()
                 && (!native.staged.is_empty() || !native.releases.is_empty())
@@ -11695,6 +11761,30 @@ impl GpuRenderer {
             }
             buffers.push(encoder.finish());
             let submission = self.queue.submit(buffers);
+            #[cfg(target_vendor = "apple")]
+            if let Some((event, value, releases)) = apple_release_signal {
+                use objc2::runtime::ProtocolObject;
+                use objc2_metal::{MTLSharedEvent, MTLSharedEventListener};
+                use std::ptr::NonNull;
+                objc2::rc::autoreleasepool(|_| {
+                    let releases = std::cell::Cell::new(Some(releases));
+                    let block = block2::RcBlock::new(
+                        move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| {
+                            drop(releases.take());
+                        },
+                    );
+                    // SAFETY: Metal retains `block` until `event` reaches
+                    // `value` (including immediately if already signalled),
+                    // then drops `releases` on the shared listener queue.
+                    unsafe {
+                        event.notifyListener_atValue_block(
+                            &MTLSharedEventListener::sharedListener(),
+                            value,
+                            block2::RcBlock::as_ptr(&block),
+                        );
+                    }
+                });
+            }
             surf.command_damage.submitted();
             // The coverage prologue this encoder carries has landed:
             // entries it generated are replayable and a pending

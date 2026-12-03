@@ -1,3 +1,4 @@
+import Darwin
 import OSLog
 
 /// The harness logger — subsystem `dev.cherenkov.planes`, the same
@@ -18,4 +19,6 @@ func cherenkovPlanesOsLog(_ kind: UInt8, _ message: UnsafePointer<CChar>?) {
     } else {
         harnessLog.notice("\(text, privacy: .public)")
     }
+    fputs("\(text)\n", stderr)
+    fflush(stderr)
 }
