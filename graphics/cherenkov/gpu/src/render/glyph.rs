@@ -1,5 +1,7 @@
 //! The glyph atlas and glyph-run lowering.
 
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::num::{NonZeroU32, NonZeroU64};
@@ -375,6 +377,44 @@ struct Shelf {
     /// it dies, so an emission's stored `(slot, epoch)` reference fails
     /// once the band it sampled is gone (#119).
     epoch: u64,
+    /// Intrusive doubly-linked open-shelf list pointers within `Layout::open`.
+    open_prev: u32,
+    open_next: u32,
+    /// Bucket index in `0..16`, or `NO_BUCKET` when unlinked.
+    open_bucket: u8,
+}
+
+/// Sentinel for an absent intrusive-list neighbor.
+const OPEN_NONE: u32 = u32::MAX;
+/// Sentinel indicating a shelf is not linked in `Layout::open`.
+const NO_BUCKET: u8 = u8::MAX;
+/// Minimum remaining horizontal texels that can hold any 1-pixel cell with padding.
+const MIN_OPEN_REM: u32 = 1 + 2 * PAD;
+
+/// Lazy min-heap of shelf eviction candidates ordered by `(last_used, slot, epoch)`.
+type EvictHeap = BinaryHeap<Reverse<(u64, u32, u64)>>;
+
+/// Open live shelves of one height class, bucketed by `floor(log2(rem))`
+/// where `rem = size - shelf.x` is the remaining horizontal texels.
+///
+/// Each bucket is the head of an intrusive doubly-linked list threaded
+/// through [`Shelf::open_prev`] and [`Shelf::open_next`], so maintaining
+/// the index allocates nothing and cloning `Layout` in `fits_strict`/`plan`
+/// is a flat copy with zero per-bucket allocations. A shelf in bucket `b`
+/// holds at least `2^b` texels, so any allocation of `need = w + 2 * PAD`
+/// texels finds a guaranteed-fitting shelf in O(1) via
+/// `(mask & (!0 << ceil_log2(need))).trailing_zeros()`.
+#[derive(Clone, Copy)]
+struct ClassBuckets {
+    mask: u16,
+    heads: [u32; 16],
+}
+
+impl ClassBuckets {
+    const EMPTY: Self = Self {
+        mask: 0,
+        heads: [OPEN_NONE; 16],
+    };
 }
 
 /// The shelf layout plus reclaim bookkeeping — the part of [`Atlas`] a
@@ -391,12 +431,204 @@ struct Layout {
     /// Dead shelf indices, their bands reclaimable by a same-or-smaller
     /// height class.
     vacant: Vec<u32>,
+    /// Merged-away or frontier-reclaimed `h == 0` shelf indices available
+    /// for reuse so `shelves` and `Atlas::slot_keys` stay bounded.
+    free_slots: Vec<u32>,
+    /// Open live shelves indexed by `class / SHELF_QUANTUM`.
+    open: Vec<ClassBuckets>,
+    /// Lazy min-heap of probationary (`hits == 0`) shelves.
+    prob_heap: EvictHeap,
+    /// Lazy min-heap of protected (`hits > 0`) shelves.
+    prot_heap: EvictHeap,
+    /// Whether eviction heaps are maintained (false in non-evicting probes).
+    track_evict: bool,
     /// Virgin-space watermark per page: page `p`'s bands are laid
     /// consecutively from `y = p * size` up to `p * size + tops[p]`.
     tops: Vec<u32>,
     /// Next band epoch — monotonic, so a band's epoch changes whenever
     /// the band occupying a slot changes (#119).
     next_epoch: u64,
+}
+
+impl Layout {
+    fn new(pages: usize, next_epoch: u64) -> Self {
+        Self {
+            shelves: Vec::new(),
+            vacant: Vec::new(),
+            free_slots: Vec::new(),
+            open: Vec::new(),
+            prob_heap: BinaryHeap::new(),
+            prot_heap: BinaryHeap::new(),
+            track_evict: true,
+            tops: vec![0; pages],
+            next_epoch,
+        }
+    }
+
+    /// Lightweight layout for non-evicting grow/shrink dry-run probes.
+    fn new_probe(pages: usize) -> Self {
+        Self {
+            track_evict: false,
+            ..Self::new(pages, 0)
+        }
+    }
+
+    /// Clones only the placement state needed by `fits_strict`, skipping
+    /// the eviction heaps that a non-evicting check never touches.
+    fn clone_for_fit(&self) -> Self {
+        Self {
+            shelves: self.shelves.clone(),
+            vacant: self.vacant.clone(),
+            free_slots: self.free_slots.clone(),
+            open: self.open.clone(),
+            prob_heap: BinaryHeap::new(),
+            prot_heap: BinaryHeap::new(),
+            track_evict: false,
+            tops: self.tops.clone(),
+            next_epoch: self.next_epoch,
+        }
+    }
+
+    fn clear(&mut self, pages: usize) {
+        self.shelves.clear();
+        self.vacant.clear();
+        self.free_slots.clear();
+        self.open.fill(ClassBuckets::EMPTY);
+        self.prob_heap.clear();
+        self.prot_heap.clear();
+        self.tops.clear();
+        self.tops.resize(pages, 0);
+    }
+
+    #[inline]
+    fn link_open(&mut self, slot: usize, size: u32) {
+        debug_assert_eq!(self.shelves[slot].open_bucket, NO_BUCKET);
+        let rem = size.saturating_sub(self.shelves[slot].x);
+        if rem < MIN_OPEN_REM {
+            return;
+        }
+        let bucket = (rem.ilog2() as usize).min(15);
+        let class_idx = (self.shelves[slot].h / SHELF_QUANTUM) as usize;
+        if self.open.len() <= class_idx {
+            self.open.resize(class_idx + 1, ClassBuckets::EMPTY);
+        }
+        let old_head = self.open[class_idx].heads[bucket];
+        let slot_u32 = u32::try_from(slot).expect("shelf count fits u32");
+        self.shelves[slot].open_prev = OPEN_NONE;
+        self.shelves[slot].open_next = old_head;
+        #[expect(clippy::cast_possible_truncation, reason = "bucket is in 0..16")]
+        {
+            self.shelves[slot].open_bucket = bucket as u8;
+        }
+        if old_head != OPEN_NONE {
+            self.shelves[old_head as usize].open_prev = slot_u32;
+        }
+        self.open[class_idx].heads[bucket] = slot_u32;
+        self.open[class_idx].mask |= 1u16 << bucket;
+    }
+
+    #[inline]
+    fn unlink_open(&mut self, slot: usize) {
+        let bucket = self.shelves[slot].open_bucket;
+        if bucket == NO_BUCKET {
+            return;
+        }
+        let idx = usize::from(bucket);
+        let class_idx = (self.shelves[slot].h / SHELF_QUANTUM) as usize;
+        let prev = self.shelves[slot].open_prev;
+        let next = self.shelves[slot].open_next;
+        if prev == OPEN_NONE {
+            self.open[class_idx].heads[idx] = next;
+            if next == OPEN_NONE {
+                self.open[class_idx].mask &= !(1u16 << idx);
+            }
+        } else {
+            self.shelves[prev as usize].open_next = next;
+        }
+        if next != OPEN_NONE {
+            self.shelves[next as usize].open_prev = prev;
+        }
+        self.shelves[slot].open_prev = OPEN_NONE;
+        self.shelves[slot].open_next = OPEN_NONE;
+        self.shelves[slot].open_bucket = NO_BUCKET;
+    }
+
+    #[inline]
+    fn alloc_open(
+        &mut self,
+        size: u32,
+        tick: u64,
+        class: u32,
+        need: u32,
+    ) -> Option<(u32, u32, usize)> {
+        let class_idx = (class / SHELF_QUANTUM) as usize;
+        let buckets = *self.open.get(class_idx)?;
+        if buckets.mask == 0 {
+            return None;
+        }
+        let mut chosen = OPEN_NONE;
+        // Check a bounded prefix of the straddling bucket first when `need`
+        // is not an exact power of two so tight gaps get filled in O(1).
+        if !need.is_power_of_two() {
+            let lo = (need.ilog2() as usize).min(15);
+            if buckets.mask & (1u16 << lo) != 0 {
+                let mut cur = buckets.heads[lo];
+                let mut checked = 0usize;
+                while cur != OPEN_NONE && checked < 8 {
+                    let row = &self.shelves[cur as usize];
+                    if size.saturating_sub(row.x) >= need {
+                        chosen = cur;
+                        break;
+                    }
+                    cur = row.open_next;
+                    checked += 1;
+                }
+            }
+        }
+        if chosen == OPEN_NONE {
+            let hi = (need.next_power_of_two().trailing_zeros() as usize).min(15);
+            let avail = buckets.mask & (!0u16 << hi);
+            if avail == 0 {
+                return None;
+            }
+            let idx = avail.trailing_zeros() as usize;
+            chosen = buckets.heads[idx];
+        }
+        let slot = chosen as usize;
+        let row = &mut self.shelves[slot];
+        debug_assert!(row.live && row.h == class && row.x + need <= size);
+        let px = row.x + PAD;
+        let py = row.y + PAD;
+        row.x += need;
+        row.last_used = row.last_used.max(tick);
+        let new_rem = size - row.x;
+        #[expect(clippy::cast_possible_truncation, reason = "ilog2 of u32 fits u8")]
+        let new_bucket = if new_rem < MIN_OPEN_REM {
+            NO_BUCKET
+        } else {
+            (new_rem.ilog2() as u8).min(15)
+        };
+        if new_bucket != row.open_bucket {
+            self.unlink_open(slot);
+            if new_bucket != NO_BUCKET {
+                self.link_open(slot, size);
+            }
+        }
+        Some((px, py, slot))
+    }
+
+    #[inline]
+    fn alloc_slot(&mut self, entry: Shelf) -> usize {
+        if let Some(slot) = self.free_slots.pop() {
+            let idx = slot as usize;
+            self.shelves[idx] = entry;
+            idx
+        } else {
+            let idx = self.shelves.len();
+            self.shelves.push(entry);
+            idx
+        }
+    }
 }
 
 /// Approximate per-admission CPU bookkeeping the live map, slot keys and
@@ -644,12 +876,7 @@ impl Atlas {
             cap,
             pages: 1,
             generation: 0,
-            layout: Layout {
-                shelves: Vec::new(),
-                vacant: Vec::new(),
-                tops: vec![0],
-                next_epoch: 0,
-            },
+            layout: Layout::new(1, 0),
             shelf_rows: Vec::new(),
             page_budget: budget / 8,
             slot_keys: Vec::new(),
@@ -794,11 +1021,8 @@ impl Atlas {
         self.slot_holes.clear();
         self.slot_dead.clear();
         self.masks.clear();
-        self.layout.shelves.clear();
-        self.layout.vacant.clear();
-        self.layout.tops.clear();
+        self.layout.clear(self.pages as usize);
         self.shelf_rows.clear();
-        self.layout.tops.resize(self.pages as usize, 0);
         self.slot_keys.clear();
         self.live.clear();
         self.evicting = false;
@@ -1020,12 +1244,7 @@ impl Atlas {
                     if minimum_area > u64::from(size) * u64::from(size) * u64::from(pages) {
                         continue;
                     }
-                    let mut probe = Layout {
-                        shelves: Vec::new(),
-                        vacant: Vec::new(),
-                        tops: vec![0; pages as usize],
-                        next_epoch: 0,
-                    };
+                    let mut probe = Layout::new_probe(pages as usize);
                     if self
                         .plan_all
                         .iter()
@@ -1048,12 +1267,7 @@ impl Atlas {
         self.live_cells();
         let shapes = self.grow_shapes();
         for &(size, pages) in &shapes {
-            let mut probe = Layout {
-                shelves: Vec::new(),
-                vacant: Vec::new(),
-                tops: vec![0; pages as usize],
-                next_epoch: 0,
-            };
+            let mut probe = Layout::new_probe(pages as usize);
             if self
                 .plan_all
                 .iter()
@@ -1224,7 +1438,7 @@ impl Atlas {
         if self.plan_cells.is_empty() {
             return true;
         }
-        let mut probe = self.layout.clone();
+        let mut probe = self.layout.clone_for_fit();
         self.plan_cells
             .iter()
             .all(|&(w, h)| alloc_on(&mut probe, self.size, self.tick, w, h).is_some())
@@ -1785,15 +1999,10 @@ impl Atlas {
         let size = size.min(self.cap);
         let pages = pages.clamp(1, self.max_pages(size));
         let tick = self.tick;
-        let mut layout = Layout {
-            shelves: Vec::new(),
-            vacant: Vec::new(),
-            tops: vec![0; pages as usize],
-            // Continuing the old counter keeps every migrated band's
-            // epoch above any stale `(slot, epoch)` reference, so old
-            // references can never alias the new layout (#3302).
-            next_epoch: self.layout.next_epoch,
-        };
+        // Continuing the old counter keeps every migrated band's
+        // epoch above any stale `(slot, epoch)` reference, so old
+        // references can never alias the new layout (#3302).
+        let mut layout = Layout::new(pages as usize, self.layout.next_epoch);
         // Preflight: place every surviving cached cell into the new
         // layout, in `live_cells`'s probe order so the accepted plan
         // and these placements agree. A failure leaves `self`
@@ -2289,6 +2498,41 @@ fn touched_in(layout: &Layout, tick: u64, slot: u32) -> bool {
     row.live && row.last_used == tick
 }
 
+/// Pops the coldest live shelf with `last_used < tick` from `heap`, lazily
+/// discarding stale entries, refreshing entries whose `last_used` advanced,
+/// and promoting entries whose `hits > 0` into `prot` when popping from the
+/// probationary heap.
+fn pop_evict_victim(
+    shelves: &[Shelf],
+    heap: &mut EvictHeap,
+    mut prot: Option<&mut EvictHeap>,
+    tick: u64,
+) -> Option<usize> {
+    while let Some(&Reverse((lu, slot_u32, epoch))) = heap.peek() {
+        if lu >= tick {
+            return None;
+        }
+        heap.pop();
+        let slot = slot_u32 as usize;
+        let s = &shelves[slot];
+        if !s.live || s.epoch != epoch {
+            continue;
+        }
+        if let Some(prot_heap) = prot.as_deref_mut()
+            && s.hits > 0
+        {
+            prot_heap.push(Reverse((s.last_used, slot_u32, epoch)));
+            continue;
+        }
+        if s.last_used != lu {
+            heap.push(Reverse((s.last_used, slot_u32, epoch)));
+            continue;
+        }
+        return Some(slot);
+    }
+    None
+}
+
 /// The shelf `tick` may evict, picked the way [`Atlas::evict_one`]
 /// picks: the least recently used of the probationary segment
 /// (`hits == 0`) if any, else the LRU of the protected segment. Marks
@@ -2299,13 +2543,15 @@ fn touched_in(layout: &Layout, tick: u64, slot: u32) -> bool {
 /// rows the band owned. `Atlas::plan`'s dry run shares this so the
 /// verdict matches what the commit would do (#119).
 fn evict_layout(layout: &mut Layout, size: u32, tick: u64) -> Option<(usize, Range<u32>)> {
-    let slot = layout
-        .shelves
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.live && s.last_used < tick)
-        .min_by_key(|(_, s)| (u8::from(s.hits > 0), s.last_used))
-        .map(|(i, _)| i)?;
+    debug_assert!(layout.track_evict);
+    let slot = pop_evict_victim(
+        &layout.shelves,
+        &mut layout.prob_heap,
+        Some(&mut layout.prot_heap),
+        tick,
+    )
+    .or_else(|| pop_evict_victim(&layout.shelves, &mut layout.prot_heap, None, tick))?;
+    layout.unlink_open(slot);
     let band = layout.shelves[slot].y..layout.shelves[slot].y + layout.shelves[slot].h;
     layout.shelves[slot].live = false;
     free_band(layout, size, slot);
@@ -2320,8 +2566,8 @@ fn evict_layout(layout: &mut Layout, size: u32, tick: u64) -> Option<(usize, Ran
 /// its rows back to `top` as virgin space instead (#119). The
 /// invariant maintained here — no two `vacant` bands are ever
 /// vertically adjacent — is what makes the merge bounded. The merged
-/// band keeps `slot`'s index; merged-away slots stay dead with
-/// `h == 0` and are never reused.
+/// band keeps `slot`'s index; merged-away slots are recycled through
+/// `free_slots` with bumped epochs so `shelves` stays bounded.
 fn free_band(layout: &mut Layout, size: u32, slot: usize) {
     debug_assert!(!layout.shelves[slot].live);
     layout.shelves[slot].epoch = layout.next_epoch;
@@ -2345,7 +2591,7 @@ fn free_band(layout: &mut Layout, size: u32, slot: usize) {
                     y = y.min(oy);
                     h += oh;
                     layout.shelves[other].h = 0;
-                    layout.vacant.swap_remove(i);
+                    layout.free_slots.push(layout.vacant.swap_remove(i));
                     merged = true;
                     break;
                 }
@@ -2360,10 +2606,13 @@ fn free_band(layout: &mut Layout, size: u32, slot: usize) {
                 .push(u32::try_from(slot).expect("shelf count fits u32"));
             return;
         }
-        // Reaching the frontier recycles the band as virgin rows; the
-        // slot joins the dead `h == 0` ghost set. The new top may
-        // already abut another dead band — fold that one the same way.
+        // Reaching the frontier recycles the band as virgin rows and returns
+        // the slot to `free_slots`. The new top may already abut another dead
+        // band — fold that one the same way.
         layout.shelves[slot].h = 0;
+        layout
+            .free_slots
+            .push(u32::try_from(slot).expect("shelf count fits u32"));
         *top = y - page * size;
         let top = layout.tops[page as usize];
         let Some(back) = layout.vacant.iter().position(|&i| {
@@ -2407,20 +2656,14 @@ fn alloc_on(
     // fails here, before any branch, so the plan grows the edge (#234)
     // instead of a reclaimed band taking it and the shelf upload
     // overrunning the texture's x extent (#2396).
-    if w + 2 * PAD > size {
+    let need = w + 2 * PAD;
+    if need > size {
         return None;
     }
     // Shelf height classes are multiples of 8.
     let class = band(h);
-    for (i, shelf) in layout.shelves.iter_mut().enumerate() {
-        if shelf.live && shelf.h == class && shelf.x + w + 2 * PAD <= size {
-            let x = shelf.x + PAD;
-            shelf.x += w + 2 * PAD;
-            // Allocations pin (`last_used`) so the same commit cannot
-            // evict the shelf; only a cache hit promotes (`hits`).
-            shelf.last_used = shelf.last_used.max(tick);
-            return Some((x, shelf.y + PAD, i));
-        }
+    if let Some(placed) = layout.alloc_open(size, tick, class, need) {
+        return Some(placed);
     }
     // A dead band takes the cell when it is tall enough — the smallest
     // that fits, so large bands survive for larger classes; the
@@ -2434,11 +2677,14 @@ fn alloc_on(
         .min_by_key(|&(_, i)| layout.shelves[i].h)
         .map(|(pos, _)| pos);
     if let Some(pos) = best {
-        let slot = usize::try_from(layout.vacant.swap_remove(pos)).expect("shelf index");
+        let slot_u32 = layout.vacant.swap_remove(pos);
+        let slot = usize::try_from(slot_u32).expect("shelf index");
         if layout.shelves[slot].h > class {
             let rest = layout.shelves[slot].h - class;
             let y = layout.shelves[slot].y + class;
-            layout.shelves.push(Shelf {
+            let phantom_epoch = layout.next_epoch;
+            layout.next_epoch += 1;
+            let phantom = layout.alloc_slot(Shelf {
                 y,
                 h: rest,
                 x: 0,
@@ -2446,22 +2692,32 @@ fn alloc_on(
                 last_used: 0,
                 hits: 0,
                 live: false,
-                epoch: layout.next_epoch,
+                epoch: phantom_epoch,
+                open_prev: OPEN_NONE,
+                open_next: OPEN_NONE,
+                open_bucket: NO_BUCKET,
             });
-            layout.next_epoch += 1;
-            let phantom = layout.shelves.len() - 1;
             free_band(layout, size, phantom);
         }
+        let epoch = layout.next_epoch;
+        layout.next_epoch += 1;
         let shelf = &mut layout.shelves[slot];
         shelf.h = class;
-        shelf.x = w + 2 * PAD;
+        shelf.x = need;
         shelf.base = 0;
         shelf.last_used = tick;
         shelf.hits = 0;
         shelf.live = true;
-        shelf.epoch = layout.next_epoch;
-        layout.next_epoch += 1;
-        return Some((PAD, shelf.y + PAD, slot));
+        shelf.epoch = epoch;
+        shelf.open_prev = OPEN_NONE;
+        shelf.open_next = OPEN_NONE;
+        shelf.open_bucket = NO_BUCKET;
+        let y = shelf.y + PAD;
+        if layout.track_evict {
+            layout.prob_heap.push(Reverse((tick, slot_u32, epoch)));
+        }
+        layout.link_open(slot, size);
+        return Some((PAD, y, slot));
     }
     // The virgin scan fills pages front to back; no room on any page
     // fails the placement.
@@ -2470,20 +2726,29 @@ fn alloc_on(
             continue;
         }
         let base = u32::try_from(page).expect("pages fit u32") * size;
-        let i = layout.shelves.len();
-        layout.shelves.push(Shelf {
-            y: base + *top,
+        let y = base + *top;
+        *top += class;
+        let epoch = layout.next_epoch;
+        layout.next_epoch += 1;
+        let i = layout.alloc_slot(Shelf {
+            y,
             h: class,
-            x: w + 2 * PAD,
+            x: need,
             base: 0,
             last_used: tick,
             hits: 0,
             live: true,
-            epoch: layout.next_epoch,
+            epoch,
+            open_prev: OPEN_NONE,
+            open_next: OPEN_NONE,
+            open_bucket: NO_BUCKET,
         });
-        layout.next_epoch += 1;
-        *top += class;
-        return Some((PAD, base + *top - class + PAD, i));
+        if layout.track_evict {
+            let slot_u32 = u32::try_from(i).expect("shelf count fits u32");
+            layout.prob_heap.push(Reverse((tick, slot_u32, epoch)));
+        }
+        layout.link_open(i, size);
+        return Some((PAD, y + PAD, i));
     }
     None
 }
@@ -4404,5 +4669,46 @@ mod tests {
             0,
             "a cell-less arena is not retained"
         );
+    }
+
+    #[test]
+    fn open_buckets_recycle_slots_and_preserve_eviction_order() {
+        let size = 128;
+        let mut layout = Layout::new(1, 0);
+        // Place several shelves across two height classes and verify open-list
+        // bucket placement, slot reuse after frontier recycling, and eviction order.
+        let (_, _, s0) = alloc_on(&mut layout, size, 1, 60, 6).expect("s0");
+        let (_, _, s1) = alloc_on(&mut layout, size, 1, 60, 6).expect("s1");
+        assert_eq!(s0, s1, "second 60px cell packs on the same 128px shelf");
+        let (_, _, s2) = alloc_on(&mut layout, size, 2, 100, 6).expect("s2");
+        assert_ne!(s2, s0, "100px cell opens a second shelf");
+        // Promote s0 into the protected segment (`hits > 0`) at tick 3.
+        layout.shelves[s0].last_used = 3;
+        layout.shelves[s0].hits = 1;
+        // At tick 4, probationary s2 (hits == 0) must evict before protected s0.
+        let (victim1, _) = evict_layout(&mut layout, size, 4).expect("evict prob");
+        assert_eq!(victim1, s2);
+        let (victim2, _) = evict_layout(&mut layout, size, 4).expect("evict prot");
+        assert_eq!(victim2, s0);
+        assert!(evict_layout(&mut layout, size, 4).is_none());
+        // Repeated full-atlas fill + evict cycles must keep `shelves.len()` bounded.
+        for cycle in 5..120u64 {
+            for _ in 0..16 {
+                assert!(alloc_on(&mut layout, size, cycle, 120, 6).is_some());
+            }
+            assert!(alloc_on(&mut layout, size, cycle, 120, 6).is_none());
+            while evict_layout(&mut layout, size, cycle + 1).is_some() {}
+        }
+        assert!(
+            layout.shelves.len() <= 32,
+            "shelf slots must be recycled instead of growing unboundedly: {}",
+            layout.shelves.len()
+        );
+        for cb in &layout.open {
+            assert_eq!(
+                cb.mask, 0,
+                "all open buckets must unlink after full eviction"
+            );
+        }
     }
 }
