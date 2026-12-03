@@ -84,7 +84,14 @@ pub fn visit(
     bottom: i64,
     mut emit: impl FnMut(Boundary),
 ) {
-    let end = boundaries.partition_point(|b| b.top() < bottom);
+    if boundaries.is_empty() || boundaries[0].top() >= bottom || tree[1].cast_signed() <= top {
+        return;
+    }
+    let end = if boundaries[boundaries.len() - 1].top() < bottom {
+        boundaries.len()
+    } else {
+        boundaries.partition_point(|b| b.top() < bottom)
+    };
     visit_node(boundaries, tree, 1, 0, tree.len() / 2, end, top, &mut emit);
 }
 
@@ -102,9 +109,6 @@ fn visit_node(
     top: i64,
     emit: &mut impl FnMut(Boundary),
 ) {
-    if first * BLOCK >= end || tree[node].cast_signed() <= top {
-        return;
-    }
     if blocks == 1 {
         for b in &boundaries[first * BLOCK..((first + 1) * BLOCK).min(end)] {
             if b.bottom > top {
@@ -113,17 +117,13 @@ fn visit_node(
         }
     } else {
         let half = blocks / 2;
-        visit_node(boundaries, tree, node * 2, first, half, end, top, emit);
-        visit_node(
-            boundaries,
-            tree,
-            node * 2 + 1,
-            first + half,
-            half,
-            end,
-            top,
-            emit,
-        );
+        if tree[node * 2].cast_signed() > top {
+            visit_node(boundaries, tree, node * 2, first, half, end, top, emit);
+        }
+        let right = first + half;
+        if right * BLOCK < end && tree[node * 2 + 1].cast_signed() > top {
+            visit_node(boundaries, tree, node * 2 + 1, right, half, end, top, emit);
+        }
     }
 }
 
