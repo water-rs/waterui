@@ -70,6 +70,9 @@ pub struct Executor<F: Filter, S = fn(u32, u32) -> (u32, u32)> {
     /// The layer-local-to-input-pixel affine of the most recent frame.
     /// Identity until set or encoded with [`EffectInput::with_transform`].
     transform: [f32; 6],
+    /// Scratch buffer for length-scaled and frame-composed parameters during
+    /// `encode_render`.
+    scaled_values: Vec<f32>,
     gpu: Option<Gpu>,
     /// Sticky setup error: once set, rendering fails fast.
     setup_error: Option<EffectSetupError>,
@@ -114,6 +117,7 @@ impl<F: Filter> Executor<F> {
             length_scale: 1.0,
             frame_bases,
             transform: filtrate_core::IDENTITY_AFFINE,
+            scaled_values: alloc::vec![0.0; <F::Params as ParamArray>::LEN],
             gpu: None,
             setup_error: None,
         }
@@ -170,6 +174,7 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
             length_scale: self.length_scale,
             frame_bases: self.frame_bases,
             transform: self.transform,
+            scaled_values: self.scaled_values,
             gpu: None,
             setup_error: None,
         }
@@ -202,6 +207,7 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Executor<F, S> {
             length_scale: next.length_scale,
             frame_bases: next.frame_bases,
             transform: next.transform,
+            scaled_values: next.scaled_values,
             gpu: next.gpu,
             setup_error: next.setup_error,
         };
@@ -373,9 +379,27 @@ impl<F: Filter, S: Fn(u32, u32) -> (u32, u32) + 'static> Effect for Executor<F, 
         let needs_redraw = self.animator.update(input.timing().delta());
         self.length_scale = input.length_scale();
         self.transform = input.transform();
-        let values = self.pixel_params(self.animator.current_values());
+        let current = self.animator.current_values();
+        self.scaled_values.copy_from_slice(current);
+        for &index in &self.length_indices {
+            self.scaled_values[index] *= self.length_scale;
+        }
+        if self.transform != filtrate_core::IDENTITY_AFFINE {
+            for &base in &self.frame_bases {
+                let local = [
+                    self.scaled_values[base],
+                    self.scaled_values[base + 1],
+                    self.scaled_values[base + 2],
+                    self.scaled_values[base + 3],
+                    self.scaled_values[base + 4],
+                    self.scaled_values[base + 5],
+                ];
+                let composed = filtrate_core::compose_affine(self.transform, local);
+                self.scaled_values[base..base + 6].copy_from_slice(&composed);
+            }
+        }
         let gpu = self.gpu.as_mut().ok_or(EffectRenderError::NotSetUp)?;
-        gpu.encode(input, output, encoder, &values)?;
+        gpu.encode(input, output, encoder, &self.scaled_values)?;
         self.animator.mark_rendered();
         Ok(needs_redraw)
     }

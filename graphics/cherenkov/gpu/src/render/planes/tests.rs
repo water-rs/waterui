@@ -1461,3 +1461,61 @@ fn a_blended_child_keeps_the_stretched_group_whole() {
             .all(|(_, cause)| *cause == Ineligible::Isolated(STRETCH))
     );
 }
+
+/// `Compositor::hosts_clip` governs hosted layers independently of
+/// `expresses_clip`: a compositor whose hosted realization masks arbitrary
+/// paths places a hosted layer under a path clip while keeping frame planes
+/// on the narrower `expresses_clip` rule.
+#[test]
+fn hosts_clip_admits_hosted_paths_without_widening_frame_clips() {
+    struct HostedPathClips;
+    impl Compositor for HostedPathClips {
+        const BUDGET: usize = 2;
+        const HOSTS_OPACITY: bool = true;
+        fn expresses_transform(transform: Affine) -> bool {
+            transform.as_coeffs().iter().all(|c| c.is_finite())
+        }
+        fn expresses_clip(clip: &ShapeData) -> bool {
+            matches!(clip, ShapeData::Rect(_))
+        }
+        fn hosts_clip(clip: &ShapeData) -> bool {
+            clip.bounds().is_finite()
+        }
+        fn shows(_: &crate::interop::ExternalFrame) -> bool {
+            true
+        }
+    }
+
+    let mut tree = scene();
+    tree.apply(clip(
+        PARENT,
+        ShapeData::Path {
+            elements: vec![
+                kurbo::PathEl::MoveTo((0.0, 0.0).into()),
+                kurbo::PathEl::LineTo((40.0, 0.0).into()),
+                kurbo::PathEl::LineTo((40.0, 30.0).into()),
+                kurbo::PathEl::ClosePath,
+            ]
+            .into(),
+            rule: cherenkov::FillRule::NonZero,
+        },
+    ));
+    let frame: FxHashMap<LayerId, Candidate> = std::iter::once((VIDEO, SIZE.into())).collect();
+    let frame_plan = plan::<HostedPathClips>(&tree, BlendSpace::Linear, &frame, &all_ready(&frame));
+    assert_eq!(frame_plan.planes, []);
+    assert_eq!(frame_plan.rejected, [(VIDEO, Ineligible::Clip(PARENT))]);
+
+    let hosted: FxHashMap<LayerId, Candidate> =
+        std::iter::once((VIDEO, hosted_candidate())).collect();
+    let hosted_plan =
+        plan::<HostedPathClips>(&tree, BlendSpace::Linear, &hosted, &FxHashSet::default());
+    assert_eq!(hosted_plan.unplaced, []);
+    assert_eq!(
+        hosted_plan
+            .planes
+            .iter()
+            .map(|p| p.layer)
+            .collect::<Vec<_>>(),
+        [VIDEO]
+    );
+}

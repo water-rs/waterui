@@ -42,6 +42,8 @@ mod surface;
 mod text;
 #[cfg(not(target_arch = "wasm32"))]
 mod transport;
+#[cfg(feature = "colr")]
+pub use cherenkov_record::colr;
 pub use cherenkov_record::wgsl;
 #[cfg(feature = "workers")]
 pub mod workers;

@@ -17,6 +17,7 @@ parallel = ["dep:rayon", "cherenkov/workers"]
 bench = []
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "1.0"
 rayon = { version = "1.12.0", default-features = false, optional = true }
 
 # Each native target renders through its one backend, the target table of
@@ -30,10 +31,9 @@ wgpu = { workspace = true, features = ["vulkan"] }
 [dependencies]
 filtrate = { version = "0.2.1", path = "../../filtrate" }
 filtrate-core = { version = "0.2.0", path = "../../filtrate/core" }
-cherenkov = { version = "0.1.0", path = ".." }
+cherenkov = { version = "0.1.0", path = "..", features = ["colr"] }
 cherenkov-stroke = { version = "0.1.0", path = "../stroke" }
 wgpu.workspace = true
-pollster = "1.0"
 bytemuck = { version = "1", features = ["derive"] }
 kurbo = "0.13"
 skrifa = "0.48"
@@ -65,12 +65,14 @@ dispatch2 = { version = "0.3", default-features = false, features = ["std", "obj
 objc2-core-foundation = { version = "0.3", default-features = false, features = ["std", "CFCGTypes", "CFString", "CFDictionary", "CFArray", "CFNumber", "CFPropertyList"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSString", "NSError", "NSDictionary", "NSNotification", "NSObject", "NSZone"] }
 objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-foundation", "objc2-metal", "CALayer", "CAMetalLayer", "CATransaction", "CABase", "CAAnimation", "CAMediaTiming", "CAMediaTimingFunction"] }
-objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "objc2-core-media", "objc2-quartz-core", "AVAnimation", "AVQueuedSampleBufferRendering", "AVSampleBufferDisplayLayer", "AVSampleBufferVideoRenderer"] }
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "block2", "objc2-core-media", "objc2-quartz-core", "AVAnimation", "AVQueuedSampleBufferRendering", "AVSampleBufferDisplayLayer", "AVSampleBufferVideoRenderer"] }
 objc2-core-media = { version = "0.3", default-features = false, features = ["std", "objc2-core-video", "CMBase", "CMFormatDescription", "CMSampleBuffer", "CMTime"] }
 objc2-core-video = { version = "0.3", default-features = false, features = ["std", "objc2-io-surface", "CVBase", "CVBuffer", "CVImageBuffer", "CVPixelBuffer", "CVPixelBufferIOSurface", "CVReturn"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "objc2-quartz-core", "NSResponder", "NSView", "NSWindow", "NSGraphics", "objc2-core-foundation"] }
+objc2-core-graphics = { version = "0.3", default-features = false, features = ["std", "CGPath"] }
+objc2-quartz-core = { version = "0.3", default-features = false, features = ["std", "objc2-core-graphics", "CAShapeLayer"] }
 
 [target.'cfg(all(target_vendor = "apple", not(target_os = "macos")))'.dependencies]
 objc2-ui-kit = { version = "0.3", default-features = false, features = ["std", "objc2-quartz-core", "UIResponder", "UIView"] }
@@ -86,6 +88,8 @@ ndk = { version = "0.9", default-features = false, features = ["api-level-30", "
 ndk-sys = "0.6"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# GL serves only web browsers without WebGPU; native targets never pull wgpu/webgl.
+wgpu = { workspace = true, features = ["webgl"] }
 futures-channel = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["std", "async-await"] }
 gloo-timers = { version = "0.4", features = ["futures"] }
@@ -149,7 +153,7 @@ toml.workspace = true
 cherenkov-oracle = { path = "../oracle" }
 # `tests/corner_distance.rs` runs `shared.wgsl` functions on the CPU.
 cherenkov-shader = { path = "../shader", features = ["eval"] }
-naga = { version = "30.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
+naga = { version = "30.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
 cherenkov-scene = { path = "../scene" }
 
 cherenkov = { path = "..", features = ["testing"] }

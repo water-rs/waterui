@@ -107,16 +107,8 @@ fn compare_retained_outputs(filtered: bool) {
             });
             engine.render(FrameTime::now()).unwrap();
             let expected = reference.readback().unwrap();
-            let actual = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: actual.pixels,
-            };
-            let expected = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: expected.pixels,
-            };
+            let actual = F32Image::from(actual);
+            let expected = F32Image::from(expected);
             assert_images_match(&expected, &actual);
             let path = std::env::temp_dir().join(format!(
                 "cherenkov-cpu-damage-{filtered}-{format:?}-{step}.png"
@@ -188,16 +180,8 @@ fn retained_command_motion_preserves_background_and_layer_changes() {
             });
             engine.render(FrameTime::now()).unwrap();
             let expected = reference.readback().unwrap();
-            let actual = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: actual.pixels,
-            };
-            let expected = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: expected.pixels,
-            };
+            let actual = F32Image::from(actual);
+            let expected = F32Image::from(expected);
             assert_images_match(&expected, &actual);
             actual
                 .write_png(&std::env::temp_dir().join(format!(

@@ -2506,10 +2506,10 @@ impl PaintedFrame for crate::platform::BrowserSurface {
         if !self.ensure_live().await? {
             return Err(crate::platform::SurfaceError::Lost.into());
         }
-        let (target, root, color_space, window_slot) =
+        let (target, root, primary_canvas, color_space, window_slot) =
             self.render_targets(display_scale, crate::renderer::working_color(clear_color));
         renderer
-            .render_dom_frame(&target, root, color_space, window_slot)
+            .render_dom_frame(&target, root, primary_canvas, color_space, window_slot)
             .await?;
         self.device_loss().note_frame_presented();
         Ok(SurfaceRenderResult {

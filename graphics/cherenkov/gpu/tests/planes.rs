@@ -171,8 +171,33 @@ mod macos {
             ),
         ]
         .into_iter()
+        .chain(release_trials())
         .chain(hosted_trials())
         .collect()
+    }
+
+    /// External-frame release signal cases (`#2180`).
+    fn release_trials() -> Vec<Trial> {
+        let case = |name: &str, run: fn()| {
+            Trial::test(name, move || {
+                objc2::rc::autoreleasepool(|_| run());
+                Ok(())
+            })
+        };
+        vec![
+            case(
+                "apple_external_frame_release_waits_for_metal_gpu_completion_without_poll",
+                apple_external_frame_release_waits_for_metal_gpu_completion_without_poll,
+            ),
+            case(
+                "promoted_external_frame_release_waits_for_display_layer_and_releases_surface",
+                promoted_external_frame_release_waits_for_display_layer_and_releases_surface,
+            ),
+            case(
+                "in_engine_translucent_above_releases_initial_probe_frame",
+                in_engine_translucent_above_releases_initial_probe_frame,
+            ),
+        ]
     }
 
     /// The hosted-plane cases.
@@ -251,6 +276,26 @@ mod macos {
             case(
                 "back_to_back_frames_present_without_a_runloop_turn",
                 back_to_back_frames_present_without_a_runloop_turn,
+            ),
+            case(
+                "a_hosted_view_under_a_general_path_clip_masks_and_hit_tests",
+                a_hosted_view_under_a_general_path_clip_masks_and_hit_tests,
+            ),
+            case(
+                "a_hosted_view_under_non_layer_clip_shapes_masks_and_hit_tests",
+                a_hosted_view_under_non_layer_clip_shapes_masks_and_hit_tests,
+            ),
+            case(
+                "a_scrolled_and_scaled_path_clip_aligns_mask_and_hit_test",
+                a_scrolled_and_scaled_path_clip_aligns_mask_and_hit_test,
+            ),
+            case(
+                "a_hosted_view_rounded_clip_uses_corner_radius_and_refuses_corner_hits",
+                a_hosted_view_rounded_clip_uses_corner_radius_and_refuses_corner_hits,
+            ),
+            case(
+                "switching_between_path_and_rect_clips_updates_the_clip_view_in_place",
+                switching_between_path_and_rect_clips_updates_the_clip_view_in_place,
             ),
         ]
     }
@@ -2165,13 +2210,14 @@ mod macos {
     fn engine_parity(fixture: &Fixture, offscreen: &Surface<Gpu>, what: &str) {
         let engine = offscreen.readback().expect("engine composition");
         let system = fixture.system.composite(&fixture.host());
-        let image = |pixels: Vec<[f32; 4]>| cherenkov_oracle::F32Image {
-            width: SIZE.0,
-            height: SIZE.1,
-            pixels,
-        };
-        let (metrics, _) =
-            cherenkov_oracle::metrics::compare(&image(engine.pixels), &image(system));
+        let (metrics, _) = cherenkov_oracle::metrics::compare(
+            &cherenkov_oracle::F32Image::from(engine),
+            &cherenkov_oracle::F32Image {
+                width: SIZE.0,
+                height: SIZE.1,
+                pixels: system,
+            },
+        );
         assert!(
             metrics.flip_mean <= 0.05 && metrics.max_local_error <= 0.25,
             "{what} vs engine composition: {metrics:?}"
@@ -3597,5 +3643,627 @@ mod macos {
             }
             other => panic!("an unplaceable hosted layer, got {other:?}"),
         }
+    }
+
+    /// General `ShapeData::Path` clips (non-zero triangle and even-odd donut)
+    /// mask a macOS hosted view via `CAShapeLayer` and refuse hits in
+    /// clipped-off regions.
+    fn a_hosted_view_under_a_general_path_clip_masks_and_hit_tests() {
+        use cherenkov::EvenOdd;
+        use cherenkov::kurbo::BezPath;
+
+        let mtm = MainThreadMarker::new().expect("the cases run on the main thread");
+        let fixture = Fixture::new();
+        let web = hosted_view(mtm, (0.1, 0.9, 0.2));
+        let surface = &fixture.window;
+        let below = surface.layer();
+        let holder = surface.layer();
+        let hosted = surface.layer();
+        let backdrop = surface.record(|c| {
+            c.fill(
+                Rect::new(0.0, 0.0, 96.0, 64.0),
+                WorkingColor::new([0.1, 0.3, 0.6, 1.0]),
+            );
+        });
+        let object = Hosted::<Gpu>::new(HostedView::new(web.clone(), mtm));
+        let host_pt =
+            |px_x: f64, px_y: f64| CGPoint::new(px_x / SCALE, (f64::from(SIZE.1) - px_y) / SCALE);
+        let is_web = |hit: Option<Retained<NSView>>| {
+            hit.as_ref().map(Retained::as_ptr) == Some(Retained::as_ptr(&web))
+        };
+        let is_host = |hit: Option<Retained<NSView>>| {
+            hit.as_ref().map(Retained::as_ptr) == Some(Retained::as_ptr(&fixture.view))
+        };
+
+        let mut tri = BezPath::new();
+        tri.move_to((4.0, 2.0));
+        tri.line_to((44.0, 2.0));
+        tri.line_to((44.0, 32.0));
+        tri.close_path();
+        surface.update(|tx| {
+            tx[surface.root()].push(&below).push(&holder);
+            tx[&below].content(backdrop);
+            tx[&holder]
+                .push(&hosted)
+                .transform(Affine::translate((10.0, 6.0)))
+                .clip(tri);
+            tx[&hosted].content(object.at(Size::new(60.0, 48.0)));
+        });
+        render_until(
+            &fixture,
+            &|| view_superview(&web).is_some(),
+            "triangle-clipped hosted view",
+        );
+        let leaf = as_view(view_superview(&web).expect("the leaf"));
+        let clip_view = as_view(view_superview(leaf).expect("the clip view"));
+        assert!(
+            clip_view.layer().expect("backing layer").mask().is_some(),
+            "general path clip uses a CAShapeLayer mask"
+        );
+        let pixels = fixture.system.composite(&fixture.host());
+        let at = |x: usize, y: usize| pixels[y * SIZE.0 as usize + x];
+        let inside_px = at(46, 14);
+        assert!(
+            inside_px[1] > 0.4 && inside_px[0] < 0.3,
+            "inside triangle shows hosted green: {inside_px:?}"
+        );
+        let outside_px = at(20, 32);
+        assert!(
+            outside_px[2] > 0.4 && outside_px[1] < 0.45,
+            "outside triangle shows backdrop blue: {outside_px:?}"
+        );
+        assert!(is_web(fixture.view.hitTest(host_pt(46.0, 14.0))));
+        assert!(is_host(fixture.view.hitTest(host_pt(20.0, 32.0))));
+
+        let mut donut = BezPath::new();
+        donut.move_to((0.0, 0.0));
+        donut.line_to((40.0, 0.0));
+        donut.line_to((40.0, 32.0));
+        donut.line_to((0.0, 32.0));
+        donut.close_path();
+        donut.move_to((12.0, 8.0));
+        donut.line_to((28.0, 8.0));
+        donut.line_to((28.0, 24.0));
+        donut.line_to((12.0, 24.0));
+        donut.close_path();
+        surface.update(|tx| {
+            tx[&holder].clip(EvenOdd(donut));
+        });
+        fixture.render();
+        let pixels = fixture.system.composite(&fixture.host());
+        let at = |x: usize, y: usize| pixels[y * SIZE.0 as usize + x];
+        let ring_px = at(16, 20);
+        assert!(
+            ring_px[1] > 0.4 && ring_px[0] < 0.3,
+            "donut ring shows hosted green: {ring_px:?}"
+        );
+        let hole_px = at(30, 22);
+        assert!(
+            hole_px[2] > 0.4 && hole_px[1] < 0.45,
+            "even-odd hole shows backdrop blue: {hole_px:?}"
+        );
+        assert!(is_web(fixture.view.hitTest(host_pt(16.0, 20.0))));
+        assert!(is_host(fixture.view.hitTest(host_pt(30.0, 22.0))));
+    }
+
+    /// Multi-radius rounded rects, oval ellipses and custom-smoothing
+    /// continuous rects fall back to the `CAShapeLayer` mask path and refuse
+    /// clipped-off hits.
+    fn a_hosted_view_under_non_layer_clip_shapes_masks_and_hit_tests() {
+        use cherenkov::ContinuousRect;
+        use cherenkov::kurbo::{Ellipse, RoundedRectRadii};
+
+        let mtm = MainThreadMarker::new().expect("the cases run on the main thread");
+        let fixture = Fixture::new();
+        let web = hosted_view(mtm, (0.1, 0.9, 0.2));
+        let surface = &fixture.window;
+        let below = surface.layer();
+        let holder = surface.layer();
+        let hosted = surface.layer();
+        let backdrop = surface.record(|c| {
+            c.fill(
+                Rect::new(0.0, 0.0, 96.0, 64.0),
+                WorkingColor::new([0.1, 0.3, 0.6, 1.0]),
+            );
+        });
+        let object = Hosted::<Gpu>::new(HostedView::new(web.clone(), mtm));
+        let host_pt =
+            |px_x: f64, px_y: f64| CGPoint::new(px_x / SCALE, (f64::from(SIZE.1) - px_y) / SCALE);
+        let is_web = |hit: Option<Retained<NSView>>| {
+            hit.as_ref().map(Retained::as_ptr) == Some(Retained::as_ptr(&web))
+        };
+        let is_host = |hit: Option<Retained<NSView>>| {
+            hit.as_ref().map(Retained::as_ptr) == Some(Retained::as_ptr(&fixture.view))
+        };
+
+        let mixed_rr = RoundedRect::from_rect(
+            Rect::new(0.0, 0.0, 40.0, 32.0),
+            RoundedRectRadii::new(14.0, 0.0, 6.0, 0.0),
+        );
+        surface.update(|tx| {
+            tx[surface.root()].push(&below).push(&holder);
+            tx[&below].content(backdrop);
+            tx[&holder]
+                .push(&hosted)
+                .transform(Affine::translate((10.0, 6.0)))
+                .clip(mixed_rr);
+            tx[&hosted].content(object.at(Size::new(60.0, 48.0)));
+        });
+        render_until(
+            &fixture,
+            &|| view_superview(&web).is_some(),
+            "multi-radius rounded-rect hosted view",
+        );
+        let pixels = fixture.system.composite(&fixture.host());
+        let at = |x: usize, y: usize| pixels[y * SIZE.0 as usize + x];
+        let clipped_corner = at(12, 8);
+        assert!(
+            clipped_corner[2] > 0.4 && clipped_corner[1] < 0.45,
+            "rounded top-left corner clipped: {clipped_corner:?}"
+        );
+        let square_corner = at(48, 8);
+        assert!(
+            square_corner[1] > 0.4 && square_corner[0] < 0.3,
+            "square top-right corner visible: {square_corner:?}"
+        );
+        assert!(is_host(fixture.view.hitTest(host_pt(12.0, 8.0))));
+        assert!(is_web(fixture.view.hitTest(host_pt(48.0, 8.0))));
+
+        surface.update(|tx| {
+            tx[&holder].clip(Ellipse::new((20.0, 16.0), (20.0, 10.0), 0.0));
+        });
+        fixture.render();
+        assert!(is_web(fixture.view.hitTest(host_pt(30.0, 22.0))));
+        assert!(is_host(fixture.view.hitTest(host_pt(12.0, 13.0))));
+
+        surface.update(|tx| {
+            tx[&holder].clip(ContinuousRect {
+                rect: Rect::new(0.0, 0.0, 40.0, 32.0),
+                radii: RoundedRectRadii::from_single_radius(12.0),
+                smoothing: 0.3,
+            });
+        });
+        fixture.render();
+        assert!(is_web(fixture.view.hitTest(host_pt(30.0, 22.0))));
+        assert!(is_host(fixture.view.hitTest(host_pt(11.0, 7.0))));
+    }
+
+    /// A `CAShapeLayer` mask and its hit-test path stay pixel-aligned when the
+    /// clipped level carries both a non-uniform scale and a non-zero scroll
+    /// offset alongside a non-zero clip origin.
+    fn a_scrolled_and_scaled_path_clip_aligns_mask_and_hit_test() {
+        use cherenkov::kurbo::BezPath;
+
+        let mtm = MainThreadMarker::new().expect("the cases run on the main thread");
+        let fixture = Fixture::new();
+        let web = hosted_view(mtm, (0.1, 0.9, 0.2));
+        let surface = &fixture.window;
+        let below = surface.layer();
+        let holder = surface.layer();
+        let hosted = surface.layer();
+        let backdrop = surface.record(|c| {
+            c.fill(
+                Rect::new(0.0, 0.0, 96.0, 64.0),
+                WorkingColor::new([0.1, 0.3, 0.6, 1.0]),
+            );
+        });
+        let object = Hosted::<Gpu>::new(HostedView::new(web.clone(), mtm));
+
+        // Triangle in clip space: (4, 2) -> (24, 2) -> (24, 14).
+        // Under translate(8, 4) * scale(1.5, 2.0):
+        //   (4, 2)   -> device (14, 8)
+        //   (24, 2)  -> device (44, 8)
+        //   (24, 14) -> device (44, 32)
+        // Scroll (5, 3) shifts content inside the stationary clip; the hosted
+        // view has extent (60, 40) so it still covers the whole clip bbox.
+        let mut tri = BezPath::new();
+        tri.move_to((4.0, 2.0));
+        tri.line_to((24.0, 2.0));
+        tri.line_to((24.0, 14.0));
+        tri.close_path();
+        surface.update(|tx| {
+            tx[surface.root()].push(&below).push(&holder);
+            tx[&below].content(backdrop);
+            tx[&holder]
+                .push(&hosted)
+                .transform(Affine::translate((8.0, 4.0)) * Affine::scale_non_uniform(1.5, 2.0))
+                .scroll_offset(Vec2::new(5.0, 3.0))
+                .clip(tri);
+            tx[&hosted].content(object.at(Size::new(60.0, 40.0)));
+        });
+        render_until(
+            &fixture,
+            &|| view_superview(&web).is_some(),
+            "scrolled and scaled path-clipped hosted view",
+        );
+
+        let host_pt =
+            |px_x: f64, px_y: f64| CGPoint::new(px_x / SCALE, (f64::from(SIZE.1) - px_y) / SCALE);
+        let pixels = fixture.system.composite(&fixture.host());
+        let at = |x: usize, y: usize| pixels[y * SIZE.0 as usize + x];
+        // Upper-right interior: device (38, 14) -> clip ((38-8)/1.5, (14-4)/2.0) = (20, 5), inside.
+        let inside_px = at(38, 14);
+        assert!(
+            inside_px[1] > 0.4 && inside_px[0] < 0.3,
+            "scaled+scrolled interior shows hosted green: {inside_px:?}"
+        );
+        // Lower-left outside triangle inside bbox: device (20, 26) -> clip (8, 11), outside.
+        let outside_px = at(20, 26);
+        assert!(
+            outside_px[2] > 0.4 && outside_px[1] < 0.45,
+            "scaled+scrolled clipped region shows backdrop blue: {outside_px:?}"
+        );
+        assert_eq!(
+            fixture
+                .view
+                .hitTest(host_pt(38.0, 14.0))
+                .as_ref()
+                .map(Retained::as_ptr),
+            Some(Retained::as_ptr(&web)),
+            "scaled+scrolled hit inside triangle reaches hosted view"
+        );
+        assert_eq!(
+            fixture
+                .view
+                .hitTest(host_pt(20.0, 26.0))
+                .as_ref()
+                .map(Retained::as_ptr),
+            Some(Retained::as_ptr(&fixture.view)),
+            "scaled+scrolled hit outside triangle falls through to host"
+        );
+    }
+
+    /// A single-radius rounded rectangle keeps the fast `masksToBounds` /
+    /// `cornerRadius` path (no `CAShapeLayer` mask) while still refusing hits
+    /// in its clipped-off corners.
+    fn a_hosted_view_rounded_clip_uses_corner_radius_and_refuses_corner_hits() {
+        let mtm = MainThreadMarker::new().expect("the cases run on the main thread");
+        let fixture = Fixture::new();
+        let web = hosted_view(mtm, (0.1, 0.9, 0.2));
+        let [_below, _holder, _hosted, _above, _above2] = hosted_scene(&fixture, &web);
+        render_until(
+            &fixture,
+            &|| view_superview(&web).is_some(),
+            "the hosted view",
+        );
+        let leaf = as_view(view_superview(&web).expect("the leaf"));
+        let clip_view = as_view(view_superview(leaf).expect("the clip view"));
+        let layer = clip_view.layer().expect("clip backing layer");
+        assert!(
+            layer.mask().is_none(),
+            "single-radius rounded rect keeps the fast cornerRadius path"
+        );
+        assert!((layer.cornerRadius() - 8.0).abs() < 1e-6);
+        let host_pt =
+            |px_x: f64, px_y: f64| CGPoint::new(px_x / SCALE, (f64::from(SIZE.1) - px_y) / SCALE);
+        // Device (13, 9) -> clip-space (1, 1), distance 9.9 > 8 from corner centre (8, 8).
+        assert_eq!(
+            fixture
+                .view
+                .hitTest(host_pt(13.0, 9.0))
+                .as_ref()
+                .map(Retained::as_ptr),
+            Some(Retained::as_ptr(&fixture.view)),
+            "hit in clipped-off rounded corner falls through to host"
+        );
+        // Device (18, 15) -> clip-space (6, 7), well inside.
+        assert_eq!(
+            fixture
+                .view
+                .hitTest(host_pt(18.0, 15.0))
+                .as_ref()
+                .map(Retained::as_ptr),
+            Some(Retained::as_ptr(&web)),
+            "hit inside rounded rect reaches hosted view"
+        );
+    }
+
+    /// Changing a level's clip between a general path and a plain rectangle
+    /// reuses the same clip view in place, clearing and re-attaching its
+    /// `CAShapeLayer` mask and hit-test state.
+    fn switching_between_path_and_rect_clips_updates_the_clip_view_in_place() {
+        use cherenkov::kurbo::BezPath;
+
+        let mtm = MainThreadMarker::new().expect("the cases run on the main thread");
+        let fixture = Fixture::new();
+        let web = hosted_view(mtm, (0.1, 0.9, 0.2));
+        let surface = &fixture.window;
+        let below = surface.layer();
+        let holder = surface.layer();
+        let hosted = surface.layer();
+        let backdrop = surface.record(|c| {
+            c.fill(
+                Rect::new(0.0, 0.0, 96.0, 64.0),
+                WorkingColor::new([0.1, 0.3, 0.6, 1.0]),
+            );
+        });
+        let object = Hosted::<Gpu>::new(HostedView::new(web.clone(), mtm));
+        let make_tri = || {
+            let mut tri = BezPath::new();
+            tri.move_to((0.0, 0.0));
+            tri.line_to((40.0, 0.0));
+            tri.line_to((40.0, 32.0));
+            tri.close_path();
+            tri
+        };
+        surface.update(|tx| {
+            tx[surface.root()].push(&below).push(&holder);
+            tx[&below].content(backdrop);
+            tx[&holder]
+                .push(&hosted)
+                .transform(Affine::translate((10.0, 6.0)))
+                .clip(make_tri());
+            tx[&hosted].content(object.at(Size::new(60.0, 48.0)));
+        });
+        render_until(
+            &fixture,
+            &|| view_superview(&web).is_some(),
+            "initial path clip",
+        );
+        let leaf_ptr = view_superview(&web).expect("the leaf");
+        let clip_ptr = view_superview(as_view(leaf_ptr)).expect("the clip view");
+        let host_pt =
+            |px_x: f64, px_y: f64| CGPoint::new(px_x / SCALE, (f64::from(SIZE.1) - px_y) / SCALE);
+        assert!(as_view(clip_ptr).layer().expect("layer").mask().is_some());
+        assert_eq!(
+            fixture
+                .view
+                .hitTest(host_pt(16.0, 30.0))
+                .as_ref()
+                .map(Retained::as_ptr),
+            Some(Retained::as_ptr(&fixture.view))
+        );
+
+        // Switch to plain Rect: same clip view, mask cleared, lower-left now visible and hittable.
+        surface.update(|tx| {
+            tx[&holder].clip(Rect::new(0.0, 0.0, 40.0, 32.0));
+        });
+        fixture.render();
+        assert_eq!(view_superview(as_view(leaf_ptr)), Some(clip_ptr));
+        assert!(as_view(clip_ptr).layer().expect("layer").mask().is_none());
+        let pixels = fixture.system.composite(&fixture.host());
+        let px = pixels[30 * SIZE.0 as usize + 16];
+        assert!(
+            px[1] > 0.4 && px[0] < 0.3,
+            "rect clip restores lower-left green: {px:?}"
+        );
+        assert_eq!(
+            fixture
+                .view
+                .hitTest(host_pt(16.0, 30.0))
+                .as_ref()
+                .map(Retained::as_ptr),
+            Some(Retained::as_ptr(&web))
+        );
+
+        // Switch back to triangle Path: same clip view, mask restored, lower-left clipped again.
+        surface.update(|tx| {
+            tx[&holder].clip(make_tri());
+        });
+        fixture.render();
+        assert_eq!(view_superview(as_view(leaf_ptr)), Some(clip_ptr));
+        assert!(as_view(clip_ptr).layer().expect("layer").mask().is_some());
+        let pixels = fixture.system.composite(&fixture.host());
+        let px = pixels[30 * SIZE.0 as usize + 16];
+        assert!(
+            px[2] > 0.4 && px[1] < 0.45,
+            "path clip re-masks lower-left to blue: {px:?}"
+        );
+        assert_eq!(
+            fixture
+                .view
+                .hitTest(host_pt(16.0, 30.0))
+                .as_ref()
+                .map(Retained::as_ptr),
+            Some(Retained::as_ptr(&fixture.view))
+        );
+    }
+
+    /// An in-engine composited Apple `ExternalFrame` keeps its `on_release`
+    /// hook pending while the Metal submission sampling it is blocked on a
+    /// shared event, and fires it automatically once the GPU completes — with
+    /// no `device.poll` and no further `engine.render`.
+    fn apple_external_frame_release_waits_for_metal_gpu_completion_without_poll() {
+        use cherenkov_gpu::interop::FrameSync;
+        use objc2_metal::MTLSharedEvent as _;
+
+        let metal = metal();
+        let engine = Engine::<Gpu>::new(GpuConfig {
+            device: Some(metal.shared.clone()),
+            ..GpuConfig::default()
+        })
+        .expect("engine");
+        let surface = engine
+            .surface(Offscreen::new(SIZE, OffscreenFormat::LinearF16), || {})
+            .expect("offscreen");
+        let layer = surface.layer();
+        let (video, sink) = engine.frame_producer();
+        surface.update(|tx| {
+            tx[surface.root()].push(&layer);
+            tx[&layer].content(video.at(VIDEO_SIZE));
+        });
+
+        let gate = metal.raw.newSharedEvent().expect("shared event");
+        let released = Arc::new(AtomicBool::new(false));
+        let mark = Arc::clone(&released);
+        let buf1 = bgra_buffer();
+        let frame1 = bgra(&metal, &buf1, FrameColor::SRGB)
+            .sync(FrameSync::Metal {
+                event: gate.clone(),
+                value: 1,
+            })
+            .on_release(move || mark.store(true, Ordering::Release));
+        sink.submit(frame1);
+        engine.render(FrameTime::now()).expect("render frame 1");
+
+        // Replace frame 1 in the slot and render frame 2: the slot dropped
+        // frame 1, so only the blocked GPU submission holds its release.
+        let buf2 = bgra_buffer();
+        sink.submit(bgra(&metal, &buf2, FrameColor::SRGB));
+        engine.render(FrameTime::now()).expect("render frame 2");
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            !released.load(Ordering::Acquire),
+            "on_release fired before the Metal submission reading frame 1 completed"
+        );
+
+        // Unblock the GPU with no device.poll and no extra engine.render.
+        gate.setSignaledValue(1);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released.load(Ordering::Acquire) {
+            assert!(
+                Instant::now() < deadline,
+                "on_release did not fire after the Metal GPU submission completed"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// A promoted external frame's `on_release` hook stays held while
+    /// `AVSampleBufferDisplayLayer` shows its sample, fires once a newer
+    /// sample replaces it (with the underlying `IOSurface` back at its
+    /// baseline retain count), and fires for the final frame when the layer
+    /// detaches.
+    fn promoted_external_frame_release_waits_for_display_layer_and_releases_surface() {
+        let fixture = Fixture::new();
+        let layer = fixture.window.layer();
+        let (video, sink) = fixture.engine.frame_producer();
+        fixture.window.update(|tx| {
+            tx[fixture.window.root()].push(&layer);
+            tx[&layer].content(video.at(VIDEO_SIZE));
+        });
+
+        let buf1 = bgra_buffer();
+        let surface1 = CVPixelBufferGetIOSurface(Some(&buf1)).expect("surface 1");
+        let baseline1 = surface1.retain_count();
+        let released1 = Arc::new(AtomicBool::new(false));
+        let mark1 = Arc::clone(&released1);
+        sink.submit(
+            bgra(&fixture.metal, &buf1, FrameColor::SRGB)
+                .on_release(move || mark1.store(true, Ordering::Release)),
+        );
+        assert!(fixture.promote(), "frame 1 promoted");
+        let _ = fixture.system.composite(&fixture.host());
+        drain_main();
+        assert!(
+            !released1.load(Ordering::Acquire),
+            "on_release fired while frame 1 is still displayed on the plane"
+        );
+
+        // Replace with frame 2: after the display layer shows frame 2 and
+        // drops frame 1's sample, frame 1's on_release fires and surface 1's
+        // retain count returns to baseline.
+        let buf2 = bgra_buffer();
+        let surface2 = CVPixelBufferGetIOSurface(Some(&buf2)).expect("surface 2");
+        let baseline2 = surface2.retain_count();
+        let released2 = Arc::new(AtomicBool::new(false));
+        let mark2 = Arc::clone(&released2);
+        sink.submit(
+            bgra(&fixture.metal, &buf2, FrameColor::SRGB)
+                .on_release(move || mark2.store(true, Ordering::Release)),
+        );
+        fixture.render();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released1.load(Ordering::Acquire) {
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            assert!(
+                Instant::now() < deadline,
+                "frame 1 on_release never fired after frame 2 replaced it (surface1 retain_count={} baseline={})",
+                surface1.retain_count(),
+                baseline1
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fixture.system.composite(&fixture.host());
+        drain_main();
+        assert_eq!(
+            surface1.retain_count(),
+            baseline1,
+            "surface 1 still retained outside the producer when on_release fired"
+        );
+        assert!(
+            !released2.load(Ordering::Acquire),
+            "on_release fired while frame 2 is still displayed on the plane"
+        );
+
+        // Detaching the layer and retiring the producer tears down the display
+        // layer and releases frame 2 back to its baseline retain count.
+        fixture.window.update(|tx| {
+            tx[&layer].clear_content();
+        });
+        drop(video);
+        drop(sink);
+        fixture.render();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !released2.load(Ordering::Acquire) {
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            assert!(
+                Instant::now() < deadline,
+                "frame 2 on_release never fired after layer detach and producer retirement (surface2 retain_count={} baseline={})",
+                surface2.retain_count(),
+                baseline2
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let _ = fixture.system.composite(&fixture.host());
+        drain_main();
+        assert_eq!(
+            surface2.retain_count(),
+            baseline2,
+            "surface 2 still retained outside the producer when on_release fired"
+        );
+    }
+
+    /// A candidate rejected by `TranslucentAbove` (the `in-engine` scenario)
+    /// releases its initial probe frame once ready and releases every
+    /// subsequent frame without pinning a producer slot.
+    fn in_engine_translucent_above_releases_initial_probe_frame() {
+        let fixture = Fixture::new();
+        let video_layer = fixture.window.layer();
+        let shade = fixture.window.layer();
+        let (video, sink) = fixture.engine.frame_producer();
+        fixture.window.update(|tx| {
+            tx[fixture.window.root()].push(&video_layer).push(&shade);
+            tx[&video_layer].content(video.at(VIDEO_SIZE));
+            tx[&shade].opacity(0.99_f32);
+        });
+
+        let mut flags = Vec::new();
+        let mut buffers = Vec::new();
+        for _ in 0..6 {
+            let buf = bgra_buffer();
+            let flag = Arc::new(AtomicBool::new(false));
+            let mark = Arc::clone(&flag);
+            sink.submit(
+                bgra(&fixture.metal, &buf, FrameColor::SRGB)
+                    .on_release(move || mark.store(true, Ordering::Release)),
+            );
+            fixture.render();
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            buffers.push(buf);
+            flags.push(flag);
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if flags[..5].iter().all(|f| f.load(Ordering::Acquire)) {
+                break;
+            }
+            fixture.render();
+            let _ = fixture.system.composite(&fixture.host());
+            drain_main();
+            assert!(
+                Instant::now() < deadline,
+                "in-engine frames failed to release: {:?}",
+                flags
+                    .iter()
+                    .map(|f| f.load(Ordering::Acquire))
+                    .collect::<Vec<_>>()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(buffers);
     }
 }

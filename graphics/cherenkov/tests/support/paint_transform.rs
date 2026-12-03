@@ -9,15 +9,6 @@ use cherenkov_oracle::metrics::{assert_f16_close, assert_images_match};
 use nami::Binding;
 use std::sync::Arc;
 
-/// A readback as an image for the visual-equivalence comparison.
-fn image(readback: &cherenkov::Readback) -> F32Image {
-    F32Image {
-        width: readback.width,
-        height: readback.height,
-        pixels: readback.pixels.clone(),
-    }
-}
-
 fn gradient() -> Paint {
     RadialGradient::new((32.0, 32.0), 28.0)
         .stop(0.0, WorkingColor::new([1.0, 0.0, 0.0, 1.0]))
@@ -84,7 +75,7 @@ pub fn retained<B: Backend>(config: B::Config) {
         });
         wait!(engine.render(FrameTime::now())).expect("full lowering");
         let b = wait!(full.readback()).expect("full pixels");
-        assert_images_match(&image(&b), &image(&a));
+        assert_images_match(&F32Image::from(b), &F32Image::from(a));
         wait!(engine.render(FrameTime::now())).expect("unchanged");
         assert_eq!(engine.stats().commands_lowered, 0);
     }
@@ -121,7 +112,7 @@ pub fn composition<B: Backend>(config: B::Config) {
     wait!(engine.render(FrameTime::now())).expect("composition");
     let a = wait!(a.readback()).expect("nested");
     let b = wait!(b.readback()).expect("combined");
-    assert_images_match(&image(&b), &image(&a));
+    assert_images_match(&F32Image::from(&b), &F32Image::from(a));
     // Analytic radial sample in paint space, independent of the implementation.
     for (x, y) in [(24_u32, 20_u32), (40, 28), (48, 35)] {
         let point = (outer * inner).inverse()
@@ -185,8 +176,8 @@ pub fn identity<B: Backend>(config: B::Config) {
     });
     wait!(engine.render(FrameTime::now())).expect("identity");
     assert_images_match(
-        &image(&wait!(plain.readback()).expect("plain")),
-        &image(&wait!(wrapped.readback()).expect("wrapped")),
+        &F32Image::from(wait!(plain.readback()).expect("plain")),
+        &F32Image::from(wait!(wrapped.readback()).expect("wrapped")),
     );
 }
 }

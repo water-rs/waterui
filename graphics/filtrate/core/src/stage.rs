@@ -213,14 +213,18 @@ pub const IDENTITY_AFFINE: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 /// Left-composes two 2D affines `[a, b, c, d, e, f]` (`lhs · rhs`), applying
 /// `rhs` first and then `lhs`.
 #[must_use]
-pub fn compose_affine(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
+#[expect(
+    clippy::suboptimal_flops,
+    reason = "filtrate-core is no_std and f32::mul_add requires std"
+)]
+pub const fn compose_affine(lhs: [f32; 6], rhs: [f32; 6]) -> [f32; 6] {
     [
-        lhs[0].mul_add(rhs[0], lhs[2] * rhs[1]),
-        lhs[1].mul_add(rhs[0], lhs[3] * rhs[1]),
-        lhs[0].mul_add(rhs[2], lhs[2] * rhs[3]),
-        lhs[1].mul_add(rhs[2], lhs[3] * rhs[3]),
-        lhs[0].mul_add(rhs[4], lhs[2].mul_add(rhs[5], lhs[4])),
-        lhs[1].mul_add(rhs[4], lhs[3].mul_add(rhs[5], lhs[5])),
+        lhs[0] * rhs[0] + lhs[2] * rhs[1],
+        lhs[1] * rhs[0] + lhs[3] * rhs[1],
+        lhs[0] * rhs[2] + lhs[2] * rhs[3],
+        lhs[1] * rhs[2] + lhs[3] * rhs[3],
+        lhs[0] * rhs[4] + lhs[2] * rhs[5] + lhs[4],
+        lhs[1] * rhs[4] + lhs[3] * rhs[5] + lhs[5],
     ]
 }
 

@@ -14,11 +14,9 @@ fn randomized_incremental_matches_full_lowering() {
         index: 0,
     };
     cherenkov::testing::incremental::equivalence(&mut renderer, font, |expected, actual| {
-        let to_image = |readback: &cherenkov::Readback| cherenkov_oracle::F32Image {
-            width: readback.width,
-            height: readback.height,
-            pixels: readback.pixels.clone(),
-        };
-        cherenkov_oracle::metrics::assert_images_match(&to_image(expected), &to_image(actual));
+        cherenkov_oracle::metrics::assert_images_match(
+            &cherenkov_oracle::F32Image::from(expected),
+            &cherenkov_oracle::F32Image::from(actual),
+        );
     });
 }

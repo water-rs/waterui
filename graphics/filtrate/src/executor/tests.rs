@@ -461,8 +461,8 @@ fn the_reference_program_materializes_every_spatial_stage() {
         stages,
         [
             (0..1, None),
-            (1..2, Some(SamplerFilter::Point)),
-            (2..3, Some(SamplerFilter::Point)),
+            (1..2, Some(SamplerFilter::Filtered)),
+            (2..3, Some(SamplerFilter::Filtered)),
             (3..5, None),
         ]
     );
@@ -1600,27 +1600,27 @@ fn gpu_folded_chain_matches_the_unfolded_chain() {
     let size = (16, 16);
     let rgba = create_test_input_rgba(size.0, size.1);
     // A colour prefix followed by a spatial stage: the composer folds the
-    // prefix into the stage's samples — here through the `load` helper box
-    // blur samples with — so the folded program is one pass where the plain
+    // prefix into the stage's samples — here through the `load` helper sharpen
+    // samples with — so the folded program is one pass where the plain
     // one is two.
     let unfolded = run(
         &gpu,
-        filters::Brightness(0.1_f32).then(filters::Blur(1.0_f32)),
+        filters::Brightness(0.1_f32).then(filters::Sharpen(1.0_f32)),
         size,
         &rgba,
     );
-    let mut executor = Executor::new(filters::Brightness(0.1_f32).then(filters::Blur(1.0_f32)));
+    let mut executor = Executor::new(filters::Brightness(0.1_f32).then(filters::Sharpen(1.0_f32)));
     setup_folded(&gpu, &mut executor);
-    // Box blur is separable (two spatial stages): the colour prefix folds
-    // into the first; the second stays a plain segment.
+    let stages = executor
+        .gpu
+        .as_ref()
+        .expect("setup succeeded")
+        .segment_stages();
+    assert_eq!(stages.len(), 1);
     assert_eq!(
-        executor
-            .gpu
-            .as_ref()
-            .expect("setup succeeded")
-            .segment_stages(),
-        [0..2, 2..3],
-        "the colour prefix folded into the blur's samples"
+        stages[0],
+        0..2,
+        "the colour prefix folded into the spatial stage's samples"
     );
     let folded = render_rgba8(&gpu, &mut executor, size, &rgba);
     metrics::assert_unorm8_close(&folded, &unfolded);
@@ -2179,6 +2179,11 @@ const F16_ONE_PASS: f64 = 1.0;
 /// writing `Rgba16Float` once.
 const F16_SEPARABLE: f64 = 2.0;
 
+/// Steps for a separable bilinear-paired Gaussian pass in the working space:
+/// two `Rgba16Float` writes plus hardware 8-bit sub-texel bilinear phase
+/// quantization (`<= 1/512` of each adjacent-tap difference per paired sample).
+const F16_SEPARABLE_BILINEAR: f64 = 6.0;
+
 /// Steps for a separable stage in encoded sRGB. The route runs `to_srgb`,
 /// the horizontal stage, the vertical stage and `from_srgb`: three
 /// writes of encoded values, which decoding amplifies by up to sRGB's
@@ -2262,7 +2267,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
     let size = (23_usize, 17_usize);
     let input = premultiplied_input(size);
     let gaussian = filters::GaussianBlur::new(1.7_f32);
-    assert_f16_matches_cpu(&gpu, gaussian, (23, 17), &input, F16_SEPARABLE);
+    assert_f16_matches_cpu(&gpu, gaussian, (23, 17), &input, F16_SEPARABLE_BILINEAR);
     let encoded = gaussian.in_space(OperatingSpace::Srgb);
     assert_f16_matches_cpu(&gpu, encoded, (23, 17), &input, F16_SEPARABLE_SRGB);
     let box_blur = filters::Blur(2.0_f32);
@@ -2297,7 +2302,7 @@ fn cpu_blurs_match_the_wgpu_executor_and_window_aprons() {
         (crossing - 16.0).abs() < 0.05,
         "the sRGB blur crosses encoded half at {crossing}, not at the edge"
     );
-    let blurred = assert_f16_matches_cpu(&gpu, gaussian, (32, 3), &step, F16_SEPARABLE);
+    let blurred = assert_f16_matches_cpu(&gpu, gaussian, (32, 3), &step, F16_SEPARABLE_BILINEAR);
     let crossing = encoded_half_crossing(&blurred[middle]);
     assert!(
         crossing < 15.0,

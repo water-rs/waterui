@@ -721,6 +721,7 @@ pub struct CommitCx<'m, 'tx, 's, T: LayerTarget<E>, E: crate::text::TextEngine> 
     pub host: &'m T::Host,
     shared: &'m Rc<RefCell<Shared<T>>>,
     mount: u64,
+    #[cfg_attr(not(hydrolysis_gpu), expect(dead_code))]
     window_transform: kurbo::Affine,
     display_scale: f64,
     /// The mount's backdrop-group table: material members join and leave

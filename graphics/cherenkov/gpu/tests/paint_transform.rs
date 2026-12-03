@@ -1,11 +1,9 @@
 //! Independent paint coordinates on the gpu backend.
 use cherenkov::{__engine_test as split_test, __engine_wait as wait};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 #[path = "../../tests/support/paint_transform.rs"]
 mod common;
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 split_test! {
 fn live_paint_transforms_preserve_geometry_and_retained_output() {
@@ -77,10 +75,7 @@ fn image_paint_transform_composes_before_pattern_transform() {
     wait!(engine.render(FrameTime::now())).expect("render");
     let actual = wait!(wrapped.readback()).expect("wrapped");
     let expected = wait!(combined.readback()).expect("combined");
-    assert_images_match(
-        &crop(&actual, 0..32, 0..32),
-        &crop(&expected, 0..32, 0..32),
-    );
+    assert_images_match(&F32Image::from(actual), &F32Image::from(expected));
 }
 }
 

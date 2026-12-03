@@ -9,11 +9,8 @@ use cherenkov::{
     FrameTime, Offscreen, OffscreenFormat, Pressure, RenderError, WorkingColor,
 };
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::{assert_f16_close, assert_images_match};
-
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 fn pixel(readback: &cherenkov::Readback, x: usize, y: usize) -> [f32; 4] {
     let p = &readback.pixels[y * readback.width as usize + x];
@@ -1084,8 +1081,8 @@ fn far_members_take_two_regions() -> Result<(), Box<dyn std::error::Error>> {
     // the two single-member groups.
     for y in [0..96, 416..512] {
         assert_images_match(
-            &crop(&readback_a, 0..512, y.clone()),
-            &crop(&readback_b, 0..512, y),
+            &readback_a.crop(0..512, y.clone()),
+            &readback_b.crop(0..512, y),
         );
     }
     Ok(())
@@ -2104,10 +2101,7 @@ fn render(engine: &Engine<Gpu>, with_plain: bool) -> Result<cherenkov::Readback,
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
     let alone = wait!(render(&engine, false))?;
     let shared = wait!(render(&engine, true))?;
-    assert_images_match(
-        &crop(&alone, 600..840, 8..56),
-        &crop(&shared, 600..840, 8..56),
-    );
+    assert_images_match(&alone.crop(600..840, 8..56), &shared.crop(600..840, 8..56));
     Ok(())
 }
 }
@@ -4383,7 +4377,7 @@ fn a_layer_at_opacity_zero_skips_its_content_and_its_captures() -> Result<(), Bo
         // At opacity 0 the reference has no faded layer.
         let (expected, reference_passes) =
             wait!(faded_glass_reference((opacity > 0.0).then_some(opacity)))?;
-        assert_images_match(&crop(&expected, 0..64, 0..64), &crop(&actual, 0..64, 0..64));
+        assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
         if opacity == 0.0 {
             assert_eq!(passes, reference_passes, "a hidden layer captures nothing");
         }
@@ -4434,7 +4428,7 @@ fn a_hidden_capture_point_still_captures_for_a_shown_member() -> Result<(), Box<
     let mixed = pixel(&shown, 32, 44);
     assert!(mixed[0] > 0.2 && mixed[2] > 0.2, "pixel {mixed:?}");
     let hidden = wait!(hidden_capture_point(true))?;
-    assert_images_match(&crop(&shown, 0..64, 0..64), &crop(&hidden, 0..64, 0..64));
+    assert_images_match(&F32Image::from(shown), &F32Image::from(hidden));
     Ok(())
 }
 }

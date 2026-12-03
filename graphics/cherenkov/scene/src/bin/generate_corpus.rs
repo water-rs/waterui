@@ -1292,9 +1292,22 @@ fn silhouette_scene(
     transform: Affine,
     color: Color,
 ) {
+    silhouette_spread_scene(corpus, name, size, shape, transform, 0.0, color);
+}
+
+/// One silhouette-shadow corpus scene with explicit `spread`.
+fn silhouette_spread_scene(
+    corpus: &mut Corpus,
+    name: &str,
+    size: u32,
+    shape: Shape,
+    transform: Affine,
+    spread: f64,
+    color: Color,
+) {
     corpus.scene(name, size, size, srgb(0.95, 0.95, 0.95), |l| {
         l.transform(transform);
-        l.shadow(shape.clone(), 3.0, [7.0, 8.0], color);
+        l.shadow_spread(shape.clone(), 3.0, spread, [7.0, 8.0], color);
         l.fill(shape, solid(srgb(1.0, 0.65, 0.15)));
     });
 }
@@ -4038,6 +4051,73 @@ fn run(root: &Path) -> Result<(), SceneError> {
         l.fill(Shape::circle(56.0, 56.0, 30.0), solid(srgb(0.2, 0.5, 0.9)));
     });
 
+    corpus.scene("shadow-spread-pos", 128, 128, dark, |l| {
+        l.shadow_spread(
+            Shape::rounded_rect(32.0, 32.0, 64.0, 64.0, 12.0),
+            4.0,
+            8.0,
+            [0.0, 0.0],
+            srgba(0.0, 0.0, 0.0, 0.8),
+        );
+        l.fill(
+            Shape::rounded_rect(32.0, 32.0, 64.0, 64.0, 12.0),
+            solid(srgb(0.95, 0.9, 0.3)),
+        );
+    });
+
+    corpus.scene("shadow-spread-neg", 128, 128, dark, |l| {
+        l.shadow_spread(
+            Shape::rounded_rect(24.0, 24.0, 80.0, 80.0, 16.0),
+            4.0,
+            -6.0,
+            [0.0, 0.0],
+            srgba(0.0, 0.0, 0.0, 0.8),
+        );
+        l.fill(
+            Shape::rounded_rect(24.0, 24.0, 80.0, 80.0, 16.0),
+            solid(srgb(0.95, 0.9, 0.3)),
+        );
+    });
+
+    corpus.scene("shadow-spread-rect-pos", 128, 128, white, |l| {
+        l.shadow_spread(
+            Shape::Rect(Rect::new(32.0, 32.0, 96.0, 96.0)),
+            3.0,
+            6.0,
+            [4.0, 6.0],
+            srgba(0.0, 0.0, 0.2, 0.7),
+        );
+        l.fill(
+            Shape::Rect(Rect::new(32.0, 32.0, 96.0, 96.0)),
+            solid(srgb(0.2, 0.5, 0.9)),
+        );
+    });
+
+    corpus.scene("shadow-spread-circle-neg", 128, 128, white, |l| {
+        l.shadow_spread(
+            Shape::circle(56.0, 56.0, 30.0),
+            4.0,
+            -8.0,
+            [8.0, 10.0],
+            srgba(0.0, 0.0, 0.2, 0.7),
+        );
+        l.fill(Shape::circle(56.0, 56.0, 30.0), solid(srgb(0.2, 0.5, 0.9)));
+    });
+
+    corpus.scene("shadow-spread-collapse", 128, 128, white, |l| {
+        l.shadow_spread(
+            Shape::Rect(Rect::new(40.0, 40.0, 88.0, 64.0)),
+            4.0,
+            -14.0,
+            [0.0, 0.0],
+            srgba(0.0, 0.0, 0.2, 0.7),
+        );
+        l.fill(
+            Shape::Rect(Rect::new(40.0, 40.0, 88.0, 64.0)),
+            solid(srgb(0.2, 0.5, 0.9)),
+        );
+    });
+
     // ---- Filters -----------------------------------------------------------
 
     let filter_color_variants = [
@@ -5100,6 +5180,42 @@ fn run(root: &Path) -> Result<(), SceneError> {
         shadow_star(),
         Affine::IDENTITY,
         Color::new(ColorSpace::LinearP3, [3.6, 0.0, 0.6, 0.9]),
+    );
+    silhouette_spread_scene(
+        &mut corpus,
+        "shadow-silhouette-spread-pos",
+        128,
+        shadow_star(),
+        Affine::IDENTITY,
+        4.0,
+        blue,
+    );
+    silhouette_spread_scene(
+        &mut corpus,
+        "shadow-silhouette-spread-neg",
+        128,
+        shadow_ellipse(),
+        Affine::IDENTITY,
+        -3.0,
+        blue,
+    );
+    silhouette_spread_scene(
+        &mut corpus,
+        "shadow-silhouette-affine-spread-pos",
+        128,
+        shadow_uneven(),
+        Affine::new([0.72, 0.22, -0.15, 0.7, 28.0, 4.0]),
+        4.0,
+        blue,
+    );
+    silhouette_spread_scene(
+        &mut corpus,
+        "shadow-silhouette-affine-spread-neg",
+        128,
+        shadow_star(),
+        Affine::new([0.72, 0.22, -0.15, 0.7, 28.0, 4.0]),
+        -2.0,
+        blue,
     );
 
     // ---- Text ----------------------------------------------------------------
@@ -6448,6 +6564,7 @@ fn run(root: &Path) -> Result<(), SceneError> {
                 items.push(GroupItem::Draw(Draw::Shadow {
                     shape: Shape::RoundedRect(card),
                     blur_sigma: 12.0,
+                    spread: 0.0,
                     offset: [0.0, 10.0],
                     color: srgba(0.15, 0.1, 0.3, 0.35),
                 }));

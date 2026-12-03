@@ -23,9 +23,6 @@ use filtrate::{
     filters,
 };
 
-#[path = "support/visual.rs"]
-mod visual;
-
 fn engine() -> Engine<Raster> {
     Engine::<Raster>::new(RasterConfig::default()).expect("engine")
 }
@@ -247,7 +244,7 @@ fn nested_spatial_filters_match_full_surface_application_at_band_edges() {
         height: actual.height,
         pixels: expected,
     };
-    assert_images_match(&expected, &visual::image(&actual));
+    assert_images_match(&expected, &F32Image::from(actual));
 }
 
 #[test]
@@ -908,5 +905,5 @@ fn local_filter_space_matches_precomposed_device_frame() {
     engine.render(FrameTime::now()).expect("render");
     let actual = surface_local.readback().expect("local readback");
     let expected = surface_ref.readback().expect("ref readback");
-    assert_images_match(&visual::image(&expected), &visual::image(&actual));
+    assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
 }

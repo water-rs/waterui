@@ -29,6 +29,14 @@ pub(super) struct ShapeField {
     resolve: PassPipeline,
 }
 
+/// A cached seed bind group keyed on the input coverage view.
+#[derive(Debug)]
+struct CachedSeedBindGroup {
+    coverage: wgpu::TextureView,
+    group: wgpu::BindGroup,
+    last_used: u64,
+}
+
 /// One input size's field targets and the bindings that do not change
 /// between frames.
 #[derive(Debug)]
@@ -37,6 +45,7 @@ pub(super) struct FieldTargets {
     /// Step `n` reads `views[n % 2]` and writes the other.
     steps: Vec<wgpu::BindGroup>,
     resolve: wgpu::BindGroup,
+    seeds: Vec<CachedSeedBindGroup>,
 }
 
 impl ShapeField {
@@ -121,6 +130,7 @@ impl ShapeField {
             views,
             steps,
             resolve,
+            seeds: Vec::new(),
         }
     }
 
@@ -130,10 +140,34 @@ impl ShapeField {
         device: &wgpu::Device,
         encoder: &mut wgpu::CommandEncoder,
         coverage: &wgpu::TextureView,
-        targets: &FieldTargets,
+        targets: &mut FieldTargets,
+        sequence: u64,
     ) {
-        let seed = bind_texture(device, &self.seed, coverage);
-        draw(encoder, &self.seed.pipeline, &seed, &targets.views[0]);
+        targets
+            .seeds
+            .retain(|cached| cached.last_used.saturating_add(1) >= sequence);
+        let seed_index = if let Some(index) = targets
+            .seeds
+            .iter()
+            .position(|cached| cached.coverage == *coverage)
+        {
+            targets.seeds[index].last_used = sequence;
+            index
+        } else {
+            let group = bind_texture(device, &self.seed, coverage);
+            targets.seeds.push(CachedSeedBindGroup {
+                coverage: coverage.clone(),
+                group,
+                last_used: sequence,
+            });
+            targets.seeds.len() - 1
+        };
+        draw(
+            encoder,
+            &self.seed.pipeline,
+            &targets.seeds[seed_index].group,
+            &targets.views[0],
+        );
         for (index, step) in targets.steps.iter().enumerate() {
             draw(
                 encoder,

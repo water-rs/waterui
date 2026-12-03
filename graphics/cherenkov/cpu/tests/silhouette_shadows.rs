@@ -4,12 +4,11 @@ use cherenkov::{__engine_test as split_test, __engine_wait as wait};
 use cherenkov::{
     Draw, Engine, EvenOdd, FrameTime, Offscreen, OffscreenFormat, Shadow, WorkingColor,
 };
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 use kurbo::BezPath;
 #[path = "../../tests/common/silhouette_shadows.rs"]
 mod common;
-#[path = "support/visual.rs"]
-mod visual;
 split_test! {
 fn live_shadows_keep_offscreen_contributors_and_outer_clips() {
     wait!(common::retained_and_padded::<cherenkov_cpu::Raster>(cherenkov_cpu::RasterConfig::default()));
@@ -69,8 +68,8 @@ fn silhouette_resolves_winding_before_integrating_pixel_area() {
     wait!(engine.render(FrameTime::now())).expect("render");
     // A doubled contour casts the same shadow as a single one under NonZero.
     assert_images_match(
-        &visual::image(&wait!(reference.readback()).expect("reference pixels")),
-        &visual::image(&wait!(doubled.readback()).expect("doubled pixels")),
+        &F32Image::from(wait!(reference.readback()).expect("reference pixels")),
+        &F32Image::from(wait!(doubled.readback()).expect("doubled pixels")),
     );
     doubled.update(|tx| {
         tx[doubled.root()].content(doubled.record(|r| {
@@ -83,8 +82,8 @@ fn silhouette_resolves_winding_before_integrating_pixel_area() {
     wait!(engine.render(FrameTime::now())).expect("render");
     // The doubled region is outside under EvenOdd and casts no shadow.
     assert_images_match(
-        &visual::image(&wait!(reference.readback()).expect("reference pixels")),
-        &visual::image(&wait!(doubled.readback()).expect("doubled pixels")),
+        &F32Image::from(wait!(reference.readback()).expect("reference pixels")),
+        &F32Image::from(wait!(doubled.readback()).expect("doubled pixels")),
     );
 }
 }

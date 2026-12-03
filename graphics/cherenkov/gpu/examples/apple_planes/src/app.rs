@@ -328,6 +328,8 @@ struct Run {
     scale: f64,
     decisions: Arc<Decisions>,
     scenario: Scenario,
+    #[cfg(target_os = "ios")]
+    paused: bool,
     next_log: Instant,
     /// `frame=` over the heartbeat second.
     presented: u64,
@@ -379,8 +381,8 @@ impl Run {
         let (scenario, paused, measure) = launch_args();
         if measure.is_some() {
             assert!(
-                matches!(scenario, Scenario::Recorded(spec) if !spec.animated),
-                "the counter window measures continuously ticking recorded content"
+                !matches!(scenario, Scenario::Recorded(spec) if spec.animated),
+                "the counter window measures video or non-animated recorded content"
             );
         }
         dim();
@@ -446,6 +448,8 @@ impl Run {
             scale,
             decisions,
             scenario,
+            #[cfg(target_os = "ios")]
+            paused,
             next_log: Instant::now(),
             presented: 0,
             logged: Logged::default(),
@@ -517,9 +521,6 @@ impl Run {
         }
         let idle = match self.engine.render(FrameTime::now()) {
             Ok(next) => {
-                if let Some(video) = &mut self.video {
-                    video.producer.rendered();
-                }
                 if !self.logged.first_frame {
                     self.logged.first_frame = true;
                     log::line("first engine frame rendered");
@@ -547,22 +548,53 @@ impl Run {
         }
         let now = Instant::now();
         #[cfg(target_os = "ios")]
-        if let Some(measurement) = &mut self.measurement {
-            let scene = self.recorded.as_ref().expect("recorded measurement");
-            measurement.end_frame(
-                frame_start,
-                now,
-                scene.spec,
-                self.decisions.decision(scene.layers[0].id().raw()),
-                || self.engine.memory().expect("memory query"),
-            );
-        }
+        self.record_measurement(frame_start, now);
         let pause = idle
             && self.recorded.as_ref().is_some_and(|scene| {
                 scene.spec.animated && scene.frames >= 4 && scene.spec.lifetime == 0
             });
         self.heartbeat(now, pause, thermal_name);
         pause
+    }
+
+    #[cfg(target_os = "ios")]
+    fn record_measurement(&mut self, frame_start: Instant, now: Instant) {
+        let Some(measurement) = &mut self.measurement else {
+            return;
+        };
+        let (target, layer_id) = if let Some(scene) = &self.recorded {
+            (
+                crate::measurement::Target {
+                    scenario: scene.spec.name(),
+                    side: scene.spec.side,
+                    count: scene.spec.count,
+                    in_engine: scene.spec.engine,
+                    paused: false,
+                    stalls: 0,
+                },
+                scene.layers[0].id().raw(),
+            )
+        } else {
+            let video = self.video.as_ref().expect("video measurement");
+            (
+                crate::measurement::Target {
+                    scenario: self.scenario.name(),
+                    side: WIDTH,
+                    count: 1,
+                    in_engine: matches!(self.scenario, Scenario::InEngine),
+                    paused: self.paused,
+                    stalls: video.producer.stalls,
+                },
+                video.layer.id().raw(),
+            )
+        };
+        measurement.end_frame(
+            frame_start,
+            now,
+            target,
+            self.decisions.decision(layer_id),
+            || self.engine.memory().expect("memory query"),
+        );
     }
 
     fn heartbeat(&mut self, now: Instant, pause: bool, thermal_name: &str) {

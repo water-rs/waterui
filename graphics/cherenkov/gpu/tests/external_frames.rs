@@ -270,12 +270,7 @@ fn render(
         PathBuf::from,
     );
     std::fs::create_dir_all(&dir)?;
-    cherenkov_oracle::F32Image {
-        width: rb.width,
-        height: rb.height,
-        pixels: rb.pixels.clone(),
-    }
-    .write_png(&dir.join(format!("{name}.png")))?;
+    cherenkov_oracle::F32Image::from(&rb).write_png(&dir.join(format!("{name}.png")))?;
     Ok(rb.pixels)
 }
 

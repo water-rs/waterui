@@ -519,9 +519,17 @@ fn lower_draw<B>(
         Draw::Shadow {
             shape,
             blur_sigma,
+            spread,
             offset,
             color,
         } => {
+            if *spread != 0.0 {
+                return Err(BenchError::Unsupported {
+                    engine,
+                    feature: Feature::Shadow,
+                    api: Some("box shadow spread"),
+                });
+            }
             let Some((rect, radius)) = expressible_shadow(shape) else {
                 return Err(BenchError::Unsupported {
                     engine,

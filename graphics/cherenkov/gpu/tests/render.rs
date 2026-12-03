@@ -10,11 +10,8 @@ use cherenkov::{Draw, WorkingColor};
 use cherenkov::{Engine, EngineError, Next, Offscreen, OffscreenFormat, RenderError, SurfaceError};
 use cherenkov_gpu::interop::{SharedDevice, wgpu};
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::{assert_close, assert_images_match};
-
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 split_fn! {
 fn render_card(
@@ -160,6 +157,7 @@ fn a_path_shadow_renders() -> Result<(), Box<dyn std::error::Error>> {
         .push(cherenkov_scene::Item::Draw(cherenkov_scene::Draw::Shadow {
             shape: cherenkov_scene::Shape::Path { path },
             blur_sigma: 4.0,
+            spread: 0.0,
             offset: [0.0; 2],
             color: cherenkov_scene::Color::new(
                 cherenkov_scene::ColorSpace::LinearP3,
@@ -551,7 +549,7 @@ fn retained_painter_commands_follow_content_revisions() -> Result<(), Box<dyn st
         fresh.update(|tx| { tx[fresh.root()].content(fresh.record(record)); });
         wait!(engine.render(cherenkov::FrameTime::now()))?;
         let fresh = wait!(fresh.readback())?;
-        assert_images_match(&crop(&rendered, 0..64, 0..64), &crop(&fresh, 0..64, 0..64));
+        assert_images_match(&F32Image::from(rendered), &F32Image::from(fresh));
     }
     Ok(())
 }

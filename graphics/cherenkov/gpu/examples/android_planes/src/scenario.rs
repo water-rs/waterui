@@ -248,7 +248,11 @@ impl Scenario {
                     videos.push(second);
                 }
             }
-            tx[&overlay_controls].content(controls);
+            // Clip the top translucent status badge to its painted rect so its
+            // footprint does not overlap the video layers below it.
+            tx[&overlay_controls]
+                .clip(Rect::new(24.0, 24.0, 660.0, 140.0))
+                .content(controls);
             tx[root].push(&overlay_controls);
         });
         (videos, rest, overlay_controls)
