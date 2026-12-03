@@ -3711,6 +3711,7 @@ fn run_filter(
             CpuFilterError::GpuImage { .. } => {
                 cherenkov::RenderError::Unsupported(crate::names::FILTER_GPU_IMAGE)
             }
+            other => cherenkov::RenderError::Render(format!("CPU filter failed: {other}")),
         })
 }
 

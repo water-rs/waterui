@@ -999,6 +999,12 @@ impl Encoder {
                     Affine::translate((f64::from(state.origin[0]), f64::from(state.origin[1])))
                         * Affine::scale(1.0 / density)
                 }
+                other => {
+                    return Err(HwuiError::Unsupported {
+                        layer: raw,
+                        what: format!("uses unsupported filter coordinate space `{other:?}`"),
+                    });
+                }
             };
             if node.determinant() != 0.0 {
                 moved |= self.effects.set_pose(wire, node);

@@ -1,10 +1,10 @@
 //! Filter kinds as types.
 //!
-//! [`Filter::Kind`](crate::Filter::Kind) is [`Color`] or [`Spatial`]. The
+//! [`Filter::Kind`] is [`Color`] or [`Spatial`]. The
 //! kind of a [`Chain`](crate::Chain) is computed by [`Kind::Then`]: colour
 //! followed by colour is colour, and anything involving a spatial filter is
 //! spatial. The traits [`ColorFilter`](crate::ColorFilter) and
-//! [`SpatialFilter`](crate::SpatialFilter) require the matching kind, so a
+//! [`SpatialFilter`] require the matching kind, so a
 //! chain's kind is decided by the type system, never by a runtime flag.
 
 use core::convert::Infallible;

@@ -4,6 +4,7 @@ use core::any::Any;
 
 /// The texel format of an auxiliary image's CPU data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum AuxFormat {
     /// Four unorm bytes per texel, RGBA.
     Rgba8,

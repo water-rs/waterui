@@ -2362,6 +2362,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         match space {
             cherenkov::FilterSpace::Device => filtrate_core::IDENTITY_AFFINE,
             cherenkov::FilterSpace::Local => transform.as_coeffs().map(|c| c as f32),
+            other => unreachable!("unsupported FilterSpace variant: {other:?}"),
         }
     }
 

@@ -1068,6 +1068,94 @@ fn a_stretched_scroll_layer_frames_exactly_its_clip_under_a_scaled_rotated_ances
     }
 }
 
+/// A scroll layer running its overscroll stretch in [`FilterSpace::Local`]
+/// passes only the viewport's local origin and extent; HWUI frames the clip
+/// identically under a rotated, scaled ancestor and does not redefine the
+/// effect when the ancestor's transform moves (#2934).
+#[test]
+fn a_local_stretched_scroll_layer_frames_its_clip_without_redefining_on_ancestor_motion() {
+    use crate::renderer::mount::target::FilterRegistration;
+    use waterui_graphics::backend::AnyEffect;
+    use waterui_graphics::backend::filtrate::filters::OverscrollStretch;
+
+    let viewport = kurbo::Rect::new(8.0, 14.0, 344.0, 238.0);
+    let density = 2.625_f64;
+    let placement = Affine::translate((16.0, 412.0))
+        * Affine::rotate(10f64.to_radians())
+        * Affine::scale_non_uniform(0.9, 0.7);
+    let local_frame = Affine::translate(viewport.origin().to_vec2())
+        .as_coeffs()
+        .map(super::geometry::narrow);
+
+    let mut surface = HwuiSurface::new(SurfaceId::new(17), || {}).expect("an empty root");
+    let shared = surface.shared().clone();
+    let root = Shared::root(&shared);
+    let window = Shared::layer(&shared);
+    let scroll = Shared::layer(&shared);
+    let inner = Shared::layer(&shared);
+    let registration = surface
+        .encoder()
+        .effects()
+        .register(
+            AnyEffect::filter(OverscrollStretch {
+                frame: local_frame,
+                size: [viewport.width(), viewport.height()].map(super::geometry::narrow),
+                stretch: [0.0, 0.04],
+            }),
+            std::sync::Arc::new(|| {}),
+        )
+        .expect("the local stretch registers");
+    Shared::run_transaction(&shared, None, None, |tx| {
+        tx[&root].push(&window);
+        tx[&window].transform(Affine::scale(density));
+        tx[&window].push(&scroll);
+        tx[&scroll].transform(placement);
+        tx[&scroll].push(&inner);
+        tx[&inner]
+            .layout_size(kurbo::Size::new(350.0, 828.0))
+            .clip(viewport)
+            .scroll_offset(Vec2::new(0.0, 30.0))
+            .filter(registration.filter_id())
+            .filter_space(cherenkov_record::FilterSpace::Local)
+            .record(|c| {
+                for row in 0..12u8 {
+                    let top = f64::mul_add(f64::from(row), 64.0, 60.0);
+                    c.fill(
+                        kurbo::Rect::new(0.0, top, 350.0, top + 64.0),
+                        color(f32::from(row) / 12.0, 0.5, 0.0, 1.0),
+                    );
+                }
+            });
+    });
+    let _ = surface
+        .frame(Instant::now(), density)
+        .expect("the local stretched scroll encodes");
+    let first_log = surface.take_log();
+    let local_defined = defined_frame(&first_log);
+    let device_defined = defined_frame(&stretched_scroll_log(viewport));
+    assert_frame(local_defined, device_defined);
+
+    // Moving the ancestor must not redefine the local-space effect.
+    Shared::run_transaction(&shared, None, None, |tx| {
+        tx[&scroll].transform(
+            Affine::translate((48.0, 380.0))
+                * Affine::rotate(22f64.to_radians())
+                * Affine::scale_non_uniform(1.1, 0.8),
+        );
+    });
+    let _ = surface
+        .frame(Instant::now(), density)
+        .expect("the moved ancestor encodes");
+    let moved_log = surface.take_log();
+    assert!(
+        !moved_log
+            .iter()
+            .any(|line| line.starts_with("DefineEffect")),
+        "ancestor motion must not redefine a FilterSpace::Local stretch: {moved_log:?}"
+    );
+    drop(registration);
+}
+
 /// A perspective cannot be carried into the filter's affine frame.
 #[test]
 fn a_stretched_layer_under_a_projective_ancestor_is_unsupported() {
