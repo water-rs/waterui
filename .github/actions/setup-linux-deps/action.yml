@@ -316,6 +316,15 @@ runs:
             pkg-config --exists alsa libva fontconfig gbm egl xcb glib-2.0 pango gdk-pixbuf-2.0 gtk4 libpipewire-0.3 libudev wayland-client wayland-protocols xkbcommon
             test -n "${LIBCLANG_PATH:-}"
             ls "${LIBCLANG_PATH}"/libclang.so* >/dev/null
+            found_libstdcpp=0
+            for tok in ${NIX_LDFLAGS:-}; do
+              if [ "${prev_tok:-}" = "-rpath" ] && [ -f "$tok/libstdc++.so.6" ]; then
+                found_libstdcpp=1
+                break
+              fi
+              prev_tok="$tok"
+            done
+            test "$found_libstdcpp" = 1
             ;;
           doctor)
             command -v cc
