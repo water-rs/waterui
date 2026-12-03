@@ -6,11 +6,9 @@ use cherenkov::{
     Picture, Pressure, WorkingColor,
 };
 use cherenkov_cpu::{Raster as Gpu, RasterConfig as GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 use nami::Binding;
-
-#[path = "support/visual.rs"]
-mod visual;
 
 #[test]
 fn live_stroke_changes_match_cold_coverage_without_relowering_static_content() {
@@ -85,7 +83,7 @@ fn live_stroke_changes_match_cold_coverage_without_relowering_static_content() {
         });
         engine.render(FrameTime::now()).expect("cold coverage");
         let cold = surface.readback().expect("cold pixels");
-        assert_images_match(&visual::image(&cold), &visual::image(&warm));
+        assert_images_match(&F32Image::from(cold), &F32Image::from(warm));
         engine.render(FrameTime::now()).expect("idle");
         assert_eq!(engine.stats().commands_lowered, 0);
     }
