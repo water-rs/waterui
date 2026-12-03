@@ -787,14 +787,7 @@ impl GpuCoverage {
     /// ([`GpuCoverage::finish_pictures`]). Nothing is allocated here:
     /// `ensure` creates the planned arena once admission accepted it.
     pub fn draw(&mut self, draw: &GpuDraw, retain: bool) -> Result<u32, RenderError> {
-        let &GpuDraw {
-            key,
-            shift,
-            raster,
-            clip,
-            path: ref prepared,
-            ..
-        } = draw;
+        let &GpuDraw { key, shift, .. } = draw;
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.retained |= retain;
             if entry.last_used != self.epoch {
@@ -804,6 +797,17 @@ impl GpuCoverage {
             self.draws.push(Draw { key, shift });
             return Ok(u32::try_from(self.draws.len() - 1).expect("draw count fits u32"));
         }
+        self.draw_miss(draw, retain)
+    }
+
+    #[inline(never)]
+    fn draw_miss(&mut self, draw: &GpuDraw, retain: bool) -> Result<u32, RenderError> {
+        let &GpuDraw {
+            raster,
+            clip,
+            path: ref prepared,
+            ..
+        } = draw;
         let bound = prepared.bound;
         if let Ok((rows, totals)) =
             path_rows(prepared, &prepared.inputs(), &bound, FrameTotals::default())
