@@ -556,7 +556,7 @@ impl Generation {
                 owned: false,
             },
             Wait::OpaqueFd { fd } => {
-                if self.shared.vk.external_semaphore_fd.is_none() {
+                if !self.shared.caps.external_semaphore_opaque_fd {
                     return Err(NativeError::Unsupported("OPAQUE_FD semaphore import"));
                 }
                 // The imported handle type must be declared exportable at
@@ -604,7 +604,7 @@ impl Generation {
                 }
             }
             Wait::SyncFd { fd } => {
-                if self.shared.vk.external_semaphore_fd.is_none() {
+                if !self.shared.caps.external_semaphore_sync_fd {
                     return Err(NativeError::Unsupported("SYNC_FD semaphore import"));
                 }
                 let mut export = vk::ExportSemaphoreCreateInfo::default()

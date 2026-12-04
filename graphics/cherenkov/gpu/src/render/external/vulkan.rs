@@ -631,7 +631,10 @@ fn probe(
         let props = out;
         opaque_fd = props
             .external_semaphore_features
-            .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE);
+            .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
+            && props
+                .external_semaphore_features
+                .contains(vk::ExternalSemaphoreFeatureFlags::EXPORTABLE);
         let semaphore_info =
             semaphore_info.handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
         let mut out = vk::ExternalSemaphoreProperties::default();

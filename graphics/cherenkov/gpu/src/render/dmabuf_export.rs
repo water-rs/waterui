@@ -158,7 +158,8 @@ fn export_supported(shared: &Shared, format: vk::Format, modifier: u64) -> Resul
     } else {
         info.push_next(&mut modifier_info)
     };
-    let mut props = vk::ImageFormatProperties2::default();
+    let mut external_props = vk::ExternalImageFormatProperties::default();
+    let mut props = vk::ImageFormatProperties2::default().push_next(&mut external_props);
     // SAFETY: `shared`'s instance/physical_device are live and `info`/
     // `props` are correctly-chained parameter and out structs.
     unsafe {
@@ -167,6 +168,18 @@ fn export_supported(shared: &Shared, format: vk::Format, modifier: u64) -> Resul
             .get_physical_device_image_format_properties2(shared.physical_device, &info, &mut props)
     }
     .map_err(|_| NativeError::Unsupported("format/modifier rejected by driver"))?;
+    let external = external_props.external_memory_properties;
+    if !external
+        .external_memory_features
+        .contains(vk::ExternalMemoryFeatureFlags::EXPORTABLE)
+        || !external
+            .compatible_handle_types
+            .contains(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+    {
+        return Err(NativeError::Unsupported(
+            "format/modifier is not exportable as a dma-buf",
+        ));
+    }
     Ok(())
 }
 
