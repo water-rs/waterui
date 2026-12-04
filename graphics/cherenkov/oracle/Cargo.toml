@@ -3,6 +3,7 @@ name = "cherenkov-oracle"
 version = "0.0.0"
 description = "Reference rasterizer and error metrics for the Cherenkov cross-engine suite"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false

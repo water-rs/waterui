@@ -2,6 +2,7 @@
 name = "locale-example"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Lexo Liu"]
 description = "Locale and i18n example for WaterUI framework"
 license.workspace = true

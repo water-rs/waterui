@@ -2,6 +2,7 @@
 name = "skill_snippets"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Lexo Liu"]
 description = "Compile gate for the WaterUI user skill's rust code snippets"
 license.workspace = true

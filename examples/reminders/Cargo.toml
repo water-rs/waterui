@@ -2,6 +2,7 @@
 name = "reminders-example"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Lexo Liu"]
 description = "Reminders-style UI example for WaterUI framework"
 license.workspace = true

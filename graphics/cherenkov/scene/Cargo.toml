@@ -3,6 +3,7 @@ name = "cherenkov-scene"
 version = "0.0.0"
 description = "Engine-neutral scene format for the Cherenkov correctness and performance suite"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false
