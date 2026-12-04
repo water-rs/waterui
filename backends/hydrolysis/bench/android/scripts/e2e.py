@@ -553,23 +553,51 @@ def device_abi(serial: str) -> str:
     return abi
 
 
-def package_release(
-    repo_root: Path, example_path: Path, arch: str, log_file: Path
+def _find_packaged_apk(output_text: str, example_path: Path, *, debug: bool) -> Path | None:
+    ansi = re.compile(r"\x1b\[[0-9;]*m")
+    matches = re.findall(r"Packaged at (\S+\.apk)", ansi.sub("", output_text))
+    for match in reversed(matches):
+        candidate = Path(match)
+        if candidate.is_file():
+            return candidate
+    package_dir = example_path / "target" / "package"
+    if not debug:
+        release = find_release_apk(package_dir)
+        if release is not None:
+            return release
+    if package_dir.is_dir():
+        apks = sorted(package_dir.rglob("*.apk"))
+        if apks:
+            return apks[-1]
+    return None
+
+
+def package_example(
+    repo_root: Path,
+    example_path: Path,
+    arch: str,
+    log_file: Path,
+    *,
+    backend: str = "hydrolysis",
+    painter: str = "gpu",
+    debug: bool = False,
 ) -> tuple[Path, int]:
-    """`water package --release` the example. Returns (unsigned apk, wall ms).
-    Raises RuntimeError with the log tail on build failure."""
+    """Package one Android example through `water package`.
+
+    Returns `(apk_path, wall_ms)` and raises `RuntimeError` on build failure.
+    """
     started = time.time()
+    log_file.parent.mkdir(parents=True, exist_ok=True)
     with open(log_file, "wb") as log:
         # Remote font declarations resolve out of the host font cache —
         # `water package` reads it without fetching (the build's no-network
         # guarantee), so the fetch is the suite's step: without it any
-        # example declaring a remote font fails packaging outright. Scoped to
-        # the android backend — the crates an Android build scans.
+        # example declaring a remote font fails packaging outright.
         try:
             fetch = subprocess.run(
                 ["water", "fetch",
                  "--path", str(example_path),
-                 "--backend", "android"],
+                 "--backend", backend],
                 cwd=repo_root,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -581,16 +609,27 @@ def package_release(
             ) from None
         if fetch.returncode != 0:
             raise RuntimeError(
-                f"water fetch --backend android exited {fetch.returncode}"
+                f"water fetch --backend {backend} exited {fetch.returncode}"
             )
+        package_cmd = [
+            "water", "package",
+            "--platform", "android",
+            "--backend", backend,
+            "--arch", arch,
+            "--path", str(example_path),
+            "--yes",
+        ]
+        if backend == "hydrolysis":
+            package_cmd += ["--painter", painter]
+        if debug:
+            package_cmd.append("--debug")
+        else:
+            package_cmd.append("--release")
+            if backend == "hydrolysis":
+                package_cmd.append("--unsigned")
         try:
             result = subprocess.run(
-                ["water", "package",
-                 "--platform", "android",
-                 "--backend", "android",
-                 "--arch", arch,
-                 "--release",
-                 "--path", str(example_path)],
+                package_cmd,
                 cwd=repo_root,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -602,14 +641,31 @@ def package_release(
             ) from None
     package_ms = int((time.time() - started) * 1000)
     if result.returncode != 0:
-        raise RuntimeError(f"water package --release exited {result.returncode}")
-    apk = find_release_apk(example_path / "target" / "package")
+        profile = "--debug" if debug else "--release"
+        raise RuntimeError(f"water package {profile} exited {result.returncode}")
+    output_text = log_file.read_text(errors="replace")
+    apk = _find_packaged_apk(output_text, example_path, debug=debug)
     if apk is None:
         raise RuntimeError(
-            "water package succeeded but produced no release APK under "
+            "water package succeeded but produced no APK under "
             "the example's target/package"
         )
     return apk, package_ms
+
+
+def package_release(
+    repo_root: Path, example_path: Path, arch: str, log_file: Path
+) -> tuple[Path, int]:
+    """`water package --release` the example. Returns (unsigned apk, wall ms).
+    Raises RuntimeError with the log tail on build failure."""
+    return package_example(
+        repo_root,
+        example_path,
+        arch,
+        log_file,
+        backend="android",
+        debug=False,
+    )
 
 
 def find_apksigner() -> str:
@@ -1249,6 +1305,13 @@ def verify_parity(
 
 
 def load_manifest(manifest_path: Path) -> dict:
+    if manifest_path.suffix == ".toml":
+        with open(manifest_path, "rb") as handle:
+            suite = tomllib.load(handle)
+        return {
+            "defaults": suite.get("defaults", {}),
+            "examples": suite.get("fixtures", {}),
+        }
     with open(manifest_path, encoding="utf-8") as handle:
         return json.load(handle)
 
@@ -1293,10 +1356,15 @@ def run_example(
     results: list,
     parity_budget: float | None,
     arch: str,
-    apksigner: str,
-    keystore: Path,
+    apksigner: str | None,
+    keystore: Path | None,
     perfetto: bool,
     golden_specs: dict[str, dict[str, str]] | None = None,
+    *,
+    backend: str = "hydrolysis",
+    painter: str = "gpu",
+    debug: bool = False,
+    apk_dir: Path | None = None,
 ) -> bool:
     if cfg["mode"] == "skip":
         print(f"Skipping {example}: {cfg['reason'] or 'no reason given'}")
@@ -1309,6 +1377,7 @@ def run_example(
             example, cfg, serial, repo_root, backend_dir, example_path, log_file,
             golden_mode, goldens_dir, artifacts_dir, candidates_dir, results,
             parity_budget, arch, apksigner, keystore, perfetto, golden_specs,
+            backend=backend, painter=painter, debug=debug, apk_dir=apk_dir,
         )
     finally:
         print("::endgroup::", flush=True)
@@ -1329,10 +1398,15 @@ def _run_packaged_example(
     results: list,
     parity_budget: float | None,
     arch: str,
-    apksigner: str,
-    keystore: Path,
+    apksigner: str | None,
+    keystore: Path | None,
     perfetto: bool,
     golden_specs: dict[str, dict[str, str]] | None = None,
+    *,
+    backend: str = "hydrolysis",
+    painter: str = "gpu",
+    debug: bool = False,
+    apk_dir: Path | None = None,
 ) -> bool:
     actual = artifacts_dir / f"{example}.actual.png"
     metrics: dict = {}
@@ -1356,26 +1430,52 @@ def _run_packaged_example(
         results.append((example, "FAIL", detail))
         return False
 
-    try:
-        pin_android_backend(example_path, backend_dir)
-    except OSError as error:
-        return fail(f"cannot update {example}'s Water.toml: {error}")
+    if backend == "android" and apk_dir is None:
+        try:
+            pin_android_backend(example_path, backend_dir)
+        except OSError as error:
+            return fail(f"cannot update {example}'s Water.toml: {error}")
 
     package = bundle_id(example_path)
     if not package:
         return fail("no bundle_identifier in the example's Water.toml")
 
-    try:
-        apk, metrics["package_ms"] = package_release(
-            repo_root, example_path, arch, log_file
-        )
-    except RuntimeError as error:
-        return fail(str(error))
+    apk_is_debug = debug
+    if apk_dir is not None:
+        apk = apk_dir / f"{example}.apk"
+        if not apk.is_file():
+            return fail(f"pre-built APK missing: {apk}")
+        build_meta = apk_dir / f"{example}.build.json"
+        if build_meta.is_file():
+            try:
+                meta = json.loads(build_meta.read_text(encoding="utf-8"))
+                if "package_ms" in meta:
+                    metrics["package_ms"] = meta["package_ms"]
+                if "debug" in meta:
+                    apk_is_debug = bool(meta["debug"])
+            except (OSError, json.JSONDecodeError):
+                pass
+    else:
+        try:
+            apk, metrics["package_ms"] = package_example(
+                repo_root,
+                example_path,
+                arch,
+                log_file,
+                backend=backend,
+                painter=painter,
+                debug=debug,
+            )
+        except RuntimeError as error:
+            return fail(str(error))
     metrics["apk_bytes"] = apk.stat().st_size
     metrics.update(apk_breakdown(apk))
 
     try:
-        sign_apk(apksigner, keystore, apk)
+        if not apk_is_debug:
+            if apksigner is None or keystore is None:
+                return fail("release APK requires apksigner and keystore")
+            sign_apk(apksigner, keystore, apk)
         # A previous install under a different signature (a debug `water run`,
         # an older e2e keystore) makes `install -r` fail with
         # INSTALL_FAILED_UPDATE_INCOMPATIBLE — uninstall first, it is cheap.
@@ -1704,6 +1804,9 @@ def verify_golden(
     golden = goldens_dir / f"{example}.png"
     diff_out = artifacts_dir / f"{example}.diff.png"
 
+    if golden_mode == "smoke":
+        return True
+
     if golden_mode == "record":
         if not golden.is_file():
             return True
@@ -1724,6 +1827,125 @@ def verify_golden(
     return result == 0
 
 
+def _discover_examples(examples_root: Path) -> list[str]:
+    examples = sorted(
+        entry.name
+        for entry in examples_root.iterdir()
+        if entry.is_dir() and (entry / "src" / "lib.rs").is_file()
+    )
+    if not examples:
+        sys.exit(f"No runnable examples found under {examples_root}")
+    return examples
+
+
+def _resolve_manifest_path(
+    args: argparse.Namespace,
+    backend_dir: Path,
+    suite_path: Path,
+    backend: str,
+) -> Path:
+    if args.manifest:
+        return Path(args.manifest)
+    if backend == "hydrolysis" and suite_path.is_file():
+        return suite_path
+    if (BENCH_DIR / "reference" / "manifest.json").is_file():
+        return BENCH_DIR / "reference" / "manifest.json"
+    if suite_path.is_file():
+        return suite_path
+    return backend_dir / "e2e" / "manifest.json"
+
+
+def cmd_build_shard(args: argparse.Namespace) -> int:
+    repo_root = Path(args.repo_root).resolve()
+    backend_dir = Path(__file__).resolve().parents[2]
+    examples_root = repo_root / "examples"
+    suite_path = Path(args.suite) if args.suite else DEFAULT_SUITE_PATH
+    if args.suite and not suite_path.is_file():
+        sys.exit(f"Suite manifest not found: {suite_path}")
+    manifest_path = _resolve_manifest_path(args, backend_dir, suite_path, args.backend)
+    out_dir = Path(args.out_dir).resolve()
+    log_dir = Path(args.log_dir) if args.log_dir else out_dir / "logs"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    log_dir.mkdir(parents=True, exist_ok=True)
+
+    if not manifest_path.is_file():
+        sys.exit(f"Example manifest not found: {manifest_path}")
+    if not examples_root.is_dir():
+        sys.exit(f"Examples directory not found: {examples_root}")
+    if subprocess.run(["which", "water"], capture_output=True).returncode != 0:
+        sys.exit("water not found in PATH.")
+
+    examples = _discover_examples(examples_root)
+    assigned = [
+        name for index, name in enumerate(examples)
+        if index % args.shard_total == args.shard_index
+    ]
+    if not assigned:
+        print(f"Build shard {args.shard_index}/{args.shard_total} has no examples assigned.")
+        return 0
+
+    manifest = load_manifest(manifest_path)
+    print(
+        f"Build shard {args.shard_index}/{args.shard_total} packaging {len(assigned)} "
+        f"examples (backend={args.backend}, painter={args.painter}, arch={args.arch}, "
+        f"debug={args.debug})"
+    )
+    print(f"Assigned examples: {' '.join(assigned)}")
+
+    failures: list[str] = []
+    for example in assigned:
+        cfg = example_config(manifest, example)
+        if cfg["mode"] == "skip":
+            print(f"Skipping {example}: {cfg['reason'] or 'no reason given'}")
+            continue
+        example_path = examples_root / example
+        log_file = log_dir / f"{example}.build.log"
+        print(f"::group::android-e2e-build:{example}", flush=True)
+        try:
+            apk, package_ms = package_example(
+                repo_root,
+                example_path,
+                args.arch,
+                log_file,
+                backend=args.backend,
+                painter=args.painter,
+                debug=args.debug,
+            )
+            dst_apk = out_dir / f"{example}.apk"
+            dst_apk.write_bytes(apk.read_bytes())
+            (out_dir / f"{example}.build.json").write_text(
+                json.dumps(
+                    {
+                        "example": example,
+                        "package": bundle_id(example_path),
+                        "apk": dst_apk.name,
+                        "apk_bytes": dst_apk.stat().st_size,
+                        "package_ms": package_ms,
+                        "debug": args.debug,
+                        "backend": args.backend,
+                        "painter": args.painter,
+                        "arch": args.arch,
+                    },
+                    indent=2,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            print(f"Packaged {example} -> {dst_apk} ({dst_apk.stat().st_size} bytes, {package_ms} ms)")
+        except RuntimeError as error:
+            print(f"::error::Build failed for {example}: {error}")
+            if log_file.is_file():
+                print("\n".join(log_file.read_text(errors="replace").splitlines()[-100:]))
+            failures.append(example)
+        finally:
+            print("::endgroup::", flush=True)
+
+    if failures:
+        print(f"Failed builds: {' '.join(failures)}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_run_shard(args: argparse.Namespace) -> int:
     repo_root = Path(args.repo_root).resolve()
     # The backend is its own repository now — the script's location is the
@@ -1734,13 +1956,8 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
     suite_path = Path(args.suite) if args.suite else DEFAULT_SUITE_PATH
     if args.suite and not suite_path.is_file():
         sys.exit(f"Suite manifest not found: {suite_path}")
-    default_manifest = (
-        BENCH_DIR / "reference" / "manifest.json"
-        if (BENCH_DIR / "reference" / "manifest.json").is_file()
-        else backend_dir / "e2e" / "manifest.json"
-    )
     log_dir = Path(args.log_dir or backend_dir / "ci-logs")
-    manifest_path = Path(args.manifest or default_manifest)
+    manifest_path = _resolve_manifest_path(args, backend_dir, suite_path, args.backend)
     goldens_dir = Path(
         args.goldens_dir
         or (DEFAULT_GOLDENS_DIR if suite_path.is_file() else backend_dir / "e2e" / "goldens")
@@ -1748,6 +1965,7 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
     golden_specs = load_golden_specs(suite_path) if suite_path.is_file() else {}
     artifacts_dir = Path(args.artifacts_dir or backend_dir / "ci-artifacts")
     candidates_dir = artifacts_dir / "candidates"
+    apk_dir = Path(args.apk_dir).resolve() if args.apk_dir else None
     for directory in (log_dir, artifacts_dir, candidates_dir):
         directory.mkdir(parents=True, exist_ok=True)
 
@@ -1755,26 +1973,28 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
         sys.exit(f"Example manifest not found: {manifest_path}")
     if not examples_root.is_dir():
         sys.exit(f"Examples directory not found: {examples_root}")
-    for tool in ("water", "adb", "keytool"):
+    required_tools = ["adb"]
+    if apk_dir is None:
+        required_tools.append("water")
+    if not args.debug:
+        required_tools.append("keytool")
+    for tool in required_tools:
         if subprocess.run(["which", tool], capture_output=True).returncode != 0:
             sys.exit(f"{tool} not found in PATH.")
 
     serial = os.environ.get("ANDROID_SERIAL") or detect_serial()
     abi = device_abi(serial)
     arch = CLI_ARCH_FOR_ABI[abi]
-    apksigner = find_apksigner()
-    keystore = artifacts_dir / "e2e.keystore"
-    ensure_keystore(keystore)
+    apksigner: str | None = None
+    keystore: Path | None = None
+    if not args.debug:
+        apksigner = find_apksigner()
+        keystore = artifacts_dir / "e2e.keystore"
+        ensure_keystore(keystore)
 
     # Runnable examples: directories carrying a src/lib.rs, sorted once and
     # split round-robin across shards.
-    examples = sorted(
-        entry.name
-        for entry in examples_root.iterdir()
-        if entry.is_dir() and (entry / "src" / "lib.rs").is_file()
-    )
-    if not examples:
-        sys.exit(f"No runnable examples found under {examples_root}")
+    examples = _discover_examples(examples_root)
     assigned = [
         name for index, name in enumerate(examples)
         if index % args.shard_total == args.shard_index
@@ -1785,11 +2005,10 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
 
     print(
         f"Shard {args.shard_index}/{args.shard_total} running {len(assigned)} "
-        f"examples on {serial} (golden-mode={args.golden_mode})"
+        f"examples on {serial} (backend={args.backend}, painter={args.painter}, "
+        f"golden-mode={args.golden_mode})"
     )
     print(f"Assigned examples: {' '.join(assigned)}")
-    # The shard certifies this checkout: each packaged example's manifest is
-    # pointed at it instead of the JitPack coordinate the framework pins.
     print(f"Android backend under test: {backend_dir}")
 
     manifest = load_manifest(manifest_path)
@@ -1842,6 +2061,10 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
                     keystore,
                     args.perfetto,
                     golden_specs,
+                    backend=args.backend,
+                    painter=args.painter,
+                    debug=args.debug,
+                    apk_dir=apk_dir,
                 )
             except EmulatorLostError:
                 results.append((example, "FAIL", f"emulator {serial} lost mid-run"))
@@ -1972,12 +2195,35 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
 
+    build = sub.add_parser("build-shard", help="package this shard's share of the examples into APKs")
+    build.add_argument("--repo-root", required=True,
+                       help="path to the checked-out waterui repository")
+    build.add_argument("--shard-index", required=True, type=int)
+    build.add_argument("--shard-total", required=True, type=int)
+    build.add_argument("--out-dir", required=True,
+                       help="directory to write <example>.apk and <example>.build.json files")
+    build.add_argument("--arch", choices=sorted(CLI_ARCH_FOR_ABI.values()), default="x86-64")
+    build.add_argument("--backend", choices=("hydrolysis", "android"), default="hydrolysis")
+    build.add_argument("--painter", choices=("gpu", "hwui"), default="gpu")
+    build.add_argument("--debug", action="store_true",
+                       help="package debug APKs instead of release APKs")
+    build.add_argument("--log-dir")
+    build.add_argument("--manifest")
+    build.add_argument("--suite")
+    build.set_defaults(func=cmd_build_shard)
+
     shard = sub.add_parser("run-shard", help="run this shard's share of the examples")
     shard.add_argument("--repo-root", required=True,
                        help="path to the checked-out waterui repository")
     shard.add_argument("--shard-index", required=True, type=int)
     shard.add_argument("--shard-total", required=True, type=int)
-    shard.add_argument("--golden-mode", choices=("enforce", "record"), default="enforce")
+    shard.add_argument("--golden-mode", choices=("enforce", "record", "smoke"), default="enforce")
+    shard.add_argument("--backend", choices=("hydrolysis", "android"), default="hydrolysis")
+    shard.add_argument("--painter", choices=("gpu", "hwui"), default="gpu")
+    shard.add_argument("--debug", action="store_true",
+                       help="use debug-signed APKs (skip ephemeral release signing)")
+    shard.add_argument("--apk-dir",
+                       help="directory containing pre-built <example>.apk files from build-shard")
     shard.add_argument("--log-dir")
     shard.add_argument("--manifest")
     shard.add_argument("--suite")
