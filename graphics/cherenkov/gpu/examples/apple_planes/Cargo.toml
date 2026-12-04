@@ -3,6 +3,7 @@ name = "apple-planes"
 version = "0.0.0"
 description = "On-device verification harness for Apple system-compositor planes (#90)"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

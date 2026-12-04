@@ -56,7 +56,22 @@ impl core::fmt::Debug for LinuxDisplay {
     }
 }
 
+enum DisplayReadGuard {
+    None,
+    Wayland(wayland_client::backend::ReadEventsGuard),
+    PendingEvents,
+}
+
 impl LinuxDisplay {
+    fn prepare_read(&self) -> DisplayReadGuard {
+        match self {
+            Self::Wayland(conn) => conn
+                .prepare_read()
+                .map_or(DisplayReadGuard::PendingEvents, DisplayReadGuard::Wayland),
+            Self::X11(_) => DisplayReadGuard::None,
+        }
+    }
+
     fn connect() -> Result<Self, String> {
         if std::env::var_os("WAYLAND_DISPLAY").is_some_and(|value| !value.is_empty()) {
             return WaylandConnection::connect().map(|conn| Self::Wayland(Box::new(conn)));
@@ -129,10 +144,18 @@ impl LinuxDisplay {
         matches!(self, Self::Wayland(_))
     }
 
-    fn dispatch(&mut self, readable: bool) -> Vec<LinuxProtocolEvent> {
+    fn dispatch(
+        &mut self,
+        readable: bool,
+        read_guard: DisplayReadGuard,
+    ) -> Vec<LinuxProtocolEvent> {
+        let wl_guard = match read_guard {
+            DisplayReadGuard::Wayland(guard) => Some(guard),
+            DisplayReadGuard::None | DisplayReadGuard::PendingEvents => None,
+        };
         match self {
-            Self::Wayland(conn) if readable => conn
-                .dispatch()
+            Self::Wayland(conn) => conn
+                .dispatch(readable, wl_guard)
                 .into_iter()
                 .map(|event| match event {
                     WaylandHostEvent::CloseRequested => LinuxProtocolEvent::CloseRequested,
@@ -141,7 +164,6 @@ impl LinuxDisplay {
                     WaylandHostEvent::PointerPress(id) => LinuxProtocolEvent::PointerPress(id),
                 })
                 .collect(),
-            Self::Wayland(_) => Vec::new(),
             Self::X11(conn) => conn
                 .dispatch()
                 .into_iter()
@@ -299,7 +321,9 @@ impl DesktopHost for LinuxHost<'_> {
             LinuxWindowKind::Wayland(native) => {
                 let surface = native.wl_surface().clone();
                 let qh = native.qh.clone();
+                let shared = Rc::clone(&shared);
                 Rc::new(move || {
+                    shared.frame_callback_pending.set(true);
                     surface.frame(
                         &qh,
                         smithay_client_toolkit::compositor::FrameCallbackData(surface.clone()),
@@ -564,28 +588,25 @@ impl LinuxController {
         }
         // Deadline and slow-vote pacing. Wayland frame callbacks and X11
         // presentation wake the same queue; this deadline is the floor that
-        // gestures and engine `Next::At` values need even while no callback
-        // is outstanding.
+        // gestures, engine `Next::At` values, and X11 software presenters
+        // without Present completion events need while visible and animating.
         let now = Instant::now();
         let due = {
             let state = self.state.borrow();
+            let is_wayland = state.host.display.is_wayland();
             state
                 .desktop
                 .windows()
                 .iter()
                 .filter_map(|(id, runtime)| {
                     let shared = &runtime.platform.shared;
-                    let interval = self_pace_interval(
-                        shared.frame_rate_vote.get(),
-                        f64_as_f32(shared.refresh_rate_hz().unwrap_or(60.0)),
-                    );
-                    let pace_due = shared.wants_next_frame.get()
-                        && interval.is_some_and(|interval| {
-                            shared
-                                .last_frame
-                                .get()
-                                .is_none_or(|last| last.elapsed() >= interval)
-                        });
+                    let interval = window_pace_interval(shared, is_wayland);
+                    let pace_due = interval.is_some_and(|interval| {
+                        shared
+                            .last_frame
+                            .get()
+                            .is_none_or(|last| last.elapsed() >= interval)
+                    });
                     let deadline_due = shared
                         .deadline
                         .get()
@@ -602,6 +623,7 @@ impl LinuxController {
     fn next_timeout(&self) -> Option<Duration> {
         let now = Instant::now();
         let state = self.state.borrow();
+        let is_wayland = state.host.display.is_wayland();
         state
             .desktop
             .windows()
@@ -609,11 +631,7 @@ impl LinuxController {
             .filter_map(|runtime| {
                 let shared = &runtime.platform.shared;
                 let deadline = shared.deadline.get();
-                let pace = self_pace_interval(
-                    shared.frame_rate_vote.get(),
-                    f64_as_f32(shared.refresh_rate_hz().unwrap_or(60.0)),
-                )
-                .and_then(|interval| {
+                let pace = window_pace_interval(shared, is_wayland).and_then(|interval| {
                     shared
                         .last_frame
                         .get()
@@ -644,7 +662,7 @@ impl LinuxController {
         }
     }
 
-    fn iteration(&self, display_readable: bool) {
+    fn iteration(&self, display_readable: bool, read_guard: DisplayReadGuard) {
         if self.signal_pending.swap(false, Ordering::AcqRel) {
             let state = self.state.borrow();
             state.desktop.request_required_termination();
@@ -654,7 +672,7 @@ impl LinuxController {
         self.sync_accessibility_activation();
         let events = {
             let mut state = self.state.borrow_mut();
-            state.host.display.dispatch(display_readable)
+            state.host.display.dispatch(display_readable, read_guard)
         };
         for event in events {
             self.note_protocol_event(event);
@@ -673,6 +691,18 @@ impl LinuxController {
             host.display.flush();
         }
     }
+}
+
+fn window_pace_interval(shared: &WindowShared, is_wayland: bool) -> Option<Duration> {
+    if !shared.wants_next_frame.get() {
+        return None;
+    }
+    let refresh_hz = shared.refresh_rate_hz().unwrap_or(60.0).max(1.0);
+    if let Some(interval) = self_pace_interval(shared.frame_rate_vote.get(), f64_as_f32(refresh_hz))
+    {
+        return Some(interval);
+    }
+    (!is_wayland).then(|| Duration::from_secs_f64(1.0 / refresh_hz))
 }
 
 struct LinuxFrameHost<'a> {
@@ -728,6 +758,10 @@ impl FrameHost for LinuxFrameHost<'_> {
         })
     }
 
+    fn frame_in_flight(&self) -> bool {
+        self.runtime.platform.shared.frame_callback_pending.get()
+    }
+
     fn rendering_ended(&self) -> bool {
         self.failed.is_some()
     }
@@ -744,6 +778,13 @@ impl FrameHost for LinuxFrameHost<'_> {
         platform.shared.take_redraw_pending()
     }
 
+    fn closing_redraw_pending(&mut self) -> bool {
+        if self.frame_in_flight() {
+            return self.runtime.platform.shared.has_redraw_pending();
+        }
+        self.runtime.platform.shared.take_redraw_pending()
+    }
+
     fn render(&mut self) -> bool {
         let executor = self.executor.clone();
         match render_window(self.runtime, &self.env, &mut || executor.drain()) {
@@ -758,6 +799,12 @@ impl FrameHost for LinuxFrameHost<'_> {
     fn after_render(&mut self, presented: bool) {
         if presented {
             self.presented_once = true;
+        } else {
+            self.runtime
+                .platform
+                .shared
+                .frame_callback_pending
+                .set(false);
         }
     }
 
@@ -924,7 +971,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
             #[cfg(feature = "menu")]
             menu_bar,
             #[cfg(not(feature = "menu"))]
-            _menu_bar: std::marker::PhantomData,
+            _menu_bar: std::marker::PhantomData::<M>,
             last_window,
             termination,
             termination_host,
@@ -994,29 +1041,100 @@ pub fn run<W: Windows, M: AppMenuBar>(
     let mut events = Events::new();
     while !controller.terminating.load(Ordering::Acquire) {
         events.clear();
-        let timeout = controller.next_timeout();
-        let wait_result = poller.wait(&mut events, timeout);
-        if let Err(error) = wait_result
-            && error.kind() != std::io::ErrorKind::Interrupted
-        {
-            tracing::error!("hydrolysis linux: display poll failed: {error}");
-            break;
-        }
+        let read_guard = {
+            let state = controller.state.borrow();
+            state.host.display.flush();
+            state.host.display.prepare_read()
+        };
         let mut display_readable = false;
         let mut wake_readable = false;
-        for event in events.iter() {
-            match event.key {
-                0 => wake_readable = true,
-                1 => display_readable = true,
-                _ => {}
+        if !matches!(read_guard, DisplayReadGuard::PendingEvents) {
+            let timeout = controller.next_timeout();
+            let wait_result = poller.wait(&mut events, timeout);
+            if let Err(error) = wait_result
+                && error.kind() != std::io::ErrorKind::Interrupted
+            {
+                tracing::error!("hydrolysis linux: display poll failed: {error}");
+                break;
+            }
+            for event in events.iter() {
+                match event.key {
+                    0 => wake_readable = true,
+                    1 => display_readable = true,
+                    _ => {}
+                }
+            }
+            if wake_readable {
+                drain_eventfd(wake_fd);
             }
         }
-        if wake_readable {
-            drain_eventfd(wake_fd);
-        }
-        controller.iteration(display_readable);
+        controller.iteration(display_readable, read_guard);
         let _ = poller.modify(wake_borrowed, Event::readable(0));
         let _ = poller.modify(display_borrowed, Event::readable(1));
     }
     waterui_locale::shutdown_current_thread_runtime_locale_state();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::FromRawFd as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use waterui_frame_rate::FrameRate;
+
+    use super::window_pace_interval;
+    use crate::runner::host_executor::EventFdWake;
+    use crate::runner::linux::window::{FrameQueue, WindowShared};
+
+    fn test_window_shared() -> std::rc::Rc<WindowShared> {
+        // SAFETY: creating a private non-blocking close-on-exec eventfd owned by this test.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(raw >= 0, "eventfd failed");
+        // SAFETY: `raw` is a newly created valid fd owned exclusively here.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        let wake = Arc::new(EventFdWake::new(fd));
+        WindowShared::new(1, FrameQueue::new(wake), (400.0, 300.0), 1.0)
+    }
+
+    #[test]
+    fn window_shared_starts_with_open_wake_gate_and_tracks_occlusion() {
+        let shared = test_window_shared();
+        assert!(
+            shared.transaction().may_post(),
+            "new Linux windows must start with an open wake gate before the first transaction"
+        );
+        shared.set_occluded(true);
+        assert!(!shared.transaction().may_post());
+        shared.set_occluded(false);
+        assert!(shared.transaction().may_post());
+    }
+
+    #[test]
+    fn window_pace_interval_stops_when_idle_and_respects_wayland_frame_callbacks() {
+        let shared = test_window_shared();
+        shared.set_refresh_rate_hz(Some(60.0));
+        shared.frame_rate_vote.set(Some(FrameRate::fixed(30.0)));
+        shared.wants_next_frame.set(false);
+        assert_eq!(window_pace_interval(&shared, false), None);
+        assert_eq!(window_pace_interval(&shared, true), None);
+
+        shared.wants_next_frame.set(true);
+        let slow_x11 = window_pace_interval(&shared, false);
+        let slow_wayland = window_pace_interval(&shared, true);
+        assert!(slow_x11.is_some_and(|d| d >= Duration::from_millis(30)));
+        assert_eq!(slow_x11, slow_wayland);
+
+        shared.frame_rate_vote.set(None);
+        assert_eq!(
+            window_pace_interval(&shared, true),
+            None,
+            "Wayland relies on wl_surface::frame callbacks rather than timer self-pacing"
+        );
+        assert!(
+            window_pace_interval(&shared, false)
+                .is_some_and(|d| d >= Duration::from_millis(15) && d <= Duration::from_millis(18)),
+            "X11 paces visible continuous frames at the display refresh interval"
+        );
+    }
 }

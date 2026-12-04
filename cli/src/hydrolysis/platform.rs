@@ -30,8 +30,8 @@ use crate::{
 #[cfg(target_os = "macos")]
 use crate::{
     macos_bundle::{
-        MacOsAppNames, MacOsSigning, MacOsUsageDescription, package_binary_as_app,
-        package_cef_helper_app, sign_macos_app as sign_app,
+        MacOsAppMetadata, MacOsAppNames, MacOsSigning, MacOsUsageDescription,
+        package_binary_as_app, package_cef_helper_app, sign_macos_app as sign_app,
     },
     platform::PackageAudience,
     project::BrowserRuntimePlan,
@@ -694,11 +694,15 @@ async fn package_hydrolysis_macos(
         })
         .collect::<Vec<_>>();
     let icns = assets::project_macos_icns(project)?;
+    let ats = project.manifest().network().apple_ats_dictionary();
     let app_path = package_binary_as_app(
         binary_path,
-        &bundle_id,
-        MacOsAppNames::new(&app_name, project.hydrolysis_binary_name().as_str()),
-        &usage_descriptions,
+        MacOsAppMetadata {
+            bundle_id: &bundle_id,
+            names: MacOsAppNames::new(&app_name, project.hydrolysis_binary_name().as_str()),
+            usage_descriptions: &usage_descriptions,
+            ats: ats.as_ref(),
+        },
         Some(&backend_path.join("resources")),
         &icns,
         &dist_dir,

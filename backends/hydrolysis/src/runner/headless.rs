@@ -1234,7 +1234,8 @@ impl HeadlessRuntime {
         );
         #[cfg(not(feature = "accessibility"))]
         let _ = prepared;
-        let theme: Rc<dyn crate::theme::WidgetTheme> = style;
+        let theme: Rc<dyn crate::theme::WidgetTheme> =
+            crate::theme::resolve_runtime_style(&mut env, style);
         let fonts = crate::text::fonts::native_collection(&env);
         fonts.clone().install(&mut env);
         let _ = tracing_subscriber::fmt()

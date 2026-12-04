@@ -3,6 +3,7 @@ name = "cherenkov-simd"
 version = "0.1.0"
 description = "Shared SIMD dispatch and math for the graphics stack"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../README.md"

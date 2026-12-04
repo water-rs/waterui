@@ -665,7 +665,8 @@ async fn android_template_context(
             )
             .await?,
         )
-        .with_android_permissions(manifest_permissions(project.manifest())))
+        .with_android_permissions(manifest_permissions(project.manifest()))
+        .with_network(project.manifest().network().clone()))
 }
 
 /// Render the generated Gradle app into `<backend>/android` for `painter`.
@@ -933,7 +934,12 @@ pub(crate) async fn build_prepared(
     )
     .await?;
     let rust_build = rust_build.with_features(backend_features);
-    assets::seed_managed_crate_lock(project, &launcher_manifest).await?;
+    assets::seed_managed_crate_lock_for_features(
+        project,
+        &launcher_manifest,
+        rust_build.features(),
+    )
+    .await?;
     // `app/src/debug/AndroidManifest.xml` already grants `INTERNET` for debug
     // builds, so audit the application's own feature graph before adding
     // `development_inspector`; explicit `inspector` selection still warns.
@@ -2023,6 +2029,117 @@ mod tests {
             // `require_aligned_shared_libraries` — the template level only
             // needs to not defeat it.
             assert!(files.contains_key("gradlew"), "gradle wrapper ships");
+            assert!(
+                !manifest.contains("usesCleartextTraffic")
+                    && !manifest.contains("networkSecurityConfig"),
+                "default Android manifest keeps strict HTTPS policy: {manifest}"
+            );
+            assert!(
+                !files.contains_key(crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH),
+                "default Android scaffold emits no network_security_config.xml"
+            );
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn network_config_lowers_to_android_manifest_security_config_and_apple_ats()
+    -> std::io::Result<()> {
+        smol::block_on(async {
+            let (_machine, host) = machine_with_staged_host(Path::new("staged"), &["gpu"]);
+            let (_temporary, project) = fixture_project(
+                &host,
+                "\n[network]\nallow_local_networking = true\ncleartext_domains = [\"staging.example.test\"]\n",
+            )
+            .await?;
+            let host_project_dir = require_painter_module(&project, HydrolysisAndroidPainter::Gpu)
+                .await
+                .expect("host project dir");
+
+            let files = rendered_files(
+                rendered_android_outputs(
+                    &project,
+                    HydrolysisAndroidPainter::Gpu,
+                    &host_project_dir,
+                )
+                .await
+                .expect("scaffold renders"),
+            );
+            let manifest = files["app/src/main/AndroidManifest.xml"].as_str();
+            assert!(
+                manifest.contains(
+                    "android:networkSecurityConfig=\"@xml/waterui_network_security_config\""
+                ),
+                "manifest must reference generated network security config: {manifest}"
+            );
+            assert!(
+                !manifest.contains("android:usesCleartextTraffic"),
+                "local/domain-only policy must not enable global cleartext traffic: {manifest}"
+            );
+            let xml = files[crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH].as_str();
+            assert!(xml.contains(r#"<base-config cleartextTrafficPermitted="false" />"#));
+            assert!(xml.contains(r#"<domain includeSubdomains="false">localhost</domain>"#));
+            assert!(
+                xml.contains(r#"<domain includeSubdomains="true">staging.example.test</domain>"#)
+            );
+
+            // Apple Info.plist lowering for both macOS and iOS picks up the same `[network]` table.
+            let bundle_id = project
+                .bundle_identifier()
+                .apple_bundle_identifier()
+                .expect("valid Apple bundle id");
+            let app = crate::apple::app_bundle::PlistApp {
+                display_name: "Demo",
+                launch: crate::templates::LaunchTemplateEntry::default(),
+                accessory: false,
+                multiple_scenes: false,
+            };
+            for platform in [TargetPlatform::MacOS, TargetPlatform::IOS] {
+                let plist = crate::apple::app_bundle::apple_info_plist(
+                    &app, &project, platform, "26.0", "Demo", &bundle_id,
+                );
+                let ats = plist
+                    .get("NSAppTransportSecurity")
+                    .and_then(plist::Value::as_dictionary)
+                    .expect("NSAppTransportSecurity must be emitted");
+                assert_eq!(
+                    ats.get("NSAllowsLocalNetworking"),
+                    Some(&plist::Value::Boolean(true))
+                );
+                let domains = ats
+                    .get("NSExceptionDomains")
+                    .and_then(plist::Value::as_dictionary)
+                    .expect("NSExceptionDomains must be emitted");
+                assert!(domains.contains_key("staging.example.test"));
+            }
+
+            // Re-scaffolding with `[network]` removed clears stale `waterui_network_security_config.xml`.
+            scaffold_android_project(&project, HydrolysisAndroidPainter::Gpu, &host_project_dir)
+                .await
+                .expect("initial scaffold");
+            let xml_path = android_dir(&project.backend_path::<HydrolysisBackend>())
+                .join(crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH);
+            assert!(xml_path.is_file(), "security config xml must be written");
+
+            let (_tmp_default, default_project) = fixture_project(&host, "").await?;
+            let default_ctx = android_template_context(
+                &default_project,
+                HydrolysisAndroidPainter::Gpu,
+                &host_project_dir,
+                &android_dir(&project.backend_path::<HydrolysisBackend>()),
+            )
+            .await
+            .expect("default context");
+            crate::templates::hydrolysis_android::scaffold(
+                default_project.host(),
+                &android_dir(&project.backend_path::<HydrolysisBackend>()),
+                &default_ctx,
+            )
+            .await?;
+            assert!(
+                !xml_path.exists(),
+                "stale network_security_config.xml must be removed when policy is cleared"
+            );
             Ok(())
         })
     }

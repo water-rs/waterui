@@ -1664,3 +1664,22 @@ impl InputView {
         forwarded
     }
 }
+
+impl crate::teardown::HandlerSlots for InputView {
+    /// Drops every installed handler — the release boundary of the view's
+    /// owner, which reaches it through a [`crate::HandlerTeardown`] guard
+    /// the owner keeps.
+    ///
+    /// Each slot answers `None` afterwards, so a callback `UIKit` delivers
+    /// to this view does nothing by construction rather than reaching state
+    /// the owner released, and the handlers no longer keep that state alive:
+    /// event handler, text input client, layout handler, and safe-area
+    /// handler.
+    fn clear_handlers(&self) {
+        let ivars = self.ivars();
+        ivars.event_handler.replace(None);
+        ivars.client.replace(None);
+        ivars.layout_handler.replace(None);
+        ivars.safe_area_handler.replace(None);
+    }
+}

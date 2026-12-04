@@ -2,6 +2,7 @@
 name = "waterui-webview"
 version = "0.5.1"
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 readme = "../../../README.md"
@@ -9,6 +10,9 @@ repository = "https://github.com/water-rs/waterui"
 description = "WebView component for WaterUI"
 keywords = ["webview", "browser", "ui", "waterui", "gui"]
 categories = ["gui"]
+
+[package.metadata.waterui.permissions]
+internet = { reason = "loads remote web content in WebView" }
 
 [dependencies]
 waterui-core.workspace = true

@@ -868,7 +868,7 @@ fn variant_of(inst: &Instance) -> ShaderVariant {
         }
         if inst.meta[0] == KIND_SPAN
             && inst.meta[1] == PAINT_TEXTURE
-            && (inst.meta[3] & !(FLAG_TEX_SRGB << 24)) == 0
+            && (inst.meta[3] & !((FLAG_TEX_SRGB | FLAG_BLEND_SRC) << 24)) == 0
         {
             return ShaderVariant::Composite;
         }
@@ -1301,31 +1301,185 @@ struct GeometryEntry {
     used: u64,
 }
 
+/// One prepared path's rasterized coverage emission and cell texel ranges
+/// inside its worker's reusable texel buffer.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct PreparedPathEmit {
+    key: u64,
+    emit: PathEmit,
+    cells: Vec<glyph::CellTexels>,
+}
+
+/// One path preparation job queued for parallel emit.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct PathPrepJob<'a> {
+    index: usize,
+    key: GeometryKey,
+    digest: NonZeroU64,
+    outline: OutlineRef<'a>,
+    placement: path::Placement,
+    tolerance: f64,
+}
+
+/// In-place slot mutated by [`prepare_geometry_batch`] from `Pending` to `Done`,
+/// avoiding per-worker output `Vec` allocations and post-join sorting.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+enum PreparedSlot<'a> {
+    Pending(PathPrepJob<'a>),
+    Done(NonZeroU64, GeometryEntry, Option<PreparedPathEmit>),
+    Empty,
+}
+
+/// Output of [`prepare_geometry_batch`]: either resolve-only geometry entries
+/// for small batches (preserving sequential emission into the warm surface
+/// scratch), or in-place emitted slots paired with the active worker texel
+/// buffers in [`AnchorScratch::emit_workers`].
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+enum PreparedBatch<'a> {
+    Resolved(Vec<(NonZeroU64, GeometryEntry)>),
+    Emitted {
+        slots: Vec<PreparedSlot<'a>>,
+        chunk_size: usize,
+        active: usize,
+    },
+}
+
+/// Minimum missing-path batch size before [`prepare_geometry_batch`] runs
+/// parallel `emit_resolved` with per-worker `EmitScratch` and texel buffers.
+/// Smaller batches (e.g. icons on a scrolling list) only resolve geometry in
+/// parallel and emit sequentially into the already-warm surface
+/// `raster_scratch` and `path_arena`, avoiding worker scratch allocations.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const PARALLEL_EMIT_MIN: usize = 64;
+
+/// Resolves and emits one path job into the worker's reusable scratch and texel
+/// buffer.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+fn prepare_emitted_job(
+    job: &PathPrepJob<'_>,
+    surface: (f64, f64),
+    scratch: &mut path::EmitScratch,
+    texels: &mut Vec<u8>,
+) -> Result<(NonZeroU64, GeometryEntry, Option<PreparedPathEmit>), RenderError> {
+    let mut geometry = RetainedGeometry::new(
+        job.outline.build(job.tolerance),
+        job.placement.raster,
+        job.key.rule,
+    );
+    let [.., x, y] = job.placement.raster.as_coeffs();
+    let (to_device, device_bbox) = geometry.placed(Vec2::new(x, y));
+    let emitted = if let Some(grid @ (x0, y0, ..)) = path::grid(device_bbox, surface) {
+        geometry.state.resolve();
+        let (segments, resolved_rule) = geometry.state.segments();
+        let (emit, cells, clipped) = path::emit_resolved(
+            segments,
+            to_device - Vec2::new(x0, y0),
+            grid,
+            resolved_rule,
+            scratch,
+            texels,
+        )?;
+        let mut stored = emit.translated(-job.placement.offset.x, -job.placement.offset.y);
+        stored.geometry = Some(job.digest);
+        let path_key = if clipped {
+            job.placement.key_exact()
+        } else {
+            job.placement.key
+        };
+        Some(PreparedPathEmit {
+            key: path_key,
+            emit: stored,
+            cells,
+        })
+    } else {
+        None
+    };
+    Ok((
+        job.digest,
+        GeometryEntry {
+            key: job.key,
+            geometry,
+            used: 0,
+        },
+        emitted,
+    ))
+}
+
 /// One joined batch, kept as a symbol so Callgrind can include worker work.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline(never)]
-fn prepare_geometry_batch(
-    jobs: FxHashMap<GeometryKey, (NonZeroU64, OutlineRef<'_>, Affine, f64)>,
+fn prepare_geometry_batch<'a>(
+    jobs: FxHashMap<GeometryKey, (usize, NonZeroU64, OutlineRef<'a>, path::Placement, f64)>,
     surface: (f64, f64),
-) -> Vec<(NonZeroU64, GeometryEntry)> {
+    workers: &mut Vec<(path::EmitScratch, Vec<u8>)>,
+) -> Result<PreparedBatch<'a>, RenderError> {
     use rayon::prelude::*;
-    jobs.into_par_iter()
-        .map(|(key, (digest, outline, raster, tolerance))| {
-            let mut geometry = RetainedGeometry::new(outline.build(tolerance), raster, key.rule);
-            let [.., x, y] = raster.as_coeffs();
-            if path::grid(geometry.placed(Vec2::new(x, y)).1, surface).is_some() {
-                geometry.state.resolve();
-            }
-            (
+    if jobs.len() < PARALLEL_EMIT_MIN {
+        let entries = jobs
+            .into_par_iter()
+            .map(|(key, (_, digest, outline, placement, tolerance))| {
+                let mut geometry =
+                    RetainedGeometry::new(outline.build(tolerance), placement.raster, key.rule);
+                let [.., x, y] = placement.raster.as_coeffs();
+                if path::grid(geometry.placed(Vec2::new(x, y)).1, surface).is_some() {
+                    geometry.state.resolve();
+                }
+                (
+                    digest,
+                    GeometryEntry {
+                        key,
+                        geometry,
+                        used: 0,
+                    },
+                )
+            })
+            .collect();
+        return Ok(PreparedBatch::Resolved(entries));
+    }
+    let count = jobs.len();
+    let n_workers = rayon::current_num_threads().clamp(1, count);
+    let chunk_size = count.div_ceil(n_workers);
+    let active = count.div_ceil(chunk_size);
+    while workers.len() < active {
+        workers.push((path::EmitScratch::new(), Vec::new()));
+    }
+    let mut slots: Vec<PreparedSlot<'a>> = jobs
+        .into_iter()
+        .map(|(key, (index, digest, outline, placement, tolerance))| {
+            PreparedSlot::Pending(PathPrepJob {
+                index,
+                key,
                 digest,
-                GeometryEntry {
-                    key,
-                    geometry,
-                    used: 0,
-                },
-            )
+                outline,
+                placement,
+                tolerance,
+            })
         })
-        .collect()
+        .collect();
+    slots.sort_unstable_by_key(|slot| match slot {
+        PreparedSlot::Pending(job) => job.index,
+        _ => usize::MAX,
+    });
+    slots
+        .par_chunks_mut(chunk_size)
+        .zip(workers[..active].par_iter_mut())
+        .try_for_each(|(slice, (scratch, texels))| -> Result<(), RenderError> {
+            texels.clear();
+            for slot in slice {
+                let PreparedSlot::Pending(job) = std::mem::replace(slot, PreparedSlot::Empty)
+                else {
+                    unreachable!("every slot starts pending");
+                };
+                let (digest, entry, emitted) = prepare_emitted_job(&job, surface, scratch, texels)?;
+                *slot = PreparedSlot::Done(digest, entry, emitted);
+            }
+            Ok(())
+        })?;
+    Ok(PreparedBatch::Emitted {
+        slots,
+        chunk_size,
+        active,
+    })
 }
 
 /// A content's retained CPU-route path geometry
@@ -2026,6 +2180,13 @@ pub(super) struct AnchorScratch {
     links: Vec<(LayerId, u64)>,
     /// The layers that show nothing, and which of them the walk skips.
     hidden: HiddenLayers,
+    /// Glyph keys admitted during the current lowering, before atlas commit,
+    /// so repeated misses within the same frame reuse one pending raster.
+    pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
+    /// Reusable per-worker scratch and texel staging for parallel CPU path
+    /// emission in [`prepare_geometry_batch`].
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    emit_workers: Vec<(path::EmitScratch, Vec<u8>)>,
 }
 
 impl AnchorScratch {
@@ -2035,6 +2196,7 @@ impl AnchorScratch {
         self.members.clear();
         self.links.clear();
         self.hidden.clear();
+        self.pending_glyphs.clear();
     }
 
     /// Collects `groups`' anchor layers into the scratch `clear` emptied.
@@ -2045,11 +2207,22 @@ impl AnchorScratch {
     }
 
     pub(super) fn heap_bytes(&self) -> u64 {
+        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+        let emit_worker_bytes: u64 = self
+            .emit_workers
+            .iter()
+            .map(|(scratch, texels)| scratch.heap_bytes() + texels.capacity() as u64)
+            .sum::<u64>()
+            + (self.emit_workers.capacity() * size_of::<(path::EmitScratch, Vec<u8>)>()) as u64;
+        #[cfg(not(all(feature = "parallel", not(target_arch = "wasm32"))))]
+        let emit_worker_bytes = 0u64;
         (self.refs.capacity() * size_of::<LayerId>()
             + self.pos.capacity() * size_of::<(LayerId, (Option<LayerId>, usize))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
-            + self.links.capacity() * size_of::<(LayerId, u64)>()) as u64
+            + self.links.capacity() * size_of::<(LayerId, u64)>()
+            + self.pending_glyphs.capacity() * size_of::<(glyph::GlyphKey, u32)>()) as u64
             + self.hidden.heap_bytes()
+            + emit_worker_bytes
     }
 }
 
@@ -2166,8 +2339,6 @@ pub struct Lowering<'a> {
     pub pictures: Option<PictureInputs<'a>>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) preparation: Option<&'a rayon::ThreadPool>,
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    geometry_miss: bool,
     frame: &'a mut Frame,
     anchor_scratch: &'a mut AnchorScratch,
     /// Path emission buffers, owned by the surface so their capacity
@@ -2228,6 +2399,9 @@ pub struct Lowering<'a> {
     /// Path identities admitted during this lowering, before atlas commit.
     /// A second use must replay the admitted layout as well as its texels.
     pending_paths: FxHashMap<u64, u32>,
+    /// Per-`command_run` miss flags (`bit 0` = path geometry miss,
+    /// `bit 1` = glyph miss).
+    run_misses: u8,
     pub commands_lowered: u32,
     pub layers_composed: u32,
     /// Backdrop groups planned before lowering.
@@ -2299,6 +2473,12 @@ pub struct Lowering<'a> {
     /// consults it at [`Self::path`] (issue #2543) and the automatic
     /// predicate sizes paths against it (water-rs/waterui#2544).
     compute: Option<CoverageLimit>,
+    /// Number of GPU coverage draws queued in `self.pending` during this pass.
+    /// Zero on the first draw so single-path retained scenes pay no arena math.
+    gpu_draws: u32,
+    /// Conservative cumulative GPU coverage arena bytes queued once more than
+    /// one GPU draw is active (water-rs/waterui#5450).
+    gpu_arena_bytes: u64,
     pub(crate) coverage_route: path::CoverageRoute,
 }
 
@@ -2320,8 +2500,6 @@ impl<'a> Lowering<'a> {
             raster_scratch,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             preparation: None,
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            geometry_miss: false,
             width: size.0 as f32,
             height: size.1 as f32,
             transform: Affine::IDENTITY,
@@ -2341,6 +2519,7 @@ impl<'a> Lowering<'a> {
             pending: Vec::new(),
             path_arena: Vec::new(),
             pending_paths: FxHashMap::default(),
+            run_misses: 0,
             commands_lowered: 0,
             layers_composed: 0,
             backdrops: FxHashMap::default(),
@@ -2364,8 +2543,26 @@ impl<'a> Lowering<'a> {
             projective_draws: 0,
             surface: size,
             compute,
+            gpu_draws: 0,
+            gpu_arena_bytes: 0,
             coverage_route: path::CoverageRoute::Automatic,
         }
+    }
+
+    /// Accounts for any pre-populated GPU draws carried into `self.pending`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sync_pending_gpu_arena(&mut self) {
+        let mut draws = 0_u32;
+        let mut bytes = 0_u64;
+        for raster in &self.pending {
+            if let PendingRaster::GpuPath { draw, .. } = raster {
+                draws = draws.saturating_add(1);
+                bytes = bytes.saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+            }
+        }
+        self.gpu_draws = draws;
+        self.gpu_arena_bytes = bytes;
     }
 
     /// Reuse only the scalar margin, never a command's device realization.
@@ -5563,28 +5760,35 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
-    /// Prepare independent CPU-route geometry before ordered leaf emission.
-    /// The pool owns only geometry work; atlas updates and painting stay here.
+    /// Prepare independent CPU-route geometry and coverage emissions before
+    /// ordered leaf emission. The pool owns pure geometry + strip raster work;
+    /// atlas updates and painting stay here.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
     fn prepare_paths(
-        &self,
+        &mut self,
         source: &cherenkov::DisplayList,
         ops: &[Op],
         emissions: &[Realization<Emission>],
         storage: &mut EmissionStorage,
         glyphs: &GlyphContext<'_>,
-    ) {
+    ) -> Result<(), RenderError> {
         let Some(pool) = self.preparation else {
-            return;
+            return Ok(());
         };
         if self.coverage_route == path::CoverageRoute::Gpu {
-            return;
+            return Ok(());
         }
         let mut jobs = FxHashMap::default();
         for (op, emission) in ops.iter().zip(emissions) {
             if matches!(
                 op,
-                Op::BeginClip { .. } | Op::BeginIsolate { .. } | Op::BeginShadow { .. } | Op::End
+                Op::BeginPicture { .. }
+                    | Op::BeginClip { .. }
+                    | Op::BeginIsolate { .. }
+                    | Op::BeginShadow { .. }
+                    | Op::End
             ) {
                 break;
             }
@@ -5643,17 +5847,270 @@ impl<'a> Lowering<'a> {
             {
                 continue;
             }
+            let next_index = jobs.len();
             jobs.entry(key)
-                .or_insert((digest, outline, placement.raster, tolerance));
+                .or_insert((next_index, digest, outline, placement, tolerance));
         }
         // One path has no independent peer: its existing lazy builder avoids
         // dispatch and temporary result storage.
         if jobs.len() < 2 {
-            return;
+            return Ok(());
         }
         let surface = (f64::from(self.width), f64::from(self.height));
-        let prepared = pool.install(|| prepare_geometry_batch(jobs, surface));
-        storage.geometry.entries.extend(prepared);
+        let workers = &mut self.anchor_scratch.emit_workers;
+        match pool.install(|| prepare_geometry_batch(jobs, surface, workers))? {
+            PreparedBatch::Resolved(entries) => storage.geometry.entries.extend(entries),
+            PreparedBatch::Emitted {
+                slots,
+                chunk_size,
+                active,
+            } => self.admit_prepared_paths(slots, chunk_size, active, storage),
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
+    fn admit_prepared_paths(
+        &mut self,
+        mut slots: Vec<PreparedSlot<'_>>,
+        chunk_size: usize,
+        active: usize,
+        storage: &mut EmissionStorage,
+    ) {
+        let total_texels: usize = self.anchor_scratch.emit_workers[..active]
+            .iter()
+            .map(|(_, texels)| texels.len())
+            .sum();
+        self.path_arena.reserve(total_texels);
+        for (slice, (_, texels)) in slots
+            .chunks_mut(chunk_size)
+            .zip(&self.anchor_scratch.emit_workers[..active])
+        {
+            let base = self.path_arena.len();
+            self.path_arena.extend_from_slice(texels);
+            for slot in slice {
+                let PreparedSlot::Done(digest, entry, emitted) =
+                    std::mem::replace(slot, PreparedSlot::Empty)
+                else {
+                    unreachable!("every slot finished in prepare_geometry_batch");
+                };
+                storage.geometry.entries.insert(digest, entry);
+                if let Some(PreparedPathEmit {
+                    key: path_key,
+                    emit,
+                    mut cells,
+                }) = emitted
+                    && !self.pending_paths.contains_key(&path_key)
+                {
+                    if base > 0 {
+                        for (_, _, range) in &mut cells {
+                            range.start += base;
+                            range.end += base;
+                        }
+                    }
+                    let pending =
+                        u32::try_from(self.pending.len()).expect("pending count fits u32");
+                    self.pending.push(PendingRaster::Path {
+                        key: path_key,
+                        emit,
+                        cells,
+                    });
+                    self.pending_paths.insert(path_key, pending);
+                    self.paths += 1;
+                }
+            }
+        }
+    }
+
+    /// Prepare independent missing glyphs across the remaining `Op::Glyphs`
+    /// in a command run so outline extraction, winding resolution and
+    /// rasterization deduplicate globally and run in parallel on the
+    /// preparation pool.
+    #[cold]
+    #[inline(never)]
+    fn prepare_glyphs(
+        &mut self,
+        source: &cherenkov::DisplayList,
+        ops: &[Op],
+        emissions: &[Realization<Emission>],
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<(), RenderError> {
+        let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
+        let mut outlines: Vec<glyph::GlyphOutlineJob<'_>> = Vec::new();
+        let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
+            rustc_hash::FxHashSet::default();
+        let mut cells: Vec<glyph::GlyphCellJob> = Vec::new();
+        for (op, emission) in ops.iter().zip(emissions) {
+            if matches!(
+                op,
+                Op::BeginPicture { .. }
+                    | Op::BeginClip { .. }
+                    | Op::BeginIsolate { .. }
+                    | Op::BeginShadow { .. }
+                    | Op::End
+            ) {
+                break;
+            }
+            let Op::Glyphs { local, run, .. } = op else {
+                continue;
+            };
+            if emission.valid
+                && emission
+                    .data
+                    .as_ref()
+                    .is_some_and(|e| e.transform == self.transform)
+            {
+                continue;
+            }
+            let run = run.get(source);
+            let Some(font) = glyphs.fonts.get(&run.font.raw()) else {
+                continue;
+            };
+            let run_transform = self.transform * *local;
+            let base_key = glyph_key(run, 0, (0.0, 0.0), run_transform);
+            for g in run.glyphs.iter() {
+                let o = run_transform * Point::new(f64::from(g.x), f64::from(g.y));
+                let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+                let key = base_key.at(g.id, subpixel);
+                if glyphs.atlas.get(&key).is_some()
+                    || self.anchor_scratch.pending_glyphs.contains_key(&key)
+                    || !seen_cells.insert(key)
+                {
+                    continue;
+                }
+                let outline = *outline_index.entry(key.outline_key()).or_insert_with(|| {
+                    let idx = outlines.len();
+                    outlines.push(glyph::GlyphOutlineJob {
+                        data: &font.data,
+                        index: font.index,
+                        units_per_em: font.units_per_em,
+                        glyph_id: g.id,
+                        size: run.size,
+                        transform: run_transform,
+                        coords: &run.coords,
+                    });
+                    idx
+                });
+                cells.push(glyph::GlyphCellJob {
+                    key,
+                    outline,
+                    subpixel,
+                });
+            }
+        }
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let batch = glyph::prepare_glyph_batch(
+            &outlines,
+            &cells,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            self.preparation,
+        )?;
+        self.admit_glyph_batch(batch);
+        Ok(())
+    }
+
+    /// Prepare all remaining missing glyphs in a single `GlyphRun` starting at
+    /// `start`, deduplicating outlines and subpixel cells before rasterizing.
+    #[cold]
+    #[inline(never)]
+    fn prepare_run_glyphs(
+        &mut self,
+        run: &GlyphRun,
+        font: &FontData,
+        base_key: glyph::GlyphKey,
+        start: usize,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<(), RenderError> {
+        let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
+        let mut outlines: Vec<glyph::GlyphOutlineJob<'_>> = Vec::new();
+        let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
+            rustc_hash::FxHashSet::default();
+        let mut cells: Vec<glyph::GlyphCellJob> = Vec::new();
+        for g in &run.glyphs[start..] {
+            let o = self.transform * Point::new(f64::from(g.x), f64::from(g.y));
+            let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+            let key = base_key.at(g.id, subpixel);
+            if glyphs.atlas.get(&key).is_some()
+                || self.anchor_scratch.pending_glyphs.contains_key(&key)
+                || !seen_cells.insert(key)
+            {
+                continue;
+            }
+            let outline = *outline_index.entry(key.outline_key()).or_insert_with(|| {
+                let idx = outlines.len();
+                outlines.push(glyph::GlyphOutlineJob {
+                    data: &font.data,
+                    index: font.index,
+                    units_per_em: font.units_per_em,
+                    glyph_id: g.id,
+                    size: run.size,
+                    transform: self.transform,
+                    coords: &run.coords,
+                });
+                idx
+            });
+            cells.push(glyph::GlyphCellJob {
+                key,
+                outline,
+                subpixel,
+            });
+        }
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let batch = glyph::prepare_glyph_batch(
+            &outlines,
+            &cells,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            self.preparation,
+        )?;
+        self.admit_glyph_batch(batch);
+        Ok(())
+    }
+
+    /// Appends a prepared glyph batch to `self.pending` and indexes every
+    /// admitted key in `self.anchor_scratch.pending_glyphs`.
+    #[cold]
+    #[inline(never)]
+    fn admit_glyph_batch(&mut self, batch: Vec<PendingRaster>) {
+        self.glyphs += u32::try_from(batch.len()).expect("pending glyph count fits u32");
+        self.pending.reserve(batch.len());
+        self.anchor_scratch.pending_glyphs.reserve(batch.len());
+        for raster in batch {
+            let PendingRaster::Glyph { key, .. } = &raster else {
+                unreachable!("glyph batch contains only glyph rasters");
+            };
+            let key = *key;
+            let idx = u32::try_from(self.pending.len()).expect("pending count fits u32");
+            self.pending.push(raster);
+            self.anchor_scratch.pending_glyphs.insert(key, idx);
+        }
+    }
+
+    /// Reads an already-admitted glyph's cell geometry from `self.pending`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "atlas cell dimensions fit u16"
+    )]
+    fn pending_glyph_entry(&self, idx: u32) -> glyph::Entry {
+        let PendingRaster::Glyph {
+            left, top, w, h, ..
+        } = self.pending[idx as usize]
+        else {
+            unreachable!("pending glyph index addresses a glyph");
+        };
+        glyph::Entry {
+            x: 0,
+            y: 0,
+            w: w as u16,
+            h: h as u16,
+            left,
+            top,
+        }
     }
 
     /// Consecutive leaves share provenance; their operation indices follow
@@ -5669,10 +6126,8 @@ impl<'a> Lowering<'a> {
     ) -> Result<(usize, bool), RenderError> {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let mut prepared = false;
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        {
-            self.geometry_miss = false;
-        }
+        let mut glyphs_prepared = false;
+        self.run_misses = 0;
         let first_command = self.frame.commands.len();
         let first_instance = self.frame.instances.len();
         let mut i = range.start;
@@ -5692,16 +6147,29 @@ impl<'a> Lowering<'a> {
             }
             changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
             i += 1;
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            if !prepared && self.geometry_miss {
-                self.prepare_paths(
-                    source,
-                    &ops[i..range.end],
-                    &emissions[i..range.end],
-                    storage,
-                    glyphs,
-                );
-                prepared = true;
+            if self.run_misses != 0 {
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                if !prepared && (self.run_misses & 1) != 0 {
+                    self.prepare_paths(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        storage,
+                        glyphs,
+                    )?;
+                    prepared = true;
+                    self.run_misses &= !1;
+                }
+                if !glyphs_prepared && (self.run_misses & 2) != 0 {
+                    self.prepare_glyphs(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        glyphs,
+                    )?;
+                    glyphs_prepared = true;
+                    self.run_misses &= !2;
+                }
             }
         }
         self.frame
@@ -5858,6 +6326,7 @@ impl<'a> Lowering<'a> {
                     && e.transform == self.transform
                     && e.size.map(f32::to_bits) == [self.width, self.height].map(f32::to_bits)
                     && (e.live_stamp == glyphs.live_stamp || e.stale_live(glyphs.atlas, storage))
+                    && self.retained_gpu_fits(e.gpu.as_deref())
             });
         // A GPU leaf whose layer only translated keeps its emission: the
         // draw is re-placed in place (water-rs/waterui#3081).
@@ -5976,6 +6445,79 @@ impl<'a> Lowering<'a> {
         bound.prefers_gpu() && self.compute.is_some_and(|limit| limit.admits(path, bound))
     }
 
+    /// Automatic-route admission including this pass's cumulative arena cap.
+    fn automatic_gpu_fits(&self, path: &path::GpuPath, bound: &path::GpuBound) -> bool {
+        self.automatic_gpu(path, bound) && (self.gpu_draws == 0 || self.gpu_arena_fits(bound, None))
+    }
+
+    /// Whether a retained emission's optional GPU draw fits the cumulative
+    /// automatic arena cap; zero-cost fast path before the second GPU draw.
+    #[inline]
+    fn retained_gpu_fits(&self, draw: Option<&glyph::GpuDraw>) -> bool {
+        self.gpu_draws == 0 || draw.is_none_or(|draw| self.retained_gpu_fits_cold(draw))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retained_gpu_fits_cold(&self, draw: &glyph::GpuDraw) -> bool {
+        self.coverage_route != path::CoverageRoute::Automatic
+            || self.gpu_arena_fits(&draw.path.bound, Some(draw.key))
+    }
+
+    /// Whether admitting a GPU coverage block at `bound` (with optional known
+    /// `key`) stays within this pass's cumulative device arena limit.
+    ///
+    /// Lazily seeds from the first queued draw on draw #2, then checks in O(1)
+    /// and only deduplicates keys in `self.pending` when the conservative sum
+    /// would cross the limit (water-rs/waterui#5450).
+    #[cold]
+    #[inline(never)]
+    fn gpu_arena_fits(&self, bound: &path::GpuBound, key: Option<path::CoverageKey>) -> bool {
+        if self.coverage_route != path::CoverageRoute::Automatic {
+            return true;
+        }
+        let limit = self.compute.map_or(0, |limit| limit.words() * 4);
+        let needed = super::gpu_cov::block_bytes(bound);
+        if self.gpu_arena_bytes != 0 && self.gpu_arena_bytes.saturating_add(needed) <= limit {
+            return true;
+        }
+        let mut seen = FxHashSet::default();
+        let mut unique_bytes = 0_u64;
+        for raster in &self.pending {
+            let PendingRaster::GpuPath { draw, .. } = raster else {
+                continue;
+            };
+            if key == Some(draw.key) {
+                return true;
+            }
+            if seen.insert(draw.key) {
+                unique_bytes =
+                    unique_bytes.saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+            }
+        }
+        unique_bytes.saturating_add(needed) <= limit
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_gpu_arena_cold(&mut self, draw: &glyph::GpuDraw) {
+        if self.gpu_arena_bytes == 0 {
+            self.gpu_arena_bytes = self
+                .pending
+                .iter()
+                .filter_map(|raster| match raster {
+                    PendingRaster::GpuPath { draw, .. } => {
+                        Some(super::gpu_cov::block_bytes(&draw.path.bound))
+                    }
+                    _ => None,
+                })
+                .fold(0_u64, u64::saturating_add);
+        }
+        self.gpu_arena_bytes = self
+            .gpu_arena_bytes
+            .saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+    }
+
     /// Select and emit frame-local coverage before CPU realization retention.
     #[expect(
         clippy::cast_possible_truncation,
@@ -6007,7 +6549,7 @@ impl<'a> Lowering<'a> {
             return Ok(false);
         }
         let tolerance = path::FLATTEN / raster.spectral_norm().max(1e-12);
-        let content = outline.content(tolerance);
+        let content = outline.gpu_content();
         let [a, b, c, d, tx, ty] = raster.as_coeffs();
         let linear = [a, b, c, d];
         let linear_bits = linear.map(f64::to_bits);
@@ -6060,7 +6602,7 @@ impl<'a> Lowering<'a> {
         if prepared.bound.empty {
             return Ok(true);
         }
-        if !self.automatic_gpu(&prepared, &prepared.bound) {
+        if !self.automatic_gpu_fits(&prepared, &prepared.bound) {
             return Ok(false);
         }
         let shader_data = match paint {
@@ -6117,8 +6659,13 @@ impl<'a> Lowering<'a> {
         // A GPU draw's pending record is only meaningful with the draw
         // range that rolled back with it; every other pending raster is
         // content the CPU route still needs placed (#3081).
-        if Self::leaf_gpu_draw(&self.pending[first_pending..]).is_some() {
-            self.pending.pop();
+        if Self::leaf_gpu_draw(&self.pending[first_pending..]).is_some()
+            && let Some(PendingRaster::GpuPath { draw, .. }) = self.pending.pop()
+        {
+            self.gpu_draws = self.gpu_draws.saturating_sub(1);
+            self.gpu_arena_bytes = self
+                .gpu_arena_bytes
+                .saturating_sub(super::gpu_cov::block_bytes(&draw.path.bound));
         }
         self.compose(
             cache.data.as_ref().expect("realized leaf has data"),
@@ -6593,7 +7140,7 @@ impl<'a> Lowering<'a> {
             tolerance,
             (f64::from(surface.0), f64::from(surface.1)),
         )?;
-        let content = path::hash_stroke(shape, stroke, tolerance);
+        let content = path::hash_stroke_identity(shape, stroke);
         self.emit_gpu_path(rule, content, prepared, paint, None, surface);
         Ok(())
     }
@@ -6986,7 +7533,7 @@ impl<'a> Lowering<'a> {
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
                 {
-                    self.geometry_miss = true;
+                    self.run_misses |= 1;
                 }
                 let local = shader_path.unwrap_or_else(|| make.take().expect("path factory")());
                 Some(RetainedGeometry::new(local, pl.raster, rule))
@@ -7186,6 +7733,7 @@ impl<'a> Lowering<'a> {
             if !window
                 .decision(grid)
                 .unwrap_or_else(|| self.automatic_gpu(&gpu.path, &bound))
+                || (self.gpu_draws != 0 && !self.gpu_arena_fits(&bound, None))
             {
                 return false;
             }
@@ -7244,6 +7792,10 @@ impl<'a> Lowering<'a> {
             open.seg_start = index + 1;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
+        if self.gpu_draws != 0 {
+            self.record_gpu_arena_cold(&draw);
+        }
+        self.gpu_draws += 1;
         self.pending.push(PendingRaster::GpuPath {
             draw,
             retain: !matches!(self.root_target, Target::Projected(key) if key.picture.is_some()),
@@ -7482,27 +8034,23 @@ impl<'a> Lowering<'a> {
         glyphs: &GlyphContext<'_>,
         font: &FontData,
     ) -> Result<(), RenderError> {
-        let key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
         let mut entries = Vec::new();
         let mut bounds = None::<Rect>;
-        for glyph in run.glyphs.iter() {
+        for (idx, glyph) in run.glyphs.iter().enumerate() {
             let origin = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-            let x = origin.x.floor();
-            let y = origin.y.floor();
-            let fraction = (f32_f64(origin.x - x), f32_f64(origin.y - y));
-            let key = key.at(glyph.id, fraction);
-            let (entry, pending) = glyph::entry(
-                glyphs.atlas,
-                font,
-                key,
-                glyph.id,
-                run.size,
-                fraction,
-                self.transform,
-                &run.coords,
-                &mut self.pending,
-            )?;
-            self.glyphs += u32::from(pending.is_some());
+            let ((x, y), fraction) = glyph::quantize_position(origin.x, origin.y);
+            let key = base_key.at(glyph.id, fraction);
+            let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
+                (entry, None)
+            } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
+                (self.pending_glyph_entry(pending), Some(pending))
+            } else {
+                self.run_misses |= 2;
+                self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                let pending = self.anchor_scratch.pending_glyphs[&key];
+                (self.pending_glyph_entry(pending), Some(pending))
+            };
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
@@ -7559,27 +8107,22 @@ impl<'a> Lowering<'a> {
         if let ResolvedPaint::Shader(shader) = paint {
             return self.shader_glyph_run(run, shader, glyphs, font);
         }
-        let key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
         let mut template = None;
-        for glyph in run.glyphs.iter() {
+        for (idx, glyph) in run.glyphs.iter().enumerate() {
             let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-            let ix = o.x.floor();
-            let iy = o.y.floor();
-            let fx = o.x - ix;
-            let fy = o.y - iy;
-            let key = key.at(glyph.id, (f32_f64(fx), f32_f64(fy)));
-            let (entry, pending) = glyph::entry(
-                glyphs.atlas,
-                font,
-                key,
-                glyph.id,
-                run.size,
-                (f32_f64(fx), f32_f64(fy)),
-                self.transform,
-                &run.coords,
-                &mut self.pending,
-            )?;
-            self.glyphs += u32::from(pending.is_some());
+            let ((ix, iy), fraction) = glyph::quantize_position(o.x, o.y);
+            let key = base_key.at(glyph.id, fraction);
+            let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
+                (entry, None)
+            } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
+                (self.pending_glyph_entry(pending), Some(pending))
+            } else {
+                self.run_misses |= 2;
+                self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                let pending = self.anchor_scratch.pending_glyphs[&key];
+                (self.pending_glyph_entry(pending), Some(pending))
+            };
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
@@ -8671,6 +9214,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic GPU paths and verifies cumulative cap fallback end-to-end"
+    )]
+    fn automatic_route_caps_cumulative_gpu_arena_bytes() {
+        let (device, _queue) = device_and_queue().expect("coverage test device");
+        let atlas = Atlas::new(&device, u64::MAX);
+        let fonts = FxHashMap::default();
+        let images = FxHashMap::default();
+        let bitmaps = FxHashMap::default();
+        let content = FxHashMap::default();
+        let glyphs = GlyphContext {
+            atlas: &atlas,
+            live_stamp: atlas.live_stamp(),
+            fonts: &fonts,
+            images: &images,
+            bitmaps: &bitmaps,
+            content: &content,
+        };
+        let make_op = |variant: u32| {
+            let mut geometry = BezPath::new();
+            for index in 0..1024 {
+                let jitter = if index == 1 {
+                    f64::from(variant) * 0.001
+                } else {
+                    0.0
+                };
+                let x = f64::mul_add(f64::from(index % 32), 3.0, 16.0) + jitter;
+                let y = f64::mul_add(f64::from(index / 32), 3.0, 16.0);
+                geometry.move_to((x, y));
+                geometry.line_to((x + 2.0, y));
+                geometry.line_to((x + 2.0, y + 2.0));
+                geometry.line_to((x, y + 2.0));
+                geometry.close_path();
+            }
+            let elements = geometry.into_iter().collect::<Vec<_>>();
+            let content = path::hash_elements(&elements, FillRule::NonZero as u64);
+            Op::Path {
+                local: Affine::IDENTITY,
+                rule: FillRule::NonZero,
+                complexity: path::Complexity::of(&elements),
+                outline: super::super::prepared::Outline::Fill {
+                    content,
+                    elements: elements.into(),
+                },
+                paint: ResolvedPaint::Solid([1.0; 4]),
+            }
+        };
+        let sample_op = make_op(0);
+        let Op::Path {
+            outline: super::super::prepared::Outline::Fill { elements, .. },
+            ..
+        } = &sample_op
+        else {
+            unreachable!("fill path")
+        };
+        let sample = path::prepare_gpu(elements, Affine::IDENTITY, (256.0, 256.0));
+        let one_block = super::super::gpu_cov::block_bytes(&sample.bound);
+        let arena_limit = (2 * 1024 * 1024_u64).max(one_block * 2);
+        let expected_gpu = usize::try_from(arena_limit / one_block).expect("fits usize");
+        let ops: Vec<Op> = (1..=expected_gpu + 2)
+            .map(|i| make_op(u32::try_from(i).expect("fits u32")))
+            .collect();
+        let mut limits = wgpu::Limits::defaults();
+        limits.max_storage_buffer_binding_size = arena_limit;
+        limits.max_buffer_size = arena_limit;
+        let mut retained = ContentData::new(cherenkov::Picture::record(|_| {}));
+        retained.storage.retain_gpu_paths(&ops);
+        let mut caches: Vec<Realization<Emission>> =
+            (0..ops.len()).map(|_| Realization::default()).collect();
+        let (mut frame, mut anchors, mut raster) = (
+            Frame::default(),
+            AnchorScratch::default(),
+            path::EmitScratch::new(),
+        );
+        let mut lowering = Lowering::new(
+            &mut frame,
+            (256, 256),
+            &mut anchors,
+            &mut raster,
+            Some(CoverageLimit::new(&limits)),
+        );
+        lowering.begin_pass(Target::Part(0), None);
+        for (i, op) in ops.iter().enumerate() {
+            lowering
+                .leaf(
+                    (i, op),
+                    None,
+                    &mut caches[i],
+                    &mut retained.storage,
+                    &glyphs,
+                    &cherenkov::DisplayList::default(),
+                )
+                .expect("capped automatic lowering succeeds");
+        }
+        let gpu_blocks: Vec<u64> = lowering
+            .pending
+            .iter()
+            .filter_map(|task| match task {
+                PendingRaster::GpuPath { draw, .. } => {
+                    Some(super::super::gpu_cov::block_bytes(&draw.path.bound))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gpu_blocks.len(),
+            expected_gpu,
+            "paths fit up to the cumulative arena cap"
+        );
+        assert!(gpu_blocks.iter().sum::<u64>() <= arena_limit);
+        assert_eq!(lowering.paths_rasterized(), 2, "rest fall back to CPU");
     }
 
     #[test]

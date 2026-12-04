@@ -7,6 +7,13 @@
 // space `s`; the backdrop converts in and the blended result converts
 // back to the pass's storage space.
 fn composite_space(mode: u32, s: u32, cb: vec4<f32>, cs: vec4<f32>) -> vec4<f32> {
+    if cs.a == 0.0 && !blend_is_destructive(mode) {
+        return cb;
+    }
+    if mode == 0u {
+        let over = cs + move_space(cb, globals.space, s) * (1.0 - cs.a);
+        return move_space(over, s, globals.space);
+    }
     return move_space(blend_color(mode, move_space(cb, globals.space, s), cs), s, globals.space);
 }
 

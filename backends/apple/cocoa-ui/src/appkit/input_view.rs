@@ -979,6 +979,22 @@ impl InputView {
     }
 }
 
+impl crate::teardown::HandlerSlots for InputView {
+    /// Drops every installed handler — the release boundary of the view's
+    /// owner, which reaches it through a [`crate::HandlerTeardown`] guard
+    /// the owner keeps.
+    ///
+    /// Each slot answers `None` afterwards, so a callback `AppKit` delivers
+    /// to this view does nothing by construction rather than reaching state
+    /// the owner released, and the handlers no longer keep that state alive:
+    /// event handler and text input client.
+    fn clear_handlers(&self) {
+        let ivars = self.ivars();
+        ivars.event_handler.replace(None);
+        ivars.client.replace(None);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use objc2_app_kit::NSEventPhase;

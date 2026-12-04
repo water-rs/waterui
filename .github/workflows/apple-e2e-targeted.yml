@@ -165,7 +165,7 @@ jobs:
       # This job builds under the dated stable pinned below (apple-e2e.yml's
       # header explains why), and rustup ranks this variable above the
       # project's file, so the pin reaches cargo through the CLI.
-      RUSTUP_TOOLCHAIN: "1.99.1"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - uses: actions/checkout@v4
 
@@ -177,7 +177,7 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.1"
           targets: aarch64-apple-ios-sim
           # run-ios-device-tests.sh verifies the packaged archive's exports
           # with the llvm-nm shipped by this toolchain.
@@ -281,7 +281,7 @@ jobs:
       # This job builds under the dated stable pinned below (apple-e2e.yml's
       # header explains why), and rustup ranks this variable above the
       # project's file, so the pin reaches cargo through the CLI.
-      RUSTUP_TOOLCHAIN: "1.99.1"
+      RUSTUP_TOOLCHAIN: "1.100.1"
     steps:
       - uses: actions/checkout@v4
 
@@ -293,7 +293,7 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
         with:
-          toolchain: "1.99.1"
+          toolchain: "1.100.1"
           stow: "false"
 
       - name: Install the Metal toolchain

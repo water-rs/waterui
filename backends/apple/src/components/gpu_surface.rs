@@ -2127,68 +2127,65 @@ fn refresh_visibility_watch(state: &Rc<SurfaceState>, view: &Retained<SurfaceVie
 
 /// The input responder overlay `wants_input_events` installs — the kit's
 /// `InputView` forwarding `SurfaceEvent`s translated for the semantic view.
+///
+/// The handlers capture `state` and `view` strongly; the owning leaf keeps a
+/// [`cocoa_ui::HandlerTeardown`] guard on the returned `InputView` so every
+/// slot clears at the leaf's release boundary.
 fn install_input(
     view: &Retained<SurfaceView>,
     state: &Rc<SurfaceState>,
     mtm: cocoa_ui::MainThreadMarker,
-) -> Option<Retained<cocoa_ui::PlatformView>> {
+) -> Option<Retained<PlatformInputView>> {
     if !state.wants_input_events {
         return None;
     }
     let input = platform_input_view(mtm);
-    let weak = Rc::downgrade(state);
-    // The input responder is a subview of `view`: the view retains it, its
-    // handler must not retain the view back — `host → subtree → input →
-    // handler → host` would pin the whole graph past teardown. Both
-    // captures stay weak.
-    let host = objc2::rc::Weak::new(&**view);
     let translator = crate::gpu_input::Translator::default();
-    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = Rc::new(move |event| {
-        let (Some(state), Some(host)) = (weak.upgrade(), host.load()) else {
-            return;
-        };
-        for event in translator.translate(&event) {
-            state.view.borrow().input(&event);
-        }
-        // The event's frame request rides the same coalescing as a redraw
-        // request.
-        let external_redraw = state.presentation.borrow().external().map(External::redraw);
-        if let Some(redraw) = external_redraw {
-            redraw();
-        } else {
-            if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
-                attached.demand.keep_redrawing.set(true);
+    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = {
+        let state = Rc::clone(state);
+        let host = view.clone();
+        Rc::new(move |event| {
+            for event in translator.translate(&event) {
+                state.view.borrow().input(&event);
             }
-            update_presentation_demand(&state, &host);
-        }
-    });
+            // The event's frame request rides the same coalescing as a redraw
+            // request.
+            let external_redraw = state.presentation.borrow().external().map(External::redraw);
+            if let Some(redraw) = external_redraw {
+                redraw();
+            } else {
+                if let Some(attached) = state.presentation.borrow_mut().attached_mut() {
+                    attached.demand.keep_redrawing.set(true);
+                }
+                update_presentation_demand(&state, &host);
+            }
+        })
+    };
     input.set_event_handler({
-        let deliver = deliver.clone();
+        let deliver = Rc::clone(&deliver);
         move |event| deliver(event)
     });
     let caret = {
-        let weak = Rc::downgrade(state);
+        let state = Rc::clone(state);
         move || {
-            weak.upgrade().and_then(|state| {
-                state.view.borrow().ime_caret().map(|rect| {
-                    cocoa_ui::Rect::new(
-                        rect.origin().x,
-                        rect.origin().y,
-                        rect.size().width,
-                        rect.size().height,
-                    )
-                })
+            state.view.borrow().ime_caret().map(|rect| {
+                cocoa_ui::Rect::new(
+                    rect.origin().x,
+                    rect.origin().y,
+                    rect.size().width,
+                    rect.size().height,
+                )
             })
         }
     };
     input.set_text_input_client(Rc::new(crate::gpu_text::GpuSurfaceTextClient::new(
         deliver,
         caret,
-        objc2::rc::Weak::new(&*input),
+        Retained::clone(&input),
     )));
     // The responder fills the surface and sits on top of it.
     cocoa_ui::view::add_subview(view.as_platform_view(), input.as_ref());
-    Some(Retained::into_super(input))
+    Some(input)
 }
 
 // MARK: - Capturable (WuiMetalViewCapture's surface half)
@@ -2605,19 +2602,23 @@ unsafe impl<T> Send for Sendable<T> {}
 #[allow(clippy::non_send_fields_in_send_ty)]
 unsafe impl<T> Sync for Sendable<T> {}
 
+/// The platform's input overlay view type.
+#[cfg(target_os = "macos")]
+type PlatformInputView = cocoa_ui::appkit::input_view::InputView;
+
+/// The platform's input overlay view type.
+#[cfg(target_os = "ios")]
+type PlatformInputView = cocoa_ui::uikit::input_view::InputView;
+
 /// The platform's input overlay view.
 #[cfg(target_os = "macos")]
-fn platform_input_view(
-    mtm: cocoa_ui::MainThreadMarker,
-) -> Retained<cocoa_ui::appkit::input_view::InputView> {
+fn platform_input_view(mtm: cocoa_ui::MainThreadMarker) -> Retained<PlatformInputView> {
     cocoa_ui::appkit::input_view::InputView::new(mtm)
 }
 
 /// The platform's input overlay view.
 #[cfg(target_os = "ios")]
-fn platform_input_view(
-    mtm: cocoa_ui::MainThreadMarker,
-) -> Retained<cocoa_ui::uikit::input_view::InputView> {
+fn platform_input_view(mtm: cocoa_ui::MainThreadMarker) -> Retained<PlatformInputView> {
     cocoa_ui::uikit::input_view::InputView::new(mtm)
 }
 
@@ -2825,14 +2826,19 @@ fn build_surface_parts<V: HostedView + 'static>(
         let mount_guard = MountGuard {
             view: platform_view.clone(),
             state: state.clone(),
-            input: input_view.clone(),
+            input: input_view
+                .as_ref()
+                .map(|input| Retained::into_super(Retained::clone(input))),
         };
         let mut leaf = NativeLeaf::new(&platform_view, SurfaceSubView { state });
         leaf.keep(platform_view);
         leaf.keep(registered);
         leaf.keep(mount_guard);
         if let Some(input) = input_view {
-            leaf.keep(input);
+            // The responder's handler slots capture `state` and the surface
+            // view strongly; the guard clears them at the leaf's release
+            // boundary so a responder retained past the leaf cannot pin them.
+            leaf.keep(cocoa_ui::HandlerTeardown::new(input));
         }
         (leaf, capturable)
     }

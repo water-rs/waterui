@@ -19,7 +19,7 @@ use cocoa_ui::input::{Code, Key, Modifiers, NamedKey};
 use cocoa_ui::text_input::{TextInputClient, TextInputTraits, next_grapheme, previous_grapheme};
 #[cfg(target_os = "ios")]
 use cocoa_ui::uikit::input_view::InputView;
-use objc2::rc::Weak;
+use objc2::rc::Retained;
 
 /// The composition the input method is marking, in UTF-16 units.
 #[derive(Debug, Default)]
@@ -33,7 +33,7 @@ struct Marked {
 pub struct GpuSurfaceTextClient {
     deliver: Rc<dyn Fn(SurfaceEvent)>,
     caret: Box<dyn Fn() -> Option<Rect>>,
-    view: Weak<InputView>,
+    view: Retained<InputView>,
     marked: RefCell<Option<Marked>>,
 }
 
@@ -52,7 +52,7 @@ impl GpuSurfaceTextClient {
     pub fn new(
         deliver: Rc<dyn Fn(SurfaceEvent)>,
         caret: impl Fn() -> Option<Rect> + 'static,
-        view: Weak<InputView>,
+        view: Retained<InputView>,
     ) -> Self {
         Self {
             deliver,
@@ -64,15 +64,13 @@ impl GpuSurfaceTextClient {
 
     fn place(&self) -> Rect {
         (self.caret)().unwrap_or_else(|| {
-            self.view.load().map_or(Rect::ZERO, |view| {
-                let bounds = view.bounds();
-                Rect::new(
-                    bounds.origin.x,
-                    bounds.origin.y,
-                    bounds.size.width,
-                    bounds.size.height,
-                )
-            })
+            let bounds = self.view.bounds();
+            Rect::new(
+                bounds.origin.x,
+                bounds.origin.y,
+                bounds.size.width,
+                bounds.size.height,
+            )
         })
     }
 }

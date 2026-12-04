@@ -16,7 +16,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::F2Dot14;
 
-use crate::render::raster::{self, Raster};
+use crate::render::raster::Raster;
 use cherenkov::RenderError;
 
 /// Initial atlas edge length.
@@ -29,6 +29,12 @@ const PAD: u32 = 1;
 /// `y` are multiples of this many rows — a global `y` need not be
 /// aligned when the page edge is not.
 const SHELF_QUANTUM: u32 = 8;
+/// Initial per-shelf table capacity reserved when the atlas texture first
+/// allocates (`ATLAS_START / (4 * SHELF_QUANTUM)` = 32 shelves for a 1024px
+/// page at ~32px mean band height), avoiding synchronized 8→16→32 shelf
+/// reallocations across `layout`, `probe_layout`, `slot_keys` and upload
+/// buckets on early steady commits while keeping idle engines at zero (#170).
+const INITIAL_SHELF_CAPACITY: usize = (ATLAS_START / (4 * SHELF_QUANTUM)) as usize;
 
 /// Registered font data: the file bytes and collection index.
 pub struct FontData {
@@ -181,12 +187,57 @@ impl Hash for GlyphKey {
     }
 }
 
+/// Quantizes a device-space glyph origin `(x, y)` onto the 1/4-pixel subpixel
+/// grid, matching industry subpixel glyph strike granularity (≤ 1/8 px shift).
+/// Returns `((ix, iy), (fx, fy))` with integer `(ix, iy)` and
+/// `fx, fy ∈ {0.0, 0.25, 0.5, 0.75}`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "quantized subpixel fractions are exact quarter-pixel values in [0, 0.75]"
+)]
+pub fn quantize_position(x: f64, y: f64) -> ((f64, f64), (f32, f32)) {
+    const BINS: f64 = 4.0;
+    const INV_BINS: f64 = 0.25;
+    let qx = x.mul_add(BINS, 0.5).floor();
+    let qy = y.mul_add(BINS, 0.5).floor();
+    let ix = (qx * INV_BINS).floor();
+    let iy = (qy * INV_BINS).floor();
+    let fx = (ix.mul_add(-BINS, qx) * INV_BINS) as f32;
+    let fy = (iy.mul_add(-BINS, qy) * INV_BINS) as f32;
+    ((ix, iy), (fx, fy))
+}
+
+/// Translation-invariant glyph outline identity: [`GlyphKey`] without its
+/// subpixel phase. All subpixel placements of one outline share a single
+/// outline extraction, flattening, and winding resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphOutlineKey {
+    font: u64,
+    glyph: u32,
+    size_bits: u32,
+    matrix: [u32; 4],
+    coords_hash: u64,
+}
+
 impl GlyphKey {
     /// Change just the glyph and subpixel position; run identity stays exact.
     pub fn at(mut self, glyph: u32, subpixel: (f32, f32)) -> Self {
         self.glyph = glyph;
         self.subpixel = u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32);
         self
+    }
+
+    /// The translation-invariant outline key shared across all subpixel phases.
+    #[inline]
+    pub const fn outline_key(self) -> GlyphOutlineKey {
+        GlyphOutlineKey {
+            font: self.font,
+            glyph: self.glyph,
+            size_bits: self.size_bits,
+            matrix: self.matrix,
+            coords_hash: self.coords_hash,
+        }
     }
 }
 
@@ -499,6 +550,17 @@ impl Layout {
         } else {
             self.prob_heap.clear();
             self.prot_heap.clear();
+        }
+    }
+
+    /// Reserves space for at least `target` shelves so early shelf growth does
+    /// not reallocate `shelves` and `prob_heap` on steady commits.
+    fn reserve_shelves(&mut self, target: usize) {
+        self.shelves
+            .reserve(target.saturating_sub(self.shelves.len()));
+        if self.track_evict {
+            self.prob_heap
+                .reserve(target.saturating_sub(self.prob_heap.len()));
         }
     }
 
@@ -864,11 +926,18 @@ pub struct Atlas {
     /// Reusable dry-run layout for `fits_strict` and `plan`, avoiding per-commit
     /// allocations when simulating placements.
     probe_layout: Layout,
-    /// Per-shelf cell counts, scatter cursors and the flat cell order
-    /// for [`Self::upload_committed`], rebuilt in place each commit.
+    /// Per-shelf cell counts, scatter cursors, dirty-shelf order, coalesced
+    /// upload runs and the flat cell order for [`Self::upload_committed`],
+    /// rebuilt in place each commit.
     bucket_counts: Vec<u32>,
     bucket_next: Vec<u32>,
     bucket_order: Vec<u32>,
+    upload_shelves: Vec<usize>,
+    upload_runs: Vec<(u32, u32, u32, u32, usize, usize)>,
+    /// Deferred multi-run atlas copy command buffer queued by
+    /// [`Self::upload_committed_deferred`] and prepended to the frame's
+    /// submission so `commit_rasters` avoids an extra `queue.submit`.
+    pending_upload: Option<wgpu::CommandBuffer>,
     /// Reusable deduplicated shelf-slot buffer for [`Self::place_path`].
     place_slots: Vec<u32>,
     /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
@@ -949,6 +1018,9 @@ impl Atlas {
             bucket_counts: Vec::new(),
             bucket_next: Vec::new(),
             bucket_order: Vec::new(),
+            upload_shelves: Vec::new(),
+            upload_runs: Vec::new(),
+            pending_upload: None,
             place_slots: Vec::new(),
             evict_keys: Vec::new(),
             plan_all: Vec::new(),
@@ -1009,6 +1081,14 @@ impl Atlas {
         let (texture, view) = Self::allocate(device, self.size, self.pages);
         self.texture = Some(texture);
         self.view = view;
+        self.layout.reserve_shelves(INITIAL_SHELF_CAPACITY);
+        self.probe_layout.reserve_shelves(INITIAL_SHELF_CAPACITY);
+        self.slot_keys
+            .reserve(INITIAL_SHELF_CAPACITY.saturating_sub(self.slot_keys.len()));
+        self.bucket_counts
+            .reserve(INITIAL_SHELF_CAPACITY.saturating_sub(self.bucket_counts.len()));
+        self.bucket_next
+            .reserve(INITIAL_SHELF_CAPACITY.saturating_sub(self.bucket_next.len()));
         self.generation = self
             .generation
             .checked_add(1)
@@ -1057,6 +1137,7 @@ impl Atlas {
 
     /// Clears every entry without freeing the texture.
     pub fn clear(&mut self) {
+        self.pending_upload = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -1103,18 +1184,19 @@ impl Atlas {
         self.masks.insert(key, mask);
     }
 
-    /// Uploads one commit batch: a single `write_texture` per
-    /// contiguous newly allocated shelf region. Cells between the new
-    /// ones keep their old texels — the regions cover only newly
-    /// claimed spans — and no full-size CPU shadow of the atlas is
-    /// kept to assemble them (#169 A3). Each shelf's `base` marks where
-    /// the commit started writing.
-    ///
-    /// The batch moves in: its texel arenas are copied into GPU staging
-    /// and dropped with the call, and the emptied container comes back
-    /// for the next commit to refill — only its list capacities are
-    /// retained (#2671).
-    pub fn upload_committed(
+    /// Takes the deferred multi-run atlas copy command buffer, if one was
+    /// recorded during the latest [`Self::upload_committed_deferred`].
+    pub const fn take_pending_upload(&mut self) -> Option<wgpu::CommandBuffer> {
+        self.pending_upload.take()
+    }
+
+    /// Uploads one commit batch: a single `write_texture` when all dirty
+    /// shelves coalesce into one region, or one `mapped_at_creation` staging
+    /// buffer + `copy_buffer_to_texture` pass recorded into
+    /// [`Self::take_pending_upload`] when multiple regions are dirty so the
+    /// caller submits it together with the frame's command buffers.
+    #[inline(never)]
+    pub fn upload_committed_deferred(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1126,6 +1208,9 @@ impl Atlas {
             cells.clear();
             return cells;
         }
+        if let Some(previous) = self.pending_upload.take() {
+            queue.submit([previous]);
+        }
         self.ensure_storage(device);
         let n = self.layout.shelves.len();
         self.bucket_counts.clear();
@@ -1134,6 +1219,7 @@ impl Atlas {
             self.bucket_counts[cell.shelf] += 1;
         }
         self.bucket_next.clear();
+        self.bucket_next.reserve(n);
         let mut acc = 0u32;
         for &count in &self.bucket_counts {
             self.bucket_next.push(acc);
@@ -1147,77 +1233,250 @@ impl Atlas {
                 u32::try_from(idx).expect("upload batch fits u32");
             self.bucket_next[slot] += 1;
         }
+        self.upload_shelves.clear();
         for (i, shelf) in self.layout.shelves.iter().enumerate() {
-            let x0 = shelf.base;
-            if !shelf.live || x0 >= shelf.x {
-                continue;
+            if shelf.live && shelf.base < shelf.x {
+                self.upload_shelves.push(i);
             }
-            let (w, h) = (shelf.x - x0, shelf.h);
-            // After the scatter `bucket_next` holds each bucket's end
-            // offset; start = end - count.
-            let end = self.bucket_next[i] as usize;
-            let len = self.bucket_counts[i] as usize;
-            let bucket = &self.bucket_order[end - len..end];
-            // One cell that fills the whole new span uploads its own
-            // texels without assembly.
-            let single = match bucket {
-                &[idx] => {
-                    let cell = &cells.cells()[idx as usize];
-                    (cell.x == x0 && cell.w == w && cell.h == h).then_some(cell)
-                }
-                _ => None,
-            };
-            let data: &[u8] = if let Some(cell) = single {
-                crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
-                cells.texels(cell)
-            } else {
-                self.upload_scratch.clear();
-                self.upload_scratch.resize((w * h) as usize, 0);
-                for &idx in bucket {
-                    let cell = &cells.cells()[idx as usize];
-                    let xo = (cell.x - x0) as usize;
-                    let yo = (cell.y - shelf.y) as usize;
-                    for (row, line) in cells.texels(cell).chunks_exact(cell.w as usize).enumerate()
-                    {
-                        let dst = (yo + row) * w as usize + xo;
-                        self.upload_scratch[dst..dst + cell.w as usize].copy_from_slice(line);
+        }
+        if self.upload_shelves.len() >= 2 {
+            let shelves = &self.layout.shelves;
+            self.upload_shelves.sort_unstable_by_key(|&i| shelves[i].y);
+        }
+        self.upload_runs.clear();
+        let mut cursor = 0;
+        while cursor < self.upload_shelves.len() {
+            let (x0, run_y, run_w, run_h, end) = self.coalesce_upload_run(cursor);
+            self.upload_runs
+                .push((x0, run_y, run_w, run_h, cursor, end));
+            cursor = end;
+        }
+        match self.upload_runs.as_slice() {
+            [] => {}
+            &[(x0, run_y, run_w, run_h, start, end)] => {
+                self.upload_run(device, queue, &cells, start..end, (x0, run_y, run_w, run_h));
+            }
+            _ => {
+                self.pending_upload = Some(self.upload_runs_staged(device, &cells));
+            }
+        }
+        cells.clear();
+        cells
+    }
+
+    /// Uploads one commit batch directly on `queue`.
+    #[cfg(test)]
+    pub fn upload_committed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cells: CellWrites,
+    ) -> CellWrites {
+        let cells = self.upload_committed_deferred(device, queue, cells);
+        if let Some(command_buffer) = self.take_pending_upload() {
+            queue.submit([command_buffer]);
+        }
+        cells
+    }
+
+    /// Packs all coalesced dirty runs into a single `mapped_at_creation`
+    /// staging buffer and records one `copy_buffer_to_texture` pass, replacing
+    /// dozens to hundreds of individual `queue.write_texture` staging buffer
+    /// allocations with a single GPU buffer creation.
+    fn upload_runs_staged(&self, device: &wgpu::Device, cells: &CellWrites) -> wgpu::CommandBuffer {
+        const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut total_bytes = 0u64;
+        for &(_, _, run_w, run_h, _, _) in &self.upload_runs {
+            let stride = u64::from(run_w.next_multiple_of(ROW_ALIGN));
+            total_bytes += stride * u64::from(run_h);
+        }
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph atlas upload"),
+            size: total_bytes.max(4),
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut view = staging
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped_at_creation staging buffer");
+            view.slice(..).fill(0);
+            let mut offset = 0usize;
+            for &(x0, run_y, run_w, run_h, start, end) in &self.upload_runs {
+                let stride = run_w.next_multiple_of(ROW_ALIGN) as usize;
+                let run_bytes = stride * run_h as usize;
+                for &shelf_idx in &self.upload_shelves[start..end] {
+                    let b_end = self.bucket_next[shelf_idx] as usize;
+                    let b_len = self.bucket_counts[shelf_idx] as usize;
+                    let bucket = &self.bucket_order[b_end - b_len..b_end];
+                    for &idx in bucket {
+                        let cell = &cells.cells()[idx as usize];
+                        let xo = (cell.x - x0) as usize;
+                        let yo = (cell.y - run_y) as usize;
+                        for (row, line) in
+                            cells.texels(cell).chunks_exact(cell.w as usize).enumerate()
+                        {
+                            let dst = offset + (yo + row) * stride + xo;
+                            view.slice(dst..dst + cell.w as usize).copy_from_slice(line);
+                        }
+                        crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
                     }
-                    crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
                 }
-                &self.upload_scratch
-            };
-            queue.write_texture(
+                offset += run_bytes;
+            }
+        }
+        staging.unmap();
+        let texture = self.texture.as_ref().expect("atlas storage allocated");
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("glyph atlas upload"),
+        });
+        let mut offset = 0u64;
+        for &(x0, run_y, run_w, run_h, _, _) in &self.upload_runs {
+            let stride = run_w.next_multiple_of(ROW_ALIGN);
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(run_h),
+                    },
+                },
                 wgpu::TexelCopyTextureInfo {
-                    texture: self.texture.as_ref().expect("atlas storage allocated"),
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: x0,
-                        y: shelf.y,
+                        y: run_y,
                         z: 0,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w),
-                    rows_per_image: Some(h),
-                },
                 wgpu::Extent3d {
-                    width: w,
-                    height: h,
+                    width: run_w,
+                    height: run_h,
                     depth_or_array_layers: 1,
                 },
             );
             crate::diag::upload(
                 device,
                 "glyph atlas",
-                u64::from(w) * u64::from(h),
-                Some((x0, shelf.y, w, h)),
+                u64::from(run_w) * u64::from(run_h),
+                Some((x0, run_y, run_w, run_h)),
             );
+            offset += u64::from(stride) * u64::from(run_h);
         }
-        cells.clear();
-        cells
+        encoder.finish()
+    }
+
+    /// Extends a contiguous vertical run of freshly opened/reclaimed shelves
+    /// (`base == 0`) on the same page so hundreds of per-shelf staging uploads
+    /// coalesce into one texture write without overwriting any live texel.
+    fn coalesce_upload_run(&self, cursor: usize) -> (u32, u32, u32, u32, usize) {
+        let first_shelf = &self.layout.shelves[self.upload_shelves[cursor]];
+        let x0 = first_shelf.base;
+        let run_y = first_shelf.y;
+        let mut run_w = first_shelf.x - x0;
+        let mut run_h = first_shelf.h;
+        let mut end = cursor + 1;
+        if x0 == 0 {
+            let page = run_y / self.size;
+            let mut raw_bytes = u64::from(run_w) * u64::from(run_h);
+            while end < self.upload_shelves.len() {
+                let next = &self.layout.shelves[self.upload_shelves[end]];
+                if next.base != 0 || next.y != run_y + run_h || next.y / self.size != page {
+                    break;
+                }
+                let new_w = run_w.max(next.x);
+                let new_h = run_h + next.h;
+                let new_raw = raw_bytes + u64::from(next.x) * u64::from(next.h);
+                if u64::from(new_w) * u64::from(new_h) > new_raw * 2 + 4096 {
+                    break;
+                }
+                run_w = new_w;
+                run_h = new_h;
+                raw_bytes = new_raw;
+                end += 1;
+            }
+        }
+        (x0, run_y, run_w, run_h, end)
+    }
+
+    /// Assembles and uploads one coalesced dirty shelf run into the atlas texture.
+    fn upload_run(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cells: &CellWrites,
+        shelves: Range<usize>,
+        (x0, run_y, run_w, run_h): (u32, u32, u32, u32),
+    ) {
+        let single = (shelves.len() == 1).then(|| {
+            let first = self.upload_shelves[shelves.start];
+            let b_end = self.bucket_next[first] as usize;
+            let b_len = self.bucket_counts[first] as usize;
+            match &self.bucket_order[b_end - b_len..b_end] {
+                &[idx] => {
+                    let cell = &cells.cells()[idx as usize];
+                    (cell.x == x0 && cell.w == run_w && cell.h == run_h).then_some(cell)
+                }
+                _ => None,
+            }
+        });
+        let data: &[u8] = if let Some(Some(cell)) = single {
+            crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
+            cells.texels(cell)
+        } else {
+            self.upload_scratch.clear();
+            self.upload_scratch.resize((run_w * run_h) as usize, 0);
+            for &shelf_idx in &self.upload_shelves[shelves] {
+                let b_end = self.bucket_next[shelf_idx] as usize;
+                let b_len = self.bucket_counts[shelf_idx] as usize;
+                let bucket = &self.bucket_order[b_end - b_len..b_end];
+                for &idx in bucket {
+                    let cell = &cells.cells()[idx as usize];
+                    let xo = (cell.x - x0) as usize;
+                    let yo = (cell.y - run_y) as usize;
+                    for (row, line) in cells.texels(cell).chunks_exact(cell.w as usize).enumerate()
+                    {
+                        let dst = (yo + row) * run_w as usize + xo;
+                        self.upload_scratch[dst..dst + cell.w as usize].copy_from_slice(line);
+                    }
+                    crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
+                }
+            }
+            &self.upload_scratch
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.texture.as_ref().expect("atlas storage allocated"),
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: x0,
+                    y: run_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(run_w),
+                rows_per_image: Some(run_h),
+            },
+            wgpu::Extent3d {
+                width: run_w,
+                height: run_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        crate::diag::upload(
+            device,
+            "glyph atlas",
+            u64::from(run_w) * u64::from(run_h),
+            Some((x0, run_y, run_w, run_h)),
+        );
     }
 
     /// The placement decision a pending batch's dry run supports
@@ -3217,6 +3476,7 @@ impl DrawPlacement {
 /// [`PendingRaster::Glyph`], and the returned entry's `x`/`y` stay zero
 /// until the render thread stores the cell — the caller records an
 /// instance patch against the pending index.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors glyph_key's inputs; grouping them would only rename the bundle"
@@ -3265,68 +3525,106 @@ pub fn entry(
     ))
 }
 
-/// Rasterizes the glyph's outline into coverage texels — pure CPU work
-/// that touches no atlas state. `None` for glyphs with no outline.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "matrix coefficient names follow the Affine convention"
-)]
+/// One unique glyph outline job in a missing-glyph batch.
+pub struct GlyphOutlineJob<'a> {
+    /// Font file bytes (`Arc<[u8]>` slice — `Sync` for parallel workers).
+    pub data: &'a [u8],
+    /// Font collection index.
+    pub index: u32,
+    /// Font `units_per_em`, validated at font registration.
+    pub units_per_em: u16,
+    /// Glyph index.
+    pub glyph_id: u32,
+    /// Run font size in local units.
+    pub size: f32,
+    /// Device transform (only its linear 2×2 is read).
+    pub transform: Affine,
+    /// Variation coordinates (`F2Dot14` raw bits).
+    pub coords: &'a [i16],
+}
+
+/// One unique missing glyph cell job referencing an outline in the same batch.
+#[derive(Clone, Copy)]
+pub struct GlyphCellJob {
+    /// Target atlas key (including quantized subpixel phase).
+    pub key: GlyphKey,
+    /// Index into the batch's `outlines` slice.
+    pub outline: usize,
+    /// Quantized subpixel offset `(fx, fy)`.
+    pub subpixel: (f32, f32),
+}
+
+/// Reusable scratch buffers for glyph outline extraction and rasterization.
+struct GlyphScratch {
+    pen: PathPen,
+    location: Vec<F2Dot14>,
+    segments: Vec<(f32, f32, f32, f32)>,
+    raster: Raster,
+}
+
+impl Default for GlyphScratch {
+    fn default() -> Self {
+        Self {
+            pen: PathPen {
+                path: kurbo::BezPath::new(),
+            },
+            location: Vec::new(),
+            segments: Vec::new(),
+            raster: Raster::empty(),
+        }
+    }
+}
+
+/// A flattened, winding-resolved glyph outline at `(0, 0)` subpixel phase.
+struct ResolvedOutline {
+    segments: Vec<(f32, f32, f32, f32)>,
+    bbox: kurbo::Rect,
+}
+
+/// Extracts, flattens and winding-resolves one glyph outline at `(0, 0)`
+/// subpixel phase so every subpixel placement of the same glyph reuses it.
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "coverage math runs in f64; cells, bearings and segments are bounded by the atlas size"
+    reason = "flattened device coordinates fit f32"
 )]
-fn rasterize_texels(
-    font: &FontData,
-    glyph_id: u32,
-    size: f32,
-    subpixel: (f32, f32),
-    transform: Affine,
-    coords: &[i16],
-) -> Result<Option<CellRaster>, RenderError> {
-    let font_ref = skrifa::FontRef::from_index(&font.data, font.index)
+fn resolve_outline(
+    job: &GlyphOutlineJob<'_>,
+    scratch: &mut GlyphScratch,
+) -> Result<Option<ResolvedOutline>, RenderError> {
+    let font_ref = skrifa::FontRef::from_index(job.data, job.index)
         .map_err(|e| RenderError::Font(format!("{e}")))?;
-    let upem = font_ref
-        .head()
-        .map_err(|e| RenderError::Font(format!("head: {e}")))?
-        .units_per_em();
     let outlines = font_ref.outline_glyphs();
-    let Some(outline) = outlines.get(skrifa::GlyphId::new(glyph_id)) else {
+    let Some(outline) = outlines.get(skrifa::GlyphId::new(job.glyph_id)) else {
         return Ok(None);
     };
-    let location: Vec<F2Dot14> = coords.iter().map(|c| F2Dot14::from_bits(*c)).collect();
-    let mut pen = PathPen {
-        path: kurbo::BezPath::new(),
-    };
+    scratch.location.clear();
+    scratch
+        .location
+        .extend(job.coords.iter().map(|c| F2Dot14::from_bits(*c)));
+    scratch.pen.path.truncate(0);
     let settings = DrawSettings::unhinted(
         skrifa::instance::Size::unscaled(),
-        skrifa::instance::LocationRef::new(&location),
+        skrifa::instance::LocationRef::new(&scratch.location),
     );
-    if outline.draw(settings, &mut pen).is_err() {
-        return Ok(None);
-    }
-    if pen.path.is_empty() {
+    if outline.draw(settings, &mut scratch.pen).is_err() || scratch.pen.path.is_empty() {
         return Ok(None);
     }
     // Font units to device pixels: y flips, scale is size per em, then the
-    // run's transform's linear part.
-    let scale = f64::from(size) / f64::from(upem);
-    let [a, b, c, d, ..] = transform.as_coeffs();
-    let m = Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::scale_non_uniform(scale, -scale);
-    let (fx, fy) = subpixel;
-    // Flatten to 0.05 px in device space.
-    let mut segments: Vec<(f32, f32, f32, f32)> = Vec::new();
+    // run's transform's linear part. Canonicalize pure positive uniform scale
+    // to the same 1/64th-pixel quantized size used by `glyph_key` so shared
+    // keys produce bit-identical texels regardless of insertion order.
+    let m = glyph_outline_transform(job.size, job.transform, job.units_per_em);
+    scratch.segments.clear();
     let mut bbox = kurbo::Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut last = kurbo::Point::ORIGIN;
     let mut start = kurbo::Point::ORIGIN;
-    let offset = Vec2::new(f64::from(fx), f64::from(fy));
+    let segments = &mut scratch.segments;
     let mut line = |p0: kurbo::Point, p1: kurbo::Point| {
         if p0 == p1 {
             return;
         }
-        let a = m * p0 + offset;
-        let b = m * p1 + offset;
+        let a = m * p0;
+        let b = m * p1;
         bbox = bbox.union_pt(a).union_pt(b);
         segments.push((a.x as f32, a.y as f32, b.x as f32, b.y as f32));
     };
@@ -3336,7 +3634,7 @@ fn rasterize_texels(
     let lmax = ma.hypot(mb).max(mc.hypot(md)).max(1e-9);
     let tol = 0.05 / lmax;
     // Every subpath is closed: an open contour is closed implicitly.
-    kurbo::flatten(&pen.path, tol, |el| match el {
+    kurbo::flatten(&scratch.pen.path, tol, |el| match el {
         PathEl::MoveTo(p) => {
             line(last, start);
             start = p;
@@ -3358,31 +3656,148 @@ fn rasterize_texels(
     }
     // Overlapping contours resolve to the union's boundary edges, like
     // `path::rasterize`: `None` keeps the glyph bit-identical.
-    let resolved = cherenkov::lowering::resolve_winding(&segments, cherenkov::FillRule::NonZero)
+    let resolved = cherenkov::lowering::resolve_winding(segments, cherenkov::FillRule::NonZero)
         .into_resolved();
-    let segments = resolved.as_deref().unwrap_or(&segments);
-    let left = bbox.x0.floor() as i32 - 1;
-    let top = bbox.y0.floor() as i32 - 1;
-    let right = bbox.x1.ceil() as i32 + 1;
-    let bottom = bbox.y1.ceil() as i32 + 1;
+    let out_segments = resolved.unwrap_or_else(|| segments.clone());
+    Ok(Some(ResolvedOutline {
+        segments: out_segments,
+        bbox,
+    }))
+}
+
+/// Rasterizes a resolved glyph outline at `subpixel` into R8 texels using the
+/// reusable `raster` accumulation buffer.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "cell bounds and bearings are bounded by the atlas size"
+)]
+fn rasterize_resolved(
+    outline: &ResolvedOutline,
+    subpixel: (f32, f32),
+    raster: &mut Raster,
+) -> CellRaster {
+    let (fx, fy) = subpixel;
+    let dx = f64::from(fx);
+    let dy = f64::from(fy);
+    let left = (outline.bbox.x0 + dx).floor() as i32 - 1;
+    let top = (outline.bbox.y0 + dy).floor() as i32 - 1;
+    let right = (outline.bbox.x1 + dx).ceil() as i32 + 1;
+    let bottom = (outline.bbox.y1 + dy).ceil() as i32 + 1;
     let w = (right - left) as u32;
     let h = (bottom - top) as u32;
-    // Rasterize in cell space.
-    let mut raster = Raster::new(w as usize, h as usize);
-    let ox = left as f32;
-    let oy = top as f32;
-    for &(x0, y0, x1, y1) in segments {
-        raster.draw_line(x0 - ox, y0 - oy, x1 - ox, y1 - oy);
-    }
-    let coverage = raster.coverage();
-    let texels: Vec<u8> = coverage.iter().copied().map(raster::texel).collect();
-    Ok(Some(CellRaster {
+    raster.reset(w as usize, h as usize);
+    raster.draw_lines(&outline.segments, (fx - left as f32, fy - top as f32));
+    let texels = raster.coverage_texels();
+    CellRaster {
         left,
         top,
         w,
         h,
         texels,
-    }))
+    }
+}
+
+/// Resolves every unique outline in `outlines` once and rasterizes every cell
+/// in `cells`, running in parallel on `pool` when available and large enough.
+#[inline(never)]
+pub fn prepare_glyph_batch(
+    outlines: &[GlyphOutlineJob<'_>],
+    cells: &[GlyphCellJob],
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))] pool: Option<&rayon::ThreadPool>,
+) -> Result<Vec<PendingRaster>, RenderError> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if let Some(pool) = pool
+        && (outlines.len() >= 2 || cells.len() >= 4)
+    {
+        use rayon::prelude::*;
+        let resolved: Vec<Option<ResolvedOutline>> = pool.install(|| {
+            outlines
+                .par_iter()
+                .map_init(GlyphScratch::default, |scratch, job| {
+                    resolve_outline(job, scratch)
+                })
+                .collect::<Result<Vec<_>, RenderError>>()
+        })?;
+        return Ok(pool.install(|| {
+            cells
+                .par_iter()
+                .map_init(Raster::empty, |raster, cell| {
+                    let (left, top, w, h, texels) = resolved[cell.outline].as_ref().map_or(
+                        (0, 0, 0, 0, Vec::new()),
+                        |outline| {
+                            let c = rasterize_resolved(outline, cell.subpixel, raster);
+                            (c.left, c.top, c.w, c.h, c.texels)
+                        },
+                    );
+                    PendingRaster::Glyph {
+                        key: cell.key,
+                        left,
+                        top,
+                        w,
+                        h,
+                        texels,
+                    }
+                })
+                .collect()
+        }));
+    }
+    let mut scratch = GlyphScratch::default();
+    let mut resolved = Vec::with_capacity(outlines.len());
+    for job in outlines {
+        resolved.push(resolve_outline(job, &mut scratch)?);
+    }
+    let mut out = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let (left, top, w, h, texels) =
+            resolved[cell.outline]
+                .as_ref()
+                .map_or((0, 0, 0, 0, Vec::new()), |outline| {
+                    let c = rasterize_resolved(outline, cell.subpixel, &mut scratch.raster);
+                    (c.left, c.top, c.w, c.h, c.texels)
+                });
+        out.push(PendingRaster::Glyph {
+            key: cell.key,
+            left,
+            top,
+            w,
+            h,
+            texels,
+        });
+    }
+    Ok(out)
+}
+
+/// Rasterizes the glyph's outline into coverage texels — pure CPU work
+/// that touches no atlas state. `None` for glyphs with no outline.
+#[cfg(test)]
+fn rasterize_texels(
+    font: &FontData,
+    glyph_id: u32,
+    size: f32,
+    subpixel: (f32, f32),
+    transform: Affine,
+    coords: &[i16],
+) -> Result<Option<CellRaster>, RenderError> {
+    let mut scratch = GlyphScratch::default();
+    let job = GlyphOutlineJob {
+        data: &font.data,
+        index: font.index,
+        units_per_em: font.units_per_em,
+        glyph_id,
+        size,
+        transform,
+        coords,
+    };
+    let Some(outline) = resolve_outline(&job, &mut scratch)? else {
+        return Ok(None);
+    };
+    Ok(Some(rasterize_resolved(
+        &outline,
+        subpixel,
+        &mut scratch.raster,
+    )))
 }
 
 /// One glyph's unhinted outline in font units, or `None` when the font
@@ -3580,9 +3995,54 @@ pub fn run_bounds(font: &FontData, run: &cherenkov::GlyphRun) -> Result<kurbo::R
     Ok(bounds.unwrap_or(kurbo::Rect::ZERO))
 }
 
-/// The cache key for a glyph at a quantized device position.
+/// Canonicalizes a glyph run's `(size, transform)` into a cache key's
+/// `(size_bits, matrix)` pair. Pure positive uniform scale (display DPR scale,
+/// uniform zoom) folds into `size_bits` at the existing 1/64th-pixel strike
+/// granularity with an identity 2×2, so `12pt @ 2×` shares one strike with
+/// `24pt @ 1×`.
+#[inline]
 #[expect(clippy::cast_possible_truncation)]
 #[expect(clippy::cast_sign_loss)]
+fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option<f64>) {
+    let [a, b, c, d, ..] = transform.as_coeffs();
+    if a.to_bits() == d.to_bits() && b == 0.0 && c == 0.0 && a > 0.0 && a.is_finite() {
+        let scaled = (f64::from(size) * a * 64.0).round();
+        if scaled >= 0.0 && scaled <= f64::from(u32::MAX) {
+            let size_bits = scaled as u32;
+            return (
+                size_bits,
+                [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+                Some(f64::from(size_bits) / 64.0),
+            );
+        }
+    }
+    (
+        (size * 64.0).round() as u32,
+        [
+            (a as f32).to_bits(),
+            (b as f32).to_bits(),
+            (c as f32).to_bits(),
+            (d as f32).to_bits(),
+        ],
+        None,
+    )
+}
+
+/// Font-unit to device-pixel linear transform matching [`canonical_glyph_scale`].
+#[inline]
+fn glyph_outline_transform(size: f32, transform: Affine, units_per_em: u16) -> Affine {
+    let upem = f64::from(units_per_em);
+    if let (_, _, Some(effective_size)) = canonical_glyph_scale(size, transform) {
+        let scale = effective_size / upem;
+        Affine::scale_non_uniform(scale, -scale)
+    } else {
+        let scale = f64::from(size) / upem;
+        let [a, b, c, d, ..] = transform.as_coeffs();
+        Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::scale_non_uniform(scale, -scale)
+    }
+}
+
+/// The cache key for a glyph at a quantized device position.
 pub fn glyph_key(
     run: &cherenkov::GlyphRun,
     glyph: u32,
@@ -3591,18 +4051,13 @@ pub fn glyph_key(
 ) -> GlyphKey {
     let mut hasher = DefaultHasher::new();
     run.coords.hash(&mut hasher);
-    let [a, b, c, d, ..] = transform.as_coeffs();
+    let (size_bits, matrix, _) = canonical_glyph_scale(run.size, transform);
     GlyphKey {
         font: run.font.raw(),
         glyph,
-        size_bits: (run.size * 64.0).round() as u32,
+        size_bits,
         subpixel: u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32),
-        matrix: [
-            (a as f32).to_bits(),
-            (b as f32).to_bits(),
-            (c as f32).to_bits(),
-            (d as f32).to_bits(),
-        ],
+        matrix,
         coords_hash: hasher.finish(),
     }
 }
@@ -3654,6 +4109,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn uniform_scale_folds_into_size_bits() {
+        let base_run = |size: f32| cherenkov::GlyphRun {
+            font: cherenkov::FontId::new(7),
+            size,
+            coords: Vec::new().into(),
+            glyphs: Vec::new().into(),
+            style: cherenkov::GlyphStyle::Fill,
+        };
+        assert_eq!(
+            glyph_key(&base_run(12.0), 42, (0.25, 0.5), Affine::scale(2.0)),
+            glyph_key(&base_run(24.0), 42, (0.25, 0.5), Affine::IDENTITY),
+            "12pt at 2x shares one strike with 24pt at 1x",
+        );
+        assert_eq!(
+            glyph_key(
+                &base_run(14.0),
+                42,
+                (0.0, 0.0),
+                Affine::scale(1.0 + f64::from(2.0f32.powi(-20)))
+            ),
+            glyph_key(&base_run(14.0), 42, (0.0, 0.0), Affine::IDENTITY),
+            "sub-1/64-px uniform scale drift hits the same quantized strike",
+        );
+        assert_ne!(
+            glyph_key(&base_run(14.0), 42, (0.0, 0.0), Affine::scale(1.01)),
+            glyph_key(&base_run(14.0), 42, (0.0, 0.0), Affine::IDENTITY),
+            "perceptible scale change produces a distinct strike",
+        );
+        assert_ne!(
+            glyph_key(
+                &base_run(14.0),
+                42,
+                (0.0, 0.0),
+                Affine::scale_non_uniform(2.0, 1.0)
+            ),
+            glyph_key(&base_run(28.0), 42, (0.0, 0.0), Affine::IDENTITY),
+            "non-uniform scale preserves its exact 2x2 matrix",
+        );
     }
 
     /// An adapter plus device, or `None` where no GPU exists.
@@ -4767,5 +5263,26 @@ mod tests {
                 "all open buckets must unlink after full eviction"
             );
         }
+    }
+
+    #[test]
+    fn ensure_storage_reserves_initial_shelf_tables_lazily() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        assert_eq!(atlas.layout.shelves.capacity(), 0);
+        assert_eq!(atlas.probe_layout.shelves.capacity(), 0);
+        assert_eq!(atlas.slot_keys.capacity(), 0);
+        assert_eq!(atlas.bucket_counts.capacity(), 0);
+        assert_eq!(atlas.bucket_next.capacity(), 0);
+
+        atlas.ensure_storage(&device);
+        assert!(atlas.layout.shelves.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.layout.prob_heap.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.probe_layout.shelves.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.slot_keys.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.bucket_counts.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.bucket_next.capacity() >= INITIAL_SHELF_CAPACITY);
     }
 }

@@ -529,6 +529,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         transform: kurbo::Affine,
         safe_area: &crate::renderer::SafeAreaLayout,
     ) {
+        assert!(
+            self.material_group_scopes.is_empty(),
+            "hydrolysis renderer: the context-menu presentation pass must start \
+             with an empty material-scope stack — the tree flush leaves no scope open"
+        );
         let Some(mut presentation) = self.popup_menu.context_menu_presentation.take() else {
             return;
         };

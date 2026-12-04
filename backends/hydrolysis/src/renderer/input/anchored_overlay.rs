@@ -481,6 +481,9 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 for presentation in state.current.iter().chain(&state.exiting) {
                     self.animation_controller
                         .drop_animation_scope(presentation.scope());
+                    if let Some(node) = presentation.content.node() {
+                        self.retire_subtrees(vec![Rc::clone(&node.core().cell)]);
+                    }
                 }
             }
         }

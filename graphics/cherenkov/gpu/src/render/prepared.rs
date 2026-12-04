@@ -630,6 +630,14 @@ impl OutlineRef<'_> {
         }
     }
 
+    /// Scale-independent semantic identity for GPU coverage retention.
+    pub fn gpu_content(self) -> u64 {
+        match self {
+            Self::Fill { content, .. } => content,
+            Self::Stroke { shape, stroke } => path::hash_stroke_identity(shape, stroke),
+        }
+    }
+
     /// Construct local geometry only when a realization needs it.
     pub fn build(self, tolerance: f64) -> kurbo::BezPath {
         match self {

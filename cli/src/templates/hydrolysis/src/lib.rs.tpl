@@ -12,6 +12,8 @@ use waterui::env::Environment;
 #[wasm_bindgen(start)]
 pub fn start() {
     let env = waterui::configure_environment!(Environment::new());
+    // Default style for the managed runner; an application can override it by
+    // installing `hydrolysis::RuntimeStyle` in `env` inside `app(env)`.
     {% if ctx.hydrolysis_theme_is_glass() %}
     let style = hydrolysis_glass::Glass::from_environment(&env);
     {% else %}

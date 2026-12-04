@@ -2,6 +2,7 @@
 name = "waterui-icon"
 version = "0.5.1"
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 readme = "../../../README.md"
@@ -13,6 +14,8 @@ categories = ["gui"]
 [features]
 default = []
 svg = ["dep:waterui-svg"]
+# Build strategy propagated from `waterui/erased-dispatch`.
+erased-dispatch = ["waterui-core/erased-dispatch"]
 
 [dependencies]
 waterui-accessibility.workspace = true

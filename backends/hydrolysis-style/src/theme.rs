@@ -368,14 +368,41 @@ pub fn assemble_app_environment(
     host_env.insert(SystemColorScheme::new(appearance.clone()));
     let initial_scheme = caller_scheme.clone().unwrap_or(appearance);
     install_baseline_with_scheme(&mut host_env, initial_scheme);
-    if let Some(style) = style {
+    let caller_style = caller_env.get::<crate::RuntimeStyle>().cloned();
+    if let Some(installed) = caller_style.as_ref() {
+        installed.style().install_tokens(&mut host_env);
+    } else if let Some(style) = style {
         style.install_tokens(&mut host_env);
     }
     let mut assembled = caller_env.layered_on(&host_env);
+    if let Some(installed) = caller_style {
+        assembled.insert(installed.mark_tokens_installed());
+    }
     if let Some(scheme) = caller_scheme {
         install_color_scheme(&mut assembled, scheme);
     }
     assembled
+}
+
+/// Resolves the [`WidgetTheme`] a Hydrolysis runner mounts its renderers with:
+/// the [`RuntimeStyle`](crate::RuntimeStyle) the application installed in `env`,
+/// falling back to `fallback` when the application installed none.
+///
+/// When the application inserted [`RuntimeStyle`](crate::RuntimeStyle) directly
+/// via `Environment::insert` instead of `Environment::install`, its tokens are
+/// installed here via [`Plugin::install`] while preserving [`SystemColorScheme`].
+#[doc(hidden)]
+pub fn resolve_runtime_style(
+    env: &mut Environment,
+    fallback: std::rc::Rc<dyn crate::Style>,
+) -> std::rc::Rc<dyn WidgetTheme> {
+    let Some(installed) = env.get::<crate::RuntimeStyle>().cloned() else {
+        return fallback;
+    };
+    if !installed.tokens_installed() {
+        installed.clone().install(env);
+    }
+    std::rc::Rc::<dyn crate::Style>::clone(installed.style())
 }
 
 /// Assembles the runtime environment's theme tokens in precedence order:

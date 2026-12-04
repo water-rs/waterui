@@ -576,7 +576,8 @@ where
         // system's fonts for itself.
         let fonts = crate::text::fonts::native_collection(&env);
         fonts.clone().install(&mut env);
-        let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
+        let theme: Rc<dyn crate::theme::WidgetTheme> =
+            crate::theme::resolve_runtime_style(&mut env, Rc::new(style));
 
         // The termination machine installs `Quit` into the composition-root
         // environment and hands its hooks that environment as it stands now.

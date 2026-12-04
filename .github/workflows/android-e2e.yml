@@ -1,0 +1,331 @@
+name: Android Hydrolysis E2E Suite
+
+# Nightly Android end-to-end suite for Hydrolysis (#2207):
+# - Packages every non-skip fixture and dogfood example in
+#   `backends/hydrolysis/bench/android/suite.toml` once (`build-android`,
+#   8 parallel shards) with `water package --platform android --backend hydrolysis`.
+# - Boots KVM-accelerated Android emulators at both the framework's API floor
+#   (`package.metadata.waterui.android-min-api-level`) and the newest tested
+#   emulator API level (35), installs and launches each packaged APK, verifies
+#   process survival and non-blank settled rendering, and uploads all PNG
+#   captures for visual review (`emulator-shard`).
+# - Runs the `#[waterui::test]` suites of the fixtures and dogfood apps
+#   (`example-tests`).
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Commit or ref to test (defaults to caller HEAD)
+        required: false
+        type: string
+        default: ""
+      cli_artifact:
+        description: Artifact holding the built Linux water CLI
+        required: false
+        type: string
+        default: ""
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Commit or ref to test (defaults to workflow ref)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  BUILD_SHARD_TOTAL: "8"
+  EMULATOR_SHARD_TOTAL: "4"
+  NEWEST_AVD_API_LEVEL: "35"
+  AVD_ARCH: x86_64
+  AVD_TARGET: google_apis
+  AVD_PROFILE: pixel_6
+
+jobs:
+  prepare:
+    name: Prepare CLI and API matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      cli-artifact: ${{ steps.cli.outputs.name }}
+      api-levels: ${{ steps.apis.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Resolve Android API floor and emulator matrix
+        id: apis
+        run: |
+          set -euo pipefail
+          floor="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["metadata"]["waterui"]["android-min-api-level"])')"
+          if [ "$floor" = "$NEWEST_AVD_API_LEVEL" ]; then
+            echo "matrix=[\"$floor\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix=[\"$floor\",\"$NEWEST_AVD_API_LEVEL\"]" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reuse caller CLI artifact
+        id: cli
+        run: |
+          if [ -n "${{ inputs.cli_artifact }}" ]; then
+            echo "name=${{ inputs.cli_artifact }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=water-cli-Linux-X64" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: ./.github/actions/setup-rust
+        if: inputs.cli_artifact == ''
+        with:
+          shared-key: android-e2e-cli
+
+      - uses: ./.github/actions/setup-linux-deps
+        if: inputs.cli_artifact == ''
+
+      - name: Build water CLI
+        if: inputs.cli_artifact == ''
+        run: |
+          set -euo pipefail
+          cargo install --locked --path cli --root "$RUNNER_TEMP/water-cli"
+
+      - name: Upload water CLI artifact
+        if: inputs.cli_artifact == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: water-cli-Linux-X64
+          path: ${{ runner.temp }}/water-cli/bin
+          retention-days: 1
+          if-no-files-found: error
+
+  build-android:
+    name: Package Android fixtures (shard ${{ matrix.shard-index }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard-index: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-linux-android
+          shared-key: android-e2e-build
+
+      - uses: ./.github/actions/setup-linux-deps
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - uses: ./.github/actions/setup-android-ndk
+        with:
+          spirv-tools: "true"
+
+      - uses: ./.github/actions/install-android-platform
+
+      - name: Configure x86_64 Android NDK toolchain
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          api="$WATERUI_ANDROID_MIN_API_LEVEL"
+          "$bin/x86_64-linux-android$api-clang" --version
+          {
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$bin/x86_64-linux-android$api-clang"
+            echo "CC_x86_64_linux_android=$bin/x86_64-linux-android$api-clang"
+            echo "CXX_x86_64_linux_android=$bin/x86_64-linux-android$api-clang++"
+            echo "AR_x86_64_linux_android=$bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Android Rust targets
+        run: python3 backends/hydrolysis/bench/android/scripts/e2e.py rust-target all | xargs rustup target add
+
+      - name: Download water CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.cli-artifact }}
+          path: /tmp/water-cli
+
+      - name: Add water CLI to PATH
+        run: |
+          chmod +x /tmp/water-cli/water
+          echo "/tmp/water-cli" >> "$GITHUB_PATH"
+
+      - name: Package assigned Hydrolysis Android fixtures
+        run: |
+          python3 backends/hydrolysis/bench/android/scripts/e2e.py build-shard \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --shard-index "${{ matrix.shard-index }}" \
+            --shard-total "${{ env.BUILD_SHARD_TOTAL }}" \
+            --out-dir "$GITHUB_WORKSPACE/ci-apks" \
+            --log-dir "$GITHUB_WORKSPACE/ci-build-logs" \
+            --arch x86-64 \
+            --backend hydrolysis \
+            --painter gpu \
+            --debug
+
+      - name: Upload packaged APKs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-apks-shard-${{ matrix.shard-index }}
+          path: |
+            ci-apks/*.apk
+            ci-apks/*.build.json
+          retention-days: 1
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-build-logs-shard-${{ matrix.shard-index }}
+          path: ci-build-logs
+          if-no-files-found: ignore
+
+  emulator-shard:
+    name: Emulator API ${{ matrix.api-level }} (shard ${{ matrix.shard-index }})
+    needs: [prepare, build-android]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: ${{ fromJSON(needs.prepare.outputs.api-levels) }}
+        shard-index: [0, 1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - name: Install Pillow for screenshot verification
+        run: python3 -m pip install pillow==11.3.0
+
+      - name: Download packaged APKs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: android-e2e-apks-shard-*
+          path: /tmp/android-e2e-apks
+          merge-multiple: true
+
+      - name: Cache AVD
+        id: avd-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.android/avd/*
+            ~/.android/adb*
+          key: avd-hydrolysis-lavapipe-${{ matrix.api-level }}-${{ env.AVD_TARGET }}-${{ env.AVD_ARCH }}-${{ env.AVD_PROFILE }}
+
+      - name: Enable KVM and Mesa Lavapipe for the emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends mesa-vulkan-drivers
+
+      - name: Prime AVD cache
+        if: steps.avd-cache.outputs.cache-hit != 'true'
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ env.AVD_ARCH }}
+          target: ${{ env.AVD_TARGET }}
+          profile: ${{ env.AVD_PROFILE }}
+          force-avd-creation: true
+          disable-animations: true
+          emulator-options: -no-window -gpu lavapipe -noaudio -no-boot-anim
+          script: echo "AVD cache primed."
+
+      - name: Run Hydrolysis Android fixture shard on emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: ${{ matrix.api-level }}
+          arch: ${{ env.AVD_ARCH }}
+          target: ${{ env.AVD_TARGET }}
+          profile: ${{ env.AVD_PROFILE }}
+          force-avd-creation: false
+          emulator-boot-timeout: 900
+          disable-animations: true
+          emulator-options: -no-window -gpu lavapipe -noaudio -no-boot-anim
+          script: python3 "$GITHUB_WORKSPACE/backends/hydrolysis/bench/android/scripts/e2e.py" run-shard --repo-root "$GITHUB_WORKSPACE" --shard-index "${{ matrix.shard-index }}" --shard-total "${{ env.EMULATOR_SHARD_TOTAL }}" --backend hydrolysis --painter gpu --debug --golden-mode smoke --apk-dir /tmp/android-e2e-apks --log-dir "$GITHUB_WORKSPACE/ci-logs" --artifacts-dir "$GITHUB_WORKSPACE/ci-artifacts"
+
+      - name: Upload emulator captures and metrics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-captures-api-${{ matrix.api-level }}-shard-${{ matrix.shard-index }}
+          path: ci-artifacts
+          if-no-files-found: ignore
+
+      - name: Upload emulator logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-logs-api-${{ matrix.api-level }}-shard-${{ matrix.shard-index }}
+          path: ci-logs
+          if-no-files-found: ignore
+
+  example-tests:
+    name: Fixture and dogfood test suites
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          shared-key: android-e2e-example-tests
+
+      - uses: ./.github/actions/setup-linux-deps
+        with:
+          gpu: "true"
+
+      - uses: ./.github/actions/install-tool
+        with:
+          tool: cargo-nextest@0.9.145
+          path: ~/.cargo/bin/cargo-nextest*
+
+      - uses: astral-sh/setup-uv@v6
+
+      - uses: ./.github/actions/test-fonts-cache
+
+      - name: Run fixture and dogfood #[waterui::test] suites
+        run: |
+          cargo nextest run --timings --locked --profile ci \
+            -p gallery-example \
+            -p typography-rtl-example \
+            -p reply-example
+
+      - name: Install Pillow for harness tests
+        run: python3 -m pip install pillow==11.3.0
+
+      - name: Run Android E2E harness unit tests
+        run: python3 -m unittest discover -s backends/hydrolysis/bench/android -p 'test_*.py' -v

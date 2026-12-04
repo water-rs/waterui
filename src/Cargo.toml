@@ -2,6 +2,7 @@
 name = "waterui-internal"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 readme = "README.md"
@@ -258,7 +259,7 @@ barcode = ["dep:waterui-barcode", "waterui-core/barcode"]
 particle = ["dep:waterui-particle", "waterui-core/particle"]
 tokio = ["waterui-backend-core/tokio"]
 # Build strategy: erase views at generic dispatch boundaries.
-erased-dispatch = ["waterui-core/erased-dispatch", "waterui-layout/erased-dispatch"]
+erased-dispatch = ["waterui-core/erased-dispatch", "waterui-icon/erased-dispatch", "waterui-layout/erased-dispatch"]
 # `ts` is deliberately absent: the TypeScript runtime will link a JavaScript
 # engine and a bundle loader, so an application that mounts TypeScript view
 # modules opts in explicitly rather than paying for them through the

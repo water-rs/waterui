@@ -99,6 +99,9 @@ fn main() {
     initialize_cef_runtime();
     {% endif %}
     let env = waterui::configure_environment!(waterui::env::Environment::new());
+    // Default style for the managed runner; an application can supply its own
+    // design system by installing `hydrolysis::RuntimeStyle` in `env` inside
+    // `app(env)` and/or override colors/scheme via `waterui::theme::Theme`.
     {% if ctx.hydrolysis_theme_is_glass() %}
     let style = hydrolysis_glass::Glass::from_environment(&env);
     {% else %}

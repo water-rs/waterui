@@ -360,6 +360,20 @@ pub enum LoadStatus {
     Failed(String),
 }
 
+/// The render lifecycle `MapKit` reports through the delegate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RenderEvent {
+    /// The map started rendering the visible area.
+    Started,
+    /// The map finished a render pass; `fully_rendered` is `true` only once
+    /// every tile and label for the visible area has been drawn.
+    Finished {
+        /// Whether all map data for the visible area was rendered.
+        fully_rendered: bool,
+    },
+}
+
 /// Applies an [`Annotation`] to an `MKPointAnnotation`, the shared
 /// assignment of add and update.
 fn apply(marker: &MKPointAnnotation, annotation: &Annotation) {
@@ -378,6 +392,7 @@ fn apply(marker: &MKPointAnnotation, annotation: &Annotation) {
 
 type RegionChangedHandler = Rc<dyn Fn()>;
 type LoadHandler = Rc<dyn Fn(LoadStatus)>;
+type RenderHandler = Rc<dyn Fn(RenderEvent)>;
 type AnnotationSelectionHandler = Rc<dyn Fn(AnnotationSelectionEvent)>;
 
 /// The closures a [`MapDelegate`] forwards `MapKit` delegate calls to.
@@ -385,6 +400,7 @@ type AnnotationSelectionHandler = Rc<dyn Fn(AnnotationSelectionEvent)>;
 pub struct DelegateIvars {
     region_changed: RefCell<Option<RegionChangedHandler>>,
     load: RefCell<Option<LoadHandler>>,
+    render: RefCell<Option<RenderHandler>>,
     annotation_selection: RefCell<Option<AnnotationSelectionHandler>>,
 }
 
@@ -393,6 +409,7 @@ impl fmt::Debug for DelegateIvars {
         f.debug_struct("DelegateIvars")
             .field("region_changed", &self.region_changed.borrow().is_some())
             .field("load", &self.load.borrow().is_some())
+            .field("render", &self.render.borrow().is_some())
             .field(
                 "annotation_selection",
                 &self.annotation_selection.borrow().is_some(),
@@ -438,7 +455,8 @@ define_class!(
         #[unsafe(method(mapViewWillStartLoadingMap:))]
         fn map_view_will_start_loading_map(&self, _map_view: &MKMapView) {
             guarded("map load start", || {
-                if let Some(handler) = self.ivars().load.borrow().as_ref() {
+                let handler = self.ivars().load.borrow().clone();
+                if let Some(handler) = handler {
                     handler(LoadStatus::Loading);
                 }
             });
@@ -449,7 +467,8 @@ define_class!(
         #[unsafe(method(mapViewDidFinishLoadingMap:))]
         fn map_view_did_finish_loading_map(&self, _map_view: &MKMapView) {
             guarded("map load finish", || {
-                if let Some(handler) = self.ivars().load.borrow().as_ref() {
+                let handler = self.ivars().load.borrow().clone();
+                if let Some(handler) = handler {
                     handler(LoadStatus::Ready);
                 }
             });
@@ -464,8 +483,37 @@ define_class!(
             error: &NSError,
         ) {
             guarded("map load failure", || {
-                if let Some(handler) = self.ivars().load.borrow().as_ref() {
+                let handler = self.ivars().load.borrow().clone();
+                if let Some(handler) = handler {
                     handler(LoadStatus::Failed(error.localizedDescription().to_string()));
+                }
+            });
+        }
+
+        // SAFETY: an optional `MKMapViewDelegate` method, called by `MapKit`
+        // on the main thread.
+        #[unsafe(method(mapViewWillStartRenderingMap:))]
+        fn map_view_will_start_rendering_map(&self, _map_view: &MKMapView) {
+            guarded("map render start", || {
+                let handler = self.ivars().render.borrow().clone();
+                if let Some(handler) = handler {
+                    handler(RenderEvent::Started);
+                }
+            });
+        }
+
+        // SAFETY: an optional `MKMapViewDelegate` method, called by `MapKit`
+        // on the main thread.
+        #[unsafe(method(mapViewDidFinishRenderingMap:fullyRendered:))]
+        fn map_view_did_finish_rendering_map_fully_rendered(
+            &self,
+            _map_view: &MKMapView,
+            fully_rendered: bool,
+        ) {
+            guarded("map render finish", || {
+                let handler = self.ivars().render.borrow().clone();
+                if let Some(handler) = handler {
+                    handler(RenderEvent::Finished { fully_rendered });
                 }
             });
         }
@@ -553,6 +601,7 @@ impl MapDelegate {
 enum Slot {
     RegionChanged,
     Load,
+    Render,
     AnnotationSelection,
 }
 
@@ -572,6 +621,9 @@ impl Drop for MapObservation {
             }
             Slot::Load => {
                 self.delegate.ivars().load.take();
+            }
+            Slot::Render => {
+                self.delegate.ivars().render.take();
             }
             Slot::AnnotationSelection => {
                 self.delegate.ivars().annotation_selection.take();
@@ -712,6 +764,95 @@ impl MapView {
         MapObservation {
             delegate,
             slot: Slot::Load,
+        }
+    }
+
+    /// Calls `handler` on each render-lifecycle event `MapKit` reports.
+    #[must_use]
+    pub fn on_render(&self, handler: impl Fn(RenderEvent) + 'static) -> MapObservation {
+        let delegate = self.delegate();
+        delegate.ivars().render.replace(Some(Rc::new(handler)));
+        MapObservation {
+            delegate,
+            slot: Slot::Render,
+        }
+    }
+
+    /// Dispatches `mapViewWillStartRenderingMap:` to this map's installed
+    /// delegate — the native test suite's deterministic trigger.
+    #[cfg(feature = "native-test")]
+    pub fn notify_will_start_rendering_for_test(&self) {
+        let Some(delegate) = self.ivars().delegate.borrow().clone() else {
+            return;
+        };
+        let map_view: &MKMapView = self;
+        // SAFETY: `delegate` is a live `MapDelegate` implementing the
+        // `MKMapViewDelegate` selector with this signature.
+        unsafe {
+            let _: () = msg_send![&*delegate, mapViewWillStartRenderingMap: map_view];
+        }
+    }
+
+    /// Dispatches `mapViewDidFinishRenderingMap:fullyRendered:` to this map's
+    /// installed delegate — the native test suite's deterministic trigger.
+    #[cfg(feature = "native-test")]
+    pub fn notify_did_finish_rendering_for_test(&self, fully_rendered: bool) {
+        let Some(delegate) = self.ivars().delegate.borrow().clone() else {
+            return;
+        };
+        let map_view: &MKMapView = self;
+        // SAFETY: `delegate` is a live `MapDelegate` implementing the
+        // `MKMapViewDelegate` selector with this signature.
+        unsafe {
+            let _: () = msg_send![
+                &*delegate,
+                mapViewDidFinishRenderingMap: map_view,
+                fullyRendered: fully_rendered
+            ];
+        }
+    }
+
+    /// Dispatches `mapViewDidFinishLoadingMap:` to this map's installed
+    /// delegate — the native test suite's deterministic trigger.
+    #[cfg(feature = "native-test")]
+    pub fn notify_did_finish_loading_for_test(&self) {
+        let Some(delegate) = self.ivars().delegate.borrow().clone() else {
+            return;
+        };
+        let map_view: &MKMapView = self;
+        // SAFETY: `delegate` is a live `MapDelegate` implementing the
+        // `MKMapViewDelegate` selector with this signature.
+        unsafe {
+            let _: () = msg_send![&*delegate, mapViewDidFinishLoadingMap: map_view];
+        }
+    }
+
+    /// Dispatches `mapViewDidFailLoadingMap:withError:` to this map's
+    /// installed delegate — the native test suite's deterministic trigger.
+    #[cfg(feature = "native-test")]
+    pub fn notify_did_fail_loading_for_test(&self, message: &str) {
+        use objc2_foundation::{NSDictionary, NSLocalizedDescriptionKey};
+
+        let Some(delegate) = self.ivars().delegate.borrow().clone() else {
+            return;
+        };
+        let map_view: &MKMapView = self;
+        let domain = NSString::from_str("CocoaUiMapTestError");
+        let description = NSString::from_str(message);
+        // SAFETY: `NSLocalizedDescriptionKey` is an extern `NSString` constant.
+        let key = unsafe { NSLocalizedDescriptionKey };
+        let user_info =
+            NSDictionary::<NSString, AnyObject>::from_slices(&[key], &[description.as_ref()]);
+        // SAFETY: `user_info` maps `NSLocalizedDescriptionKey` to an `NSString`.
+        let error = unsafe { NSError::errorWithDomain_code_userInfo(&domain, 1, Some(&user_info)) };
+        // SAFETY: `delegate` is a live `MapDelegate` implementing the
+        // `MKMapViewDelegate` selector with this signature.
+        unsafe {
+            let _: () = msg_send![
+                &*delegate,
+                mapViewDidFailLoadingMap: map_view,
+                withError: &*error
+            ];
         }
     }
 

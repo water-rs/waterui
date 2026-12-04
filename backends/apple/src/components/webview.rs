@@ -19,6 +19,8 @@
 //! given, 320×480 otherwise; the leaf stretches both ways.
 
 #[cfg(feature = "webview")]
+use alloc::borrow::Cow;
+#[cfg(feature = "webview")]
 use alloc::boxed::Box;
 #[cfg(feature = "webview")]
 use alloc::collections::BTreeMap;
@@ -46,15 +48,21 @@ use nami::watcher::BoxWatcherGuard;
 #[cfg(feature = "webview")]
 use nami::{Computed, Signal};
 #[cfg(feature = "webview")]
-use waterui_core::Str;
+use objc2::rc::Retained;
+#[cfg(feature = "webview")]
+use waterui_capture::ContentLedger;
+#[cfg(feature = "webview")]
+use waterui_capture::content_ledger::OwedContent;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
 #[cfg(feature = "webview")]
+use waterui_core::{Environment, Str};
+#[cfg(feature = "webview")]
 use waterui_webview::{
     ASSET_HOST, ASSET_ORIGIN, ASSET_SCHEME, BackendEvent, Cookie, DOCUMENT_START_SCRIPT,
     DocumentScripts, NavigationPolicy, NavigationRequest, OriginPolicy, ScriptInjectionTime,
-    ScriptMessageHandler, Url, UserScript, WatcherGuard, WatcherSet, WebViewConfig,
+    ScriptMessageHandler, Url, UserScript, WatcherGuard, WatcherSet, WebView, WebViewConfig,
     WebViewController, WebViewError, WebViewEvent, WebViewHandle, WebViewOpenError, assets, bridge,
 };
 
@@ -64,6 +72,30 @@ use crate::contract::{NativeLeaf, RenderContext};
 /// which is also the name the script-message transport registers under.
 #[cfg(feature = "webview")]
 const SEND_FUNCTION: &str = bridge::SEND_FUNCTION;
+
+/// A navigation load failure reported to the capture [`ContentLedger`].
+#[cfg(feature = "webview")]
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct WebViewLoadError(String);
+
+/// The page load currently owed to a capture, paired with the `WKNavigation`
+/// that owns it so a superseded load's cancellation cannot fail its successor.
+#[cfg(feature = "webview")]
+struct OwedNavigation {
+    navigation: Option<Retained<web_kit::WKNavigation>>,
+    owed: OwedContent,
+}
+
+#[cfg(feature = "webview")]
+impl OwedNavigation {
+    fn matches(&self, navigation: Option<&web_kit::WKNavigation>) -> bool {
+        match (self.navigation.as_deref(), navigation) {
+            (Some(tracked), Some(incoming)) => core::ptr::eq(tracked, incoming),
+            _ => true,
+        }
+    }
+}
 
 /// What the handle and the kit's delegate closures share.
 ///
@@ -112,6 +144,11 @@ struct Shared {
     /// replaced script runs where it always did. Transport and bridge are not
     /// keyed: every rebuild puts them first.
     scripts: RefCell<DocumentScripts>,
+    /// The capture environment when mounted under a [`ContentLedger`];
+    /// `None` outside a capture, so running apps record nothing.
+    capture_env: Option<Environment>,
+    /// The page load currently owed to the capture ledger, if any.
+    owed: RefCell<Option<OwedNavigation>>,
 }
 
 #[cfg(feature = "webview")]
@@ -349,6 +386,7 @@ impl WkWebViewHandle {
         bridge_origins: OriginPolicy,
         scripts: DocumentScripts,
         navigation_policy: Option<NavigationPolicy>,
+        capture_env: Option<Environment>,
     ) -> Self {
         let shared = Rc::new(Shared {
             view: OnceCell::new(),
@@ -364,6 +402,8 @@ impl WkWebViewHandle {
             transport_registered: Cell::new(false),
             bridge_admitted: Cell::new(false),
             scripts: RefCell::new(scripts),
+            capture_env,
+            owed: RefCell::new(None),
         });
         let weak = Rc::downgrade(&shared);
 
@@ -421,6 +461,115 @@ impl WkWebViewHandle {
 /// `decidePolicyForNavigationAction`.
 #[cfg(feature = "webview")]
 impl Shared {
+    /// Records that a navigation owes its page load to the capture ledger.
+    ///
+    /// Allocates the new token before dropping any prior one so replacing an
+    /// in-flight navigation never lets the ledger's pending count hit zero in
+    /// between.
+    fn owe_navigation(
+        &self,
+        detail: impl Into<Cow<'static, str>>,
+        navigation: Option<Retained<web_kit::WKNavigation>>,
+    ) {
+        let Some(env) = self.capture_env.as_ref() else {
+            return;
+        };
+        let Some(owed) = ContentLedger::owe::<WebView>(env, detail) else {
+            return;
+        };
+        let previous = self
+            .owed
+            .borrow_mut()
+            .replace(OwedNavigation { navigation, owed });
+        drop(previous);
+    }
+
+    /// Fails a navigation that could not even start (for example, when
+    /// `WKWebView` rejected the request before creating a `WKNavigation`).
+    fn fail_navigation_start(
+        &self,
+        detail: impl Into<Cow<'static, str>>,
+        message: impl Into<String>,
+    ) {
+        let Some(env) = self.capture_env.as_ref() else {
+            return;
+        };
+        let Some(owed) = ContentLedger::owe::<WebView>(env, detail) else {
+            return;
+        };
+        let previous = self.owed.borrow_mut().take();
+        drop(previous);
+        owed.fail(WebViewLoadError(message.into()));
+    }
+
+    /// Tracks a provisional navigation started by the page or engine when no
+    /// matching load is already owed.
+    fn track_provisional_navigation(
+        &self,
+        url: &str,
+        navigation: Option<Retained<web_kit::WKNavigation>>,
+    ) {
+        if self.capture_env.is_none() {
+            return;
+        }
+        let already_tracked = self
+            .owed
+            .borrow()
+            .as_ref()
+            .is_some_and(|entry| entry.matches(navigation.as_deref()));
+        if already_tracked {
+            if let Some(navigation) = navigation
+                && let Some(entry) = self.owed.borrow_mut().as_mut()
+                && entry.navigation.is_none()
+            {
+                entry.navigation = Some(navigation);
+            }
+            return;
+        }
+        let detail: Cow<'static, str> = if url.is_empty() {
+            Cow::Borrowed("navigation")
+        } else {
+            Cow::Owned(url.to_owned())
+        };
+        self.owe_navigation(detail, navigation);
+    }
+
+    /// Resolves the owed page load when its tracked navigation finishes.
+    fn finish_navigation(&self, navigation: Option<&web_kit::WKNavigation>) {
+        let matched = {
+            let mut slot = self.owed.borrow_mut();
+            if slot.as_ref().is_some_and(|entry| entry.matches(navigation)) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = matched {
+            entry.owed.fulfil();
+        }
+    }
+
+    /// Fails the owed page load when its tracked navigation fails.
+    fn fail_navigation(&self, navigation: Option<&web_kit::WKNavigation>, message: &str) {
+        let matched = {
+            let mut slot = self.owed.borrow_mut();
+            if slot.as_ref().is_some_and(|entry| entry.matches(navigation)) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(entry) = matched {
+            entry.owed.fail(WebViewLoadError(message.to_owned()));
+        }
+    }
+
+    /// Releases any currently owed navigation without failing (e.g. `stop`).
+    fn clear_owed(&self) {
+        let previous = self.owed.borrow_mut().take();
+        drop(previous);
+    }
+
     /// A load the application issued is recorded by the `WKNavigation` the
     /// call returned — the same object its action later reports as
     /// `mainFrameNavigation`, so the policy never sees it or the redirects
@@ -482,7 +631,16 @@ impl Shared {
                 return web_kit::Policy::Cancel;
             }
             self.emit_will_navigate(&url, allow_repeat);
-            self.app_load(self.view().load_request(&info.request).as_deref());
+            let navigation = self.view().load_request(&info.request);
+            self.app_load(navigation.as_deref());
+            if let Some(navigation) = navigation {
+                let detail: Cow<'static, str> = if url.is_empty() {
+                    Cow::Borrowed("navigation")
+                } else {
+                    Cow::Owned(url)
+                };
+                self.owe_navigation(detail, Some(navigation));
+            }
             return web_kit::Policy::Cancel;
         }
         if !answered {
@@ -567,8 +725,9 @@ impl Shared {
     /// The notification events the delegate emits.
     fn on_event(&self, event: web_kit::Event) {
         match event {
-            web_kit::Event::StartedProvisional => {
+            web_kit::Event::StartedProvisional(navigation) => {
                 let url = self.view().url_string().unwrap_or_default();
+                self.track_provisional_navigation(&url, navigation);
                 self.emit_will_navigate(&url, false);
                 self.emit(WebViewEvent::Loading { progress: 0.0 });
                 self.emit_state_changed();
@@ -586,11 +745,20 @@ impl Shared {
                 // already re-decided there — only the events remain here.
                 self.emit_will_navigate(&to, true);
             }
-            web_kit::Event::Finished => {
+            web_kit::Event::Finished(navigation) => {
+                self.finish_navigation(navigation.as_deref());
                 self.emit(WebViewEvent::Loaded);
                 self.emit_state_changed();
             }
-            web_kit::Event::Failed(message) | web_kit::Event::ProvisionalFailed(message) => {
+            web_kit::Event::Failed {
+                navigation,
+                message,
+            }
+            | web_kit::Event::ProvisionalFailed {
+                navigation,
+                message,
+            } => {
+                self.fail_navigation(navigation.as_deref(), &message);
                 self.emit(WebViewEvent::Error(WebViewError::LoadFailed(Str::from(
                     message,
                 ))));
@@ -617,7 +785,16 @@ impl Shared {
             web_kit::Event::OpenRequest(request) => {
                 // The in-place reroute of an action `decide_action` already
                 // answered — the policy is not consulted twice.
-                self.app_load(self.view().load_request(&request).as_deref());
+                let navigation = self.view().load_request(&request);
+                self.app_load(navigation.as_deref());
+                if let Some(navigation) = navigation {
+                    let detail = self
+                        .view()
+                        .url_string()
+                        .filter(|url| !url.is_empty())
+                        .map_or(Cow::Borrowed("navigation"), Cow::Owned);
+                    self.owe_navigation(detail, Some(navigation));
+                }
             }
         }
     }
@@ -626,25 +803,61 @@ impl Shared {
 #[cfg(feature = "webview")]
 impl WebViewHandle for WkWebViewHandle {
     fn go_back(&self) {
-        self.shared.app_load(self.controller().go_back().as_deref());
+        let navigation = self.controller().go_back();
+        self.shared.app_load(navigation.as_deref());
+        if let Some(navigation) = navigation {
+            let detail = self
+                .controller()
+                .url_string()
+                .filter(|url| !url.is_empty())
+                .map_or(Cow::Borrowed("history back"), Cow::Owned);
+            self.shared.owe_navigation(detail, Some(navigation));
+        }
     }
 
     fn go_forward(&self) {
-        self.shared
-            .app_load(self.controller().go_forward().as_deref());
+        let navigation = self.controller().go_forward();
+        self.shared.app_load(navigation.as_deref());
+        if let Some(navigation) = navigation {
+            let detail = self
+                .controller()
+                .url_string()
+                .filter(|url| !url.is_empty())
+                .map_or(Cow::Borrowed("history forward"), Cow::Owned);
+            self.shared.owe_navigation(detail, Some(navigation));
+        }
     }
 
     fn go_to(&self, url: &Url) {
-        self.shared
-            .app_load(self.controller().load_url(url.as_str()).as_deref());
+        let navigation = self.controller().load_url(url.as_str());
+        self.shared.app_load(navigation.as_deref());
+        if let Some(navigation) = navigation {
+            self.shared
+                .owe_navigation(url.as_str().to_owned(), Some(navigation));
+        } else {
+            self.shared.fail_navigation_start(
+                url.as_str().to_owned(),
+                format!("WKWebView could not start navigation to {}", url.as_str()),
+            );
+        }
     }
 
     fn stop(&self) {
+        self.shared.clear_owed();
         self.controller().stop_loading();
     }
 
     fn refresh(&self) {
-        self.shared.app_load(self.controller().reload().as_deref());
+        let navigation = self.controller().reload();
+        self.shared.app_load(navigation.as_deref());
+        if let Some(navigation) = navigation {
+            let detail = self
+                .controller()
+                .url_string()
+                .filter(|url| !url.is_empty())
+                .map_or(Cow::Borrowed("reload"), Cow::Owned);
+            self.shared.owe_navigation(detail, Some(navigation));
+        }
     }
 
     fn set_user_agent(&self, user_agent: &str) {
@@ -806,27 +1019,62 @@ mod cookie_record {
 pub struct AppleWebViewController;
 
 #[cfg(feature = "webview")]
-impl WebViewController for AppleWebViewController {
-    type Handle = WkWebViewHandle;
-
-    fn open(&self, config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+impl AppleWebViewController {
+    fn open_in_env(
+        config: WebViewConfig,
+        env: Option<&Environment>,
+    ) -> Result<WkWebViewHandle, WebViewOpenError> {
         let mtm = MainThreadMarker::new().ok_or(WebViewOpenError::MainThreadRequired)?;
         // Interception can only be registered while the configuration is
         // being assembled, so the asset server arrives at creation.
         let scripts = DocumentScripts::new(&config);
         let (asset_server, bridge_origins, navigation_policy, ..) = config.into_parts();
         let scheme = asset_server.as_ref().map(asset_scheme);
+        let capture_env = env
+            .filter(|env| env.get::<ContentLedger>().is_some())
+            .cloned();
         Ok(WkWebViewHandle::new(
             mtm,
             scheme,
             bridge_origins,
             scripts,
             navigation_policy,
+            capture_env,
         ))
+    }
+}
+
+#[cfg(feature = "webview")]
+impl WebViewController for AppleWebViewController {
+    type Handle = WkWebViewHandle;
+
+    fn open(&self, config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+        Self::open_in_env(config, None)
     }
 
     fn asset_origin(&self) -> Option<Url> {
         Some(Url::new(ASSET_ORIGIN))
+    }
+}
+
+/// Internal controller wrapper passing the mount's [`Environment`] into
+/// `WkWebViewHandle` so initial navigation issued inside `WebViewOpen::open_with`
+/// records its owed content in any installed [`ContentLedger`] immediately.
+#[cfg(feature = "webview")]
+struct CaptureWebViewController {
+    capture_env: Option<Environment>,
+}
+
+#[cfg(feature = "webview")]
+impl WebViewController for CaptureWebViewController {
+    type Handle = WkWebViewHandle;
+
+    fn open(&self, config: WebViewConfig) -> Result<Self::Handle, WebViewOpenError> {
+        AppleWebViewController::open_in_env(config, self.capture_env.as_ref())
+    }
+
+    fn asset_origin(&self) -> Option<Url> {
+        AppleWebViewController.asset_origin()
     }
 }
 
@@ -937,7 +1185,13 @@ fn realize_unavailable(ctx: &RenderContext<'_>) -> NativeLeaf {
 /// alive for the leaf's life.
 #[cfg(feature = "webview")]
 pub fn realize_web_view(open: waterui_webview::WebViewOpen, ctx: &RenderContext<'_>) -> NativeLeaf {
-    let Some(opened) = open.open_with(&selected_controller(), ctx.env()) else {
+    let capture_env = ctx
+        .env()
+        .get::<ContentLedger>()
+        .is_some()
+        .then(|| ctx.env().clone());
+    let controller = CaptureWebViewController { capture_env };
+    let Some(opened) = open.open_with(&controller, ctx.env()) else {
         return realize_unavailable(ctx);
     };
     let mut leaf = NativeLeaf::new(&**opened.handle().controller().view(), WebViewSubView);

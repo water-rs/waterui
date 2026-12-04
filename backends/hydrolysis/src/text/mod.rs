@@ -27,7 +27,10 @@ pub use engine::Affinity;
 pub use engine::FontFamilyResolution;
 pub use engine::TextSelection;
 pub use engine::{TailMark, TextEngine, TextLayout, TextPosition};
-pub use input::{ResolvedTextLayoutInput, resolve_text_layout_input};
+pub use input::ResolvedTextLayoutInput;
+#[cfg(test)]
+pub use input::resolve_text_layout_input;
+pub use input::{TextSignalReader, resolve_text_layout_input_with};
 pub use service::TextScenes;
 pub use service::TextService;
 

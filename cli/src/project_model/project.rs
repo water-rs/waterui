@@ -2060,7 +2060,7 @@ impl Project {
         self.seed_managed_crate_lock(&crate_path, framework).await?;
 
         templates::apple_companion::scaffold(
-            self.host(),
+            self.facts(),
             &crate_path,
             &ctx,
             &self.apple_crate_name(),
@@ -2105,7 +2105,7 @@ impl Project {
         self.seed_managed_crate_lock(&crate_path, framework).await?;
 
         templates::apple_preview::scaffold(
-            self.host(),
+            self.facts(),
             &crate_path,
             &ctx,
             &self.apple_preview_crate_name(),
@@ -2178,6 +2178,41 @@ impl Project {
         Self::scaffold_project(host, path, options).await
     }
 
+    async fn write_scaffold_lockfiles(
+        path: &Path,
+        framework: &ResolvedFramework,
+        options: &CreateOptions,
+        lockfile: Option<Vec<u8>>,
+    ) -> Result<(), FailToCreateProject> {
+        if let Some(lockfile) = lockfile {
+            let contents = framework
+                .cargo_lock(&lockfile)
+                .map_err(FailToCreateProject::Framework)?
+                .to_string();
+            smol::fs::write(path.join("Water.lock"), lockfile)
+                .await
+                .map_err(FailToCreateProject::Scaffold)?;
+            smol::fs::write(path.join("Cargo.lock"), contents)
+                .await
+                .map_err(FailToCreateProject::Scaffold)?;
+        } else if let Some(checkout) = options.waterui_path.as_deref()
+            && path.join(checkout).join("Cargo.lock").is_file()
+            && let Some(canonical) = framework
+                .canonical_lock(path)
+                .await
+                .map_err(FailToCreateProject::Framework)?
+        {
+            let contents = canonical
+                .lock()
+                .map_err(FailToCreateProject::Framework)?
+                .to_string();
+            smol::fs::write(path.join("Cargo.lock"), contents)
+                .await
+                .map_err(FailToCreateProject::Scaffold)?;
+        }
+        Ok(())
+    }
+
     async fn scaffold_project(
         host: &Host,
         path: PathBuf,
@@ -2248,19 +2283,7 @@ impl Project {
         crate::mcp::ensure_mcp_json(&path)
             .await
             .map_err(FailToCreateProject::Scaffold)?;
-        if let Some(lockfile) = lockfile {
-            let contents = ctx
-                .framework
-                .cargo_lock(&lockfile)
-                .map_err(FailToCreateProject::Framework)?
-                .to_string();
-            smol::fs::write(path.join("Water.lock"), lockfile)
-                .await
-                .map_err(FailToCreateProject::Scaffold)?;
-            smol::fs::write(path.join("Cargo.lock"), contents)
-                .await
-                .map_err(FailToCreateProject::Scaffold)?;
-        }
+        Self::write_scaffold_lockfiles(&path, &ctx.framework, &options, lockfile).await?;
 
         let manifest = Self::scaffold_manifest(&options, framework, assets_path, apple);
 
@@ -2362,6 +2385,7 @@ impl Project {
                 .as_ref()
                 .map(|scaffold| web::WebConfig::new(scaffold.package_manager)),
             apple,
+            network: crate::network::NetworkConfig::default(),
             signing: SigningConfig::default(),
             assets: None,
             app_values: crate::assets::AppValuesConfig::default(),
@@ -3974,6 +3998,12 @@ pub struct Manifest {
     /// project runs on.
     #[serde(default, skip_serializing_if = "AppleConfig::is_empty")]
     apple: AppleConfig,
+    /// Cross-platform transport-security and cleartext HTTP declarations (`[network]`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::network::NetworkConfig::is_empty"
+    )]
+    network: crate::network::NetworkConfig,
     /// Assets the project bundles beyond what dependency crates declare for
     /// themselves (`[assets]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4049,6 +4079,17 @@ impl Manifest {
     #[must_use]
     pub const fn permissions(&self) -> &BTreeMap<PermissionKey, PermissionEntry> {
         &self.permissions
+    }
+
+    /// Transport-security and cleartext HTTP configuration (`[network]`).
+    #[must_use]
+    pub const fn network(&self) -> &crate::network::NetworkConfig {
+        &self.network
+    }
+
+    /// Replace the transport-security and cleartext HTTP configuration.
+    pub fn set_network(&mut self, network: crate::network::NetworkConfig) {
+        self.network = network;
     }
 
     /// App-only configuration.
@@ -4312,6 +4353,7 @@ impl Manifest {
             launch: None,
             web: None,
             apple: AppleConfig::default(),
+            network: crate::network::NetworkConfig::default(),
             assets: None,
             signing: SigningConfig::default(),
             app_values: crate::assets::AppValuesConfig::default(),

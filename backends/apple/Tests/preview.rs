@@ -99,7 +99,19 @@ mod suite {
 
     fn failure_trial(name: &'static str, slug: &'static str, needle: &'static str) -> Trial {
         Trial::test(name, move || {
-            run_trial(slug, Expect::Failure(needle));
+            run_trial(slug, Expect::Failure(&[needle]));
+            Ok(())
+        })
+    }
+
+    #[cfg(any(feature = "video", feature = "webview"))]
+    fn failure_trial_all(
+        name: &'static str,
+        slug: &'static str,
+        needles: &'static [&'static str],
+    ) -> Trial {
+        Trial::test(name, move || {
+            run_trial(slug, Expect::Failure(needles));
             Ok(())
         })
     }
@@ -127,6 +139,12 @@ mod suite {
                 "preview::fails_naming_content_still_owed_at_the_deadline",
                 "content_deadline",
                 "still owes content after 200ms",
+            ),
+            #[cfg(feature = "map")]
+            failure_trial(
+                "preview::fails_naming_map_still_owed_at_the_deadline",
+                "map_content_deadline",
+                "Map (first full render) still owes content after",
             ),
             failure_trial(
                 "preview::fails_naming_content_that_failed_to_load",
@@ -189,7 +207,78 @@ mod suite {
             ),
         ];
         all.extend(hdr_and_color_trials());
+        #[cfg(feature = "video")]
+        all.extend(video_trials());
+        #[cfg(feature = "webview")]
+        all.extend(webview_trials());
         all
+    }
+
+    #[cfg(feature = "video")]
+    fn video_trials() -> Vec<Trial> {
+        vec![
+            png_trial(
+                "preview::awaits_a_video_first_frame",
+                "video_first_frame",
+                Some(assert_video_first_frame_png),
+            ),
+            png_trial(
+                "preview::awaits_a_video_player_first_frame",
+                "video_player_first_frame",
+                Some(assert_video_first_frame_png),
+            ),
+            failure_trial_all(
+                "preview::fails_naming_a_video_that_failed_to_load",
+                "video_failed",
+                &["Video (", "failed to load its content"],
+            ),
+            failure_trial_all(
+                "preview::fails_naming_a_video_player_that_failed_to_load",
+                "video_player_failed",
+                &["VideoPlayer (", "failed to load its content"],
+            ),
+            failure_trial_all(
+                "preview::fails_naming_a_video_still_owed_at_the_deadline",
+                "video_deadline",
+                &["Video (", "still owes content after 200ms"],
+            ),
+            failure_trial_all(
+                "preview::fails_naming_a_video_player_still_owed_at_the_deadline",
+                "video_player_deadline",
+                &["VideoPlayer (", "still owes content after 200ms"],
+            ),
+            Trial::test(
+                "preview::video_source_updates_and_unmount_maintain_ledger",
+                || {
+                    run_trial("video_ledger_lifecycle", Expect::Success);
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    #[cfg(feature = "webview")]
+    fn webview_trials() -> Vec<Trial> {
+        vec![
+            png_trial(
+                "preview::waits_for_a_web_view_page_load",
+                "webview_load",
+                None,
+            ),
+            failure_trial_all(
+                "preview::fails_naming_a_web_view_still_loading_at_the_deadline",
+                "webview_deadline",
+                &[
+                    "WebView (http://127.0.0.1:",
+                    "still owes content after 200ms",
+                ],
+            ),
+            failure_trial_all(
+                "preview::fails_naming_a_web_view_whose_navigation_fails",
+                "webview_failed",
+                &["WebView (http://127.0.0.1:", "failed to load its content"],
+            ),
+        ]
     }
 
     fn hdr_and_color_trials() -> Vec<Trial> {
@@ -427,22 +516,22 @@ mod suite {
 
     /// What the parent checks after the child exits.
     #[derive(Clone, Copy)]
-    enum Expect {
+    enum Expect<'a> {
         /// Exit status 0 and `target/preview-captures/<slug>.png` written
         /// non-empty.
         Png,
         /// Exit status 0; trial inspects its own outputs.
         Success,
-        /// A non-zero exit status and this error text on the child's
+        /// A non-zero exit status and every error fragment on the child's
         /// stderr — the contract a generated preview binary keeps.
-        Failure(&'static str),
+        Failure(&'a [&'static str]),
     }
 
     /// One trial end to end: launch the child that performs the trial's
     /// `preview::run`, sample the child's window list for its whole
     /// lifetime on a bounded deadline, then check the windowless, focus
     /// and outcome contracts.
-    fn run_trial(slug: &str, expect: Expect) {
+    fn run_trial(slug: &str, expect: Expect<'_>) {
         let frontmost = frontmost_application();
         assert_ne!(
             frontmost,
@@ -525,15 +614,17 @@ mod suite {
                     "the {slug} child exits 0, got {status:?}; stderr:\n{stderr}"
                 );
             }
-            Expect::Failure(text) => {
+            Expect::Failure(needles) => {
                 assert!(
                     !status.success(),
                     "the {slug} child exits non-zero, got {status:?}"
                 );
-                assert!(
-                    stderr.contains(text),
-                    "the {slug} child's stderr carries the error — stderr:\n{stderr}"
-                );
+                for text in needles {
+                    assert!(
+                        stderr.contains(text),
+                        "the {slug} child's stderr must carry {text:?} — stderr:\n{stderr}"
+                    );
+                }
             }
         }
     }
@@ -556,12 +647,25 @@ mod suite {
                 never_loading_view,
             )
             .map_err(Into::into),
+            #[cfg(feature = "map")]
+            "map_content_deadline" => content_run(
+                "map_content_deadline",
+                Duration::from_millis(1),
+                map_preview_view,
+            )
+            .map_err(Into::into),
             "content_failed" => content_run(
                 "content_failed",
                 DEFAULT_CONTENT_DEADLINE,
                 missing_image_view,
             )
             .map_err(Into::into),
+            #[cfg(feature = "webview")]
+            "webview_load" => webview_load_run(),
+            #[cfg(feature = "webview")]
+            "webview_deadline" => webview_deadline_run(),
+            #[cfg(feature = "webview")]
+            "webview_failed" => webview_failed_run(),
             #[cfg(feature = "gpu_surface")]
             "gpu_set" => image_run("gpu_set", 390.0, 760.0, gpu_set).map_err(Into::into),
             "liquid_glass" => {
@@ -610,6 +714,8 @@ mod suite {
                 .map_err(Into::into),
             "missing_config" => missing_config_run().map_err(Into::into),
             "malformed_config" => malformed_config_run().map_err(Into::into),
+            #[cfg(feature = "video")]
+            other if video_child_slug(other) => video_child(other),
             other => panic!("unknown preview child trial {other}"),
         };
         match result {
@@ -1096,10 +1202,551 @@ mod suite {
             .loading(text("loading"))
     }
 
+    /// A `MapKit` map whose first full render is owed under the capture's
+    /// `ContentLedger`: with a 1ms deadline the capture fails naming `Map`.
+    #[cfg(feature = "map")]
+    fn map_preview_view() -> impl View {
+        let coord = waterui_map::Coordinate::from_degrees(37.7749, -122.4194)
+            .expect("valid test coordinate");
+        let camera = Binding::container(waterui_map::Region::new(coord, 0.05, 0.05));
+        waterui_map::Map::new(&camera)
+    }
+
     /// An image asset whose file does not exist: its load fails and the
     /// capture reports the failure, naming it.
     fn missing_image_view() -> impl View {
         photo(ImageAsset::new(Bundle::main(), "missing.png")).size(48.0, 48.0)
+    }
+
+    #[cfg(feature = "video")]
+    fn video_child_slug(slug: &str) -> bool {
+        matches!(
+            slug,
+            "video_first_frame"
+                | "video_player_first_frame"
+                | "video_failed"
+                | "video_player_failed"
+                | "video_deadline"
+                | "video_player_deadline"
+                | "video_ledger_lifecycle"
+        )
+    }
+
+    #[cfg(feature = "video")]
+    fn video_child(slug: &str) -> Result<(), Box<dyn StdError>> {
+        match slug {
+            "video_first_frame" => video_first_frame_run("video_first_frame", false),
+            "video_player_first_frame" => video_first_frame_run("video_player_first_frame", true),
+            "video_failed" => content_run("video_failed", DEFAULT_CONTENT_DEADLINE, || {
+                missing_video_view(false)
+            })
+            .map_err(Into::into),
+            "video_player_failed" => {
+                content_run("video_player_failed", DEFAULT_CONTENT_DEADLINE, || {
+                    missing_video_view(true)
+                })
+                .map_err(Into::into)
+            }
+            "video_deadline" => stalled_video_deadline_run("video_deadline", false),
+            "video_player_deadline" => stalled_video_deadline_run("video_player_deadline", true),
+            "video_ledger_lifecycle" => {
+                video_ledger_lifecycle_run();
+                Ok(())
+            }
+            other => panic!("unknown video preview child trial {other}"),
+        }
+    }
+
+    #[cfg(feature = "video")]
+    fn assert_video_first_frame_png(path: &Path) {
+        let (pixels, width, height) = decode_png_rgba(path);
+        assert!(
+            width >= 160 && height >= 160,
+            "unexpected video capture size {width}x{height}"
+        );
+        let offset = ((height / 2) * width + (width / 2)) * 4;
+        let [r, g, b, a] = [
+            pixels[offset],
+            pixels[offset + 1],
+            pixels[offset + 2],
+            pixels[offset + 3],
+        ];
+        assert!(
+            a == 255 && g > 200 && g > r.saturating_add(60) && g > b.saturating_add(100),
+            "captured video first frame must show the decoded green frame, got rgba=({r}, {g}, {b}, {a})"
+        );
+    }
+
+    #[cfg(feature = "video")]
+    fn video_first_frame_run(slug: &str, player_controls: bool) -> Result<(), Box<dyn StdError>> {
+        let assets_dir = output_dir().join("assets");
+        fs::create_dir_all(&assets_dir).expect("the asset directory is creatable");
+        let clip_path = assets_dir.join("test-video.mp4");
+        write_test_video(&clip_path);
+        let url = waterui_video::Url::from_file_path(&clip_path);
+        if player_controls {
+            image_run(slug, 160.0, 160.0, move || {
+                waterui_video::video_player(url)
+                    .show_controls(false)
+                    .size(160.0, 160.0)
+            })
+            .map_err(Into::into)
+        } else {
+            image_run(slug, 160.0, 160.0, move || {
+                waterui_video::video(url).size(160.0, 160.0)
+            })
+            .map_err(Into::into)
+        }
+    }
+
+    #[cfg(feature = "video")]
+    fn missing_video_view(player_controls: bool) -> AnyView {
+        let missing = output_dir().join("does-not-exist-video.mp4");
+        let url = waterui_video::Url::from_file_path(&missing);
+        if player_controls {
+            AnyView::new(
+                waterui_video::video_player(url)
+                    .show_controls(false)
+                    .size(160.0, 160.0),
+            )
+        } else {
+            AnyView::new(waterui_video::video(url).size(160.0, 160.0))
+        }
+    }
+
+    /// Binds a loopback TCP listener that accepts connections and holds them
+    /// open without answering, so `AVPlayer` stays in `Unknown` past the
+    /// capture's content deadline without touching the network.
+    #[cfg(feature = "video")]
+    fn stalled_video_deadline_run(
+        slug: &str,
+        player_controls: bool,
+    ) -> Result<(), Box<dyn StdError>> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("loopback listener binds for stalled video trial");
+        let port = listener
+            .local_addr()
+            .expect("bound listener reports its port")
+            .port();
+        std::thread::spawn(move || {
+            while let Ok((stream, _)) = listener.accept() {
+                // Keep accepted sockets open until this short-lived trial child
+                // exits so `AVPlayer` stays waiting on headers.
+                std::mem::forget(stream);
+            }
+        });
+        let url = waterui_video::Url::parse(format!("http://127.0.0.1:{port}/stalled.mp4"))
+            .expect("loopback HTTP URL parses");
+        content_run(slug, Duration::from_millis(200), move || {
+            if player_controls {
+                AnyView::new(
+                    waterui_video::video_player(url)
+                        .show_controls(false)
+                        .size(160.0, 160.0),
+                )
+            } else {
+                AnyView::new(waterui_video::video(url).size(160.0, 160.0))
+            }
+        })
+        .map_err(Into::into)
+    }
+
+    /// Serves one local HTML response and proves `preview::run` awaited the
+    /// `WKWebView` page load before returning.
+    #[cfg(feature = "webview")]
+    fn webview_load_run() -> Result<(), Box<dyn StdError>> {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let responded = Arc::new(AtomicBool::new(false));
+        let server_responded = Arc::clone(&responded);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0_u8; 1024];
+                let _ = stream.read(&mut req);
+                let body = b"<!doctype html><html><body style=\"margin:0;background:#ff2244\"><h1>Loaded</h1></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+                server_responded.store(true, Ordering::Release);
+            }
+        });
+        let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/").parse()?;
+        let result = image_run("webview_load", 200.0, 200.0, move || {
+            waterui_webview::WebView::open(url).size(200.0, 200.0)
+        });
+        let _ = server.join();
+        result?;
+        assert!(
+            responded.load(Ordering::Acquire),
+            "preview capture must wait until the local WebView page response is served"
+        );
+        Ok(())
+    }
+
+    /// Accepts the TCP connection and withholds the HTTP response until the
+    /// capture hits its content deadline, proving the capture waits and fails
+    /// naming `WebView`.
+    #[cfg(feature = "webview")]
+    fn webview_deadline_run() -> Result<(), Box<dyn StdError>> {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = release_rx.recv();
+            }
+        });
+        let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/slow").parse()?;
+        let result = content_run("webview_deadline", Duration::from_millis(200), move || {
+            waterui_webview::WebView::open(url).size(200.0, 200.0)
+        });
+        drop(release_tx);
+        // Connect once in case `WKWebView` had not connected before the
+        // deadline so the accept thread exits promptly.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+        result.map_err(Into::into)
+    }
+
+    /// Points a `WebView` at an unbound loopback port so provisional
+    /// navigation fails immediately and the capture reports the failure naming
+    /// `WebView`.
+    #[cfg(feature = "webview")]
+    fn webview_failed_run() -> Result<(), Box<dyn StdError>> {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/unreachable").parse()?;
+        content_run("webview_failed", DEFAULT_CONTENT_DEADLINE, move || {
+            waterui_webview::WebView::open(url).size(200.0, 200.0)
+        })
+        .map_err(Into::into)
+    }
+
+    /// Verifies reactive source changes, unmount release, and immediate load
+    /// failures (unsupported DASH delivery) against the `ContentLedger`
+    /// directly on the main thread.
+    #[cfg(feature = "video")]
+    fn video_ledger_lifecycle_run() {
+        use cocoa_ui::appkit::{ActivationPolicy, Application};
+        use waterui_apple::native_test_support::window_environment;
+        use waterui_capture::ContentLedger;
+        use waterui_video::{Delivery, MediaItem, PlaybackSession, Playlist, Video, VideoPlayer};
+
+        let mtm = mtm();
+        let app = Application::shared(mtm);
+        if app.activation_policy() != ActivationPolicy::Prohibited {
+            assert!(app.set_activation_policy(ActivationPolicy::Prohibited));
+        }
+
+        let (base_env, _theme) = window_environment(mtm);
+        let ledger = ContentLedger::new();
+        let env = base_env.extending(ledger.clone());
+
+        let url_a = "http://127.0.0.1:1/source-a.mp4";
+        let url_b = "http://127.0.0.1:1/source-b.mp4";
+        let session = PlaybackSession::new(Playlist::single(MediaItem::from(url_a)));
+        let controller = session.controller();
+        let leaf = waterui_apple::dispatch::render(Video::new(session), &env, mtm);
+
+        let outstanding = ledger.outstanding();
+        assert_eq!(outstanding.len(), 1);
+        assert_eq!(outstanding[0].view(), "Video");
+        assert_eq!(outstanding[0].detail().as_ref(), url_a);
+
+        // Switching to a new source replaces the previous owed token.
+        controller.replace_playlist(Playlist::single(MediaItem::from(url_b)));
+        let outstanding = ledger.outstanding();
+        assert_eq!(outstanding.len(), 1);
+        assert_eq!(outstanding[0].view(), "Video");
+        assert_eq!(outstanding[0].detail().as_ref(), url_b);
+
+        // Unmounting while a load is pending releases the owed token without failing.
+        drop(leaf);
+        assert_eq!(ledger.outstanding().len(), 0);
+        pollster::block_on(ledger.settled())
+            .expect("unmounting before first frame must not record a ledger failure");
+
+        // Unsupported DASH delivery fails the ledger naming `VideoPlayer`.
+        let dash_ledger = ContentLedger::new();
+        let dash_env = base_env.extending(dash_ledger.clone());
+        let dash_item =
+            MediaItem::from("https://example.com/manifest.mpd").delivery(Delivery::Dash);
+        let dash_session = PlaybackSession::new(Playlist::single(dash_item));
+        let _dash_leaf =
+            waterui_apple::dispatch::render(VideoPlayer::new(dash_session), &dash_env, mtm);
+        let failure = pollster::block_on(dash_ledger.settled())
+            .expect_err("DASH delivery must report a ContentLedger failure");
+        assert_eq!(failure.view(), "VideoPlayer");
+        assert_eq!(
+            failure.detail().as_ref(),
+            "https://example.com/manifest.mpd"
+        );
+    }
+
+    #[cfg(feature = "video")]
+    fn mp4_box(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + body.len()).expect("MP4 box fits in u32");
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    #[cfg(feature = "video")]
+    fn mp4_full_box(kind: [u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut full = Vec::with_capacity(4 + body.len());
+        full.push(version);
+        full.extend_from_slice(&flags.to_be_bytes()[1..4]);
+        full.extend_from_slice(body);
+        mp4_box(kind, &full)
+    }
+
+    #[cfg(feature = "video")]
+    fn mp4_sample_table(
+        sps: &[u8],
+        pps: &[u8],
+        sample_len: usize,
+        mdat_data_offset: u32,
+    ) -> Vec<u8> {
+        let mut decoder_cfg = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
+        decoder_cfg.extend_from_slice(
+            &u16::try_from(sps.len())
+                .expect("SPS fits in u16")
+                .to_be_bytes(),
+        );
+        decoder_cfg.extend_from_slice(sps);
+        decoder_cfg.push(1);
+        decoder_cfg.extend_from_slice(
+            &u16::try_from(pps.len())
+                .expect("PPS fits in u16")
+                .to_be_bytes(),
+        );
+        decoder_cfg.extend_from_slice(pps);
+        let decoder_cfg_box = mp4_box(*b"avcC", &decoder_cfg);
+
+        let mut visual_entry = Vec::new();
+        visual_entry.extend_from_slice(&[0_u8; 6]);
+        visual_entry.extend_from_slice(&1_u16.to_be_bytes());
+        visual_entry.extend_from_slice(&[0_u8; 16]);
+        visual_entry.extend_from_slice(&16_u16.to_be_bytes());
+        visual_entry.extend_from_slice(&16_u16.to_be_bytes());
+        visual_entry.extend_from_slice(&0x0048_0000_u32.to_be_bytes());
+        visual_entry.extend_from_slice(&0x0048_0000_u32.to_be_bytes());
+        visual_entry.extend_from_slice(&0_u32.to_be_bytes());
+        visual_entry.extend_from_slice(&1_u16.to_be_bytes());
+        visual_entry.extend_from_slice(&[0_u8; 32]);
+        visual_entry.extend_from_slice(&0x0018_u16.to_be_bytes());
+        visual_entry.extend_from_slice(&(-1_i16).to_be_bytes());
+        visual_entry.extend_from_slice(&decoder_cfg_box);
+        let visual_entry_box = mp4_box(*b"avc1", &visual_entry);
+
+        let mut descriptions = Vec::new();
+        descriptions.extend_from_slice(&1_u32.to_be_bytes());
+        descriptions.extend_from_slice(&visual_entry_box);
+        let sample_desc_box = mp4_full_box(*b"stsd", 0, 0, &descriptions);
+
+        let time_to_sample = mp4_full_box(
+            *b"stts",
+            0,
+            0,
+            &[
+                1_u32.to_be_bytes(),
+                1_u32.to_be_bytes(),
+                1000_u32.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        let sync_samples = mp4_full_box(
+            *b"stss",
+            0,
+            0,
+            &[1_u32.to_be_bytes(), 1_u32.to_be_bytes()].concat(),
+        );
+        let sample_to_chunk = mp4_full_box(
+            *b"stsc",
+            0,
+            0,
+            &[
+                1_u32.to_be_bytes(),
+                1_u32.to_be_bytes(),
+                1_u32.to_be_bytes(),
+                1_u32.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        let sample_sizes = mp4_full_box(
+            *b"stsz",
+            0,
+            0,
+            &[
+                u32::try_from(sample_len)
+                    .expect("sample size fits in u32")
+                    .to_be_bytes(),
+                1_u32.to_be_bytes(),
+            ]
+            .concat(),
+        );
+        let chunk_offsets = mp4_full_box(
+            *b"stco",
+            0,
+            0,
+            &[1_u32.to_be_bytes(), mdat_data_offset.to_be_bytes()].concat(),
+        );
+
+        let mut table_body = Vec::new();
+        table_body.extend_from_slice(&sample_desc_box);
+        table_body.extend_from_slice(&time_to_sample);
+        table_body.extend_from_slice(&sync_samples);
+        table_body.extend_from_slice(&sample_to_chunk);
+        table_body.extend_from_slice(&sample_sizes);
+        table_body.extend_from_slice(&chunk_offsets);
+        mp4_box(*b"stbl", &table_body)
+    }
+
+    #[cfg(feature = "video")]
+    fn mp4_moov(sps: &[u8], pps: &[u8], sample_len: usize, mdat_data_offset: u32) -> Vec<u8> {
+        let identity_matrix: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
+
+        let mut movie_hdr = Vec::new();
+        movie_hdr.extend_from_slice(&0_u32.to_be_bytes());
+        movie_hdr.extend_from_slice(&0_u32.to_be_bytes());
+        movie_hdr.extend_from_slice(&1000_u32.to_be_bytes());
+        movie_hdr.extend_from_slice(&1000_u32.to_be_bytes());
+        movie_hdr.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
+        movie_hdr.extend_from_slice(&0x0100_u16.to_be_bytes());
+        movie_hdr.extend_from_slice(&[0_u8; 10]);
+        for value in identity_matrix {
+            movie_hdr.extend_from_slice(&value.to_be_bytes());
+        }
+        movie_hdr.extend_from_slice(&[0_u8; 24]);
+        movie_hdr.extend_from_slice(&2_u32.to_be_bytes());
+        let movie_hdr_box = mp4_full_box(*b"mvhd", 0, 0, &movie_hdr);
+
+        let mut track_hdr = Vec::new();
+        track_hdr.extend_from_slice(&0_u32.to_be_bytes());
+        track_hdr.extend_from_slice(&0_u32.to_be_bytes());
+        track_hdr.extend_from_slice(&1_u32.to_be_bytes());
+        track_hdr.extend_from_slice(&0_u32.to_be_bytes());
+        track_hdr.extend_from_slice(&1000_u32.to_be_bytes());
+        track_hdr.extend_from_slice(&[0_u8; 8]);
+        track_hdr.extend_from_slice(&0_u16.to_be_bytes());
+        track_hdr.extend_from_slice(&0_u16.to_be_bytes());
+        track_hdr.extend_from_slice(&0_u16.to_be_bytes());
+        track_hdr.extend_from_slice(&0_u16.to_be_bytes());
+        for value in identity_matrix {
+            track_hdr.extend_from_slice(&value.to_be_bytes());
+        }
+        track_hdr.extend_from_slice(&(16_u32 << 16).to_be_bytes());
+        track_hdr.extend_from_slice(&(16_u32 << 16).to_be_bytes());
+        let track_hdr_box = mp4_full_box(*b"tkhd", 0, 0x0003, &track_hdr);
+
+        let mut media_hdr = Vec::new();
+        media_hdr.extend_from_slice(&0_u32.to_be_bytes());
+        media_hdr.extend_from_slice(&0_u32.to_be_bytes());
+        media_hdr.extend_from_slice(&1000_u32.to_be_bytes());
+        media_hdr.extend_from_slice(&1000_u32.to_be_bytes());
+        media_hdr.extend_from_slice(&0x55C4_u16.to_be_bytes());
+        media_hdr.extend_from_slice(&0_u16.to_be_bytes());
+        let media_hdr_box = mp4_full_box(*b"mdhd", 0, 0, &media_hdr);
+
+        let mut handler = Vec::new();
+        handler.extend_from_slice(&0_u32.to_be_bytes());
+        handler.extend_from_slice(b"vide");
+        handler.extend_from_slice(&[0_u8; 12]);
+        handler.extend_from_slice(b"VideoHandler\0");
+        let handler_box = mp4_full_box(*b"hdlr", 0, 0, &handler);
+
+        let vmhd = mp4_full_box(*b"vmhd", 0, 1, &[0_u8; 8]);
+        let url_box = mp4_full_box(*b"url ", 0, 1, &[]);
+        let mut dref_body = Vec::new();
+        dref_body.extend_from_slice(&1_u32.to_be_bytes());
+        dref_body.extend_from_slice(&url_box);
+        let dinf = mp4_box(*b"dinf", &mp4_full_box(*b"dref", 0, 0, &dref_body));
+        let stbl = mp4_sample_table(sps, pps, sample_len, mdat_data_offset);
+
+        let mut minf_body = Vec::new();
+        minf_body.extend_from_slice(&vmhd);
+        minf_body.extend_from_slice(&dinf);
+        minf_body.extend_from_slice(&stbl);
+        let minf = mp4_box(*b"minf", &minf_body);
+
+        let mut mdia_body = Vec::new();
+        mdia_body.extend_from_slice(&media_hdr_box);
+        mdia_body.extend_from_slice(&handler_box);
+        mdia_body.extend_from_slice(&minf);
+        let mdia = mp4_box(*b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&track_hdr_box);
+        trak_body.extend_from_slice(&mdia);
+        let trak = mp4_box(*b"trak", &trak_body);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&movie_hdr_box);
+        moov_body.extend_from_slice(&trak);
+        mp4_box(*b"moov", &moov_body)
+    }
+
+    /// Writes a minimal valid 16x16 H.264 Baseline (`avc1`, single `I_PCM`
+    /// IDR frame in solid green) ISO BMFF `.mp4` generated at run time so no
+    /// binary fixture sits in the repository.
+    #[cfg(feature = "video")]
+    fn write_test_video(path: &Path) {
+        // Constrained Baseline profile (0x42, 0xC0), Level 1.0 (0x0A), 1x1 MB (16x16).
+        let sps: &[u8] = &[0x67, 0x42, 0xC0, 0x0A, 0xFB, 0x88];
+        // Minimal CAVLC PPS (pps_id=0, sps_id=0, default QP).
+        let pps: &[u8] = &[0x68, 0xCE, 0x38, 0x80];
+
+        // Single IDR I-slice with one I_PCM macroblock (16x16 YUV 4:2:0 solid green:
+        // Y=145, Cb=54, Cr=34 — non-zero bytes avoid start-code emulation).
+        let mut idr_nal = Vec::with_capacity(5 + 256 + 64 + 64 + 1);
+        idr_nal.extend_from_slice(&[0x65, 0x88, 0x84, 0x08, 0x68]);
+        idr_nal.resize(5 + 256, 0x91);
+        idr_nal.resize(5 + 256 + 64, 0x36);
+        idr_nal.resize(5 + 256 + 64 + 64, 0x22);
+        idr_nal.push(0x80);
+
+        let mut sample = Vec::with_capacity(4 + idr_nal.len());
+        sample.extend_from_slice(
+            &u32::try_from(idr_nal.len())
+                .expect("IDR NAL fits in u32")
+                .to_be_bytes(),
+        );
+        sample.extend_from_slice(&idr_nal);
+
+        let mut ftyp_body = Vec::new();
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(&0x0000_0200_u32.to_be_bytes());
+        ftyp_body.extend_from_slice(b"isomiso2avc1mp41");
+        let ftyp = mp4_box(*b"ftyp", &ftyp_body);
+
+        let moov_size = mp4_moov(sps, pps, sample.len(), 0).len();
+        let mdat_data_offset =
+            u32::try_from(ftyp.len() + moov_size + 8).expect("MP4 mdat payload offset fits in u32");
+        let moov = mp4_moov(sps, pps, sample.len(), mdat_data_offset);
+        let mdat = mp4_box(*b"mdat", &sample);
+
+        let mut mp4 = Vec::with_capacity(ftyp.len() + moov.len() + mdat.len());
+        mp4.extend_from_slice(&ftyp);
+        mp4.extend_from_slice(&moov);
+        mp4.extend_from_slice(&mdat);
+        fs::write(path, mp4).expect("generated test MP4 writes");
     }
 
     /// A content-ledger run that must fail: an image run whose `view` owes

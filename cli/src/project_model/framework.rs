@@ -13,7 +13,7 @@ use crate::project_model::apple_targets::{APPLE_PLATFORMS, AppleDeploymentTarget
 use crate::project_model::facts::{Disk, Fact, Facts, InputFiles, Scope};
 use crate::self_update::cli_update_command;
 use crate::toolchain::{Host, git};
-use cargo_lock::{Dependency as LockedDependency, Lockfile};
+use cargo_lock::{Dependency as LockedDependency, Lockfile, package::GitReference};
 use cargo_toml::{Dependency, DependencyDetail, PatchSet};
 use eyre::{Result, WrapErr, bail, eyre};
 use serde::{Deserialize, Serialize};
@@ -38,6 +38,9 @@ pub enum FrameworkChannel {
     #[default]
     Stable,
 }
+
+/// The branch intra-ecosystem repositories consume each other through.
+const ECOSYSTEM_BRANCH: &str = "main";
 
 impl fmt::Display for FrameworkChannel {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -750,11 +753,7 @@ impl ResolvedFramework {
                 member.package
             )
         })?;
-        Ok(DependencyDetail {
-            git: Some(repository.to_owned()),
-            rev: Some(revision.to_owned()),
-            ..DependencyDetail::default()
-        })
+        Ok(self.generated_git_dependency(repository, revision))
     }
 
     /// The Gradle root inside the Hydrolysis host checkout the generated
@@ -972,8 +971,80 @@ impl ResolvedFramework {
         }
     }
 
+    /// The dependency detail a generated manifest receives for `dependency`.
+    ///
+    /// The selection itself keeps exact revisions: they are what the channel
+    /// resolved, what foreign locks are fetched through, and what the
+    /// certified lock proves. Dev-channel manifests instead name the
+    /// ecosystem's shared `main` branch for repositories owned by the
+    /// framework's own GitHub organization, because the split repositories
+    /// consume the framework through that branch and
+    /// Cargo cannot unify it with an exact-`rev` source. Exactness in the
+    /// consuming project comes from its committed lockfile. Nightly and
+    /// stable keep the exact revision in the manifest itself.
+    fn generated_dependency_detail(&self, dependency: &DependencyDetail) -> DependencyDetail {
+        let mut generated = dependency.clone();
+        let Source::Dev {
+            repository: framework_repository,
+            ..
+        } = &self.source
+        else {
+            return generated;
+        };
+        let Some(git) = generated.git.as_deref() else {
+            return generated;
+        };
+        if generated.rev.is_none() || !same_github_owner(git, framework_repository) {
+            return generated;
+        }
+        generated.rev = None;
+        generated.branch = Some(ECOSYSTEM_BRANCH.to_owned());
+        generated
+    }
+
+    /// The patch dependency a generated manifest receives for `dependency`.
+    fn generated_patch_dependency(&self, dependency: &Dependency) -> Dependency {
+        match dependency {
+            Dependency::Detailed(detail) => {
+                Dependency::Detailed(Box::new(self.generated_dependency_detail(detail)))
+            }
+            Dependency::Simple(_) | Dependency::Inherited(_) => dependency.clone(),
+        }
+    }
+
+    /// The `[patch]` tables generated manifests receive.
+    fn generated_patches(&self) -> PatchSet {
+        self.patches
+            .iter()
+            .map(|(source, dependencies)| {
+                (
+                    source.clone(),
+                    dependencies
+                        .iter()
+                        .map(|(name, dependency)| {
+                            (name.clone(), self.generated_patch_dependency(dependency))
+                        })
+                        .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// The dependency generated crates receive for a framework git source.
+    pub(crate) fn generated_git_dependency(
+        &self,
+        repository: &str,
+        revision: &str,
+    ) -> DependencyDetail {
+        self.generated_dependency_detail(&DependencyDetail {
+            git: Some(repository.to_owned()),
+            rev: Some(revision.to_owned()),
+            ..DependencyDetail::default()
+        })
+    }
+
     pub(crate) fn patches(&self) -> PatchSet {
-        self.patches.clone()
+        self.generated_patches()
     }
 
     /// Rewrite a project manifest's dependencies and `[patch]` tables for this
@@ -1011,7 +1082,8 @@ impl ResolvedFramework {
                 }
             }
         }
-        rewrite_patch_tables(document, previous_patches, &self.patches)
+        let patches = self.patches();
+        rewrite_patch_tables(document, previous_patches, &patches)
     }
 
     fn update_dependencies(
@@ -1078,7 +1150,7 @@ impl ResolvedFramework {
             }
             if scaffolded {
                 let source = toml_edit::ser::to_document(&self.dependency(&package))?;
-                for key in ["version", "git", "rev"] {
+                for key in ["version", "git", "rev", "branch", "tag"] {
                     if let Some(value) = source.get(key) {
                         table.insert(key, value.clone());
                     }
@@ -1214,7 +1286,10 @@ impl ResolvedFramework {
                 ..
             } => (repository, revision),
         };
-        let source = format!("git+{repository}?rev={revision}#{revision}");
+        let channel = self
+            .channel()
+            .expect("stable and local selections return early");
+        let source = generated_git_source(channel, repository, revision, repository);
         let locked = self.cargo_lock(contents)?;
         let allowed = self.allowed_packages(&locked.packages);
         let packages: BTreeMap<_, _> = metadata
@@ -1572,10 +1647,11 @@ impl ResolvedFramework {
         // (#2073). The seed runs inside the scope a failure restores: a
         // seed that failed mid-write still owes the lock and stamp it
         // found their restore.
-        let seeded = crate::templates::seed_lockfile(
+        let seeded = crate::templates::seed_lockfile_for_features(
             &workspace_root,
             &project_lockfile,
             canonical_lock.as_ref(),
+            features,
         )
         .await
         .map_err(eyre::Report::from);
@@ -1816,7 +1892,11 @@ impl ResolvedFramework {
             return Err(self.lock_mismatch_error(revision, expected, &found));
         }
         let mut lock: Lockfile = std::str::from_utf8(contents)?.parse()?;
-        annotate_workspace_lock(&mut lock, repository, revision)?;
+        let channel = self
+            .channel()
+            .expect("stable and local selections return before workspace annotation");
+        let reference = generated_git_reference(channel, repository, revision, repository);
+        annotate_workspace_lock(&mut lock, repository, revision, &reference)?;
         Ok(lock)
     }
 
@@ -1857,8 +1937,11 @@ impl ResolvedFramework {
         let Some((repository, revision)) = self.git_source() else {
             return packages.into_iter().map(LockedPackage::from).collect();
         };
-        let framework_source = format!("git+{repository}?rev={revision}#{revision}");
-        // Crate name → the `git+<repo>?rev=<rev>` source its patch pins it to.
+        let channel = self
+            .channel()
+            .expect("`git_source` names only dev and nightly selections");
+        let framework_source = generated_git_source(channel, repository, revision, repository);
+        // Crate name → the source its patch resolves to in a generated manifest.
         let pinned: BTreeMap<&str, String> = self
             .patches
             .values()
@@ -1868,7 +1951,10 @@ impl ResolvedFramework {
                     return None;
                 };
                 let (git, rev) = detail.git.as_deref().zip(detail.rev.as_deref())?;
-                Some((name.as_str(), format!("git+{git}?rev={rev}#{rev}")))
+                Some((
+                    name.as_str(),
+                    generated_git_source(channel, git, rev, repository),
+                ))
             })
             .collect();
         for package in packages {
@@ -1916,9 +2002,20 @@ impl ResolvedFramework {
             let Ok(source) = source.parse::<cargo_lock::SourceId>() else {
                 return false;
             };
-            let declared = cargo_lock::package::GitReference::Rev(rev.clone());
+            let framework_repository = match &self.source {
+                Source::Dev { repository, .. } | Source::Nightly { repository, .. } => {
+                    repository.as_str()
+                }
+                Source::Stable { release, .. } => release
+                    .as_ref()
+                    .map_or(git.as_str(), |release| release.repository.as_str()),
+                Source::Local { .. } => git.as_str(),
+            };
+            let channel = self.channel().unwrap_or(FrameworkChannel::Stable);
+            let declared = generated_git_reference(channel, git, rev, framework_repository);
             return source.is_git()
                 && source.git_reference() == Some(&declared)
+                && source.precise() == Some(rev.as_str())
                 && canonical_git_url(source.url().as_str()) == canonical_git_url(git);
         }
         source.as_str() == "registry+https://github.com/rust-lang/crates.io-index"
@@ -1948,7 +2045,9 @@ impl ResolvedFramework {
                     ..Default::default()
                 }
             }
-            Source::Dev { .. } | Source::Nightly { .. } => self.packages[name].clone(),
+            Source::Dev { .. } | Source::Nightly { .. } => {
+                self.generated_dependency_detail(&self.packages[name])
+            }
             Source::Local { .. } => {
                 unreachable!("a local checkout resolves framework crates by path")
             }
@@ -2110,7 +2209,8 @@ impl ResolvedFramework {
                 patch_framework_members(&mut patches, &lock, repository, revision);
                 let packages = resolve_packages(&scaffold, &lock, repository, revision)?;
 
-                let foreign = foreign_locked_packages(host, &lock, &packages, repository).await?;
+                let foreign =
+                    foreign_locked_packages(host, &lock, &packages, repository, channel).await?;
                 let lockfile = merge_foreign_lock(&lock, lock_bytes, foreign, &mut source);
                 (packages, patches, Some(lockfile))
             }
@@ -3396,10 +3496,9 @@ fn resolve_packages(
                 // Whatever form the framework's pin takes — a `rev`, a
                 // `branch` a `[patch]` follows upstream, a `tag`, or the
                 // repository's head — the lock records the commit it
-                // resolved to, and that precise commit is the immutable
-                // revision a scaffolded project pins. The requirement is
-                // written `rev` so the generated manifest never carries a
-                // moving target.
+                // resolved to, and that precise commit is the resolution the
+                // channel certifies. Dev later emits the ecosystem branch in
+                // generated manifests; nightly emits this exact `rev`.
                 let Some(revision) = source.precise() else {
                     bail!("framework package {name}'s git source records no resolved commit");
                 };
@@ -4516,7 +4615,8 @@ async fn stable_canonical_lock(
             )
         })
         .collect();
-    let foreign = foreign_locked_packages(host, lock, &pins, repository).await?;
+    let foreign =
+        foreign_locked_packages(host, lock, &pins, repository, FrameworkChannel::Stable).await?;
     let lockfile = merge_foreign_lock(lock, lock_bytes, foreign, source);
     if let Source::Stable { lock_sha256, .. } = source {
         *lock_sha256 = Some(hex::encode(Sha256::digest(&lockfile)));
@@ -4612,9 +4712,14 @@ fn patch_framework_members(
 /// workspace resolves from: every source-less package is a member built from
 /// `repository` at `revision`, and a dependency edge naming one points at that
 /// same source.
-fn annotate_workspace_lock(lock: &mut Lockfile, repository: &str, revision: &str) -> Result<()> {
-    let source =
-        format!("git+{repository}?rev={revision}#{revision}").parse::<cargo_lock::SourceId>()?;
+fn annotate_workspace_lock(
+    lock: &mut Lockfile,
+    repository: &str,
+    revision: &str,
+    reference: &GitReference,
+) -> Result<()> {
+    let source = git_source_with_reference(repository, reference, revision)
+        .parse::<cargo_lock::SourceId>()?;
     annotate_member_sources(lock, |_| source.clone());
     Ok(())
 }
@@ -4699,6 +4804,7 @@ async fn foreign_locked_packages(
     framework_lock: &Lockfile,
     packages: &BTreeMap<String, DependencyDetail>,
     repository: &str,
+    channel: FrameworkChannel,
 ) -> Result<Vec<cargo_lock::Package>> {
     let member_names: BTreeSet<&str> = framework_lock
         .packages
@@ -4738,7 +4844,8 @@ async fn foreign_locked_packages(
             continue;
         };
         let mut lock: Lockfile = std::str::from_utf8(&bytes)?.parse()?;
-        annotate_workspace_lock(&mut lock, &git, &revision)?;
+        let reference = generated_git_reference(channel, &git, &revision, repository);
+        annotate_workspace_lock(&mut lock, &git, &revision, &reference)?;
         for package in lock.packages {
             if member_names.contains(package.name.as_str()) {
                 continue;
@@ -4763,6 +4870,61 @@ async fn foreign_locked_packages(
         }
     }
     Ok(foreign)
+}
+
+/// The GitHub owner `repository` belongs to, in the canonical URL spelling.
+fn github_owner(repository: &str) -> Option<&str> {
+    let slug = canonical_git_url(repository).strip_prefix("https://github.com/")?;
+    let (owner, name) = slug.split_once('/')?;
+    (!owner.is_empty() && !name.is_empty()).then_some(owner)
+}
+
+/// Whether two GitHub repositories belong to one owner — the boundary of the
+/// ecosystem whose repositories consume each other through `main`.
+fn same_github_owner(repository: &str, framework_repository: &str) -> bool {
+    github_owner(repository)
+        .zip(github_owner(framework_repository))
+        .is_some_and(|(repository_owner, framework_owner)| repository_owner == framework_owner)
+}
+
+/// The git reference a generated manifest uses for a pin the channel
+/// resolved exactly. Dev writes the ecosystem branch for repositories in the
+/// framework owner's ecosystem; every other channel and repository keeps the
+/// exact revision.
+fn generated_git_reference(
+    channel: FrameworkChannel,
+    repository: &str,
+    revision: &str,
+    framework_repository: &str,
+) -> GitReference {
+    if channel == FrameworkChannel::Dev && same_github_owner(repository, framework_repository) {
+        GitReference::Branch(ECOSYSTEM_BRANCH.to_owned())
+    } else {
+        GitReference::Rev(revision.to_owned())
+    }
+}
+
+/// The Cargo source identity of `repository` at `reference`, resolved to
+/// `precise`.
+fn git_source_with_reference(repository: &str, reference: &GitReference, precise: &str) -> String {
+    let query = match reference {
+        GitReference::Branch(branch) => format!("branch={branch}"),
+        GitReference::Tag(tag) => format!("tag={tag}"),
+        GitReference::Rev(revision) => format!("rev={revision}"),
+    };
+    format!("git+{repository}?{query}#{precise}")
+}
+
+/// The Cargo source identity a generated manifest resolving `repository` at
+/// `revision` produces for `channel`.
+fn generated_git_source(
+    channel: FrameworkChannel,
+    repository: &str,
+    revision: &str,
+    framework_repository: &str,
+) -> String {
+    let reference = generated_git_reference(channel, repository, revision, framework_repository);
+    git_source_with_reference(repository, &reference, revision)
 }
 
 /// A git URL in the spelling Cargo canonicalizes sources to: the query,
@@ -6211,9 +6373,9 @@ mod tests {
     fn a_branch_pinned_scaffold_package_resolves_its_locked_commit() {
         // A `[patch]` following a moving branch — `hydrolysis-m3`'s
         // `branch = "dev"` while its split surfaces stabilize — locks a
-        // `?branch=dev#<commit>` source. The scaffold pins the precise
-        // commit the lock records, never the branch: a generated manifest
-        // carries no moving target.
+        // `?branch=dev#<commit>` source. The selection records the precise
+        // commit the lock records; whether a generated manifest names a
+        // branch or a revision is the channel's emission decision below.
         let m3_commit = "0add1da1efe14f4b42349de93c687df033ec258e";
         let m3_source =
             format!("git+https://github.com/water-rs/hydrolysis-m3?branch=dev#{m3_commit}");
@@ -6239,6 +6401,80 @@ mod tests {
             Some("https://github.com/water-rs/hydrolysis-m3")
         );
         assert_eq!(m3.rev.as_deref(), Some(m3_commit));
+    }
+
+    #[test]
+    fn dev_emits_main_while_the_selection_keeps_exact_revisions() {
+        let mut framework = dev_framework();
+        let revision = "a".repeat(40);
+        let pin = || {
+            toml::from_str::<toml::Value>(&format!(
+                "git = \"{}\"\nrev = \"{revision}\"",
+                framework_repository()
+            ))
+            .unwrap()
+            .try_into::<Dependency>()
+            .unwrap()
+        };
+        framework
+            .patches
+            .entry("crates-io".into())
+            .or_default()
+            .insert("waterui-core".into(), pin());
+
+        let waterui = framework.dependency("waterui");
+        assert_eq!(waterui.branch.as_deref(), Some("main"));
+        assert_eq!(waterui.rev, None);
+        let gtk = framework.dependency("waterui-gtk");
+        assert_eq!(gtk.branch.as_deref(), Some("main"));
+        assert_eq!(gtk.rev, None);
+        let Dependency::Detailed(patch) = &framework.patches()["crates-io"]["waterui-core"] else {
+            panic!("the patch is detailed");
+        };
+        assert_eq!(patch.branch.as_deref(), Some("main"));
+        assert_eq!(patch.rev, None);
+
+        let mut document: toml_edit::DocumentMut =
+            "[dependencies]\nwaterui = \"0.3\"\n".parse().unwrap();
+        framework
+            .update_manifest(&mut document, &PatchSet::default())
+            .unwrap();
+        let written = &document["dependencies"]["waterui"];
+        assert_eq!(written["branch"].as_str(), Some("main"));
+        assert!(written.get("rev").is_none());
+        let written_patch = &document["patch"]["crates-io"]["waterui-core"];
+        assert_eq!(written_patch["branch"].as_str(), Some("main"));
+        assert!(written_patch.get("rev").is_none());
+
+        // Emission is the only moving part: the resolved selection, including
+        // the serialized Water.toml record, keeps exact commits.
+        assert_eq!(
+            framework.packages["waterui"].rev.as_deref(),
+            Some(revision.as_str())
+        );
+        let Dependency::Detailed(stored_patch) = &framework.patches["crates-io"]["waterui-core"]
+        else {
+            panic!("the stored patch is detailed");
+        };
+        assert_eq!(stored_patch.rev.as_deref(), Some(revision.as_str()));
+        let persisted = toml::to_string(&framework).unwrap();
+        let persisted: ResolvedFramework = toml::from_str(&persisted).unwrap();
+        let Source::Dev {
+            revision: stored_revision,
+            ..
+        } = &persisted.source
+        else {
+            panic!("the fixture is a dev selection");
+        };
+        assert_eq!(stored_revision, &revision);
+        assert_eq!(
+            persisted.packages["waterui"].rev.as_deref(),
+            Some(revision.as_str())
+        );
+
+        let nightly = nightly_framework().dependency("waterui");
+        assert_eq!(nightly.rev.as_deref(), Some(revision.as_str()));
+        assert_eq!(nightly.branch, None);
     }
 
     #[test]
@@ -6317,9 +6553,15 @@ mod tests {
                 let dependency = framework.dependency(name);
                 assert!(
                     dependency.git.is_some(),
-                    "{name} must keep its declared git pin"
+                    "{name} must keep its declared git source"
                 );
-                assert_eq!(dependency.rev.as_deref().map(str::len), Some(40));
+                if framework.channel() == Some(FrameworkChannel::Dev) {
+                    assert_eq!(dependency.branch.as_deref(), Some("main"));
+                    assert_eq!(dependency.rev, None);
+                } else {
+                    assert_eq!(dependency.rev.as_deref().map(str::len), Some(40));
+                    assert_eq!(dependency.branch, None);
+                }
             }
         }
     }
@@ -7402,7 +7644,8 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
     /// The Git member every channel emits — the framework repository at the
     /// selected revision; `stable` resolves the certified release's
     /// provenance — and never a backend repository of its own. `hydrolysis`
-    /// resolves through the same shared `member_source` (#1635).
+    /// resolves through the same shared `member_source` (#1635). Dev emits
+    /// the ecosystem branch while the selection keeps the exact revision.
     #[test]
     fn member_sources_pin_the_framework_source_on_every_channel() {
         let repository = framework_repository();
@@ -7411,7 +7654,13 @@ rev = "d68d9e9825bcd1ffee762323881c13a2e7a3f639""#,
             for member in [APPLE_BACKEND, HYDROLYSIS] {
                 let detail = framework.member_source(member).unwrap();
                 assert_eq!(detail.git.as_deref(), Some(repository));
-                assert_eq!(detail.rev.as_deref(), Some(revision.as_str()));
+                if framework.channel() == Some(FrameworkChannel::Dev) {
+                    assert_eq!(detail.branch.as_deref(), Some("main"));
+                    assert_eq!(detail.rev, None);
+                } else {
+                    assert_eq!(detail.rev.as_deref(), Some(revision.as_str()));
+                    assert_eq!(detail.branch, None);
+                }
             }
         }
     }
