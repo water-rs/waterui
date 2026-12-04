@@ -15,7 +15,7 @@ use crate::renderer::chrome::LiveChrome;
 use crate::renderer::live_segmented::LiveSegmented;
 #[cfg(feature = "navigation")]
 use crate::renderer::live_tabs::LiveTabs;
-#[cfg(any(feature = "toggle", feature = "picker"))]
+#[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
 use crate::renderer::live_toggle::LiveToggle;
 use crate::theme::InteractionMotion;
 use kurbo::Point;
@@ -149,7 +149,7 @@ enum Steered {
     /// A button-like control's chrome.
     Chrome(Rc<LiveChrome>),
     /// A toggle's control.
-    #[cfg(any(feature = "toggle", feature = "picker"))]
+    #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
     Toggle(Rc<LiveToggle>),
     /// One segment of a segmented picker, by its index.
     #[cfg(feature = "picker")]
@@ -163,7 +163,7 @@ impl Steered {
     fn set_flag(&self, flag: InteractionState, on: bool) {
         match self {
             Self::Chrome(chrome) => chrome.set_flag(flag, on),
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Self::Toggle(toggle) => toggle.set_flag(flag, on),
             #[cfg(feature = "picker")]
             Self::Segment(picker, index) => picker.set_flag(*index, flag, on),
@@ -178,7 +178,7 @@ impl Steered {
                 chrome.begin_wave(index, origin, at);
                 chrome.set_flag(InteractionState::PRESSED, true);
             }
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Self::Toggle(toggle) => {
                 toggle.begin_wave(origin);
                 toggle.set_flag(InteractionState::PRESSED, true);
@@ -198,7 +198,7 @@ impl Steered {
             #[cfg(feature = "navigation")]
             Self::Tab(tabs, item) => tabs.move_press(*item, point, at),
             // A toggle's parts follow the pressed flag and its drag.
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Self::Toggle(_) => {}
         }
     }
@@ -212,7 +212,7 @@ impl Steered {
             Self::Tab(tabs, item) => tabs.fade_wave(*item, index),
             // A toggle's parts draw their own press feedback from the
             // pressed flag.
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Self::Toggle(_) => {}
         }
     }
@@ -224,7 +224,7 @@ impl Steered {
             Self::Segment(picker, segment) => picker.clear_waves(*segment),
             #[cfg(feature = "navigation")]
             Self::Tab(tabs, item) => tabs.clear_waves(*item),
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Self::Toggle(_) => {}
         }
     }
@@ -266,7 +266,7 @@ impl InteractionLayerHandles {
 
     /// Steers the toggle control `toggle` from this widget's interaction
     /// changes.
-    #[cfg(any(feature = "toggle", feature = "picker"))]
+    #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
     pub(crate) fn attach_live_toggle(&self, toggle: Rc<LiveToggle>) {
         *self.live.borrow_mut() = Some(Steered::Toggle(toggle));
     }
@@ -306,7 +306,7 @@ impl InteractionLayerHandles {
             Steered::Chrome(chrome) => Some(Rc::clone(chrome)),
             #[cfg(feature = "navigation")]
             Steered::Tab(..) => None,
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Steered::Toggle(_) => None,
             #[cfg(feature = "picker")]
             Steered::Segment(..) => None,
@@ -315,7 +315,7 @@ impl InteractionLayerHandles {
 
     /// The attached live toggle control, if any.
     #[cfg(test)]
-    #[cfg(any(feature = "toggle", feature = "picker"))]
+    #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
     pub(crate) fn live_toggle(&self) -> Option<Rc<LiveToggle>> {
         match self.live.borrow().as_ref()? {
             Steered::Toggle(toggle) => Some(Rc::clone(toggle)),
@@ -336,7 +336,7 @@ impl InteractionLayerHandles {
             Steered::Chrome(_) => None,
             #[cfg(feature = "navigation")]
             Steered::Tab(..) => None,
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Steered::Toggle(_) => None,
         }
     }
@@ -348,7 +348,7 @@ impl InteractionLayerHandles {
         match self.live.borrow().as_ref()? {
             Steered::Tab(tabs, _) => Some(Rc::clone(tabs)),
             Steered::Chrome(_) => None,
-            #[cfg(any(feature = "toggle", feature = "picker"))]
+            #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
             Steered::Toggle(_) => None,
             #[cfg(feature = "picker")]
             Steered::Segment(..) => None,

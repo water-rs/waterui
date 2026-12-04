@@ -158,11 +158,13 @@ use cherenkov_record::Paint;
 use executor_core::spawn_local;
 use nami::{Binding, Signal};
 use waterkit_clipboard::Clipboard;
+#[cfg(feature = "accessibility")]
+use waterui_accessibility::LiveRegion;
 use waterui_accessibility::{
     AccessibilityAdjustable, AccessibilityChildren, AccessibilityCustomActions,
     AccessibilityGeometry, AccessibilityHidden, AccessibilityHint, AccessibilityIdentifier,
     AccessibilityLabel, AccessibilityLiveRegion, AccessibilityRole, AccessibilityState,
-    AccessibilityStateSignal, AccessibilityValue, LiveRegion,
+    AccessibilityStateSignal, AccessibilityValue,
 };
 use waterui_animation::animation::Animation;
 #[cfg(feature = "navigation")]
@@ -275,11 +277,22 @@ const ROTATION_ANIMATION_KEY: usize = 0x0100_0004;
 const OFFSET_X_ANIMATION_KEY: usize = 0x0100_0005;
 const OFFSET_Y_ANIMATION_KEY: usize = 0x0100_0006;
 
+#[cfg(all(
+    feature = "accessibility",
+    any(
+        feature = "slider",
+        feature = "text-field",
+        feature = "secure-field",
+        feature = "date-picker",
+        feature = "color-picker",
+        hydrolysis_canvas
+    )
+))]
+pub use accessibility::strip_control_accessibility_env;
 #[cfg(feature = "accessibility")]
 pub use accessibility::{
     AccessibilityActionTarget, AccessibilityActivation, NodePlacement,
     ScopedAccessibilitySemantics, accessibility_container_child_environment,
-    strip_control_accessibility_env,
 };
 /// Environment for an internal label or accessory sub-view owned by a control
 /// that already emits its own accessibility node, stripping control-scoped
