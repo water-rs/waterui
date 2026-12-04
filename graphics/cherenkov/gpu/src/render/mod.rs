@@ -7667,8 +7667,14 @@ impl GpuRenderer {
     /// Per-surface coverage routing options for a lowering batch.
     fn batch_coverage_options(&self, surfaces: usize) -> CoverageOptions {
         let (limit, route) = self.coverage_options();
-        let surfaces = u64::try_from(surfaces.max(1)).expect("surface count fits u64");
-        let arena_limit = limit.map_or(0, |limit| (limit.words() / surfaces) * 4);
+        let arena_limit = limit.map_or(0, |limit| {
+            let words = if surfaces <= 1 {
+                limit.words()
+            } else {
+                limit.words() / u64::try_from(surfaces).expect("surface count fits u64")
+            };
+            words * 4
+        });
         CoverageOptions {
             limit,
             route,
@@ -8361,8 +8367,10 @@ impl GpuRenderer {
             let _ = lowering.preparation.insert(preparation);
             lowering.coverage_route = coverage_options.route;
             lowering.set_gpu_arena_limit(coverage_options.arena_limit);
-            lowering.pending = std::mem::take(&mut lowered.pending);
-            lowering.sync_pending_gpu_arena();
+            if !lowered.pending.is_empty() {
+                lowering.pending = std::mem::take(&mut lowered.pending);
+                lowering.sync_pending_gpu_arena();
+            }
             let result = lowering
                 .prepare(&mut layers, &glyphs, resources.text)
                 .and_then(|pictures| {

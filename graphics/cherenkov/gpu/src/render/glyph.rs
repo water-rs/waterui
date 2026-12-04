@@ -3123,6 +3123,8 @@ pub struct GpuDraw {
     pub clip: [f32; 4],
     /// Encoded geometry and its storage bounds in the generation frame.
     pub path: crate::render::path::GpuPath,
+    /// Aligned coverage-arena bytes allocated for `path.bound`.
+    pub arena_bytes: u64,
 }
 
 impl GpuDraw {
@@ -3140,6 +3142,7 @@ impl GpuDraw {
         surface: (u32, u32),
     ) -> Self {
         let placed = DrawPlacement::new(content, raster, device.bound, surface);
+        let arena_bytes = super::gpu_cov::block_bytes(&placed.bound);
         Self {
             key: placed.key,
             shift: placed.shift,
@@ -3147,6 +3150,7 @@ impl GpuDraw {
             raster: placed.raster,
             clip: placed.clip,
             path: device.with_bound(placed.bound),
+            arena_bytes,
         }
     }
 
@@ -3164,6 +3168,7 @@ impl GpuDraw {
         self.shift = placed.shift;
         self.raster = placed.raster;
         self.clip = placed.clip;
+        self.arena_bytes = super::gpu_cov::block_bytes(&placed.bound);
         self.path.bound = placed.bound;
     }
 }

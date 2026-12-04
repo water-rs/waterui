@@ -2381,14 +2381,14 @@ impl<'a> Lowering<'a> {
     }
 
     /// Accounts for any pre-populated GPU draws carried into `self.pending`.
+    #[cold]
+    #[inline(never)]
     pub(crate) fn sync_pending_gpu_arena(&mut self) {
         self.gpu_arena_bytes = self
             .pending
             .iter()
             .filter_map(|raster| match raster {
-                PendingRaster::GpuPath { draw, .. } => {
-                    Some(super::gpu_cov::block_bytes(&draw.path.bound))
-                }
+                PendingRaster::GpuPath { draw, .. } => Some(draw.arena_bytes),
                 _ => None,
             })
             .fold(0_u64, u64::saturating_add);
@@ -6005,14 +6005,25 @@ impl<'a> Lowering<'a> {
 
     /// Whether a retained emission's optional GPU draw still fits this pass's
     /// cumulative automatic arena limit.
+    #[inline]
     fn retained_gpu_fits(&self, draw: Option<&glyph::GpuDraw>) -> bool {
         self.coverage_route != path::CoverageRoute::Automatic
-            || draw.is_none_or(|draw| self.gpu_arena_fits(&draw.path.bound, Some(draw.key)))
+            || draw.is_none_or(|draw| self.gpu_arena_bytes_fit(draw.arena_bytes, Some(draw.key)))
     }
 
     /// Automatic-route admission including this pass's cumulative arena cap.
     fn automatic_gpu_fits(&self, path: &path::GpuPath, bound: &path::GpuBound) -> bool {
         self.automatic_gpu(path, bound) && self.gpu_arena_fits(bound, None)
+    }
+
+    /// Whether admitting `needed` coverage-arena bytes (with optional known
+    /// `key`) stays within this pass's cumulative device arena limit.
+    #[inline]
+    fn gpu_arena_bytes_fit(&self, needed: u64, key: Option<path::CoverageKey>) -> bool {
+        if self.gpu_arena_bytes.saturating_add(needed) <= self.gpu_arena_limit {
+            return true;
+        }
+        self.gpu_arena_fits_slow(needed, key)
     }
 
     /// Whether admitting a GPU coverage block at `bound` (with optional known
@@ -6022,11 +6033,7 @@ impl<'a> Lowering<'a> {
     /// only when the conservative sum would cross the limit does it deduplicate
     /// keys already queued in `self.pending` (water-rs/waterui#5450).
     fn gpu_arena_fits(&self, bound: &path::GpuBound, key: Option<path::CoverageKey>) -> bool {
-        let needed = super::gpu_cov::block_bytes(bound);
-        if self.gpu_arena_bytes.saturating_add(needed) <= self.gpu_arena_limit {
-            return true;
-        }
-        self.gpu_arena_fits_slow(needed, key)
+        self.gpu_arena_bytes_fit(super::gpu_cov::block_bytes(bound), key)
     }
 
     #[cold]
@@ -6042,8 +6049,7 @@ impl<'a> Lowering<'a> {
                 return true;
             }
             if seen.insert(draw.key) {
-                unique_bytes =
-                    unique_bytes.saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+                unique_bytes = unique_bytes.saturating_add(draw.arena_bytes);
             }
         }
         unique_bytes.saturating_add(needed) <= self.gpu_arena_limit
@@ -6193,9 +6199,7 @@ impl<'a> Lowering<'a> {
         if Self::leaf_gpu_draw(&self.pending[first_pending..]).is_some()
             && let Some(PendingRaster::GpuPath { draw, .. }) = self.pending.pop()
         {
-            self.gpu_arena_bytes = self
-                .gpu_arena_bytes
-                .saturating_sub(super::gpu_cov::block_bytes(&draw.path.bound));
+            self.gpu_arena_bytes = self.gpu_arena_bytes.saturating_sub(draw.arena_bytes);
         }
         self.compose(
             cache.data.as_ref().expect("realized leaf has data"),
@@ -7322,9 +7326,7 @@ impl<'a> Lowering<'a> {
             open.seg_start = index + 1;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
-        self.gpu_arena_bytes = self
-            .gpu_arena_bytes
-            .saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+        self.gpu_arena_bytes = self.gpu_arena_bytes.saturating_add(draw.arena_bytes);
         self.pending.push(PendingRaster::GpuPath {
             draw,
             retain: !matches!(self.root_target, Target::Projected(key) if key.picture.is_some()),
