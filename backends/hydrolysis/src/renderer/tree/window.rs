@@ -696,6 +696,15 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         }
     }
 
+    /// Whether the retained window tree has any `ExternalFrame` or `GpuContent`
+    /// leaf whose engine output or producer has not been mounted yet.
+    #[cfg(hydrolysis_gpu_painter)]
+    pub(crate) fn has_unmounted_gpu_leaves(&self) -> bool {
+        self.render_tree
+            .as_ref()
+            .is_some_and(RenderNode::has_unmounted_gpu_leaves)
+    }
+
     /// Build the window render tree from `content`, lay it out at `bounds`, and
     /// flush it into the scene — the render-tree analogue of
     /// `HydrolysisRenderer::capture_window_scene`. The built tree is retained in

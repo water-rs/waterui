@@ -702,6 +702,7 @@ shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
 waterui-core = { path = "core" }
 waterui-accessibility = { path = "components/foundation/accessibility" }
 waterui-animation = { path = "components/foundation/animation" }
+waterui-capture = { path = "components/foundation/capture" }
 waterui-interaction = { path = "components/foundation/interaction" }
 waterui-graphics = { path = "components/visual/graphics" }
 waterui-layout = { path = "components/foundation/layout" }

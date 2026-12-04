@@ -306,6 +306,25 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         }
     }
 
+    /// Whether this subtree contains an `ExternalFrame` or `GpuContent` leaf
+    /// whose engine output or producer has not been mounted yet.
+    #[cfg(hydrolysis_gpu_painter)]
+    pub(crate) fn has_unmounted_gpu_leaves(&self) -> bool {
+        match self {
+            Self::ExternalFrame(node) => node.runtime.borrow().receiver.is_none(),
+            Self::GpuContent(node) => node.runtime.borrow().producer.is_none(),
+            _ => {
+                let mut found = false;
+                self.for_each_child(&mut |_, child| {
+                    if !found && child.has_unmounted_gpu_leaves() {
+                        found = true;
+                    }
+                });
+                found
+            }
+        }
+    }
+
     /// Visits this node's direct structural children in paint order: the
     /// subview nodes it owns inside the render tree (not widget-owned
     /// `RetainedSubview`s, which attach to their owner's cell at

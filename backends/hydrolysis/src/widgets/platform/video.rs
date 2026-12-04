@@ -21,7 +21,9 @@ use std::rc::{Rc, Weak};
 use nami::watcher::BoxWatcherGuard;
 use nami::{Binding, Computed, Signal};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
-use waterui_core::{Native, OneOf3, View, contract_violation};
+use waterui_capture::ContentLedger;
+use waterui_capture::content_ledger::OwedContent;
+use waterui_core::{Environment, Native, OneOf3, View, contract_violation};
 use waterui_video::video::{
     AudioTrackSelection, BoundVideoEventHandler, ContentMode, NativeVideoConfig,
     NativeVideoPlayerConfig, PlaybackConfiguration, PlaybackOutputPath, PlaybackPowerPolicy,
@@ -30,7 +32,7 @@ use waterui_video::video::{
 };
 use waterui_video::{
     Delivery, LiveWindow, MediaItem, PlaybackMetrics, PlaybackPhase, PlayerController, RepeatMode,
-    Volume, fit_video,
+    Video, VideoPlayer, Volume, fit_video,
 };
 use web_sys::{HtmlElement, HtmlTrackElement, HtmlVideoElement, TextTrackMode};
 
@@ -44,35 +46,41 @@ const HLS_MIME: &str = "application/vnd.apple.mpegurl";
 /// to the environment the view was realized in.
 type BoundPlayback = PlaybackConfiguration<Option<BoundVideoEventHandler>>;
 
+/// Why the browser's `<video>` element failed to decode or load its source.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct WebVideoLoadError(String);
+
 /// The `Video` realization.
-pub fn video(config: NativeVideoConfig) -> impl View {
+pub fn video(config: NativeVideoConfig, env: &Environment) -> impl View {
     let VideoConfig {
         playback,
         content_mode,
         projection,
     } = config;
-    leaf(playback, content_mode, &projection, false)
+    leaf::<Video>(playback, content_mode, &projection, false, env)
 }
 
 /// The `VideoPlayer` realization.
-pub fn video_player(config: NativeVideoPlayerConfig) -> impl View {
+pub fn video_player(config: NativeVideoPlayerConfig, env: &Environment) -> impl View {
     let VideoPlayerConfig {
         playback,
         content_mode,
         projection,
         show_controls,
     } = config;
-    leaf(playback, content_mode, &projection, show_controls)
+    leaf::<VideoPlayer>(playback, content_mode, &projection, show_controls, env)
 }
 
 /// One leaf: the element, the coordinator mirroring the playback contract
 /// into it, and the hosted view that places it.
-fn leaf(
+fn leaf<V: 'static>(
     playback: BoundPlayback,
     content_mode: Option<ContentMode>,
     projection: &VideoProjection,
     controls: bool,
-) -> impl View + use<> {
+    env: &Environment,
+) -> impl View + use<V> {
     // A configuration this realization cannot honour is a contract violation
     // by the app: it is reported and the video is not drawn.
     if projection.is_spherical() {
@@ -103,10 +111,17 @@ fn leaf(
         Some(ContentMode::Fill) => "cover",
         None => "fill",
     };
+    let owe_first_frame: fn(&Environment, String) -> Option<OwedContent> = ContentLedger::owe::<V>;
     let Some(element) = video_element(object_fit, controls) else {
+        let initial_url = playback.source.snapshot().source().to_string();
+        if let Some(owed) = owe_first_frame(env, initial_url) {
+            owed.fail(WebVideoLoadError(String::from(
+                "failed to create a <video> element",
+            )));
+        }
         return OneOf3::A(());
     };
-    let player = Player::new(element, playback);
+    let player = Player::new(element, playback, env, owe_first_frame);
     let aspect = player.aspect.clone().into();
     let natural_width = player.natural_width.clone().into();
     let hosted = Native::new(HostedView::new(VideoContent { player }));
@@ -229,10 +244,18 @@ struct Player {
     /// Hit-taking surfaces over the content painted above the element.
     shields: RefCell<Option<crate::platform::OcclusionShields>>,
     guards: RefCell<Vec<BoxWatcherGuard>>,
+    ledger_env: Environment,
+    owe_first_frame: fn(&Environment, String) -> Option<OwedContent>,
+    owed_first_frame: RefCell<Option<OwedContent>>,
 }
 
 impl Player {
-    fn new(element: HtmlVideoElement, playback: BoundPlayback) -> Rc<Self> {
+    fn new(
+        element: HtmlVideoElement,
+        playback: BoundPlayback,
+        env: &Environment,
+        owe_first_frame: fn(&Environment, String) -> Option<OwedContent>,
+    ) -> Rc<Self> {
         let bindings = Bindings {
             source: playback.source,
             subtitle_selection: playback.subtitle_selection,
@@ -278,6 +301,9 @@ impl Player {
             listeners: RefCell::new(Vec::new()),
             shields: RefCell::new(None),
             guards: RefCell::new(Vec::new()),
+            ledger_env: env.clone(),
+            owe_first_frame,
+            owed_first_frame: RefCell::new(None),
         });
         player.listen();
         player.watch();
@@ -307,9 +333,23 @@ impl Player {
         }
     }
 
+    fn fulfil_first_frame(&self) {
+        if let Some(owed) = self.owed_first_frame.borrow_mut().take() {
+            owed.fulfil();
+        }
+    }
+
+    fn fail_first_frame(&self, message: &str) {
+        if let Some(owed) = self.owed_first_frame.borrow_mut().take() {
+            owed.fail(WebVideoLoadError(message.to_owned()));
+        }
+    }
+
     /// Fails the current source: an error event, the failed phase, and an
     /// element that loads nothing.
     fn fail(&self, message: impl Into<String>) {
+        let message = message.into();
+        self.fail_first_frame(&message);
         dom_call(self.element.remove_attribute("src"), "clearing the source");
         self.element.load();
         self.emit_error(message);
@@ -325,6 +365,10 @@ impl Player {
             return;
         }
         self.source_key.replace(Some(key));
+        // Register the new source's entry before dropping any previous one so
+        // the ledger's pending count never dips to zero mid-transition.
+        let replacement = (self.owe_first_frame)(&self.ledger_env, url.clone());
+        *self.owed_first_frame.borrow_mut() = replacement;
         self.ready.set(false);
         self.ended.set(false);
         self.stalled.set(false);
@@ -648,8 +692,14 @@ impl Player {
         }
     }
 
+    fn loaded_data(&self) {
+        self.report_size();
+        self.fulfil_first_frame();
+    }
+
     fn can_play(self: &Rc<Self>) {
         self.end_stall();
+        self.fulfil_first_frame();
         if self.ready.replace(true) {
             return;
         }
@@ -736,6 +786,7 @@ impl Player {
                 }
             },
         );
+        self.fail_first_frame(&message);
         self.emit_error(message);
         self.set_phase(PlaybackPhase::Failed);
     }
@@ -762,7 +813,8 @@ impl Player {
 
     /// Registers the element's media, picture-in-picture and focus events.
     fn listen(self: &Rc<Self>) {
-        let handlers: [(&str, Handler); 17] = [
+        let handlers: [(&str, Handler); 18] = [
+            ("loadeddata", |player| player.loaded_data()),
             ("canplay", Self::can_play),
             ("playing", |player| player.playing()),
             ("pause", |player| player.paused()),
@@ -885,6 +937,7 @@ impl Player {
 
     /// Stops the element and releases its source, listeners and shields.
     fn release(&self) {
+        self.owed_first_frame.borrow_mut().take();
         dom_call(self.element.pause(), "HTMLMediaElement.pause");
         dom_call(self.element.remove_attribute("src"), "clearing the source");
         self.element.load();

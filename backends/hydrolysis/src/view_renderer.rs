@@ -195,12 +195,12 @@ impl HydrolysisOffscreenRenderer {
     clippy::future_not_send,
     reason = "view rendering runs on the main thread; the future borrows non-Send GPU state"
 )]
-async fn acquire_frame(
+async fn ensure_gpu_surface(
     context: Option<&OffscreenGpuContext>,
     cell: &RefCell<Option<OffscreenSurface>>,
     width: u32,
     height: u32,
-) -> Result<AcquiredFrame, RenderError> {
+) -> Result<(GpuGeneration, wgpu::TextureFormat), RenderError> {
     if cell.borrow().is_none() {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let offscreen = match context {
@@ -220,8 +220,54 @@ async fn acquire_frame(
         .as_mut()
         .expect("hydrolysis view renderer surface must initialize before rendering");
     surface.resize(width, height);
+    Ok((surface.generation().clone(), surface.format()))
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+#[expect(
+    clippy::future_not_send,
+    reason = "view rendering runs on the main thread; the future borrows non-Send GPU state"
+)]
+async fn acquire_frame(
+    context: Option<&OffscreenGpuContext>,
+    cell: &RefCell<Option<OffscreenSurface>>,
+    width: u32,
+    height: u32,
+) -> Result<AcquiredFrame, RenderError> {
+    let (generation, format) = ensure_gpu_surface(context, cell, width, height).await?;
+    let mut borrowed = cell.borrow_mut();
+    let surface = borrowed
+        .as_mut()
+        .expect("hydrolysis view renderer surface must initialize before rendering");
     let frame = surface.acquire().map_err(render_failure)?;
-    Ok((frame, surface.generation().clone(), surface.format()))
+    Ok((frame, generation, format))
+}
+
+/// Commits the retained tree once on the GPU engine without reading back
+/// pixels, so `ExternalFrameView` sources and `GpuView` producers receive
+/// their device/output handles while the capture awaits their owed content.
+#[cfg(hydrolysis_gpu_painter)]
+#[expect(
+    clippy::future_not_send,
+    reason = "view rendering runs on the main thread; the future borrows non-Send GPU and renderer state"
+)]
+async fn prime_gpu_mount(
+    context: Option<&OffscreenGpuContext>,
+    surface: &RefCell<Option<OffscreenSurface>>,
+    renderer: &mut HydrolysisRenderer<crate::text::ParleyEngine>,
+    width: u32,
+    height: u32,
+) -> Result<(), RenderError> {
+    let (generation, format) = ensure_gpu_surface(context, surface, width, height).await?;
+    let target = crate::renderer::FrameRenderTarget::new(
+        &generation,
+        1.0,
+        (width, height),
+        cherenkov_record::WorkingColor::TRANSPARENT,
+    );
+    let _ = crate::engine::engine_await!(renderer.render_texture_frame(target, format, 1.0))
+        .map_err(render_failure)?;
+    Ok(())
 }
 
 /// An acquired capture frame, the device generation it renders through and
@@ -380,6 +426,94 @@ fn rasterize_cpu(
         .expect("a capture reads back the frame it renders"))
 }
 
+/// Waits for every view mounted in `renderer` to settle its owed entries on
+/// `ledger`, priming GPU-backed leaves (`ExternalFrameView`, `GpuView`) when
+/// they appear so their outputs or producers start before the deadline expires.
+#[cfg(hydrolysis_cherenkov)]
+#[expect(
+    clippy::future_not_send,
+    reason = "capture content settling runs on the main thread and borrows non-Send GPU and Environment state"
+)]
+async fn wait_for_capture_content(
+    ledger: &ContentLedger,
+    target: &CaptureTarget,
+    mut renderer: Box<HydrolysisRenderer<crate::text::ParleyEngine>>,
+    render_env: &Environment,
+    bounds: kurbo::Rect,
+    size: (u32, u32),
+    deadline: core::time::Duration,
+) -> Result<Box<HydrolysisRenderer<crate::text::ParleyEngine>>, RenderError> {
+    #[cfg(hydrolysis_gpu_painter)]
+    if !ledger.outstanding().is_empty()
+        && renderer.has_unmounted_gpu_leaves()
+        && let CaptureTarget::Gpu { context, surface } = target
+    {
+        prime_gpu_mount(context.as_ref(), surface, &mut renderer, size.0, size.1).await?;
+    }
+    #[cfg(not(hydrolysis_gpu_painter))]
+    let _ = (target, size);
+
+    // The tree stays mounted while its content arrives: each pass flushes what
+    // resolved content changed into the retained tree — a decoded photo or
+    // video taking its size — and yields so the tasks the flush spawned run
+    // before the ledger is checked again.
+    let renderer = RefCell::new(Some(renderer));
+    #[cfg(hydrolysis_gpu_painter)]
+    let prime_error: RefCell<Option<RenderError>> = RefCell::new(None);
+    ledger
+        .wait(
+            deadline,
+            waterui_backend_core::task::sleep(deadline),
+            || {
+                {
+                    let mut slot = renderer.borrow_mut();
+                    let renderer = slot
+                        .as_mut()
+                        .expect("capture renderer present during ledger drain");
+                    renderer.drain_producer_wakes();
+                    let _ = renderer.flush_window_tree(
+                        render_env,
+                        bounds,
+                        kurbo::Affine::IDENTITY,
+                        kurbo::Affine::IDENTITY,
+                    );
+                }
+                async {
+                    #[cfg(hydrolysis_gpu_painter)]
+                    if !ledger.outstanding().is_empty()
+                        && prime_error.borrow().is_none()
+                        && renderer
+                            .borrow()
+                            .as_deref()
+                            .is_some_and(HydrolysisRenderer::has_unmounted_gpu_leaves)
+                        && let CaptureTarget::Gpu { context, surface } = target
+                    {
+                        let mut owned = renderer
+                            .borrow_mut()
+                            .take()
+                            .expect("capture renderer present during GPU mount prime");
+                        let result =
+                            prime_gpu_mount(context.as_ref(), surface, &mut owned, size.0, size.1)
+                                .await;
+                        *renderer.borrow_mut() = Some(owned);
+                        if let Err(error) = result {
+                            *prime_error.borrow_mut() = Some(error);
+                        }
+                    }
+                    waterui_backend_core::task::yield_now().await;
+                }
+            },
+        )
+        .await?;
+    #[cfg(hydrolysis_gpu_painter)]
+    if let Some(error) = prime_error.into_inner() {
+        return Err(error);
+    }
+    Ok(renderer
+        .into_inner()
+        .expect("capture renderer restored after ledger wait"))
+}
+
 #[cfg(hydrolysis_cherenkov)]
 impl ViewRenderer for HydrolysisOffscreenRenderer {
     #[expect(
@@ -437,26 +571,16 @@ impl ViewRenderer for HydrolysisOffscreenRenderer {
                     kurbo::Affine::IDENTITY,
                 );
                 renderer.finish_rebuild_frame();
-                // The tree stays mounted while its content arrives: each pass
-                // flushes what resolved content changed into the retained tree —
-                // a decoded photo taking its size — and yields so the tasks the
-                // flush spawned run before the ledger is checked again.
-                ledger
-                    .wait(
-                        request.content_deadline(),
-                        waterui_backend_core::task::sleep(request.content_deadline()),
-                        || {
-                            renderer.drain_producer_wakes();
-                            let _ = renderer.flush_window_tree(
-                                &render_env,
-                                bounds,
-                                kurbo::Affine::IDENTITY,
-                                kurbo::Affine::IDENTITY,
-                            );
-                            waterui_backend_core::task::yield_now()
-                        },
-                    )
-                    .await?;
+                let mut renderer = Box::pin(wait_for_capture_content(
+                    &ledger,
+                    target,
+                    Box::new(renderer),
+                    &render_env,
+                    bounds,
+                    (width, height),
+                    request.content_deadline(),
+                ))
+                .await?;
 
                 let rgba_data = match target {
                     #[cfg(hydrolysis_gpu_painter)]

@@ -343,7 +343,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         mark_reached!("video");
         #[cfg(hydrolysis_web_video)]
         {
-            self.build(crate::widgets::platform::video::video(native), env)
+            self.build(crate::widgets::platform::video::video(native, env), env)
         }
         #[cfg(hydrolysis_gpu_video)]
         {
@@ -366,7 +366,10 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         mark_reached!("video_player");
         #[cfg(hydrolysis_web_video)]
         {
-            self.build(crate::widgets::platform::video::video_player(native), env)
+            self.build(
+                crate::widgets::platform::video::video_player(native, env),
+                env,
+            )
         }
         #[cfg(hydrolysis_gpu_video)]
         {
