@@ -2178,6 +2178,41 @@ impl Project {
         Self::scaffold_project(host, path, options).await
     }
 
+    async fn write_scaffold_lockfiles(
+        path: &Path,
+        framework: &ResolvedFramework,
+        options: &CreateOptions,
+        lockfile: Option<Vec<u8>>,
+    ) -> Result<(), FailToCreateProject> {
+        if let Some(lockfile) = lockfile {
+            let contents = framework
+                .cargo_lock(&lockfile)
+                .map_err(FailToCreateProject::Framework)?
+                .to_string();
+            smol::fs::write(path.join("Water.lock"), lockfile)
+                .await
+                .map_err(FailToCreateProject::Scaffold)?;
+            smol::fs::write(path.join("Cargo.lock"), contents)
+                .await
+                .map_err(FailToCreateProject::Scaffold)?;
+        } else if let Some(checkout) = options.waterui_path.as_deref()
+            && path.join(checkout).join("Cargo.lock").is_file()
+            && let Some(canonical) = framework
+                .canonical_lock(path)
+                .await
+                .map_err(FailToCreateProject::Framework)?
+        {
+            let contents = canonical
+                .lock()
+                .map_err(FailToCreateProject::Framework)?
+                .to_string();
+            smol::fs::write(path.join("Cargo.lock"), contents)
+                .await
+                .map_err(FailToCreateProject::Scaffold)?;
+        }
+        Ok(())
+    }
+
     async fn scaffold_project(
         host: &Host,
         path: PathBuf,
@@ -2248,19 +2283,7 @@ impl Project {
         crate::mcp::ensure_mcp_json(&path)
             .await
             .map_err(FailToCreateProject::Scaffold)?;
-        if let Some(lockfile) = lockfile {
-            let contents = ctx
-                .framework
-                .cargo_lock(&lockfile)
-                .map_err(FailToCreateProject::Framework)?
-                .to_string();
-            smol::fs::write(path.join("Water.lock"), lockfile)
-                .await
-                .map_err(FailToCreateProject::Scaffold)?;
-            smol::fs::write(path.join("Cargo.lock"), contents)
-                .await
-                .map_err(FailToCreateProject::Scaffold)?;
-        }
+        Self::write_scaffold_lockfiles(&path, &ctx.framework, &options, lockfile).await?;
 
         let manifest = Self::scaffold_manifest(&options, framework, assets_path, apple);
 
