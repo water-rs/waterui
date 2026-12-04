@@ -2508,3 +2508,313 @@ fn material_effect_emission_reaches_mounted_backdrop_sample_and_updates_reactive
     emission.set(updated);
     assert_eq!(sample_emission(&renderer), Some(updated));
 }
+
+/// An `.anchored_overlay` is its own install scope: a widget theme's backdrop
+/// chrome material recorded inside an overlay mounts as a `ChromeMaterial`
+/// member layer, samples the window content behind the overlay, and tears down
+/// its backdrop group when the overlay closes (water-rs/waterui#2003).
+#[test]
+fn anchored_overlay_hosts_backdrop_chrome_material_samples_background_and_cleans_up() {
+    use waterui::metadata::anchored_overlay::{AnchorEdge, AnchoredOverlay};
+    use waterui_layout::stack::{vstack, zstack};
+
+    let open = Binding::container(true);
+    let open_for_view = open.clone();
+    let plan = glass_plan(vec![ChromeDraw {
+        shape: Live::from(RoundedRect::from_rect(Rect::new(0.0, 0.0, 60.0, 36.0), 4.0))
+            .into_shared(),
+        shader: GLASS_SHADER,
+        capture: GLASS,
+        effect: Live::from(MaterialEffect::new(vec![0.0, 0.4, 0.0, 0.0])).into_shared(),
+    }]);
+    let theme = MinimalTestTheme {
+        chrome: plan,
+        ..Default::default()
+    };
+
+    let env = chrome_env(&theme.chrome);
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        env,
+        AnyViewBuilder::<AnyView>::new(move || {
+            let open = open_for_view.clone();
+            AnyView::new(zstack((
+                Color::srgb(204, 38, 38),
+                vstack((Color::transparent().size(40.0, 20.0).anchored_overlay(
+                    AnchoredOverlay::new(&open, move || AnyView::new(clear_tap().size(60.0, 36.0)))
+                        .edge(AnchorEdge::Bottom),
+                ),)),
+            )))
+        }),
+        WIDTH,
+        HEIGHT,
+        theme,
+    )
+    .with_scale_factor(DISPLAY_SCALE);
+
+    let snap = runtime
+        .pump_snapshot()
+        .into_snapshot()
+        .expect("anchored overlay with backdrop chrome material renders");
+    let members = chrome_layers(&runtime);
+    assert_eq!(
+        members.len(),
+        1,
+        "the overlay's backdrop chrome material mounts one member layer"
+    );
+    assert_eq!(
+        chrome_mount(&runtime).chrome_group_count(),
+        1,
+        "the overlay's member owns one backdrop group"
+    );
+    let overlay_frame = runtime.anchored_overlay_frames()[0];
+    let center_x = crate::num_cast::f64_as_u32(overlay_frame.center().x * DISPLAY_SCALE);
+    let center_y = crate::num_cast::f64_as_u32(overlay_frame.center().y * DISPLAY_SCALE);
+    let idx = ((center_y * snap.width() + center_x) * 4) as usize;
+    let pixel = <[u8; 4]>::try_from(&snap.rgba8()[idx..idx + 4]).expect("one RGBA pixel");
+    assert!(
+        pixel[0] >= 160 && pixel[1] >= 120,
+        "overlay backdrop chrome must sample the red window behind it and add its green tint; got {pixel:?} at {overlay_frame:?}"
+    );
+
+    open.set(false);
+    let _ = runtime.pump_snapshot();
+    assert!(
+        chrome_layers(&runtime).is_empty(),
+        "closing the overlay unmounts its chrome material member"
+    );
+    assert_eq!(
+        chrome_mount(&runtime).chrome_group_count(),
+        0,
+        "closing the overlay releases its backdrop group"
+    );
+    assert_eq!(
+        super::capture_bytes(&runtime),
+        0,
+        "closing the overlay frees its backdrop capture memory"
+    );
+}
+
+/// An anchored overlay starts with no enclosing `.material_group()` scope: a
+/// `Shared` chrome material inside it never joins an outer group around the
+/// anchor, while an inner `.material_group()` inside the overlay shares one
+/// group among its own members (water-rs/waterui#2003).
+#[test]
+fn anchored_overlay_chrome_material_isolates_from_outer_group_and_supports_inner_group() {
+    use waterui::metadata::anchored_overlay::{AnchorEdge, AnchoredOverlay};
+    use waterui_layout::stack::{hstack, vstack, zstack};
+
+    let open = Binding::container(true);
+    let plan = glass_plan(vec![chrome_draw(
+        GLASS,
+        GLASS_SHADER,
+        vec![0.0, 0.2, 0.0, 0.0],
+    )]);
+    let theme = MinimalTestTheme {
+        chrome: plan,
+        ..Default::default()
+    };
+
+    let env = chrome_env(&theme.chrome);
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        env,
+        AnyViewBuilder::<AnyView>::new(move || {
+            let open = open.clone();
+            AnyView::new(zstack((
+                Color::srgb(204, 38, 38),
+                vstack((
+                    clear_tap().size(20.0, 20.0),
+                    Color::transparent().size(20.0, 20.0).anchored_overlay(
+                        AnchoredOverlay::new(&open, move || {
+                            AnyView::new(vstack((
+                                clear_tap().size(20.0, 20.0),
+                                hstack((
+                                    clear_tap().size(20.0, 20.0),
+                                    clear_tap().size(20.0, 20.0),
+                                ))
+                                .material_group(),
+                            )))
+                        })
+                        .edge(AnchorEdge::Bottom),
+                    ),
+                ))
+                .material_group(),
+            )))
+        }),
+        WIDTH,
+        HEIGHT,
+        theme,
+    )
+    .with_scale_factor(DISPLAY_SCALE);
+
+    let _ = runtime.pump_snapshot();
+    let members = chrome_layers(&runtime);
+    assert_eq!(
+        members.len(),
+        4,
+        "outer member + ungrouped overlay member + two grouped overlay members"
+    );
+    // 1 outer group + 1 solo/ungrouped overlay member + 1 inner overlay group = 3 groups.
+    assert_eq!(
+        chrome_mount(&runtime).chrome_group_count(),
+        3,
+        "outer group, ungrouped overlay member, and inner overlay group must stay distinct"
+    );
+    let outer_group = member_group(&runtime, members[0]);
+    let overlay_solo_group = member_group(&runtime, members[1]);
+    let overlay_inner_a = member_group(&runtime, members[2]);
+    let overlay_inner_b = member_group(&runtime, members[3]);
+    assert_ne!(
+        outer_group, overlay_solo_group,
+        "an ungrouped overlay member must not join the anchor's outer material group"
+    );
+    assert_ne!(
+        outer_group, overlay_inner_a,
+        "an overlay's inner material group must not join the anchor's outer material group"
+    );
+    assert_eq!(
+        overlay_inner_a, overlay_inner_b,
+        "members inside an overlay's own .material_group() share one backdrop group"
+    );
+}
+
+#[cfg(feature = "menu")]
+fn open_text_field_context_menu(runtime: &mut HeadlessRuntime) {
+    use crate::platform::{KeyCode, KeyState, Modifiers};
+    use waterui_graphics::input::{Code, Key};
+
+    let _ = runtime.pump_snapshot();
+    let field_bounds = runtime.renderer().text_editing.text_input_targets[0].bounds;
+    let cx = crate::num_cast::f64_as_f32(field_bounds.center().x);
+    let cy = crate::num_cast::f64_as_f32(field_bounds.center().y);
+    for event in [
+        InputEvent::PointerDown {
+            id: 1,
+            x: cx,
+            y: cy,
+            button: PointerButton::Primary,
+            kind: PointerKind::Mouse,
+        },
+        InputEvent::PointerUp {
+            id: 1,
+            x: cx,
+            y: cy,
+            button: PointerButton::Primary,
+            kind: PointerKind::Mouse,
+        },
+        InputEvent::Key {
+            key: KeyCode::Character("a".to_string()),
+            logical_key: Key::Character("a".into()),
+            physical_code: Code::KeyA,
+            repeat: false,
+            state: KeyState::Pressed,
+            modifiers: Modifiers {
+                super_key: true,
+                ..Modifiers::default()
+            },
+        },
+    ] {
+        runtime.push_input_event(event);
+    }
+    let _ = runtime.pump_snapshot();
+
+    let rx = crate::num_cast::f64_as_f32(field_bounds.x0 + 8.0);
+    runtime.push_input_event(InputEvent::PointerDown {
+        id: 1,
+        x: rx,
+        y: cy,
+        button: PointerButton::Secondary,
+        kind: PointerKind::Mouse,
+    });
+    runtime.push_input_event(InputEvent::PointerUp {
+        id: 1,
+        x: rx,
+        y: cy,
+        button: PointerButton::Secondary,
+        kind: PointerKind::Mouse,
+    });
+}
+
+/// The text context menu overlay (`render_active_text_context_menu_overlay`)
+/// records its `MenuLook` panel and separators layered through `draw_context`
+/// rather than `record_picture`, so a theme emitting `backdrop_material` for
+/// menu surfaces renders and samples the backdrop behind the menu without
+/// panicking (water-rs/waterui#2003).
+#[cfg(feature = "menu")]
+#[test]
+fn text_context_menu_overlay_hosts_backdrop_chrome_material() {
+    use crate::renderer::input::ActiveTextContextMenu;
+    use waterui_controls::text_field::field;
+    use waterui_layout::stack::zstack;
+
+    let value = Binding::container(waterui_core::Str::from("hello"));
+    let look = MinimalTestTheme::menu_look().presentation_panel(|recorder, sample| {
+        recorder.backdrop_material(
+            RoundedRect::from_rect(sample.surface, 8.0),
+            GLASS_SHADER,
+            GLASS,
+            MaterialEffect::new(vec![0.45, 0.0, 0.0, 0.0]),
+        );
+    });
+    let theme = MinimalTestTheme {
+        chrome: glass_plan(Vec::new()),
+        ..Default::default()
+    }
+    .with_menu_look(look);
+
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        pumped_test_environment(),
+        AnyViewBuilder::<AnyView>::new(move || {
+            AnyView::new(zstack((
+                Color::srgb(30, 58, 138),
+                field("Name", &value).width(120.0).height(28.0),
+            )))
+        }),
+        WIDTH,
+        HEIGHT,
+        theme,
+    )
+    .with_scale_factor(DISPLAY_SCALE);
+
+    open_text_field_context_menu(&mut runtime);
+
+    let snap = runtime
+        .pump_snapshot()
+        .into_snapshot()
+        .expect("text context menu overlay with backdrop chrome material renders");
+    let menu_bounds = match runtime
+        .renderer()
+        .text_editing
+        .active_text_context_menu
+        .as_ref()
+        .expect("text context menu overlay must be open")
+    {
+        ActiveTextContextMenu::Overlay { overlay, .. } => overlay.bounds,
+        ActiveTextContextMenu::NativeWindow { .. } => {
+            panic!("headless text context menu must be a drawn overlay")
+        }
+    };
+    assert_eq!(
+        chrome_layers(&runtime).len(),
+        1,
+        "text context menu overlay must mount one backdrop chrome material layer"
+    );
+    assert_eq!(
+        chrome_mount(&runtime).chrome_group_count(),
+        1,
+        "text context menu overlay must own one backdrop group"
+    );
+    let px_x = crate::num_cast::f64_as_u32(
+        (menu_bounds.x1 - 4.0).max(menu_bounds.x0 + 2.0) * DISPLAY_SCALE,
+    )
+    .min(snap.width().saturating_sub(1));
+    let px_y = crate::num_cast::f64_as_u32(
+        (menu_bounds.y1 - 4.0).max(menu_bounds.y0 + 2.0) * DISPLAY_SCALE,
+    )
+    .min(snap.height().saturating_sub(1));
+    let idx = ((px_y * snap.width() + px_x) * 4) as usize;
+    let pixel = <[u8; 4]>::try_from(&snap.rgba8()[idx..idx + 4]).expect("one RGBA pixel");
+    assert!(
+        pixel[0] >= 120 && pixel[2] >= 100,
+        "text context menu backdrop chrome must sample the blue window behind it and add its red tint; got {pixel:?} at {menu_bounds:?}"
+    );
+}
