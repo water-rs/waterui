@@ -57,7 +57,6 @@ fn render_node_container_lays_out_and_flushes_text() {
     let mut renderer = test_renderer();
 
     let mut node = RenderNode::Container(Box::new(ContainerNode {
-        memo_gate: Cell::default(),
         memo_slots: RefCell::default(),
         accessibility_identity: Rc::new(()),
         core: NodeCore::detached(),
@@ -118,7 +117,6 @@ fn geometry_static_flush_reuses_cached_placement() {
     let mut renderer = test_renderer();
 
     let mut node = RenderNode::Container(Box::new(ContainerNode {
-        memo_gate: Cell::default(),
         memo_slots: RefCell::default(),
         accessibility_identity: Rc::new(()),
         core: NodeCore::detached(),

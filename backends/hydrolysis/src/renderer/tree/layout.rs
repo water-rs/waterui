@@ -148,19 +148,16 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
     /// the renderer's [`HydroState`] on the main thread.
     ///
     /// Memoized per frame on the node's own [`NodeMeasureEntry`], for
-    /// container-like nodes only: a layout engine that re-probes a child
-    /// under different proposals (a stack measuring at `None` for an extent,
-    /// then at a concrete width, then the same pair again from `place`)
+    /// container-like nodes and text leaves: a layout engine that re-probes a
+    /// child under different proposals (a stack measuring at `None` for an
+    /// extent, then at a concrete width, then the same pair again from `place`)
     /// would otherwise re-run the whole subtree measure — multiplicatively
-    /// with depth. Every other node's body is a leaf answer or a
-    /// `child.measure` forward (itself gated where it matters), so memoizing
-    /// those buys nothing.
-    ///
-    /// The [`MemoGate`] runs first: a node whose probes never repeat a
-    /// proposal within a frame (the common case — the memo could never hit)
-    /// pays a `Cell` update and skips the `RefCell` borrow, the ring scan,
-    /// and the dimensions store. Only a node observed being re-probed under
-    /// a proposal it already answered keeps memoizing.
+    /// with depth. Recursive containers (`Container`, `Scroll`, `Collection`,
+    /// `LazyStack`) memoize from the very first probe so deep stacks never
+    /// blow up exponentially on their first frame; non-recursive `Text` leaves
+    /// stay behind [`MemoGate`] so single-probe labels pay only a `Cell`
+    /// update. Every other node's body is a cheap leaf answer or a
+    /// `child.measure` forward, so memoizing those buys nothing.
     pub(crate) fn measure(
         &self,
         state: &mut HydroState<E>,
@@ -169,22 +166,24 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         proposal: ProposalSize,
     ) -> ViewDimensions {
         let (memo_gate, memo_slots) = match self {
-            Self::Container(node) => (&node.memo_gate, &node.memo_slots),
-            Self::Scroll(node) => (&node.memo_gate, &node.memo_slots),
-            Self::Collection(node) => (&node.memo_gate, &node.memo_slots),
-            Self::LazyStack(node) => (&node.memo_gate, &node.memo_slots),
-            Self::Text(node) => (&node.memo_gate, &node.memo_slots),
+            Self::Container(node) => (None, &node.memo_slots),
+            Self::Scroll(node) => (None, &node.memo_slots),
+            Self::Collection(node) => (None, &node.memo_slots),
+            Self::LazyStack(node) => (None, &node.memo_slots),
+            Self::Text(node) => (Some(&node.memo_gate), &node.memo_slots),
             _ => return self.measure_body(state, env, theme, proposal),
         };
         let frame = state.measurement.frame();
-        let mut gate = memo_gate.get();
-        if !gate.probe(frame, proposal) {
+        if let Some(memo_gate) = memo_gate {
+            let mut gate = memo_gate.get();
+            if !gate.probe(frame, proposal) {
+                memo_gate.set(gate);
+                state.measurement.record_miss();
+                return self.measure_body(state, env, theme, proposal);
+            }
             memo_gate.set(gate);
-            state.measurement.record_miss();
-            return self.measure_body(state, env, theme, proposal);
         }
-        memo_gate.set(gate);
-        // Only a probe the gate lets through needs the env identity.
+        // Only a probe that reaches the memo needs the env identity.
         let env_identity = env.identity();
         let hit = memo_slots.borrow().dims(env_identity, frame, proposal);
         if let Some(hit) = hit {

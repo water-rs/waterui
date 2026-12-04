@@ -13,7 +13,7 @@ categories = ["gui"]
 
 [features]
 default = []
-svg = ["dep:waterui-svg"]
+svg = ["dep:waterui-svg", "waterui-core/canvas"]
 # Build strategy propagated from `waterui/erased-dispatch`.
 erased-dispatch = ["waterui-core/erased-dispatch"]
 

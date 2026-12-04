@@ -270,7 +270,6 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
             })
             .collect();
         RenderNode::Container(Box::new(ContainerNode {
-            memo_gate: Cell::default(),
             memo_slots: RefCell::default(),
             accessibility_identity: Rc::new(()),
             core,
@@ -1358,7 +1357,6 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         // with no safe-area context — the surface insets and
         // scrolls its own content instead.
         RenderNode::Scroll(Box::new(ScrollNode {
-            memo_gate: Cell::default(),
             memo_slots: RefCell::default(),
             accessibility_identity: Rc::new(()),
             core,
