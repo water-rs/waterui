@@ -47,8 +47,13 @@ fn engine() -> Option<Engine<Gpu>> {
 }
 
 /// Supersampled area of `f(x, y) <= 0` over the unit pixel at (x, y).
+///
+/// The ellipse cases include boundary slivers narrower than a 64×64 grid
+/// cell, which that grid can miss or undercount by several coverage
+/// quanta. A 256×256 grid converges those references to within about
+/// 1e-5 while staying cheap enough for a focused GPU test.
 fn supersample(x: u32, y: u32, f: &dyn Fn(f64, f64) -> f64) -> f64 {
-    const N: u32 = 64;
+    const N: u32 = 256;
     let mut inside = 0usize;
     for sy in 0..N {
         for sx in 0..N {
@@ -83,8 +88,8 @@ fn oblique_rim_pixels_get_their_exact_area() -> Result<(), Box<dyn std::error::E
     wait!(engine.render(cherenkov::FrameTime::now()))?;
     let pixels = wait!(surface.readback())?.pixels;
     let alpha = |x: u32, y: u32| f64::from(pixels[(y * 32 + x) as usize][3]);
-    // Every pixel in the rim band compares against the 64×64
-    // supersampled exact circle area (the oracle's model).
+    // Every pixel in the rim band compares against the 256×256
+    // supersampled circle area (the oracle's model).
     let mut max_err = 0.0_f64;
     for y in 0..32u32 {
         for x in 0..32u32 {
