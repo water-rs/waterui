@@ -585,6 +585,7 @@ impl WaylandConnection {
             activation_serial: self.state.latest_activation.clone(),
             qh,
             shared: Rc::clone(shared),
+            applied: WaylandAppliedProperties::default(),
         }
     }
 
@@ -662,6 +663,15 @@ impl WaylandWindowRole {
     }
 }
 
+/// Last window properties sent to the Wayland compositor, so repeated
+/// `apply_properties` calls do not commit unchanged metadata on every loop turn.
+#[derive(Debug, Default)]
+struct WaylandAppliedProperties {
+    title: Option<String>,
+    app_id: Option<String>,
+    logical_size: Option<(f32, f32)>,
+}
+
 /// One Wayland host window.
 #[derive(Debug)]
 pub struct WaylandWindow {
@@ -679,6 +689,7 @@ pub struct WaylandWindow {
     activation_serial: Rc<RefCell<Option<(u32, wl_seat::WlSeat)>>>,
     pub(crate) qh: QueueHandle<WaylandState>,
     shared: Rc<WindowShared>,
+    applied: WaylandAppliedProperties,
 }
 
 impl WaylandWindow {
@@ -744,23 +755,46 @@ impl WaylandWindow {
         &mut self,
         window: &waterui_backend_core::window::WindowParts<C, T>,
     ) {
+        let mut changed = false;
         let title = window.display_title().snapshot().as_str().to_owned();
-        self.shared.set_titlebar_title(title.clone());
-        if let Some(toplevel) = self.role.toplevel() {
-            toplevel.set_title(&title);
+        if self.applied.title.as_deref() != Some(title.as_str()) {
+            self.shared.set_titlebar_title(title.clone());
+            if let Some(toplevel) = self.role.toplevel() {
+                toplevel.set_title(&title);
+            }
+            self.applied.title = Some(title);
+            changed = true;
         }
-        if let Some((class, _)) = crate::runner::desktop::window_desktop_identity(window)
-            && let Some(toplevel) = self.role.toplevel()
-        {
-            toplevel.set_app_id(class.as_str());
+        let app_id = crate::runner::desktop::window_desktop_identity(window)
+            .map(|(class, _)| class.as_str().to_owned());
+        if self.applied.app_id != app_id {
+            if let Some(class) = &app_id
+                && let Some(toplevel) = self.role.toplevel()
+            {
+                toplevel.set_app_id(class.as_str());
+                changed = true;
+            }
+            self.applied.app_id = app_id;
         }
         let frame = validated_window_frame(window.frame().snapshot());
-        self.logical_size = (frame.width(), frame.height());
-        if let Some(viewport) = &self.viewport {
-            viewport.set_destination(frame.width().round() as i32, frame.height().round() as i32);
+        let size = (frame.width(), frame.height());
+        self.logical_size = size;
+        if self.applied.logical_size != Some(size) {
+            if let Some(viewport) = &self.viewport {
+                viewport
+                    .set_destination(frame.width().round() as i32, frame.height().round() as i32);
+                changed = true;
+            }
+            self.applied.logical_size = Some(size);
         }
-        self.apply_state(window.state().snapshot());
-        self.role.commit();
+        let state = window.state().snapshot();
+        if self.state != state {
+            self.apply_state(state);
+            changed = true;
+        }
+        if changed {
+            self.role.commit();
+        }
     }
 
     fn apply_state(&mut self, state: WindowState) {

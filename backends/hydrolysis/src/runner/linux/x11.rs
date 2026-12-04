@@ -299,6 +299,7 @@ impl X11Connection {
             blur_behind: false,
             present: self.present,
             ime,
+            applied: X11AppliedProperties::default(),
         })
     }
 
@@ -891,6 +892,19 @@ fn read_atom_list(conn: &XCBConnection, window: xproto::Window, atom: Atom) -> V
         .unwrap_or_default()
 }
 
+/// Last window properties sent to the X11 server, so repeated
+/// `apply_properties` calls do not re-emit `ChangeProperty` /
+/// `ConfigureWindow` and trigger a `PropertyNotify` wake loop.
+#[derive(Debug, Default)]
+struct X11AppliedProperties {
+    title: Option<String>,
+    identity: Option<(String, String)>,
+    icon: Option<(u32, u32, Vec<u8>)>,
+    attention: Option<bool>,
+    frame: Option<(f32, f32, f32, f32)>,
+    style: Option<WindowStyle>,
+}
+
 /// One X11 host window.
 #[derive(Debug)]
 pub struct X11Window {
@@ -909,6 +923,7 @@ pub struct X11Window {
     blur_behind: bool,
     present: bool,
     ime: Option<Rc<RefCell<super::x11_ime::X11Ime>>>,
+    applied: X11AppliedProperties,
 }
 
 impl X11Window {
@@ -951,10 +966,6 @@ impl X11Window {
         let _ = self.conn.flush();
     }
 
-    #[expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "Linux host protocol conversion/dispatch boundary uses this shape intentionally"
-    )]
     pub(crate) fn focus(&mut self) {
         let data = xproto::ClientMessageData::from([self.window, 2, 0, 0, 0]);
         let event = ClientMessageEvent::new(32, self.root, self.atoms.net_active_window, data);
@@ -967,6 +978,7 @@ impl X11Window {
             x11rb::CURRENT_TIME,
         );
         self.set_attention(false);
+        self.applied.attention = Some(false);
         let _ = self.conn.flush();
     }
 
@@ -1017,32 +1029,55 @@ impl X11Window {
         &mut self,
         window: &waterui_backend_core::window::WindowParts<C, T>,
     ) {
+        let mut changed = false;
         let title = window.display_title().snapshot();
-        let _ = self.conn.change_property8(
-            PropMode::REPLACE,
-            self.window,
-            self.atoms.net_wm_name,
-            self.atoms.utf8_string,
-            title.as_str().as_bytes(),
-        );
-        if let Some((class, instance)) = crate::runner::desktop::window_desktop_identity(window) {
-            let mut bytes = instance.as_str().as_bytes().to_vec();
-            bytes.push(0);
-            bytes.extend(class.as_str().as_bytes());
-            bytes.push(0);
+        if self.applied.title.as_deref() != Some(title.as_str()) {
             let _ = self.conn.change_property8(
                 PropMode::REPLACE,
                 self.window,
-                self.atoms.wm_class,
-                AtomEnum::STRING,
-                &bytes,
+                self.atoms.net_wm_name,
+                self.atoms.utf8_string,
+                title.as_str().as_bytes(),
             );
+            self.applied.title = Some(title.as_str().to_owned());
+            changed = true;
         }
-        if let Some(icon) = window.icon().snapshot() {
-            self.apply_icon(&icon);
+        let identity = crate::runner::desktop::window_desktop_identity(window)
+            .map(|(class, instance)| (class.as_str().to_owned(), instance.as_str().to_owned()));
+        if self.applied.identity != identity {
+            if let Some((class, instance)) = &identity {
+                let mut bytes = instance.as_bytes().to_vec();
+                bytes.push(0);
+                bytes.extend(class.as_bytes());
+                bytes.push(0);
+                let _ = self.conn.change_property8(
+                    PropMode::REPLACE,
+                    self.window,
+                    self.atoms.wm_class,
+                    AtomEnum::STRING,
+                    &bytes,
+                );
+                changed = true;
+            }
+            self.applied.identity = identity;
         }
-        let attention = window.attention().snapshot();
-        self.set_attention(attention.is_some());
+        let icon = window.icon().snapshot();
+        let icon_key = icon
+            .as_ref()
+            .map(|icon| (icon.width(), icon.height(), icon.rgba().to_vec()));
+        if self.applied.icon != icon_key {
+            if let Some(icon) = &icon {
+                self.apply_icon(icon);
+                changed = true;
+            }
+            self.applied.icon = icon_key;
+        }
+        let attention = window.attention().snapshot().is_some();
+        if self.applied.attention != Some(attention) {
+            self.set_attention(attention);
+            self.applied.attention = Some(attention);
+            changed = true;
+        }
         let increments = window
             .resize_increments()
             .map(nami::Signal::snapshot)
@@ -1055,20 +1090,40 @@ impl X11Window {
             });
         self.resize_increments = increments;
         let frame = validated_window_frame(window.frame().snapshot());
-        self.logical_frame = (frame.x(), frame.y(), frame.width(), frame.height());
-        let scale = self.scale;
-        let _ = self.conn.configure_window(
-            self.window,
-            &ConfigureWindowAux::new()
-                .x((frame.x() * scale as f32).round() as i32)
-                .y((frame.y() * scale as f32).round() as i32)
-                .width(f64_as_u32(f64::from(frame.width()) * scale).max(1))
-                .height(f64_as_u32(f64::from(frame.height()) * scale).max(1)),
-        );
-        self.apply_state(window.state().snapshot());
-        self.apply_style(window.style().snapshot());
-        self.apply_level(window.level().snapshot());
-        let _ = self.conn.flush();
+        let frame_tuple = (frame.x(), frame.y(), frame.width(), frame.height());
+        self.logical_frame = frame_tuple;
+        if self.applied.frame != Some(frame_tuple) {
+            let scale = self.scale;
+            let _ = self.conn.configure_window(
+                self.window,
+                &ConfigureWindowAux::new()
+                    .x((frame.x() * scale as f32).round() as i32)
+                    .y((frame.y() * scale as f32).round() as i32)
+                    .width(f64_as_u32(f64::from(frame.width()) * scale).max(1))
+                    .height(f64_as_u32(f64::from(frame.height()) * scale).max(1)),
+            );
+            self.applied.frame = Some(frame_tuple);
+            changed = true;
+        }
+        let state = window.state().snapshot();
+        if self.state != state {
+            self.apply_state(state);
+            changed = true;
+        }
+        let style = window.style().snapshot();
+        if self.applied.style != Some(style) {
+            self.apply_style(style);
+            self.applied.style = Some(style);
+            changed = true;
+        }
+        let level = window.level().snapshot();
+        if self.level != level {
+            self.apply_level(level);
+            changed = true;
+        }
+        if changed {
+            let _ = self.conn.flush();
+        }
     }
 
     fn apply_state(&mut self, state: WindowState) {
@@ -1447,6 +1502,61 @@ mod tests {
         wait_for_scale(&mut conn, 1.0);
     }
 
+    #[test]
+    fn repeated_apply_properties_does_not_reemit_property_notify_live() {
+        if Command::new("Xvfb")
+            .arg("-help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let xvfb = spawn_xvfb();
+        let display = CString::new(xvfb.display.clone()).expect("display string is ASCII");
+        let mut conn = X11Connection::connect_display(Some(display.as_c_str()))
+            .expect("the test Xvfb accepts an XCB connection");
+        // SAFETY: creating a private non-blocking close-on-exec eventfd owned by this test.
+        let raw = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+        assert!(raw >= 0);
+        // SAFETY: `raw` is a newly created valid fd owned exclusively here.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw) };
+        let wake = Arc::new(EventFdWake::new(fd));
+        let shared = WindowShared::new(1, FrameQueue::new(wake), (320.0, 240.0), conn.scale());
+        let root_window = waterui_backend_core::window::Window::new("apply-props-test", || ());
+        let env = waterui_core::Environment::new();
+        let root = crate::runner::window::root_window(root_window, &env);
+        let mut window = conn
+            .create_window(1, &root, shared, false)
+            .expect("X11 window creation succeeds on Xvfb");
+        window.apply_properties(&root);
+        let _ = conn
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok());
+        while let Ok(Some(_)) = conn.conn.poll_for_event() {}
+
+        // A second apply_properties with identical values must emit zero X11 property changes.
+        window.apply_properties(&root);
+        let _ = conn
+            .conn
+            .get_input_focus()
+            .ok()
+            .and_then(|c| c.reply().ok());
+        let mut property_notifies = 0usize;
+        while let Ok(Some(event)) = conn.conn.poll_for_event() {
+            if matches!(event, Event::PropertyNotify(_)) {
+                property_notifies += 1;
+            }
+        }
+        assert_eq!(
+            property_notifies, 0,
+            "unchanged apply_properties must not re-emit X11 ChangeProperty / PropertyNotify"
+        );
+    }
+
     /// Live #1853/#1856 check: toggling behind-window blur sets an empty
     /// `CARDINAL[32]` `_KDE_NET_WM_BLUR_BEHIND_REGION` property and deletes it
     /// when cleared.
@@ -1503,6 +1613,7 @@ mod tests {
             blur_behind: false,
             present: false,
             ime: None,
+            applied: X11AppliedProperties::default(),
         };
 
         window.set_blur_behind(true);
