@@ -383,6 +383,17 @@ impl SharedGpuContext {
         self.device_loss.clone()
     }
 
+    /// Records a backend-observed device loss that `wgpu` itself did not
+    /// surface through its device-lost callback (for example, a Metal command
+    /// buffer ending in `MTLCommandBufferStatus::Error` on crates.io `wgpu`
+    /// 30.0.2 before `gfx-rs/wgpu#10875` / `#11169`).
+    // TODO(water-rs/waterui#5446): remove once upstream wgpu ships #10875 & #11169.
+    pub fn record_external_device_loss(&self, reason: impl Into<String>) {
+        let reason = reason.into();
+        tracing::error!(reason, "WaterUI GPU backend observed device loss");
+        self.device_loss.record(reason);
+    }
+
     /// Records a device loss the driver never reported, for tests that
     /// exercise the runtime's recreation path.
     #[doc(hidden)]

@@ -381,12 +381,12 @@ erased-serde = { version = "0.4.10", default-features = false, features = ["allo
 # here: a workspace dependency cannot be target-specific, so each crate that
 # creates a GPU instance enables its target's one native backend (`dx12` on
 # Windows, `metal` on Apple, `vulkan` on Linux and Android) in a target table.
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu"] }
 parley = { version = "0.12", default-features = false }
 kurbo = "0.13"
 skrifa = "0.48.0"
 toml = "1.1.8"
-wgpu-hal = { version = "30.0.1", default-features = false, features = ["metal"] }
+wgpu-hal = { version = "30.0.2", default-features = false, features = ["metal"] }
 zenwave = { version = "0.12.0", default-features = false, features = ["hyper-backend"] }
 pastey = "0.2.3"
 tracing-panic = "0.1.3"
@@ -780,28 +780,9 @@ vello_common = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.
 vello_gpu_shaders = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 glifo = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 
-# wgpu 30.0.1's Metal backend reads the address of the kCGColorSpace* globals
-# instead of their value and crashes in CGColorSpaceCreateWithName whenever a
-# surface negotiates Extended Display P3 or BT.2100 (gfx-rs/wgpu#10175, fixed on
-# trunk, not yet released for v30). Mirrored from cherenkov's own workspace
-# patch (water-rs/cherenkov#229): `[patch]` in a dependency's manifest does not
-# apply downstream, so without these entries this graph resolves the crashing
-# crates.io build while cherenkov resolves the fork. The branch also moves
-# wgpu-hal to glow 0.18, as trunk has. Drop them once a wgpu-hal release ships
-# the color-space fix, passthrough threadgroup-memory metadata and glow 0.18.
-naga = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-naga-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core-deps-apple = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core-deps-emscripten = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core-deps-windows-linux-android = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-hal = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-# wgpu-external-frame hands wgpu-hal's GLES textures to its own glow context, so
-# it must link the glow 0.18 the branch above carries; its crates.io 0.4.0 links
-# 0.17 (water-rs/wgpu-external-frame#43). Drop it with the wgpu entries.
+# wgpu-external-frame's crates.io 0.4.0 predates opt-in `gles` (#46), per-target
+# backend features (#48), and crates.io wgpu 30.0.2 alignment (#54). Drop once a
+# release carries them.
 wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame", branch = "main" }
 
 # Split component repositories, the waterkit family and suiteki follow their

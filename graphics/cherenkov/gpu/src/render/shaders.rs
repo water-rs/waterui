@@ -545,10 +545,6 @@ const SPACE_CONVERT_METALLIB: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/space_convert.metallib"));
 #[cfg(not(target_vendor = "apple"))]
 const SPACE_CONVERT_METALLIB: &[u8] = &[];
-#[cfg(target_vendor = "apple")]
-const COVERAGE_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/coverage.metallib"));
-#[cfg(not(target_vendor = "apple"))]
-const COVERAGE_METALLIB: &[u8] = &[];
 
 #[cfg(target_vendor = "apple")]
 const HEADROOM_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/headroom.metallib"));
@@ -845,7 +841,9 @@ const COVERAGE: Fixed = Fixed {
     wgsl: include_str!(concat!(env!("OUT_DIR"), "/coverage.wgsl")),
     #[cfg(cherenkov_spirv)]
     spirv: spirv::COVERAGE,
-    metallib: COVERAGE_METALLIB,
+    // TODO(water-rs/waterui#5446): restore `COVERAGE_METALLIB` once upstream
+    // wgpu ships gfx-rs/wgpu#10800 for `var<workgroup>` Metal passthrough.
+    metallib: &[],
     #[cfg(cherenkov_dxil)]
     dxil: dxil::COVERAGE,
     programs: programs::COVERAGE,
@@ -1063,7 +1061,14 @@ impl ShaderDelivery {
             Program::Compute { entry, layout } => (entry, layout),
             Program::Render { .. } => unreachable!("programs::COVERAGE is compute only"),
         };
-        match self.load(device, label, &COVERAGE) {
+        // TODO(water-rs/waterui#5446): route `COVERAGE` back through
+        // `Self::Metallib` once upstream wgpu ships gfx-rs/wgpu#10800
+        // (threadgroup-memory sizes for `var<workgroup>` Metal passthrough).
+        let delivery = match self {
+            Self::Metallib => Self::Wgsl,
+            other => other,
+        };
+        match delivery.load(device, label, &COVERAGE) {
             Loaded::Shared(module) => COVERAGE
                 .programs
                 .iter()

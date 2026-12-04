@@ -1,6 +1,6 @@
 # wgpu 30 upgrade (#63)
 
-The engine's public GPU interop types now use wgpu 30.0.1. Applications sharing
+The engine's public GPU interop types now use wgpu 30.0.2. Applications sharing
 `SharedDevice`, textures or custom-content encoders with the engine must use
 the same wgpu major version. The core recorded-content API is unchanged.
 
