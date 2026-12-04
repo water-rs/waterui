@@ -13,6 +13,8 @@ categories = ["gui"]
 [features]
 default = []
 svg = ["dep:waterui-svg"]
+# Build strategy propagated from `waterui/erased-dispatch`.
+erased-dispatch = ["waterui-core/erased-dispatch"]
 
 [dependencies]
 waterui-accessibility.workspace = true
