@@ -27,17 +27,19 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, NTSTATUS, WPA
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Shutdown::ShutdownBlockReasonDestroy;
-use windows::Win32::System::Threading::INFINITE;
+use windows::Win32::System::Threading::{GetCurrentProcessId, INFINITE};
+use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::Pointer::EnableMouseInPointer;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetWindowLongPtrW, HCURSOR, HICON, HWND_MESSAGE, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW, TranslateAcceleratorW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_NCDESTROY, WNDCLASSEXW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EVENT_OBJECT_CLOAKED,
+    EVENT_OBJECT_UNCLOAKED, GWLP_USERDATA, GetWindowLongPtrW, HCURSOR, HICON, HWND_MESSAGE, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetWindowLongPtrW,
+    TranslateAcceleratorW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WINEVENT_OUTOFCONTEXT,
+    WM_NCDESTROY, WNDCLASSEXW,
 };
 use windows::core::{PCWSTR, w};
 
@@ -62,6 +64,7 @@ pub(super) const WM_APP_WAKE: u32 = 0x0400 + 0x100;
 pub(super) const WM_APP_FRAME: u32 = 0x0400 + 0x101;
 const WM_APP_HOST_NOTIFICATION: u32 = 0x0400 + 0x102;
 pub(super) const WM_APP_WINDOW_REDRAW: u32 = 0x0400 + 0x103;
+const WM_APP_VISIBILITY_CHANGED: u32 = 0x0400 + 0x104;
 
 pub(super) const fn hwnd_from_usize(value: usize) -> HWND {
     HWND(value as *mut core::ffi::c_void)
@@ -129,6 +132,7 @@ pub(super) enum HostNotification {
     ApplicationDeactivated,
     FocusChanged(u64, bool),
     PlatformState(u64, WindowState),
+    VisibilityChanged(u64),
     SettingsChanged,
 }
 
@@ -306,6 +310,9 @@ impl DesktopHost for Win32Host<'_> {
             .shared()
             .transaction()
             .sync_occlusion(occluded);
+        if occluded {
+            runtime.platform.shared().stop_pacing();
+        }
     }
 
     #[cfg(any(test, all(hydrolysis_closable_windows, feature = "menu")))]
@@ -494,6 +501,46 @@ impl Win32Controller {
         }
     }
 
+    fn on_hwnd_visibility_changed(&self, hwnd: isize) {
+        if self.terminating.get() {
+            return;
+        }
+        let id = {
+            let state = self.state.borrow();
+            state
+                .host
+                .hwnds
+                .iter()
+                .find_map(|(&id, &candidate)| (candidate == hwnd).then_some(id))
+        };
+        if let Some(id) = id {
+            self.on_window_visibility_changed(id);
+        }
+    }
+
+    fn on_window_visibility_changed(&self, id: u64) {
+        if self.terminating.get() {
+            return;
+        }
+        let mut state = self.state.borrow_mut();
+        let Some(runtime) = state.desktop.windows_mut().get_mut(&id) else {
+            return;
+        };
+        let occluded = runtime.platform.is_occluded();
+        let shared = runtime.platform.shared();
+        shared.transaction().sync_occlusion(occluded);
+        if occluded {
+            runtime.set_hidden(true);
+            shared.stop_pacing();
+        } else {
+            let was_hidden = runtime.is_hidden();
+            runtime.set_hidden(false);
+            if was_hidden {
+                shared.request_redraw();
+            }
+        }
+    }
+
     #[cfg(feature = "menu")]
     fn menu_accelerator_table(
         &self,
@@ -523,6 +570,9 @@ impl Win32Controller {
                 }
                 HostNotification::PlatformState(id, target) => {
                     self.on_window_platform_state(id, target);
+                }
+                HostNotification::VisibilityChanged(id) => {
+                    self.on_window_visibility_changed(id);
                 }
                 HostNotification::SettingsChanged => self.refresh_system_settings(),
             }
@@ -1058,6 +1108,12 @@ unsafe extern "system" fn message_proc(
                     }
                     return LRESULT(0);
                 }
+                WM_APP_VISIBILITY_CHANGED => {
+                    if let Some(controller) = context.controller.upgrade() {
+                        controller.on_hwnd_visibility_changed(wparam.0.cast_signed());
+                    }
+                    return LRESULT(0);
+                }
                 _ => {}
             }
         }
@@ -1215,6 +1271,81 @@ thread_local! {
     static SESSION_END: RefCell<Option<Rc<SessionEnd>>> = const { RefCell::new(None) };
     static TERMINATION: RefCell<Option<waterui_backend_core::app::TerminationHandle>> = const { RefCell::new(None) };
     static SESSION_EXECUTOR: RefCell<Option<Win32Executor>> = const { RefCell::new(None) };
+    static CLOAK_MESSAGE_HWND: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Out-of-context WinEvent subscription for `EVENT_OBJECT_CLOAKED` and
+/// `EVENT_OBJECT_UNCLOAKED` scoped to the current process, so DWM cloaking
+/// (virtual desktop switches and `DwmSetWindowAttribute(DWMWA_CLOAK)`) parks
+/// and wakes the frame pump without polling.
+struct CloakEventHook {
+    hook: HWINEVENTHOOK,
+}
+
+impl CloakEventHook {
+    fn install(message_hwnd: HWND) -> Self {
+        CLOAK_MESSAGE_HWND.with(|slot| slot.set(message_hwnd.0 as usize));
+        // SAFETY: `cloak_event_proc` matches `WINEVENTPROC` and runs out-of-context
+        // on this UI thread while `message_hwnd` is alive; `Drop` unhooks before
+        // `message_hwnd` is destroyed.
+        let hook = unsafe {
+            SetWinEventHook(
+                EVENT_OBJECT_CLOAKED,
+                EVENT_OBJECT_UNCLOAKED,
+                None,
+                Some(cloak_event_proc),
+                GetCurrentProcessId(),
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            )
+        };
+        if hook.is_invalid() {
+            tracing::warn!(
+                "hydrolysis Win32 SetWinEventHook(EVENT_OBJECT_CLOAKED..EVENT_OBJECT_UNCLOAKED) failed"
+            );
+        }
+        Self { hook }
+    }
+}
+
+impl Drop for CloakEventHook {
+    fn drop(&mut self) {
+        if !self.hook.is_invalid() {
+            // SAFETY: `self.hook` is a valid hook handle returned by `SetWinEventHook`.
+            unsafe {
+                let _ = UnhookWinEvent(self.hook);
+            }
+        }
+        CLOAK_MESSAGE_HWND.with(|slot| slot.set(0));
+    }
+}
+
+unsafe extern "system" fn cloak_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    id_child: i32,
+    _id_event_thread: u32,
+    _dwms_event_time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 || id_child != 0 || hwnd.is_invalid() {
+        return;
+    }
+    let target = CLOAK_MESSAGE_HWND.with(Cell::get);
+    if target == 0 {
+        return;
+    }
+    // SAFETY: `target` is the live message-only window owned by this UI thread
+    // while `CloakEventHook` is installed.
+    unsafe {
+        let _ = PostMessageW(
+            Some(hwnd_from_usize(target)),
+            WM_APP_VISIBILITY_CHANGED,
+            wparam(hwnd.0 as usize),
+            lparam(0),
+        );
+    }
 }
 
 pub(super) fn session_termination() -> Option<waterui_backend_core::app::TerminationHandle> {
@@ -1494,6 +1625,7 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
             Box::into_raw(message_context) as isize,
         );
     }
+    let _cloak_hook = CloakEventHook::install(message_hwnd);
     controller.start();
 
     let mut msg = MSG::default();
@@ -1554,5 +1686,458 @@ mod tests {
         assert_selector(waterui_backend_core::window::MonitorSelector::Primary);
         assert_selector(waterui_backend_core::window::MonitorSelector::Focused);
         assert_selector(waterui_backend_core::window::MonitorSelector::Pointer);
+    }
+
+    #[test]
+    fn visibility_restore_reopens_closed_frame_transaction_gate() {
+        let transaction = super::FrameTransaction::default();
+        // Simulates a hidden transaction closing the wake gate while occluded.
+        transaction.sync_occlusion(true);
+        assert!(!transaction.may_post());
+
+        // Visibility returning reopens the gate so the restore frame can post.
+        transaction.sync_occlusion(false);
+        assert!(transaction.may_post());
+    }
+
+    #[test]
+    fn cloak_event_hook_posts_visibility_message_for_dwm_cloak_and_uncloak() {
+        use std::time::{Duration, Instant};
+
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
+            PeekMessageW, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+        };
+        use windows::core::{PCWSTR, w};
+
+        // SAFETY: creating and destroying test-owned Win32 windows and querying DWM attributes
+        // on the current UI thread keeps all handles valid for the duration of this test.
+        unsafe {
+            let message_hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                Some(HWND_MESSAGE),
+                None,
+                None,
+                None,
+            )
+            .expect("test message-only window creation failed");
+            let hwnd = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                w!("hydrolysis-cloak-test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                100,
+                100,
+                200,
+                150,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test top-level window creation failed");
+            let _ = ShowWindow(hwnd, SW_SHOW);
+
+            let hook = super::CloakEventHook::install(message_hwnd);
+
+            let drain_matching = |expected_hwnd: super::HWND| -> usize {
+                let deadline = Instant::now() + Duration::from_millis(500);
+                let mut count = 0usize;
+                let mut msg = MSG::default();
+                while Instant::now() < deadline {
+                    while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        if msg.hwnd == message_hwnd
+                            && msg.message == super::WM_APP_VISIBILITY_CHANGED
+                            && msg.wParam.0 == expected_hwnd.0 as usize
+                        {
+                            count += 1;
+                        }
+                        let _ = TranslateMessage(&raw const msg);
+                        DispatchMessageW(&raw const msg);
+                    }
+                    if count > 0 {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                count
+            };
+
+            let cloak_on: u32 = 1;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&cloak_on).cast(),
+                u32::try_from(size_of::<u32>()).expect("u32 size fits u32"),
+            )
+            .expect("DwmSetWindowAttribute(DWMWA_CLOAK=1) failed");
+            let mut cloaked: u32 = 0;
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut cloaked).cast(),
+                u32::try_from(size_of::<u32>()).expect("u32 size fits u32"),
+            )
+            .expect("DwmGetWindowAttribute(DWMWA_CLOAKED) failed");
+            assert_ne!(
+                cloaked, 0,
+                "window must report DWMWA_CLOAKED after cloaking"
+            );
+            assert!(
+                drain_matching(hwnd) >= 1,
+                "CloakEventHook must post WM_APP_VISIBILITY_CHANGED on DWM cloak"
+            );
+
+            let cloak_off: u32 = 0;
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&cloak_off).cast(),
+                u32::try_from(size_of::<u32>()).expect("u32 size fits u32"),
+            )
+            .expect("DwmSetWindowAttribute(DWMWA_CLOAK=0) failed");
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut cloaked).cast(),
+                u32::try_from(size_of::<u32>()).expect("u32 size fits u32"),
+            )
+            .expect("DwmGetWindowAttribute(DWMWA_CLOAKED) failed");
+            assert_eq!(
+                cloaked, 0,
+                "window must clear DWMWA_CLOAKED after uncloaking"
+            );
+            assert!(
+                drain_matching(hwnd) >= 1,
+                "CloakEventHook must post WM_APP_VISIBILITY_CHANGED on DWM uncloak"
+            );
+
+            drop(hook);
+            let _ = DestroyWindow(hwnd);
+            let _ = DestroyWindow(message_hwnd);
+        }
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    fn is_supported_win11_build() -> Option<u32> {
+        use windows::Wdk::System::SystemServices::RtlGetVersion;
+        use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+        let mut info = OSVERSIONINFOW {
+            dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOW>()).unwrap_or(u32::MAX),
+            ..Default::default()
+        };
+        // SAFETY: `info` is initialized with its struct size for `RtlGetVersion`.
+        let status = unsafe { RtlGetVersion(&raw mut info) };
+        if status != super::NTSTATUS(0) {
+            return None;
+        }
+        let supported =
+            info.dwMajorVersion > 10 || (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22502);
+        supported.then_some(info.dwBuildNumber)
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    fn process_cpu_ms() -> u64 {
+        use windows::Win32::Foundation::FILETIME;
+        use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: all four `FILETIME` pointers are valid writable locals for the current process handle.
+        unsafe {
+            GetProcessTimes(
+                GetCurrentProcess(),
+                &raw mut creation,
+                &raw mut exit,
+                &raw mut kernel,
+                &raw mut user,
+            )
+            .expect("GetProcessTimes failed");
+        }
+        let to_100ns =
+            |ft: FILETIME| (u64::from(ft.dwHighDateTime) << 32) | u64::from(ft.dwLowDateTime);
+        (to_100ns(kernel).saturating_add(to_100ns(user))) / 10_000
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    struct Win32VisProbe {
+        renders: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        last_elapsed_ms: std::sync::Arc<std::sync::atomic::AtomicU64>,
+        start: std::time::Instant,
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    impl waterui::graphics::GpuContent for Win32VisProbe {
+        type Params = ();
+
+        fn setup(&mut self, _gpu: &waterui::graphics::Context<'_>) {}
+
+        fn render(&mut self, frame: &mut waterui::graphics::Frame<'_>) {
+            use std::sync::atomic::Ordering;
+            use waterui::graphics::gpu::wgpu;
+
+            let elapsed_ms = u64::try_from(self.start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.last_elapsed_ms.store(elapsed_ms, Ordering::Release);
+            self.renders.fetch_add(1, Ordering::AcqRel);
+
+            let mut encoder =
+                frame
+                    .device()
+                    .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("win32_vis_probe_clear"),
+                    });
+            {
+                let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("win32_vis_probe_pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: frame.view(),
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                r: 0.2,
+                                g: 0.4,
+                                b: 0.8,
+                                a: 1.0,
+                            }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    occlusion_query_set: None,
+                    timestamp_writes: None,
+                    multiview_mask: None,
+                });
+            }
+            frame.queue().submit(Some(encoder.finish()));
+            frame.request_redraw();
+        }
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    fn wait_for_frames(
+        counter: &std::sync::atomic::AtomicU64,
+        target: u64,
+        timeout: std::time::Duration,
+    ) -> Result<u64, String> {
+        use std::sync::atomic::Ordering;
+
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            let current = counter.load(Ordering::Acquire);
+            if current >= target {
+                return Ok(current);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        Err(format!(
+            "timed out waiting for frame count {target} (got {})",
+            counter.load(Ordering::Acquire)
+        ))
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    fn find_probe_hwnd(timeout: std::time::Duration) -> Result<super::HWND, String> {
+        use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+        use windows::core::{PCWSTR, w};
+
+        let deadline = std::time::Instant::now() + timeout;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: querying the top-level window created by this test process by exact title.
+            if let Ok(hwnd) =
+                unsafe { FindWindowW(PCWSTR::null(), w!("hydrolysis-win32-vis-acceptance")) }
+                && !hwnd.is_invalid()
+            {
+                return Ok(hwnd);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err("timed out waiting for hydrolysis-win32-vis-acceptance HWND".to_owned())
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    fn set_dwm_cloak(hwnd: super::HWND, cloak: bool) -> Result<(), String> {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+        let value = u32::from(cloak);
+        // SAFETY: `hwnd` is the live window owned by this test and `value` is a `u32` `BOOL`.
+        unsafe {
+            DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAK,
+                std::ptr::from_ref(&value).cast(),
+                u32::try_from(size_of::<u32>()).unwrap_or(u32::MAX),
+            )
+            .map_err(|error| format!("DwmSetWindowAttribute(DWMWA_CLOAK={value}) failed: {error}"))
+        }
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    fn run_hidden_phase(
+        renders: &std::sync::atomic::AtomicU64,
+        last_elapsed_ms: &std::sync::atomic::AtomicU64,
+        label: &str,
+        hide: impl FnOnce() -> Result<(), String>,
+        show: impl FnOnce() -> Result<(), String>,
+    ) -> Result<String, String> {
+        use std::sync::atomic::Ordering;
+        use std::time::{Duration, Instant};
+
+        hide()?;
+        std::thread::sleep(Duration::from_millis(400));
+        let frames_before = renders.load(Ordering::Acquire);
+        let elapsed_before = last_elapsed_ms.load(Ordering::Acquire);
+        let cpu_before = process_cpu_ms();
+        let hidden_start = Instant::now();
+        std::thread::sleep(Duration::from_millis(10_500));
+        let hidden_ms = u64::try_from(hidden_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let cpu_after = process_cpu_ms();
+        let frames_after = renders.load(Ordering::Acquire);
+        let frame_delta = frames_after.saturating_sub(frames_before);
+        let cpu_delta_ms = cpu_after.saturating_sub(cpu_before);
+
+        let resume_start = Instant::now();
+        show()?;
+        let resumed_frames = wait_for_frames(renders, frames_after + 1, Duration::from_secs(3))?;
+        let resume_ms = u64::try_from(resume_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let elapsed_after = last_elapsed_ms.load(Ordering::Acquire);
+        let wall_jump_ms = elapsed_after.saturating_sub(elapsed_before);
+
+        let report = format!(
+            "{label}: hidden_ms={hidden_ms} frames={frames_before}->{frames_after} (delta={frame_delta}) \
+             cpu_delta_ms={cpu_delta_ms} resume_ms={resume_ms} resumed_frames={resumed_frames} \
+             wall_jump_ms={wall_jump_ms}"
+        );
+        if frame_delta != 0 {
+            return Err(format!("rendered frames while {label}: {report}"));
+        }
+        if cpu_delta_ms > 500 {
+            return Err(format!("excessive CPU while {label}: {report}"));
+        }
+        if wall_jump_ms < 9_500 {
+            return Err(format!(
+                "resume did not advance wall time after {label}: {report}"
+            ));
+        }
+        Ok(report)
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    #[test]
+    fn minimized_and_cloaked_window_renders_nothing_and_resumes_promptly() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        use waterui::graphics::GpuView;
+        use waterui::prelude::*;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            PostMessageW, SW_MINIMIZE, SW_RESTORE, ShowWindow, WM_CLOSE,
+        };
+
+        let Some(build) = is_supported_win11_build() else {
+            return;
+        };
+
+        let renders = Arc::new(AtomicU64::new(0));
+        let last_elapsed_ms = Arc::new(AtomicU64::new(0));
+        let driver_renders = Arc::clone(&renders);
+        let driver_elapsed = Arc::clone(&last_elapsed_ms);
+
+        let driver = std::thread::spawn(move || -> Result<String, String> {
+            let hwnd = find_probe_hwnd(Duration::from_secs(15))?;
+            let close_window = || {
+                // SAFETY: `hwnd` is the live window owned by this test process.
+                unsafe {
+                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, super::wparam(0), super::lparam(0));
+                }
+            };
+            let result = (|| -> Result<String, String> {
+                let visible_frames = wait_for_frames(&driver_renders, 10, Duration::from_secs(15))?;
+                let min_report = run_hidden_phase(
+                    &driver_renders,
+                    &driver_elapsed,
+                    "minimized",
+                    || {
+                        // SAFETY: `hwnd` is the live top-level window created by this test.
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                        }
+                        Ok(())
+                    },
+                    || {
+                        // SAFETY: `hwnd` is the live top-level window created by this test.
+                        unsafe {
+                            let _ = ShowWindow(hwnd, SW_RESTORE);
+                        }
+                        Ok(())
+                    },
+                )?;
+                let after_min = driver_renders.load(Ordering::Acquire);
+                let _ = wait_for_frames(&driver_renders, after_min + 10, Duration::from_secs(5))?;
+                let cloak_report = run_hidden_phase(
+                    &driver_renders,
+                    &driver_elapsed,
+                    "dwm_cloaked",
+                    || set_dwm_cloak(hwnd, true),
+                    || set_dwm_cloak(hwnd, false),
+                )?;
+                let full_report = format!(
+                    "windows_build={build} visible_frames={visible_frames}\n{min_report}\n{cloak_report}\n"
+                );
+                if let Ok(dir) = std::env::var("WATERUI_TEST_ARTIFACTS_DIR") {
+                    let _ = std::fs::create_dir_all(&dir);
+                    let path = std::path::Path::new(&dir).join("win32-visibility-report.txt");
+                    let _ = std::fs::write(path, &full_report);
+                }
+                tracing::info!(target: "waterui::hydrolysis::win32_vis", "{full_report}");
+                Ok(full_report)
+            })();
+            close_window();
+            result
+        });
+
+        let start = Instant::now();
+        let view_renders = Arc::clone(&renders);
+        let view_elapsed = Arc::clone(&last_elapsed_ms);
+        super::run(
+            move |env| {
+                waterui_backend_core::app::App::new(env).window(
+                    waterui_backend_core::window::Window::new(
+                        "hydrolysis-win32-vis-acceptance",
+                        move || {
+                            GpuView::new(Win32VisProbe {
+                                renders: Arc::clone(&view_renders),
+                                last_elapsed_ms: Arc::clone(&view_elapsed),
+                                start,
+                            })
+                            .size(240.0, 180.0)
+                        },
+                    ),
+                )
+            },
+            &waterui_core::Environment::new(),
+            crate::testing::TestStyle::new(),
+        );
+
+        let report = driver
+            .join()
+            .expect("win32 visibility driver thread panicked")
+            .expect("win32 visibility acceptance failed");
+        assert!(report.contains("delta=0"), "unexpected report: {report}");
     }
 }
