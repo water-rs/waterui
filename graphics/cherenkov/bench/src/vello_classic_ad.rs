@@ -364,7 +364,8 @@ impl Engine for VelloClassic {
             .ok_or_else(|| BenchError::Engine("vello-classic: encode before prepare".into()))?;
         self.counters = Counters::default();
         self.counters.layers = lowered.layers;
-        let mut scene = VelloScene::new();
+        let mut scene = self.scene.take().unwrap_or_default();
+        scene.reset();
         let clear = convert::peniko_solid(&input.scene.clear);
         scene.fill(
             Fill::NonZero,

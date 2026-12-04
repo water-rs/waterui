@@ -574,7 +574,10 @@ impl FilterWake {
     #[cold]
     fn notify_slow(&self) {
         use std::sync::atomic::Ordering;
-        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.woken.store(true, Ordering::Release);
         self.cv.notify_one();
     }
@@ -582,10 +585,16 @@ impl FilterWake {
     #[cold]
     fn wait_timeout(&self, timeout: std::time::Duration) {
         use std::sync::atomic::Ordering;
-        let mut guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self
+            .lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.woken.swap(false, Ordering::AcqRel) {
             let _ = self.cv.wait_timeout(guard, timeout);
-            guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            guard = self
+                .lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.woken.store(false, Ordering::Release);
         }
         drop(guard);
@@ -1821,6 +1830,38 @@ impl<const PICTURES: bool> Adapter<PICTURES> {
         }
     }
 
+    /// Creates the offscreen or presentation-backed surface for `size`.
+    fn create_surface(&mut self, size: (u32, u32)) -> Result<Surface<Gpu>, BenchError> {
+        let filter_wake = FilterWake::new();
+        let wake_handle = std::sync::Arc::clone(&filter_wake);
+        let wake = move || wake_handle.notify();
+        let surface = match self.present.as_deref_mut() {
+            Some(present) => {
+                let (target, textures) = TextureTarget::new(size);
+                let surface = self
+                    .engine
+                    .surface(target, wake)
+                    .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?;
+                present.source =
+                    Some(textures.try_recv().map_err(|e| {
+                        BenchError::Engine(format!("cherenkov texture target: {e}"))
+                    })?);
+                present.destination = Some(present_target(
+                    &self.shared_device.device,
+                    size,
+                    present.kind,
+                ));
+                surface
+            }
+            None => self
+                .engine
+                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), wake)
+                .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?,
+        };
+        self.filter_wake = Some(filter_wake);
+        Ok(surface)
+    }
+
     fn make(
         alloc_diag: Option<cherenkov_gpu::diag::Sink>,
         composition_diag: Option<cherenkov_gpu::composition::Sink>,
@@ -1942,33 +1983,7 @@ impl<const PICTURES: bool> Engine for Adapter<PICTURES> {
             convert::missing_api(&FRONT, f)
         })?;
         let size = (input.scene.width, input.scene.height);
-        let filter_wake = FilterWake::new();
-        let wake_handle = std::sync::Arc::clone(&filter_wake);
-        let wake = move || wake_handle.notify();
-        let surface = match self.present.as_deref_mut() {
-            Some(present) => {
-                let (target, textures) = TextureTarget::new(size);
-                let surface = self
-                    .engine
-                    .surface(target, wake)
-                    .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?;
-                present.source =
-                    Some(textures.try_recv().map_err(|e| {
-                        BenchError::Engine(format!("cherenkov texture target: {e}"))
-                    })?);
-                present.destination = Some(present_target(
-                    &self.shared_device.device,
-                    size,
-                    present.kind,
-                ));
-                surface
-            }
-            None => self
-                .engine
-                .surface(Offscreen::new(size, OffscreenFormat::LinearF16), wake)
-                .map_err(|e| BenchError::Gpu(format!("cherenkov surface: {e}")))?,
-        };
-        self.filter_wake = Some(filter_wake);
+        let surface = self.create_surface(size)?;
         if let Some(present) = self.present.as_deref_mut() {
             // Announce the scene's declared headroom as a host display
             // would; the present pass reads it every frame (#97).

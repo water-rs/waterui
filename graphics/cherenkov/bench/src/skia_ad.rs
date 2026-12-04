@@ -34,21 +34,23 @@
 //! pointwise — only the segment maps are applied, an approximation
 //! documented in `sk_font`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::time::Instant;
 
 use cherenkov_oracle::{F32Image, color as oc};
 use cherenkov_scene::{
     BlendMode as SBlend, BlendSpace, Draw, Extend, Feature, FillRule, GlyphRun, Group, GroupItem,
-    Item, Layer, Paint as SPaint, ResourceHash, Sampling as SSampling, Scene, StrokeStyle,
+    Item, Layer, Paint as SPaint, ResourceHash, Sampling as SSampling, Scene, Shape as SShape,
+    StrokeStyle,
 };
 use kurbo::{Affine, BezPath, PathEl};
 use read_fonts::TableProvider;
 use read_fonts::tables::avar::AxisValueMap;
 use skia_safe::{
-    AlphaType, Canvas, ClipOp, Color4f, ColorSpace, ColorType, Data, Font, FontArguments, FontMgr,
-    FourByteTag, GlyphId, Image, ImageInfo, Matrix, Paint, Path, PathBuilder, PathEffect,
-    PathFillType, Point, Rect, SamplingOptions, Surface, TileMode,
+    AlphaType, BlurStyle, Canvas, ClipOp, Color4f, ColorSpace, ColorType, Data, Font,
+    FontArguments, FontMgr, FourByteTag, GlyphId, Image, ImageInfo, MaskFilter, Matrix, Paint,
+    Path, PathBuilder, PathEffect, PathFillType, Point, RRect, Rect, SamplingOptions, Surface,
+    TileMode, Typeface, Vector,
     canvas::{SaveLayerRec, SrcRectConstraint},
     font_arguments::{VariationPosition, variation_position},
     gradient::{
@@ -203,17 +205,117 @@ enum Cmd {
     Restore,
     /// `canvas.concat(m)`.
     Concat(Matrix),
+    /// `canvas.clip_rect(r, Intersect, aa)`.
+    ClipRect(Rect),
+    /// `canvas.clip_rrect(rr, Intersect, aa)`.
+    ClipRRect(RRect),
     /// `canvas.clip_path(p, Intersect, aa)`.
     Clip(Path),
     /// `canvas.save_layer(paint)` (blend + alpha), in the given colour
     /// space or, with `None`, the enclosing device's.
     SaveLayer(Paint, Option<ColorSpace>),
+    /// `canvas.draw_rect(r, paint)`.
+    DrawRect(Rect, Paint),
+    /// `canvas.draw_rrect(rr, paint)`.
+    DrawRRect(RRect, Paint),
+    /// `canvas.draw_oval(r, paint)`.
+    DrawOval(Rect, Paint),
+    /// `canvas.draw_line(p0, p1, paint)`.
+    DrawLine(Point, Point, Paint),
     /// `canvas.draw_path(p, paint)` (fill or stroke paint).
     Draw(Path, Paint),
     /// `canvas.draw_image_rect` with sampling.
     Image(Image, Rect, SamplingOptions, Paint),
     /// `canvas.draw_glyphs_at`.
     Glyphs(Font, Vec<GlyphId>, Vec<Point>, Paint),
+}
+
+/// Cache key for a variation-cloned typeface: `(font_blob, font_index, axis_coords)`.
+type VarTypefaceKey = (ResourceHash, u32, Vec<(String, u32)>);
+
+/// Deduplicated Skia-native resources built once per `prepare` so glyph
+/// strikes and image textures share `SkTypefaceID` / `SkImage::uniqueID`
+/// across draws in the same scene.
+struct SkiaResources {
+    font_mgr: FontMgr,
+    base_typefaces: HashMap<(ResourceHash, u32), Typeface>,
+    var_typefaces: HashMap<VarTypefaceKey, Typeface>,
+    images: HashMap<ResourceHash, Image>,
+}
+
+impl SkiaResources {
+    fn new() -> Self {
+        Self {
+            font_mgr: FontMgr::new(),
+            base_typefaces: HashMap::new(),
+            var_typefaces: HashMap::new(),
+            images: HashMap::new(),
+        }
+    }
+
+    fn image(&mut self, blobs: &Blobs, hash: ResourceHash) -> Result<Image, BenchError> {
+        if let Some(img) = self.images.get(&hash) {
+            return Ok(img.clone());
+        }
+        let (w, h, rgba) = convert::decode_png(blob(blobs, hash)?)?;
+        let img = sk_image(w, h, &rgba);
+        self.images.insert(hash, img.clone());
+        Ok(img)
+    }
+
+    fn font(
+        &mut self,
+        engine: &'static str,
+        blobs: &Blobs,
+        run: &GlyphRun,
+    ) -> Result<Font, BenchError> {
+        let base_key = (run.font, run.font_index);
+        let bytes = blob(blobs, run.font)?;
+        let base = if let Some(tf) = self.base_typefaces.get(&base_key) {
+            tf.clone()
+        } else {
+            let data = Data::new_copy(bytes.as_slice());
+            let tf = self.font_mgr.new_from_data(data, run.font_index).ok_or({
+                // `newFromData` delegates to the platform font service; on some
+                // platforms it rejects bitmap-only fonts that carry no outline
+                // tables, which is an unsupported case for this adapter, not an
+                // engine error.
+                BenchError::Unsupported {
+                    engine,
+                    feature: Feature::Glyphs,
+                    api: Some("platform typeface creation requires glyph outlines"),
+                }
+            })?;
+            self.base_typefaces.insert(base_key, tf.clone());
+            tf
+        };
+        let tf = if run.normalized_coords.is_empty() {
+            base
+        } else {
+            let var_key = (
+                run.font,
+                run.font_index,
+                run.normalized_coords
+                    .iter()
+                    .map(|c| (c.tag.clone(), c.value.to_bits()))
+                    .collect(),
+            );
+            if let Some(tf) = self.var_typefaces.get(&var_key) {
+                tf.clone()
+            } else {
+                let coords = design_coords(engine, bytes, run.font_index, &run.normalized_coords)?;
+                let args = FontArguments::new().set_variation_design_position(VariationPosition {
+                    coordinates: &coords,
+                });
+                let cloned = base.clone_with_arguments(&args).ok_or_else(|| {
+                    BenchError::Engine(format!("{engine}: variation clone failed"))
+                })?;
+                self.var_typefaces.insert(var_key, cloned.clone());
+                cloned
+            }
+        };
+        Ok(Font::from_typeface(tf, run.size))
+    }
 }
 
 /// Converts the scene to the adapter's pre-resolved form — a `Cmd` list
@@ -229,8 +331,10 @@ fn build_cmds(
     let mut clear = Paint::default();
     clear.set_color4f(p3_linear4f(&scene.clear), &p3_cs(engine)?);
     let mut cmds = vec![Cmd::DrawPaint(clear)];
+    let mut res = SkiaResources::new();
     encode_layer(
         &mut cmds,
+        &mut res,
         blobs,
         &scene.root,
         root_space(scene),
@@ -246,6 +350,7 @@ fn build_cmds(
 )]
 fn encode_layer(
     cmds: &mut Vec<Cmd>,
+    res: &mut SkiaResources,
     blobs: &Blobs,
     layer: &Layer,
     space: BlendSpace,
@@ -271,10 +376,7 @@ fn encode_layer(
         layer.clip.is_some() || layer.blend != SBlend::Normal || layer.opacity < 1.0 || encoded;
     if grouped {
         if let Some(clip) = &layer.clip {
-            cmds.push(Cmd::Clip(sk_path(
-                &convert::shape_path(clip),
-                FillRule::NonZero,
-            )));
+            push_clip_shape(cmds, clip);
         }
         let mut lp = Paint::default();
         lp.set_blend_mode(blend(layer.blend));
@@ -292,12 +394,12 @@ fn encode_layer(
     }
     for item in &layer.items {
         match item {
-            Item::Layer(l) => encode_layer(cmds, blobs, l, space, engine, counters)?,
+            Item::Layer(l) => encode_layer(cmds, res, blobs, l, space, engine, counters)?,
             Item::Draw(d) => {
                 counters.draw_commands += 1;
-                encode_draw(cmds, blobs, d, engine)?;
+                encode_draw(cmds, res, blobs, d, engine)?;
             }
-            Item::Group(g) => encode_group(cmds, blobs, g, space, engine, counters)?,
+            Item::Group(g) => encode_group(cmds, res, blobs, g, space, engine, counters)?,
         }
     }
     if grouped {
@@ -333,6 +435,7 @@ const GROUP_SPACE_API: &str = "SkCanvas::restore composites a layer in the enclo
 )]
 fn encode_group(
     cmds: &mut Vec<Cmd>,
+    res: &mut SkiaResources,
     blobs: &Blobs,
     group: &Group,
     space: BlendSpace,
@@ -355,10 +458,10 @@ fn encode_group(
         match item {
             GroupItem::Draw(d) => {
                 counters.draw_commands += 1;
-                encode_draw(cmds, blobs, d, engine)?;
+                encode_draw(cmds, res, blobs, d, engine)?;
             }
             GroupItem::Group(g) => {
-                encode_group(cmds, blobs, g, space, engine, counters)?;
+                encode_group(cmds, res, blobs, g, space, engine, counters)?;
             }
         }
     }
@@ -370,30 +473,106 @@ fn encode_group(
     clippy::cast_possible_truncation,
     reason = "Skia APIs take f32; scene geometry fits"
 )]
+fn sk_rrect(rr: kurbo::RoundedRect) -> RRect {
+    let radii = rr.radii();
+    RRect::new_rect_radii(
+        sk_rect(rr.rect()),
+        &[
+            Vector::new(radii.top_left as f32, radii.top_left as f32),
+            Vector::new(radii.top_right as f32, radii.top_right as f32),
+            Vector::new(radii.bottom_right as f32, radii.bottom_right as f32),
+            Vector::new(radii.bottom_left as f32, radii.bottom_left as f32),
+        ],
+    )
+}
+
+fn push_clip_shape(cmds: &mut Vec<Cmd>, shape: &SShape) {
+    match shape {
+        SShape::Rect(r) => cmds.push(Cmd::ClipRect(sk_rect(*r))),
+        SShape::RoundedRect(rr) => cmds.push(Cmd::ClipRRect(sk_rrect(*rr))),
+        _ => cmds.push(Cmd::Clip(sk_path(
+            &convert::shape_path(shape),
+            FillRule::NonZero,
+        ))),
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Skia APIs take f32; scene geometry fits"
+)]
+fn push_draw_shape(
+    cmds: &mut Vec<Cmd>,
+    shape: &SShape,
+    rule: FillRule,
+    offset: Option<[f64; 2]>,
+    paint: Paint,
+    allow_line: bool,
+) {
+    let shift = offset.map_or(kurbo::Vec2::ZERO, |[dx, dy]| kurbo::Vec2::new(dx, dy));
+    match shape {
+        SShape::Rect(r) => cmds.push(Cmd::DrawRect(sk_rect(*r + shift), paint)),
+        SShape::RoundedRect(rr) => {
+            let shifted = kurbo::RoundedRect::from_rect(rr.rect() + shift, rr.radii());
+            cmds.push(Cmd::DrawRRect(sk_rrect(shifted), paint));
+        }
+        SShape::Circle(c) => {
+            let c = *c + shift;
+            let bounds = kurbo::Rect::new(
+                c.center.x - c.radius,
+                c.center.y - c.radius,
+                c.center.x + c.radius,
+                c.center.y + c.radius,
+            );
+            cmds.push(Cmd::DrawOval(sk_rect(bounds), paint));
+        }
+        SShape::Ellipse(e) if e.rotation() == 0.0 => {
+            let e = *e + shift;
+            let c = e.center();
+            let r = e.radii();
+            let bounds = kurbo::Rect::new(c.x - r.x, c.y - r.y, c.x + r.x, c.y + r.y);
+            cmds.push(Cmd::DrawOval(sk_rect(bounds), paint));
+        }
+        SShape::Line(l) if allow_line => {
+            let l = *l + shift;
+            cmds.push(Cmd::DrawLine(sk_pt(l.p0), sk_pt(l.p1), paint));
+        }
+        _ => {
+            let path = sk_path(&convert::shape_path(shape), rule);
+            let path = if let Some([dx, dy]) = offset {
+                path.with_offset((dx as f32, dy as f32))
+            } else {
+                path
+            };
+            cmds.push(Cmd::Draw(path, paint));
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "Skia APIs take f32; scene geometry fits"
+)]
 fn encode_draw(
     cmds: &mut Vec<Cmd>,
+    res: &mut SkiaResources,
     blobs: &Blobs,
     draw: &Draw,
     engine: &'static str,
 ) -> Result<(), BenchError> {
     match draw {
         Draw::Fill { shape, rule, paint } => {
-            cmds.push(Cmd::Draw(
-                sk_path(&convert::shape_path(shape), *rule),
-                mk_paint(engine, paint, blobs)?,
-            ));
+            let paint = mk_paint(engine, res, paint, blobs)?;
+            push_draw_shape(cmds, shape, *rule, None, paint, false);
         }
         Draw::Stroke {
             shape,
             stroke,
             paint,
         } => {
-            let mut p = mk_paint(engine, paint, blobs)?;
+            let mut p = mk_paint(engine, res, paint, blobs)?;
             stroke_paint(engine, stroke, &mut p)?;
-            cmds.push(Cmd::Draw(
-                sk_path(&convert::shape_path(shape), FillRule::NonZero),
-                p,
-            ));
+            push_draw_shape(cmds, shape, FillRule::NonZero, None, p, true);
         }
         Draw::Image {
             image,
@@ -401,14 +580,13 @@ fn encode_draw(
             sampling,
             ..
         } => {
-            let (w, h, rgba) = convert::decode_png(blob(blobs, *image)?)?;
-            let img = sk_image(w, h, &rgba);
+            let img = res.image(blobs, *image)?;
             let mut p = Paint::default();
             p.set_anti_alias(true);
             cmds.push(Cmd::Image(img, sk_rect(*dst), sampling_opts(*sampling), p));
         }
         Draw::Glyphs(run) => {
-            let font = sk_font(engine, blobs, run)?;
+            let font = res.font(engine, blobs, run)?;
             let ids: Vec<GlyphId> = run
                 .glyphs
                 .iter()
@@ -420,7 +598,7 @@ fn encode_draw(
                 font,
                 ids,
                 pos,
-                mk_paint(engine, &run.paint, blobs)?,
+                mk_paint(engine, res, &run.paint, blobs)?,
             ));
         }
         Draw::Shadow {
@@ -440,15 +618,27 @@ fn encode_draw(
             let mut p = Paint::default();
             p.set_anti_alias(true);
             p.set_color4f(p3_linear4f(color), &p3_cs(engine)?);
-            p.set_image_filter(image_filters::blur(
-                (*blur_sigma as f32, *blur_sigma as f32),
-                TileMode::Decal,
-                None,
-                image_filters::CropRect::default(),
-            ));
-            let path = sk_path(&convert::shape_path(shape), FillRule::NonZero)
-                .with_offset((offset[0] as f32, offset[1] as f32));
-            cmds.push(Cmd::Draw(path, p));
+            if *blur_sigma > 0.0 {
+                if color.is_hdr() {
+                    // `MaskFilter::blur` quantizes coverage through an 8-bit A8
+                    // mask, which bands visibly when multiplied by HDR colours
+                    // above SDR white; `image_filters::blur` blurs in the F16
+                    // working format.
+                    p.set_image_filter(image_filters::blur(
+                        (*blur_sigma as f32, *blur_sigma as f32),
+                        TileMode::Decal,
+                        None,
+                        image_filters::CropRect::default(),
+                    ));
+                } else {
+                    p.set_mask_filter(MaskFilter::blur(
+                        BlurStyle::Normal,
+                        *blur_sigma as f32,
+                        true,
+                    ));
+                }
+            }
+            push_draw_shape(cmds, shape, FillRule::NonZero, Some(*offset), p, false);
         }
     }
     Ok(())
@@ -481,6 +671,12 @@ fn replay(canvas: &Canvas, cmds: &[Cmd]) {
             Cmd::Concat(m) => {
                 canvas.concat(m);
             }
+            Cmd::ClipRect(r) => {
+                canvas.clip_rect(r, ClipOp::Intersect, true);
+            }
+            Cmd::ClipRRect(rr) => {
+                canvas.clip_rrect(rr, ClipOp::Intersect, true);
+            }
             Cmd::Clip(p) => {
                 canvas.clip_path(p, ClipOp::Intersect, true);
             }
@@ -489,6 +685,18 @@ fn replay(canvas: &Canvas, cmds: &[Cmd]) {
             }
             Cmd::SaveLayer(p, Some(cs)) => {
                 canvas.save_layer(&SaveLayerRec::default().paint(p).color_space(cs));
+            }
+            Cmd::DrawRect(r, paint) => {
+                canvas.draw_rect(r, paint);
+            }
+            Cmd::DrawRRect(rr, paint) => {
+                canvas.draw_rrect(rr, paint);
+            }
+            Cmd::DrawOval(r, paint) => {
+                canvas.draw_oval(r, paint);
+            }
+            Cmd::DrawLine(p0, p1, paint) => {
+                canvas.draw_line(*p0, *p1, paint);
             }
             Cmd::Draw(p, paint) => {
                 canvas.draw_path(p, paint);
@@ -520,7 +728,12 @@ fn replay(canvas: &Canvas, cmds: &[Cmd]) {
     clippy::cast_possible_truncation,
     reason = "Skia APIs take f32; scene geometry fits"
 )]
-fn mk_paint(engine: &'static str, paint: &SPaint, blobs: &Blobs) -> Result<Paint, BenchError> {
+fn mk_paint(
+    engine: &'static str,
+    res: &mut SkiaResources,
+    paint: &SPaint,
+    blobs: &Blobs,
+) -> Result<Paint, BenchError> {
     let mut p = Paint::default();
     p.set_anti_alias(true);
     let p3 = p3_cs(engine)?;
@@ -579,8 +792,7 @@ fn mk_paint(engine: &'static str, paint: &SPaint, blobs: &Blobs) -> Result<Paint
         }
         SPaint::Shader(_) => return Err(convert::shader_paint_unsupported(engine)),
         SPaint::Image(ip) => {
-            let (w, h, rgba) = convert::decode_png(blob(blobs, ip.image)?)?;
-            let img = sk_image(w, h, &rgba);
+            let img = res.image(blobs, ip.image)?;
             let tm = (tile(ip.extend_x), tile(ip.extend_y));
             let m = sk_matrix(ip.transform);
             p.set_shader(img.to_shader(Some(tm), sampling_opts(ip.sampling), &m));
@@ -740,34 +952,6 @@ fn design_coords(
             })
         })
         .collect()
-}
-
-fn sk_font(engine: &'static str, blobs: &Blobs, run: &GlyphRun) -> Result<Font, BenchError> {
-    let bytes = blob(blobs, run.font)?;
-    let data = Data::new_copy(bytes.as_slice());
-    let fm = FontMgr::new();
-    let tf = fm.new_from_data(data, run.font_index).ok_or({
-        // `newFromData` delegates to the platform font service; on some
-        // platforms it rejects bitmap-only fonts that carry no outline
-        // tables, which is an unsupported case for this adapter, not an
-        // engine error.
-        BenchError::Unsupported {
-            engine,
-            feature: Feature::Glyphs,
-            api: Some("platform typeface creation requires glyph outlines"),
-        }
-    })?;
-    let tf = if run.normalized_coords.is_empty() {
-        tf
-    } else {
-        let coords = design_coords(engine, bytes, run.font_index, &run.normalized_coords)?;
-        let args = FontArguments::new().set_variation_design_position(VariationPosition {
-            coordinates: &coords,
-        });
-        tf.clone_with_arguments(&args)
-            .ok_or_else(|| BenchError::Engine(format!("{engine}: variation clone failed")))?
-    };
-    Ok(Font::from_typeface(tf, run.size))
 }
 
 fn tag4(engine: &'static str, tag: &str) -> Result<u32, BenchError> {
