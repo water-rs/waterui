@@ -19,10 +19,12 @@ use crate::{
 };
 
 /// Every triple the generated launcher crate's manifest serves — the
-/// desktop triples of its native table, the Android ABIs and `wasm32`.
+/// desktop triples of its native table, iOS device and simulator, the
+/// Android ABIs, and `wasm32`.
 fn hydrolysis_targets() -> Vec<target_lexicon::Triple> {
     crate::platform::native_target_triples()
         .into_iter()
+        .chain(crate::platform::ios_target_triples())
         .chain(crate::android::platform::android_target_triples())
         .chain(crate::platform::wasm_target_triples())
         .collect()
@@ -132,7 +134,7 @@ impl HydrolysisBackend {
             remedy: "the wasm32 table serves every wasm32 target alike; a graph that \
                      enables video or the WebView on one of them must enable it on all",
         };
-        let ((project_packages, macos, linux, windows, web), android) =
+        let ((project_packages, macos, linux, windows, web), (android, ios)) =
             futures_util::future::try_join(
                 futures_util::future::try_join5(
                     project.project_packages(framework, &targets),
@@ -150,8 +152,13 @@ impl HydrolysisBackend {
                     ),
                     project.web_answers(web_section),
                 ),
-                project
-                    .browser_answers_for(&android_targets, section("cfg(target_os = \"android\")")),
+                futures_util::future::try_join(
+                    project.browser_answers_for(
+                        &android_targets,
+                        section("cfg(target_os = \"android\")"),
+                    ),
+                    project.ios_answers(section("cfg(target_os = \"ios\")")),
+                ),
             )
             .await?;
         Ok(TemplateContext::for_project_manifest(
@@ -168,7 +175,8 @@ impl HydrolysisBackend {
         .with_browser(crate::templates::BrowserTemplateContext::desktop(
             macos, linux, windows, android,
         ))
-        .with_web(web))
+        .with_web(web)
+        .with_ios(ios))
     }
 }
 

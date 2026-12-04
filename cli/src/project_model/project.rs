@@ -979,6 +979,21 @@ impl Project {
         Ok(self.enabled_features(target).await?.contains("video-gpu"))
     }
 
+    pub(crate) async fn uses_video_gpu_for(
+        &self,
+        targets: &[Triple],
+        section: GraphSection,
+    ) -> eyre::Result<bool> {
+        self.unanimous_graph_answer(
+            targets,
+            "the GPU video player usage",
+            section,
+            |enabled: &bool| enabled.to_string(),
+            |project, target| async move { project.uses_video_gpu(&target).await },
+        )
+        .await
+    }
+
     /// Whether the application's graph selects the GPU map (`waterui`'s
     /// `map-gpu` feature or a direct `waterui-map-gpu` dependency) for
     /// `target`, which Hydrolysis then realizes `Map` with.
@@ -991,6 +1006,21 @@ impl Project {
             return Ok(true);
         }
         self.links_runtime_package(target, "waterui-map-gpu").await
+    }
+
+    pub(crate) async fn uses_map_gpu_for(
+        &self,
+        targets: &[Triple],
+        section: GraphSection,
+    ) -> eyre::Result<bool> {
+        self.unanimous_graph_answer(
+            targets,
+            "the GPU map usage",
+            section,
+            |enabled: &bool| enabled.to_string(),
+            |project, target| async move { project.uses_map_gpu(&target).await },
+        )
+        .await
     }
 
     /// Whether the application's graph enables `waterui`'s `map` feature for
@@ -1040,20 +1070,8 @@ impl Project {
                 |enabled: &bool| enabled.to_string(),
                 |project, target| async move { project.uses_video(&target).await },
             ),
-            self.unanimous_graph_answer(
-                &targets,
-                "the standard WebView usage",
-                section,
-                |enabled: &bool| enabled.to_string(),
-                |project, target| async move { project.uses_standard_webview(&target).await },
-            ),
-            self.unanimous_graph_answer(
-                &targets,
-                "the GPU map usage",
-                section,
-                |enabled: &bool| enabled.to_string(),
-                |project, target| async move { project.uses_map_gpu(&target).await },
-            ),
+            self.uses_standard_webview_for(&targets, section),
+            self.uses_map_gpu_for(&targets, section),
         )
         .await?;
         Ok(crate::templates::WebAnswers {
@@ -1061,6 +1079,28 @@ impl Project {
             webview,
             map_gpu,
         })
+    }
+
+    /// The iOS GPU capability answers the generated `cfg(target_os = "ios")`
+    /// table gets from the application's own graph, resolved from every iOS
+    /// target Hydrolysis serves (`aarch64-apple-ios` and
+    /// `aarch64-apple-ios-sim`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when Cargo cannot resolve the application graph or
+    /// an answer differs across the iOS targets.
+    pub(crate) async fn ios_answers(
+        &self,
+        section: GraphSection,
+    ) -> eyre::Result<crate::templates::IosAnswers> {
+        let targets = crate::platform::ios_target_triples();
+        let (video_gpu, map_gpu) = futures_util::future::try_join(
+            self.uses_video_gpu_for(&targets, section),
+            self.uses_map_gpu_for(&targets, section),
+        )
+        .await?;
+        Ok(crate::templates::IosAnswers { video_gpu, map_gpu })
     }
 
     /// The two `WebView` answers `os`'s generated-manifest table gets from
@@ -1098,20 +1138,8 @@ impl Project {
         let (webview_enabled, engine, video_gpu, map_gpu) = futures_util::future::try_join4(
             self.uses_standard_webview_for(targets, section),
             self.linked_browser_engine_for(targets, section),
-            self.unanimous_graph_answer(
-                targets,
-                "the GPU video player usage",
-                section,
-                |enabled: &bool| enabled.to_string(),
-                |project, target| async move { project.uses_video_gpu(&target).await },
-            ),
-            self.unanimous_graph_answer(
-                targets,
-                "the GPU map usage",
-                section,
-                |enabled: &bool| enabled.to_string(),
-                |project, target| async move { project.uses_map_gpu(&target).await },
-            ),
+            self.uses_video_gpu_for(targets, section),
+            self.uses_map_gpu_for(targets, section),
         )
         .await?;
         Ok(crate::templates::BrowserAnswers {
@@ -6124,6 +6152,45 @@ mod target_graph_tests {
                 .expect("macOS answers resolve");
             assert_eq!(macos_answers.engine, None);
             assert!(macos_answers.webview_enabled);
+        });
+    }
+
+    #[test]
+    fn ios_answers_resolve_video_gpu_and_map_gpu_across_device_and_simulator() {
+        smol::block_on(async {
+            let machine = TestMachine::new();
+            let root = fixture(&machine);
+            let app = dunce::canonicalize(&root).expect("fixture root canonicalizes");
+            for target in crate::platform::ios_target_triples() {
+                machine.respond(
+                    &format!("CARGO_TREE_{target}"),
+                    &format!(
+                        "demo_app v0.1.0 ({})\n\
+                         waterui v0.4.1 \
+                         (registry+https://github.com/rust-lang/crates.io-index)\n\
+                         waterui feature \"map-gpu\"\n\
+                         waterui-map-gpu v0.1.0 \
+                         (registry+https://github.com/rust-lang/crates.io-index)\n",
+                        app.display()
+                    ),
+                );
+            }
+
+            let host = machine.host::<&'static str, &'static str>([]);
+            let project = Project::open(&host, &root, ManagedBackends::NONE)
+                .await
+                .expect("the project opens on the fixture machine");
+
+            let ios = project
+                .ios_answers(super::GraphSection {
+                    manifest: "the generated Hydrolysis launcher manifest",
+                    table: "cfg(target_os = \"ios\")",
+                    remedy: "the dependency graph answers differently per target",
+                })
+                .await
+                .expect("iOS answers resolve");
+            assert!(ios.map_gpu);
+            assert!(!ios.video_gpu);
         });
     }
 

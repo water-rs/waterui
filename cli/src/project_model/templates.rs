@@ -327,6 +327,35 @@ impl WebAnswers {
     }
 }
 
+/// What the application's iOS graph uses of the GPU capabilities
+/// Hydrolysis realizes on iOS (`video-gpu` and `map-gpu`), so the generated
+/// iOS build compiles exactly those capabilities and no other.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct IosAnswers {
+    /// Whether the application enables `video-gpu`: the GPU video player
+    /// realizes `Video` / `VideoPlayer` (the `video-gpu` Hydrolysis feature).
+    pub video_gpu: bool,
+    /// Whether the application enables `waterui/map-gpu` or links
+    /// `waterui-map-gpu`: the GPU map realizes `Map` (the `map-gpu`
+    /// Hydrolysis feature).
+    pub map_gpu: bool,
+}
+
+impl IosAnswers {
+    /// The Hydrolysis features the generated `cfg(target_os = "ios")` table
+    /// enables.
+    fn hydrolysis_features(self) -> Vec<&'static str> {
+        let mut features = Vec::new();
+        if self.video_gpu {
+            features.push("video-gpu");
+        }
+        if self.map_gpu {
+            features.push("map-gpu");
+        }
+        features
+    }
+}
+
 /// The `BrowserAnswers` for each desktop OS — the serving set the shared
 /// native manifest's per-OS sections render.
 #[derive(Debug, Clone, Default)]
@@ -606,6 +635,8 @@ pub struct TemplateContext {
     pub browser: BrowserTemplateContext,
     /// The platform primitives the generated web build bridges.
     pub web: WebAnswers,
+    /// The GPU capabilities the generated iOS Hydrolysis build enables.
+    pub ios: IosAnswers,
     /// Path to the backend project being scaffolded.
     ///
     /// This may be relative to the project root or an absolute cache path.
@@ -727,6 +758,7 @@ impl TemplateContext {
             framework: framework.clone(),
             browser: BrowserTemplateContext::default(),
             web: WebAnswers::default(),
+            ios: IosAnswers::default(),
             backend_project_path: None,
             project_root_path: None,
             android_permissions: Vec::new(),
@@ -773,6 +805,7 @@ impl TemplateContext {
             framework: framework.clone(),
             browser: BrowserTemplateContext::default(),
             web: WebAnswers::default(),
+            ios: IosAnswers::default(),
             backend_project_path: None,
             project_root_path: None,
             android_permissions: Vec::new(),
@@ -835,6 +868,7 @@ impl TemplateContext {
             framework: framework.clone(),
             browser: BrowserTemplateContext::default(),
             web: WebAnswers::default(),
+            ios: IosAnswers::default(),
             backend_project_path: None,
             project_root_path,
             android_permissions: Vec::new(),
@@ -906,6 +940,14 @@ impl TemplateContext {
     #[must_use]
     pub(crate) const fn with_web(mut self, web: WebAnswers) -> Self {
         self.web = web;
+        self
+    }
+
+    /// Records the GPU capability answers the generated iOS Hydrolysis build's
+    /// target features follow.
+    #[must_use]
+    pub(crate) const fn with_ios(mut self, ios: IosAnswers) -> Self {
+        self.ios = ios;
         self
     }
 
@@ -1765,6 +1807,7 @@ mod tests {
             framework: stable_framework(),
             browser,
             web: super::WebAnswers::default(),
+            ios: super::IosAnswers::default(),
             backend_project_path,
             project_root_path,
             android_permissions: Vec::new(),
@@ -3229,6 +3272,62 @@ mod tests {
             }),
             ["web", "map-gpu"]
         );
+    }
+
+    /// The iOS target table enables `video-gpu` and `map-gpu` strictly when
+    /// the application's iOS graph selects them, and omits the table entirely
+    /// when neither is enabled so unused capabilities stay tree-shaken.
+    #[test]
+    fn hydrolysis_ios_table_enables_gpu_capabilities_only_when_used() {
+        let render_manifest = |ios: super::IosAnswers| -> toml::Table {
+            let ctx = all_os_browser(project_ctx(), false, None).with_ios(ios);
+            let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+                &ctx,
+                "waterui-test-hydrolysis",
+            )
+            .expect("hydrolysis outputs should render")
+            .into_iter()
+            .find_map(|(path, content)| {
+                (path == std::path::Path::new("Cargo.toml"))
+                    .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+            })
+            .expect("hydrolysis Cargo.toml output should exist");
+            cargo_toml
+                .parse::<toml::Table>()
+                .expect("hydrolysis Cargo.toml should parse")
+        };
+
+        let empty_manifest = render_manifest(super::IosAnswers {
+            video_gpu: false,
+            map_gpu: false,
+        });
+        assert!(
+            empty_manifest["target"]
+                .get("cfg(target_os = \"ios\")")
+                .is_none(),
+            "iOS must omit cfg(target_os = \"ios\") when neither video-gpu nor map-gpu is used"
+        );
+
+        for (video_gpu, map_gpu, expected) in [
+            (true, false, vec!["video-gpu"]),
+            (false, true, vec!["map-gpu"]),
+            (true, true, vec!["video-gpu", "map-gpu"]),
+        ] {
+            let manifest = render_manifest(super::IosAnswers { video_gpu, map_gpu });
+            let ios_dep =
+                &manifest["target"]["cfg(target_os = \"ios\")"]["dependencies"]["hydrolysis"];
+            assert_eq!(ios_dep["default-features"].as_bool(), Some(false));
+            let features = ios_dep["features"]
+                .as_array()
+                .expect("the iOS hydrolysis dependency lists its features")
+                .iter()
+                .filter_map(|feature| feature.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                features, expected,
+                "video_gpu={video_gpu} map_gpu={map_gpu}"
+            );
+        }
     }
 
     /// The generated wasm32 dependencies keep default features disabled on
@@ -7587,7 +7686,46 @@ pub mod hydrolysis {
             ),
         ]);
         target.extend(native_os_target_dependencies(ctx)?);
+        if let Some(ios) = ios_target_dependencies(ctx)? {
+            target.insert(
+                "cfg(target_os = \"ios\")".to_string(),
+                GeneratedTargetSection { dependencies: ios },
+            );
+        }
         Ok(target)
+    }
+
+    fn hydrolysis_dependency_value(
+        ctx: &TemplateContext,
+        features: &[&str],
+    ) -> io::Result<GeneratedDependencyValue> {
+        Ok(GeneratedDependencyValue::detailed(
+            super::generated_dependency_from_spec(
+                ctx,
+                NativeBackendDependencySpec::new(
+                    "hydrolysis",
+                    features,
+                    NativeBackendDependencySource::FrameworkMember(HYDROLYSIS),
+                ),
+            )?
+            .with_default_features(false),
+        ))
+    }
+
+    /// The GPU capabilities the shared native table cannot hold for iOS:
+    /// `video-gpu` and `map-gpu` are resolved from the application's iOS
+    /// dependency graph so an iOS app without `Video` or `Map` links neither.
+    fn ios_target_dependencies(
+        ctx: &TemplateContext,
+    ) -> io::Result<Option<BTreeMap<String, GeneratedDependencyValue>>> {
+        let features = ctx.ios.hydrolysis_features();
+        if features.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(BTreeMap::from([(
+            "hydrolysis".to_string(),
+            hydrolysis_dependency_value(ctx, &features)?,
+        )])))
     }
 
     /// The engine-dependent pieces the shared native table cannot hold:
@@ -7614,17 +7752,7 @@ pub mod hydrolysis {
             if !hydrolysis_features.is_empty() {
                 dependencies.insert(
                     "hydrolysis".to_string(),
-                    GeneratedDependencyValue::detailed(
-                        super::generated_dependency_from_spec(
-                            ctx,
-                            NativeBackendDependencySpec::new(
-                                "hydrolysis",
-                                &hydrolysis_features,
-                                NativeBackendDependencySource::FrameworkMember(HYDROLYSIS),
-                            ),
-                        )?
-                        .with_default_features(false),
-                    ),
+                    hydrolysis_dependency_value(ctx, &hydrolysis_features)?,
                 );
             }
             // The CEF subprocess helper is a second binary in this crate,
@@ -7679,17 +7807,7 @@ pub mod hydrolysis {
         let mut dependencies = BTreeMap::from([
             (
                 "hydrolysis".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis",
-                            &hydrolysis_features,
-                            NativeBackendDependencySource::FrameworkMember(HYDROLYSIS),
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_dependency_value(ctx, &hydrolysis_features)?,
             ),
             // No `gpu` here: the GPU stack reaches `waterui` through the
             // launcher's `gpu` feature, so a `hwui` painter build links a
@@ -7757,17 +7875,7 @@ pub mod hydrolysis {
         let dependencies: BTreeMap<String, GeneratedDependencyValue> = BTreeMap::from([
             (
                 "hydrolysis".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis",
-                            hydrolysis_features,
-                            NativeBackendDependencySource::FrameworkMember(HYDROLYSIS),
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_dependency_value(ctx, hydrolysis_features)?,
             ),
             (
                 "pollster".to_string(),
@@ -7923,17 +8031,7 @@ pub mod hydrolysis {
         let mut dependencies = BTreeMap::from([
             (
                 "hydrolysis".to_string(),
-                GeneratedDependencyValue::detailed(
-                    super::generated_dependency_from_spec(
-                        ctx,
-                        NativeBackendDependencySpec::new(
-                            "hydrolysis",
-                            &ctx.web.hydrolysis_features(),
-                            NativeBackendDependencySource::FrameworkMember(HYDROLYSIS),
-                        ),
-                    )?
-                    .with_default_features(false),
-                ),
+                hydrolysis_dependency_value(ctx, &ctx.web.hydrolysis_features())?,
             ),
             (
                 "wasm-bindgen".to_string(),
