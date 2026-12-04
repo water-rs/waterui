@@ -661,27 +661,15 @@ fn backdrop_gaussian_h(x: f32, s: f32) -> f32 {
     return x * cdf + s * 0.3989422804014327 * e;
 }
 
-// One axis of a level read: four bilinear fetches, `w` their weights
-// (summing to 1) and `pos` their positions in level-texel-index
-// coordinates (texel `i` at `i`).
-struct BackdropTaps {
-    w: vec4<f32>,
-    pos: vec4<f32>,
-}
-
-// The weights of the eight texels `c + n`, `n = −3 ..= 4`, around
-// texel-index coordinate `p` (`c = floor(p)`, `φ = p − c`) under a
-// Gaussian of deviation `s` level texels applied to the bilinearly
-// interpolated level: `w_n = H(n + 1 − φ) − 2·H(n − φ) + H(n − 1 − φ)`,
-// normalised to sum to 1. At (near) zero `s`, `H(x) = max(x, 0)` and the
-// weights are the bilinear `1 − φ` and `φ`. Each adjacent pair
-// `(−3, −2), (−1, 0), (1, 2), (3, 4)` is realised as one hardware
-// bilinear fetch of the pair's total weight at the pair's weighted
-// centre; a pair of zero weight contributes nothing.
-fn backdrop_taps(p: f32, s: f32) -> BackdropTaps {
+// One axis of a level read: the normalised weights of the eight texels
+// `c + n`, `n = −3 ..= 4`, around texel-index coordinate `p`
+// (`c = floor(p)`, `φ = p − c`) under a Gaussian of deviation `s` level
+// texels applied to the bilinearly interpolated level. At (near) zero
+// `s`, `H(x) = max(x, 0)` and the weights are the bilinear `1 − φ` and
+// `φ`.
+fn backdrop_axis_weights(p: f32, s: f32) -> array<f32, 8> {
     let c = floor(p);
     let phi = p - c;
-    // `H` at the ten nodes `m − φ`, `m = −4 ..= 5`.
     var h: array<f32, 10>;
     for (var i = 0u; i < 10u; i++) {
         let x = f32(i) - 4.0 - phi;
@@ -691,50 +679,45 @@ fn backdrop_taps(p: f32, s: f32) -> BackdropTaps {
             h[i] = backdrop_gaussian_h(x, s);
         }
     }
-    var taps: BackdropTaps;
+    var w: array<f32, 8>;
     var total = 0.0;
-    for (var i = 0u; i < 4u; i++) {
-        // The weights of texels `n_a = 2i − 3` and `n_a + 1`.
-        let a = 2u * i;
-        let wa = h[a + 2u] - 2.0 * h[a + 1u] + h[a];
-        let wb = h[a + 3u] - 2.0 * h[a + 2u] + h[a + 1u];
-        let pair = wa + wb;
-        total += pair;
-        taps.w[i] = pair;
-        taps.pos[i] = c + f32(a) - 3.0 + select(0.5, wb / pair, pair != 0.0);
+    for (var i = 0u; i < 8u; i++) {
+        let weight = h[i + 2u] - 2.0 * h[i + 1u] + h[i];
+        w[i] = weight;
+        total += weight;
     }
-    taps.w /= total;
-    return taps;
+    for (var i = 0u; i < 8u; i++) {
+        w[i] = w[i] / total;
+    }
+    return w;
 }
 
 // Level `k` of the capture, bilinearly interpolated and convolved with a
 // Gaussian of per-axis variance `rv − 1/6` level-`k` texels² (the
 // bilinear interpolation supplies the other 1/6; no Gaussian below it),
-// at device point `q`: a separable 4×4 of hardware bilinear fetches on
-// mip `k`. Each fetch's coordinate is clamped to the level's extent
-// `ceil(backdrop_size / 2^k)` as `backdrop_sample_at` clamps its texel
-// indices, values unclamped, and converted to UV by the bound mip's own
-// dimensions (the texture is aligned up to the deepest level, so they
-// are at least the extent). It touches level-0 texels up to `4.5·2^k`
-// from `q`.
+// at device point `q`: the exact separable 8×8 texel convolution on mip
+// `k`. Each texel index is clamped to the level's extent
+// `ceil(backdrop_size / 2^k)` as `backdrop_sample_at` clamps its reads,
+// values unclamped. It touches level-0 texels up to `4.5·2^k` from `q`.
 fn backdrop_level_read(q: vec2<f32>, k: u32, rv: f32) -> vec4<f32> {
     let size = vec2<f32>(
         (vec2<u32>(backdrop_size) + vec2<u32>((1u << k) - 1u)) >> vec2<u32>(k),
     );
-    let dims = vec2<f32>(textureDimensions(source, i32(k)));
     let p = (q * backdrop_scale - backdrop_origin) / f32(1u << k) - 0.5;
     let s = sqrt(max(rv - BLUR_BILINEAR_VARIANCE, 0.0));
-    let tx = backdrop_taps(p.x, s);
-    let ty = backdrop_taps(p.y, s);
+    let wx = backdrop_axis_weights(p.x, s);
+    let wy = backdrop_axis_weights(p.y, s);
+    let cx = i32(floor(p.x)) - 3;
+    let cy = i32(floor(p.y)) - 3;
+    let extent = vec2<i32>(size) - 1;
     var sum = vec4<f32>(0.0);
-    for (var j = 0u; j < 4u; j++) {
-        let v = clamp(ty.pos[j] + 0.5, 0.5, size.y - 0.5) / dims.y;
+    for (var j = 0u; j < 8u; j++) {
         var row = vec4<f32>(0.0);
-        for (var i = 0u; i < 4u; i++) {
-            let u = clamp(tx.pos[i] + 0.5, 0.5, size.x - 0.5) / dims.x;
-            row += tx.w[i] * textureSampleLevel(source, backdrop_sampler, vec2<f32>(u, v), f32(k));
+        for (var i = 0u; i < 8u; i++) {
+            let t = clamp(vec2<i32>(cx + i32(i), cy + i32(j)), vec2<i32>(0), extent);
+            row += wx[i] * textureLoad(source, t, i32(k));
         }
-        sum += ty.w[j] * row;
+        sum += wy[j] * row;
     }
     return sum;
 }
