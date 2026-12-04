@@ -1331,9 +1331,28 @@ jobs:
       # Pro over adb; CI builds and archives the prebuilt binary.
       - name: Build the Vulkan external-frame test for aarch64-linux-android
         run: |
+          build_log="$(mktemp)"
           cargo ndk --target aarch64-linux-android --platform "$WATERUI_ANDROID_MIN_API_LEVEL" \
-            build --timings --release -p cherenkov-gpu --test vulkan_external_android
-          ls target/aarch64-linux-android/release/deps/vulkan_external_android-*
+            build --timings --release --message-format=json -p cherenkov-gpu --test vulkan_external_android \
+            | tee "$build_log"
+          executable="$(python3 -c '
+          import json, pathlib, sys
+          path = None
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              if not line.startswith("{"):
+                  continue
+              msg = json.loads(line)
+              if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "vulkan_external_android":
+                  exe = msg.get("executable")
+                  if exe:
+                      path = exe
+          if not path:
+              raise SystemExit("vulkan_external_android test executable was not emitted by cargo")
+          print(path)
+          ' "$build_log")"
+          mkdir -p target/aarch64-linux-android/release/deps
+          cp "$executable" "target/aarch64-linux-android/release/deps/$(basename "$executable")"
+          ls -la target/aarch64-linux-android/release/deps/vulkan_external_android-*
       - uses: actions/upload-artifact@v4
         with:
           name: vulkan-external-android-tests

@@ -868,7 +868,7 @@ fn variant_of(inst: &Instance) -> ShaderVariant {
         }
         if inst.meta[0] == KIND_SPAN
             && inst.meta[1] == PAINT_TEXTURE
-            && (inst.meta[3] & !(FLAG_TEX_SRGB << 24)) == 0
+            && (inst.meta[3] & !((FLAG_TEX_SRGB | FLAG_BLEND_SRC) << 24)) == 0
         {
             return ShaderVariant::Composite;
         }
@@ -2299,6 +2299,12 @@ pub struct Lowering<'a> {
     /// consults it at [`Self::path`] (issue #2543) and the automatic
     /// predicate sizes paths against it (water-rs/waterui#2544).
     compute: Option<CoverageLimit>,
+    /// Number of GPU coverage draws queued in `self.pending` during this pass.
+    /// Zero on the first draw so single-path retained scenes pay no arena math.
+    gpu_draws: u32,
+    /// Conservative cumulative GPU coverage arena bytes queued once more than
+    /// one GPU draw is active (water-rs/waterui#5450).
+    gpu_arena_bytes: u64,
     pub(crate) coverage_route: path::CoverageRoute,
 }
 
@@ -2364,8 +2370,26 @@ impl<'a> Lowering<'a> {
             projective_draws: 0,
             surface: size,
             compute,
+            gpu_draws: 0,
+            gpu_arena_bytes: 0,
             coverage_route: path::CoverageRoute::Automatic,
         }
+    }
+
+    /// Accounts for any pre-populated GPU draws carried into `self.pending`.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn sync_pending_gpu_arena(&mut self) {
+        let mut draws = 0_u32;
+        let mut bytes = 0_u64;
+        for raster in &self.pending {
+            if let PendingRaster::GpuPath { draw, .. } = raster {
+                draws = draws.saturating_add(1);
+                bytes = bytes.saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+            }
+        }
+        self.gpu_draws = draws;
+        self.gpu_arena_bytes = bytes;
     }
 
     /// Reuse only the scalar margin, never a command's device realization.
@@ -5858,6 +5882,7 @@ impl<'a> Lowering<'a> {
                     && e.transform == self.transform
                     && e.size.map(f32::to_bits) == [self.width, self.height].map(f32::to_bits)
                     && (e.live_stamp == glyphs.live_stamp || e.stale_live(glyphs.atlas, storage))
+                    && self.retained_gpu_fits(e.gpu.as_deref())
             });
         // A GPU leaf whose layer only translated keeps its emission: the
         // draw is re-placed in place (water-rs/waterui#3081).
@@ -5976,6 +6001,79 @@ impl<'a> Lowering<'a> {
         bound.prefers_gpu() && self.compute.is_some_and(|limit| limit.admits(path, bound))
     }
 
+    /// Automatic-route admission including this pass's cumulative arena cap.
+    fn automatic_gpu_fits(&self, path: &path::GpuPath, bound: &path::GpuBound) -> bool {
+        self.automatic_gpu(path, bound) && (self.gpu_draws == 0 || self.gpu_arena_fits(bound, None))
+    }
+
+    /// Whether a retained emission's optional GPU draw fits the cumulative
+    /// automatic arena cap; zero-cost fast path before the second GPU draw.
+    #[inline]
+    fn retained_gpu_fits(&self, draw: Option<&glyph::GpuDraw>) -> bool {
+        self.gpu_draws == 0 || draw.is_none_or(|draw| self.retained_gpu_fits_cold(draw))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn retained_gpu_fits_cold(&self, draw: &glyph::GpuDraw) -> bool {
+        self.coverage_route != path::CoverageRoute::Automatic
+            || self.gpu_arena_fits(&draw.path.bound, Some(draw.key))
+    }
+
+    /// Whether admitting a GPU coverage block at `bound` (with optional known
+    /// `key`) stays within this pass's cumulative device arena limit.
+    ///
+    /// Lazily seeds from the first queued draw on draw #2, then checks in O(1)
+    /// and only deduplicates keys in `self.pending` when the conservative sum
+    /// would cross the limit (water-rs/waterui#5450).
+    #[cold]
+    #[inline(never)]
+    fn gpu_arena_fits(&self, bound: &path::GpuBound, key: Option<path::CoverageKey>) -> bool {
+        if self.coverage_route != path::CoverageRoute::Automatic {
+            return true;
+        }
+        let limit = self.compute.map_or(0, |limit| limit.words() * 4);
+        let needed = super::gpu_cov::block_bytes(bound);
+        if self.gpu_arena_bytes != 0 && self.gpu_arena_bytes.saturating_add(needed) <= limit {
+            return true;
+        }
+        let mut seen = FxHashSet::default();
+        let mut unique_bytes = 0_u64;
+        for raster in &self.pending {
+            let PendingRaster::GpuPath { draw, .. } = raster else {
+                continue;
+            };
+            if key == Some(draw.key) {
+                return true;
+            }
+            if seen.insert(draw.key) {
+                unique_bytes =
+                    unique_bytes.saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+            }
+        }
+        unique_bytes.saturating_add(needed) <= limit
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_gpu_arena_cold(&mut self, draw: &glyph::GpuDraw) {
+        if self.gpu_arena_bytes == 0 {
+            self.gpu_arena_bytes = self
+                .pending
+                .iter()
+                .filter_map(|raster| match raster {
+                    PendingRaster::GpuPath { draw, .. } => {
+                        Some(super::gpu_cov::block_bytes(&draw.path.bound))
+                    }
+                    _ => None,
+                })
+                .fold(0_u64, u64::saturating_add);
+        }
+        self.gpu_arena_bytes = self
+            .gpu_arena_bytes
+            .saturating_add(super::gpu_cov::block_bytes(&draw.path.bound));
+    }
+
     /// Select and emit frame-local coverage before CPU realization retention.
     #[expect(
         clippy::cast_possible_truncation,
@@ -6060,7 +6158,7 @@ impl<'a> Lowering<'a> {
         if prepared.bound.empty {
             return Ok(true);
         }
-        if !self.automatic_gpu(&prepared, &prepared.bound) {
+        if !self.automatic_gpu_fits(&prepared, &prepared.bound) {
             return Ok(false);
         }
         let shader_data = match paint {
@@ -6117,8 +6215,13 @@ impl<'a> Lowering<'a> {
         // A GPU draw's pending record is only meaningful with the draw
         // range that rolled back with it; every other pending raster is
         // content the CPU route still needs placed (#3081).
-        if Self::leaf_gpu_draw(&self.pending[first_pending..]).is_some() {
-            self.pending.pop();
+        if Self::leaf_gpu_draw(&self.pending[first_pending..]).is_some()
+            && let Some(PendingRaster::GpuPath { draw, .. }) = self.pending.pop()
+        {
+            self.gpu_draws = self.gpu_draws.saturating_sub(1);
+            self.gpu_arena_bytes = self
+                .gpu_arena_bytes
+                .saturating_sub(super::gpu_cov::block_bytes(&draw.path.bound));
         }
         self.compose(
             cache.data.as_ref().expect("realized leaf has data"),
@@ -7186,6 +7289,7 @@ impl<'a> Lowering<'a> {
             if !window
                 .decision(grid)
                 .unwrap_or_else(|| self.automatic_gpu(&gpu.path, &bound))
+                || (self.gpu_draws != 0 && !self.gpu_arena_fits(&bound, None))
             {
                 return false;
             }
@@ -7244,6 +7348,10 @@ impl<'a> Lowering<'a> {
             open.seg_start = index + 1;
         }
         let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
+        if self.gpu_draws != 0 {
+            self.record_gpu_arena_cold(&draw);
+        }
+        self.gpu_draws += 1;
         self.pending.push(PendingRaster::GpuPath {
             draw,
             retain: !matches!(self.root_target, Target::Projected(key) if key.picture.is_some()),
@@ -8671,6 +8779,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "constructs synthetic GPU paths and verifies cumulative cap fallback end-to-end"
+    )]
+    fn automatic_route_caps_cumulative_gpu_arena_bytes() {
+        let (device, _queue) = device_and_queue().expect("coverage test device");
+        let atlas = Atlas::new(&device, u64::MAX);
+        let fonts = FxHashMap::default();
+        let images = FxHashMap::default();
+        let bitmaps = FxHashMap::default();
+        let content = FxHashMap::default();
+        let glyphs = GlyphContext {
+            atlas: &atlas,
+            live_stamp: atlas.live_stamp(),
+            fonts: &fonts,
+            images: &images,
+            bitmaps: &bitmaps,
+            content: &content,
+        };
+        let make_op = |variant: u32| {
+            let mut geometry = BezPath::new();
+            for index in 0..1024 {
+                let jitter = if index == 1 {
+                    f64::from(variant) * 0.001
+                } else {
+                    0.0
+                };
+                let x = f64::mul_add(f64::from(index % 32), 3.0, 16.0) + jitter;
+                let y = f64::mul_add(f64::from(index / 32), 3.0, 16.0);
+                geometry.move_to((x, y));
+                geometry.line_to((x + 2.0, y));
+                geometry.line_to((x + 2.0, y + 2.0));
+                geometry.line_to((x, y + 2.0));
+                geometry.close_path();
+            }
+            let elements = geometry.into_iter().collect::<Vec<_>>();
+            let content = path::hash_elements(&elements, FillRule::NonZero as u64);
+            Op::Path {
+                local: Affine::IDENTITY,
+                rule: FillRule::NonZero,
+                complexity: path::Complexity::of(&elements),
+                outline: super::super::prepared::Outline::Fill {
+                    content,
+                    elements: elements.into(),
+                },
+                paint: ResolvedPaint::Solid([1.0; 4]),
+            }
+        };
+        let sample_op = make_op(0);
+        let Op::Path {
+            outline: super::super::prepared::Outline::Fill { elements, .. },
+            ..
+        } = &sample_op
+        else {
+            unreachable!("fill path")
+        };
+        let sample = path::prepare_gpu(elements, Affine::IDENTITY, (256.0, 256.0));
+        let one_block = super::super::gpu_cov::block_bytes(&sample.bound);
+        let arena_limit = (2 * 1024 * 1024_u64).max(one_block * 2);
+        let expected_gpu = usize::try_from(arena_limit / one_block).expect("fits usize");
+        let ops: Vec<Op> = (1..=expected_gpu + 2)
+            .map(|i| make_op(u32::try_from(i).expect("fits u32")))
+            .collect();
+        let mut limits = wgpu::Limits::defaults();
+        limits.max_storage_buffer_binding_size = arena_limit;
+        limits.max_buffer_size = arena_limit;
+        let mut retained = ContentData::new(cherenkov::Picture::record(|_| {}));
+        retained.storage.retain_gpu_paths(&ops);
+        let mut caches: Vec<Realization<Emission>> =
+            (0..ops.len()).map(|_| Realization::default()).collect();
+        let (mut frame, mut anchors, mut raster) = (
+            Frame::default(),
+            AnchorScratch::default(),
+            path::EmitScratch::new(),
+        );
+        let mut lowering = Lowering::new(
+            &mut frame,
+            (256, 256),
+            &mut anchors,
+            &mut raster,
+            Some(CoverageLimit::new(&limits)),
+        );
+        lowering.begin_pass(Target::Part(0), None);
+        for (i, op) in ops.iter().enumerate() {
+            lowering
+                .leaf(
+                    (i, op),
+                    None,
+                    &mut caches[i],
+                    &mut retained.storage,
+                    &glyphs,
+                    &cherenkov::DisplayList::default(),
+                )
+                .expect("capped automatic lowering succeeds");
+        }
+        let gpu_blocks: Vec<u64> = lowering
+            .pending
+            .iter()
+            .filter_map(|task| match task {
+                PendingRaster::GpuPath { draw, .. } => {
+                    Some(super::super::gpu_cov::block_bytes(&draw.path.bound))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            gpu_blocks.len(),
+            expected_gpu,
+            "paths fit up to the cumulative arena cap"
+        );
+        assert!(gpu_blocks.iter().sum::<u64>() <= arena_limit);
+        assert_eq!(lowering.paths_rasterized(), 2, "rest fall back to CPU");
     }
 
     #[test]

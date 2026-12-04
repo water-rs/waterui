@@ -1153,7 +1153,6 @@ fn write_spirv(out_dir: &Path, spec: &Spec, module: &naga::Module, info: &naga::
                         "engine_tile_simple" | "engine_tile_glyph" | "engine_tile_long" => {
                             [false, false]
                         }
-                        "engine_tile_composite" => [false, true],
                         _ => [true, true],
                     },
                 ),

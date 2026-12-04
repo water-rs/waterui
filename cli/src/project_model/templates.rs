@@ -27,6 +27,60 @@ fn normalize_path_for_config(path: &Path) -> String {
     path.to_string_lossy().replace('\\', "/")
 }
 
+/// Canonicalize a path before computing a relative diff, tolerating trailing
+/// components that do not exist yet at scaffold time.
+///
+/// Walks up ancestors until the deepest existing prefix resolves through
+/// `dunce::canonicalize` (resolving symlinks such as `/tmp` -> `/private/tmp`
+/// and stripping Windows extended-length prefixes), then re-appends the
+/// remaining components with lexical `.`/`..` normalization.
+fn canonicalize_for_diff(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let components: Vec<Component<'_>> = path.components().collect();
+    for existing_len in (1..=components.len()).rev() {
+        // On Windows a bare drive prefix (`C:`) without `RootDir` resolves
+        // against that drive's process working directory rather than its root.
+        if matches!(components[existing_len - 1], Component::Prefix(_)) {
+            continue;
+        }
+        let prefix: PathBuf = components[..existing_len].iter().collect();
+        if let Ok(mut resolved) = dunce::canonicalize(&prefix) {
+            for component in &components[existing_len..] {
+                match component {
+                    Component::CurDir => {}
+                    Component::ParentDir => {
+                        resolved.pop();
+                    }
+                    Component::Normal(segment) => {
+                        resolved.push(segment);
+                    }
+                    Component::RootDir | Component::Prefix(_) => {
+                        resolved.push(component.as_os_str());
+                    }
+                }
+            }
+            return resolved;
+        }
+    }
+
+    let mut normalized = PathBuf::new();
+    for component in components {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            Component::Normal(_) | Component::RootDir | Component::Prefix(_) => {
+                normalized.push(component.as_os_str());
+            }
+        }
+    }
+    dunce::simplified(&normalized).to_path_buf()
+}
+
 fn cargo_semver(version: &str) -> cargo_toml::SemVer {
     version
         .parse()
@@ -1221,15 +1275,17 @@ impl TemplateContext {
                     backend_project_path.display()
                 )
             });
-            let absolute_backend_path = project_root.join(target);
-            let relative_path = pathdiff::diff_paths(&absolute_backend_path, backend_project_path)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "Failed to compute backend dependency path from {} to {}",
-                        backend_project_path.display(),
-                        absolute_backend_path.display()
-                    )
-                });
+            let absolute_backend_path = canonicalize_for_diff(&project_root.join(target));
+            let canonical_backend_project_path = canonicalize_for_diff(backend_project_path);
+            let relative_path =
+                pathdiff::diff_paths(&absolute_backend_path, &canonical_backend_project_path)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Failed to compute backend dependency path from {} to {}",
+                            canonical_backend_project_path.display(),
+                            absolute_backend_path.display()
+                        )
+                    });
             return normalize_path_for_config(&relative_path);
         }
 
@@ -1294,14 +1350,17 @@ impl TemplateContext {
                     backend_project_path.display()
                 )
             });
-            let relative_path = pathdiff::diff_paths(project_root, backend_project_path)
-                .unwrap_or_else(|| {
-                    panic!(
-                        "Failed to compute project root path from {} to {}",
-                        backend_project_path.display(),
-                        project_root.display()
-                    )
-                });
+            let canonical_project_root = canonicalize_for_diff(project_root);
+            let canonical_backend_project_path = canonicalize_for_diff(backend_project_path);
+            let relative_path =
+                pathdiff::diff_paths(&canonical_project_root, &canonical_backend_project_path)
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "Failed to compute project root path from {} to {}",
+                            canonical_backend_project_path.display(),
+                            canonical_project_root.display()
+                        )
+                    });
             return normalize_path_for_config(&relative_path);
         }
 
@@ -2299,6 +2358,123 @@ mod tests {
         assert_eq!(
             ctx.project_root_relative_path(),
             normalize_path_for_config(&expected_project_root)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_backend_path_produces_clean_relative_paths() {
+        let temp = tempdir().expect("tempdir");
+        let real_base = dunce::canonicalize(temp.path()).expect("canonical tempdir");
+        // Put the real root one level deeper than the symlink, mirroring
+        // `/tmp` -> `/private/tmp` where uncanonicalized diffs escape above
+        // the real root and descend into `/private/private/...`.
+        let real_space = real_base.join("nested").join("real_space");
+        let project_root = real_space.join("preview_app");
+        let waterui_backend_dir = real_space.join("waterui").join("backends").join("apple");
+        let real_home = real_space.join("home");
+        std::fs::create_dir_all(&project_root).expect("project root");
+        std::fs::create_dir_all(&waterui_backend_dir).expect("waterui backend dir");
+        std::fs::write(
+            waterui_backend_dir.join("Cargo.toml"),
+            "[package]\nname = \"waterui-apple\"\n",
+        )
+        .expect("backend Cargo.toml");
+        std::fs::create_dir_all(&real_home).expect("home dir");
+
+        let symlink_space = real_base.join("link");
+        std::os::unix::fs::symlink(&real_space, &symlink_space).expect("create symlink");
+
+        // Backend directory crosses the symlink and its leaf directories do
+        // not exist yet at scaffold time.
+        let backend_project_path = symlink_space
+            .join("home")
+            .join(".water")
+            .join("managed_backends")
+            .join("android");
+        assert!(!backend_project_path.exists());
+
+        let ctx = ctx(
+            Some(PathBuf::from("../waterui")),
+            Some(backend_project_path.clone()),
+            Some(project_root.clone()),
+        );
+
+        let project_rel = ctx.project_root_relative_path();
+        assert_eq!(project_rel, "../../../../preview_app");
+        assert!(!project_rel.contains("nested"));
+        assert!(!project_rel.contains("real_space"));
+
+        let backend_rel = ctx.backend_relative_path(Path::new("../waterui/backends/apple"));
+        assert_eq!(backend_rel, "../../../../waterui/backends/apple");
+        assert_eq!(
+            ctx.compute_member_backend_path(crate::framework::APPLE_BACKEND),
+            Some(backend_rel.clone())
+        );
+
+        // Once the scaffold creates the backend directory, Cargo resolves the
+        // relative paths back to the exact canonical targets.
+        std::fs::create_dir_all(&backend_project_path).expect("create backend dir");
+        assert_eq!(
+            dunce::canonicalize(backend_project_path.join(&project_rel))
+                .expect("resolve project_root_relative_path"),
+            project_root
+        );
+        assert_eq!(
+            dunce::canonicalize(backend_project_path.join(&backend_rel))
+                .expect("resolve backend_relative_path"),
+            waterui_backend_dir
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_project_root_with_canonical_backend_path_produces_clean_relative_paths() {
+        let temp = tempdir().expect("tempdir");
+        let real_base = dunce::canonicalize(temp.path()).expect("canonical tempdir");
+        let real_space = real_base.join("nested").join("real_space");
+        let real_project_root = real_space.join("app");
+        let waterui_backend_dir = real_space.join("waterui").join("backends").join("apple");
+        std::fs::create_dir_all(&real_project_root).expect("project root");
+        std::fs::create_dir_all(&waterui_backend_dir).expect("waterui backend dir");
+        std::fs::write(
+            waterui_backend_dir.join("Cargo.toml"),
+            "[package]\nname = \"waterui-apple\"\n",
+        )
+        .expect("backend Cargo.toml");
+
+        let symlink_space = real_base.join("link");
+        std::os::unix::fs::symlink(&real_space, &symlink_space).expect("create symlink");
+
+        let symlinked_project_root = symlink_space.join("app");
+        let canonical_backend_project_path = real_space
+            .join("cache")
+            .join("managed_backends")
+            .join("apple");
+        assert!(!canonical_backend_project_path.exists());
+
+        let ctx = ctx(
+            Some(PathBuf::from("../waterui")),
+            Some(canonical_backend_project_path.clone()),
+            Some(symlinked_project_root),
+        );
+
+        let project_rel = ctx.project_root_relative_path();
+        assert_eq!(project_rel, "../../../app");
+
+        let backend_rel = ctx.backend_relative_path(Path::new("../waterui/backends/apple"));
+        assert_eq!(backend_rel, "../../../waterui/backends/apple");
+
+        std::fs::create_dir_all(&canonical_backend_project_path).expect("create backend dir");
+        assert_eq!(
+            dunce::canonicalize(canonical_backend_project_path.join(&project_rel))
+                .expect("resolve project_root_relative_path"),
+            real_project_root
+        );
+        assert_eq!(
+            dunce::canonicalize(canonical_backend_project_path.join(&backend_rel))
+                .expect("resolve backend_relative_path"),
+            waterui_backend_dir
         );
     }
 
