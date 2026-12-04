@@ -1161,6 +1161,9 @@ pub mod gpu_surface {
     }
 }
 
+/// Re-exports the capture content waiter for native trials.
+pub use crate::content::await_content;
+
 /// Re-exports the transition clock a trial drives by hand.
 pub mod transition {
     pub use crate::transition::clock::ManualTransitionClock;
