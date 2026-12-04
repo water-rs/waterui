@@ -1434,6 +1434,7 @@ impl TemplateContext {
         Ok(GeneratedDependencyDetail {
             git: source.git,
             rev: source.rev,
+            branch: source.branch,
             ..GeneratedDependencyDetail::default()
         })
     }
@@ -2504,9 +2505,10 @@ mod tests {
         );
     }
 
-    /// The Apple backend is a framework workspace member: every channel pins
-    /// `waterui-apple` to the framework's own repository at the framework's
-    /// selected revision — `stable` resolves the certified release's
+    /// The Apple backend is a framework workspace member: every channel
+    /// resolves `waterui-apple` from the framework's own repository at the
+    /// selected revision — dev names the ecosystem branch while the lock
+    /// carries that revision, `stable` resolves the certified release's
     /// provenance — never a backend repository, tag or HEAD of its own.
     #[test]
     fn apple_dependency_pins_the_framework_source_on_every_channel() {
@@ -2523,11 +2525,17 @@ mod tests {
         ] {
             let detail = dependency(framework);
             assert_eq!(detail.git.as_deref(), Some(repository), "{channel}");
-            assert_eq!(
-                detail.rev.as_deref(),
-                Some('a'.to_string().repeat(40).as_str()),
-                "{channel}"
-            );
+            if channel == "dev" {
+                assert_eq!(detail.branch.as_deref(), Some("main"), "{channel}");
+                assert!(detail.rev.is_none(), "{channel}");
+            } else {
+                assert_eq!(
+                    detail.rev.as_deref(),
+                    Some('a'.to_string().repeat(40).as_str()),
+                    "{channel}"
+                );
+                assert!(detail.branch.is_none(), "{channel}");
+            }
             assert!(detail.tag.is_none() && detail.path.is_none(), "{channel}");
         }
     }
@@ -2686,7 +2694,8 @@ mod tests {
     #[test]
     fn gtk4_scaffold_pins_the_declared_git_source() {
         // `waterui-gtk` is git-pinned in the workspace manifest — `stable`
-        // withholds it, so the scaffold resolves the pin `dev` carries.
+        // withholds it, so the scaffold follows the dev ecosystem branch
+        // whose lock carries the pin.
         let mut ctx = project_ctx();
         ctx.framework = dev_framework();
         let tempdir = tempdir().expect("temporary gtk scaffold dir");
@@ -2706,17 +2715,16 @@ mod tests {
             gtk["git"].as_str(),
             Some(ctx.framework.scaffold_value("waterui-gtk-git"))
         );
-        assert_eq!(
-            gtk["rev"].as_str(),
-            Some(ctx.framework.scaffold_value("waterui-gtk-rev"))
-        );
+        assert_eq!(gtk["branch"].as_str(), Some("main"));
+        assert!(gtk.get("rev").is_none());
         assert!(!cargo_toml.contains("webview-default"));
     }
 
     #[test]
     fn winui_scaffold_pins_the_backend_and_its_vendored_patch_to_one_source() {
         // `waterui-winui` is a git pin — `stable` withholds it —
-        // so the scaffold resolves the pin `dev` carries.
+        // so the scaffold follows the dev ecosystem branch whose lock
+        // carries the pin.
         let mut ctx = project_ctx();
         ctx.framework = dev_framework();
         let manifest = crate::templates::winui::rendered_outputs(&ctx, "waterui-test-winui")
@@ -2737,16 +2745,18 @@ mod tests {
             "the backend pins the repository the framework declares"
         );
         assert_eq!(
-            backend["rev"].as_str(),
-            Some(framework.scaffold_value("waterui-winui-rev")),
-            "the backend pins the revision the framework declares"
+            backend["branch"].as_str(),
+            Some("main"),
+            "the backend follows the ecosystem branch; the selection records the exact revision"
         );
+        assert!(backend.get("rev").is_none());
 
         // The vendored `gpu-allocator` member narrows an upstream `windows`
         // range; it must resolve from the same commit `waterui-winui` does.
         let gpu_allocator = &manifest["patch"]["crates-io"]["gpu-allocator"];
         assert_eq!(gpu_allocator["git"].as_str(), backend["git"].as_str());
-        assert_eq!(gpu_allocator["rev"].as_str(), backend["rev"].as_str());
+        assert_eq!(gpu_allocator["branch"].as_str(), backend["branch"].as_str());
+        assert!(gpu_allocator.get("rev").is_none());
 
         // The generated crate is its own workspace root and carries the
         // Windows runtime build tools as build-dependencies.
@@ -5673,6 +5683,8 @@ struct SupportDependencyDetail {
     git: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rev: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
     #[serde(rename = "default-features", skip_serializing_if = "Option::is_none")]
     default_features: Option<bool>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
@@ -5687,6 +5699,7 @@ impl From<GeneratedDependencyDetail> for SupportDependencyDetail {
             path: dependency.path,
             git: dependency.git,
             rev: dependency.rev,
+            branch: dependency.branch,
             default_features: dependency.default_features,
             features: dependency.features,
         }
@@ -5977,6 +5990,7 @@ fn dependency_path(path: &Path) -> SupportDependencyValue {
         path: Some(normalize_path_for_config(path)),
         git: None,
         rev: None,
+        branch: None,
         default_features: None,
         features: Vec::new(),
     })
@@ -6760,6 +6774,8 @@ pub mod winui {
             return Ok(Dependency::Detailed(Box::new(DependencyDetail {
                 git: Some(git.clone()),
                 rev: detail.rev.clone(),
+                branch: detail.branch.clone(),
+                tag: detail.tag.clone(),
                 ..Default::default()
             })));
         }
@@ -7926,11 +7942,9 @@ pub mod tui {
         } else if let Some((repository, revision)) = ctx.framework.git_source() {
             for &(name, _) in EXTRA_PATCHES {
                 crates_io.entry(name.to_string()).or_insert_with(|| {
-                    Dependency::Detailed(Box::new(DependencyDetail {
-                        git: Some(repository.to_string()),
-                        rev: Some(revision.to_string()),
-                        ..Default::default()
-                    }))
+                    Dependency::Detailed(Box::new(
+                        ctx.framework.generated_git_dependency(repository, revision),
+                    ))
                 });
             }
         }

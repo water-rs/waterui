@@ -12,4 +12,4 @@ dependencies = [
 [[package]]
 name = "waterui"
 version = "0.5.2"
-source = "git+https://github.com/water-rs/waterui?rev=896613fec9202cc9e9fd7cc7dc4b06afa54cce50#896613fec9202cc9e9fd7cc7dc4b06afa54cce50"
+source = "git+https://github.com/water-rs/waterui?branch=main#896613fec9202cc9e9fd7cc7dc4b06afa54cce50"
