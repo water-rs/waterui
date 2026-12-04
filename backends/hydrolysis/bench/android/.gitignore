@@ -5,3 +5,4 @@ build/
 .gradle/
 .kotlin/
 reference/app/src/*/generated/
+reference/goldens/
