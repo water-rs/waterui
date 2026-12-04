@@ -65,6 +65,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+      # Populate MSVC/Windows SDK PATH (`link.exe`, `rc.exe`, `mt.exe`) ahead
+      # of Git's GNU `link.exe` before stow and CMake/Ninja crates (`cef-dll-sys`).
+      - uses: ilammy/msvc-dev-cmd@v1
       # waterui-cli's `artifact_symbols` tests build a wasm32 rlib
       # fixture at test time; every leg running its suite needs the target.
       - uses: ./.github/actions/setup-rust
@@ -199,6 +202,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+      - uses: ilammy/msvc-dev-cmd@v1
       - uses: ./.github/actions/setup-rust
         with:
           targets: wasm32-unknown-unknown
@@ -309,6 +313,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+      - uses: ilammy/msvc-dev-cmd@v1
       - uses: ./.github/actions/setup-rust
         with:
           components: clippy
