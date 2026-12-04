@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use block2::RcBlock;
 use objc2::DefinedClass;
+use objc2::Message;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyObject, NSObjectProtocol, ProtocolObject};
 use objc2::{
@@ -353,15 +354,25 @@ pub enum ChallengeDecision {
 #[derive(Debug)]
 pub enum Event {
     /// `didStartProvisionalNavigation`.
-    StartedProvisional,
+    StartedProvisional(Option<Retained<WKNavigation>>),
     /// `didReceiveServerRedirectForProvisionalNavigation`.
     ServerRedirect,
     /// `didFinishNavigation`.
-    Finished,
-    /// `didFailNavigation` with the error's localized description.
-    Failed(String),
-    /// `didFailProvisionalNavigation` with the error's localized description.
-    ProvisionalFailed(String),
+    Finished(Option<Retained<WKNavigation>>),
+    /// `didFailNavigation` with the failing navigation and error description.
+    Failed {
+        /// The navigation that failed, when `WebKit` supplied one.
+        navigation: Option<Retained<WKNavigation>>,
+        /// The error's localized description.
+        message: String,
+    },
+    /// `didFailProvisionalNavigation` with the failing navigation and error description.
+    ProvisionalFailed {
+        /// The navigation that failed, when `WebKit` supplied one.
+        navigation: Option<Retained<WKNavigation>>,
+        /// The error's localized description.
+        message: String,
+    },
     /// `estimatedProgress` changed.
     Progress(f64),
     /// `title` changed.
@@ -1078,25 +1089,35 @@ define_class!(
         }
 
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
-        fn did_start_provisional(&self, web_view: &WebView, _navigation: &WKNavigation) {
-            self.emit(web_view, Event::StartedProvisional);
+        fn did_start_provisional(&self, web_view: &WebView, navigation: Option<&WKNavigation>) {
+            self.emit(
+                web_view,
+                Event::StartedProvisional(navigation.map(Message::retain)),
+            );
         }
 
         #[unsafe(method(webView:didReceiveServerRedirectForProvisionalNavigation:))]
-        fn did_receive_server_redirect(&self, web_view: &WebView, _navigation: &WKNavigation) {
+        fn did_receive_server_redirect(
+            &self,
+            web_view: &WebView,
+            _navigation: Option<&WKNavigation>,
+        ) {
             self.emit(web_view, Event::ServerRedirect);
         }
 
         #[unsafe(method(webView:didFinishNavigation:))]
-        fn did_finish(&self, web_view: &WebView, _navigation: &WKNavigation) {
-            self.emit(web_view, Event::Finished);
+        fn did_finish(&self, web_view: &WebView, navigation: Option<&WKNavigation>) {
+            self.emit(web_view, Event::Finished(navigation.map(Message::retain)));
         }
 
         #[unsafe(method(webView:didFailNavigation:withError:))]
-        fn did_fail(&self, web_view: &WebView, _navigation: &WKNavigation, error: &NSError) {
+        fn did_fail(&self, web_view: &WebView, navigation: Option<&WKNavigation>, error: &NSError) {
             self.emit(
                 web_view,
-                Event::Failed(error.localizedDescription().to_string()),
+                Event::Failed {
+                    navigation: navigation.map(Message::retain),
+                    message: error.localizedDescription().to_string(),
+                },
             );
         }
 
@@ -1104,12 +1125,15 @@ define_class!(
         fn did_fail_provisional(
             &self,
             web_view: &WebView,
-            _navigation: &WKNavigation,
+            navigation: Option<&WKNavigation>,
             error: &NSError,
         ) {
             self.emit(
                 web_view,
-                Event::ProvisionalFailed(error.localizedDescription().to_string()),
+                Event::ProvisionalFailed {
+                    navigation: navigation.map(Message::retain),
+                    message: error.localizedDescription().to_string(),
+                },
             );
         }
 
