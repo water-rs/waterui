@@ -437,12 +437,14 @@ fn rasterize_cpu(
 async fn wait_for_capture_content(
     ledger: &ContentLedger,
     target: &CaptureTarget,
-    mut renderer: Box<HydrolysisRenderer<crate::text::ParleyEngine>>,
+    renderer: Box<HydrolysisRenderer<crate::text::ParleyEngine>>,
     render_env: &Environment,
     bounds: kurbo::Rect,
     size: (u32, u32),
     deadline: core::time::Duration,
 ) -> Result<Box<HydrolysisRenderer<crate::text::ParleyEngine>>, RenderError> {
+    #[cfg(hydrolysis_gpu_painter)]
+    let mut renderer = renderer;
     #[cfg(hydrolysis_gpu_painter)]
     if !ledger.outstanding().is_empty()
         && renderer.has_unmounted_gpu_leaves()
