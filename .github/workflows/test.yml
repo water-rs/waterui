@@ -1348,8 +1348,8 @@ jobs:
       - name: Build the Vulkan external-frame test for aarch64-linux-android
         run: |
           build_log="$(mktemp)"
-          cargo ndk --target aarch64-linux-android --platform "$WATERUI_ANDROID_MIN_API_LEVEL" \
-            build --timings --release --message-format=json -p cherenkov-gpu --test vulkan_external_android \
+          cargo build --timings --locked --release --target aarch64-linux-android \
+            --message-format=json -p cherenkov-gpu --test vulkan_external_android \
             | tee "$build_log"
           executable="$(python3 -c '
           import json, pathlib, sys
@@ -1367,7 +1367,10 @@ jobs:
           print(path)
           ' "$build_log")"
           mkdir -p target/aarch64-linux-android/release/deps
-          cp "$executable" "target/aarch64-linux-android/release/deps/$(basename "$executable")"
+          dest="$(pwd)/target/aarch64-linux-android/release/deps/$(basename "$executable")"
+          if [ "$executable" != "$dest" ]; then
+            cp "$executable" "$dest"
+          fi
           ls -la target/aarch64-linux-android/release/deps/vulkan_external_android-*
       - uses: actions/upload-artifact@v4
         with:
