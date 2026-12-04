@@ -502,3 +502,432 @@ fn a_capture_fails_at_deadline_naming_webview_when_load_never_arrives() {
         "WebView (https://example.test/stalled) still owes content after 50ms"
     );
 }
+
+#[cfg(all(hydrolysis_gpu_video, hydrolysis_gpu_painter))]
+mod video_capture_tests {
+    use core::future::Future;
+    use core::pin::pin;
+    use core::task::{Context, Poll, Waker};
+    use std::net::TcpListener;
+    use std::time::Duration;
+
+    use nami::Binding;
+    use waterui::video::{PlaybackSession, Playlist, Url, VideoPlayer, video};
+    use waterui::view_renderer::RenderError;
+    use waterui::{ContentLedger, ViewExt as _};
+    use waterui_core::{AnyView, Dynamic, Environment};
+
+    use super::{Capture, capture_environment};
+    use crate::renderer::tests::MinimalTestTheme;
+
+    fn mp4_box(kind: [u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = u32::try_from(8 + body.len()).expect("test MP4 box fits in u32");
+        let mut out = Vec::with_capacity(8 + body.len());
+        out.extend_from_slice(&size.to_be_bytes());
+        out.extend_from_slice(&kind);
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn full_box(kind: [u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {
+        let mut full = Vec::with_capacity(4 + body.len());
+        full.push(version);
+        full.extend_from_slice(&flags.to_be_bytes()[1..]);
+        full.extend_from_slice(body);
+        mp4_box(kind, &full)
+    }
+
+    /// Baseline profile (66), `constraint_set0|1` (0xC0), level 1.0 (10),
+    /// 1x1 macroblock (16x16), `frame_mbs_only=1`.
+    const TEST_H264_SPS: [u8; 6] = [0x67, 0x42, 0xC0, 0x0A, 0xFB, 0x88];
+    /// CAVLC, 1 slice group, zero QP offsets.
+    const TEST_H264_PPS: [u8; 4] = [0x68, 0xCE, 0x38, 0x80];
+    /// Unity 3x3 transformation matrix in ISO BMFF fixed-point representation.
+    const UNITY_MATRIX: [u32; 9] = [0x0001_0000, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x4000_0000];
+
+    fn synthetic_green_avc_sample() -> Vec<u8> {
+        // IDR slice header + mb_type=25 (I_PCM) + 2 alignment zero bits.
+        const IDR_HEADER: [u8; 5] = [0x65, 0x88, 0x84, 0x08, 0x68];
+
+        let mut idr = Vec::with_capacity(IDR_HEADER.len() + 256 + 64 + 64 + 1);
+        idr.extend_from_slice(&IDR_HEADER);
+        // Bright green in limited-range YCbCr: Y=149, Cb=43, Cr=21.
+        idr.resize(idr.len() + 256, 149);
+        idr.resize(idr.len() + 64, 43);
+        idr.resize(idr.len() + 64, 21);
+        idr.push(0x80); // rbsp_stop_one_bit
+
+        let mut sample = Vec::with_capacity(4 + idr.len());
+        sample.extend_from_slice(
+            &u32::try_from(idr.len())
+                .expect("IDR fits in u32")
+                .to_be_bytes(),
+        );
+        sample.extend_from_slice(&idr);
+        sample
+    }
+
+    fn synthetic_avc_sample_table(sample_size: u32, sample_offset: u32) -> Vec<u8> {
+        let mut config_bytes = Vec::with_capacity(11 + TEST_H264_SPS.len() + TEST_H264_PPS.len());
+        config_bytes.push(1); // configurationVersion
+        config_bytes.push(TEST_H264_SPS[1]); // AVCProfileIndication
+        config_bytes.push(TEST_H264_SPS[2]); // profile_compatibility
+        config_bytes.push(TEST_H264_SPS[3]); // AVCLevelIndication
+        config_bytes.push(0xFF); // 4-byte NAL length prefix
+        config_bytes.push(0xE1); // 1 SPS
+        config_bytes.extend_from_slice(
+            &u16::try_from(TEST_H264_SPS.len())
+                .expect("SPS length fits in u16")
+                .to_be_bytes(),
+        );
+        config_bytes.extend_from_slice(&TEST_H264_SPS);
+        config_bytes.push(1); // 1 PPS
+        config_bytes.extend_from_slice(
+            &u16::try_from(TEST_H264_PPS.len())
+                .expect("PPS length fits in u16")
+                .to_be_bytes(),
+        );
+        config_bytes.extend_from_slice(&TEST_H264_PPS);
+        let avc_config_box = mp4_box(*b"avcC", &config_bytes);
+
+        let mut visual_entry_bytes = Vec::with_capacity(78 + avc_config_box.len());
+        visual_entry_bytes.extend_from_slice(&[0_u8; 6]); // reserved
+        visual_entry_bytes.extend_from_slice(&1_u16.to_be_bytes()); // data_reference_index
+        visual_entry_bytes.extend_from_slice(&[0_u8; 16]); // pre_defined + reserved
+        visual_entry_bytes.extend_from_slice(&16_u16.to_be_bytes()); // width
+        visual_entry_bytes.extend_from_slice(&16_u16.to_be_bytes()); // height
+        visual_entry_bytes.extend_from_slice(&0x0048_0000_u32.to_be_bytes()); // horizresolution 72dpi
+        visual_entry_bytes.extend_from_slice(&0x0048_0000_u32.to_be_bytes()); // vertresolution 72dpi
+        visual_entry_bytes.extend_from_slice(&0_u32.to_be_bytes()); // reserved
+        visual_entry_bytes.extend_from_slice(&1_u16.to_be_bytes()); // frame_count
+        visual_entry_bytes.extend_from_slice(&[0_u8; 32]); // compressorname
+        visual_entry_bytes.extend_from_slice(&0x0018_u16.to_be_bytes()); // depth 24
+        visual_entry_bytes.extend_from_slice(&(-1_i16).to_be_bytes()); // pre_defined -1
+        visual_entry_bytes.extend_from_slice(&avc_config_box);
+        let visual_entry_box = mp4_box(*b"avc1", &visual_entry_bytes);
+
+        let mut description_bytes = Vec::with_capacity(4 + visual_entry_box.len());
+        description_bytes.extend_from_slice(&1_u32.to_be_bytes());
+        description_bytes.extend_from_slice(&visual_entry_box);
+        let sample_descriptions = full_box(*b"stsd", 0, 0, &description_bytes);
+
+        let time_to_sample = full_box(
+            *b"stts",
+            0,
+            0,
+            &[
+                0, 0, 0, 1, // entry_count = 1
+                0, 0, 0, 1, // sample_count = 1
+                0, 0, 0, 1, // sample_delta = 1
+            ],
+        );
+        let sync_samples = full_box(*b"stss", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 1]);
+        let sample_to_chunk = full_box(
+            *b"stsc",
+            0,
+            0,
+            &[
+                0, 0, 0, 1, // entry_count = 1
+                0, 0, 0, 1, // first_chunk = 1
+                0, 0, 0, 1, // samples_per_chunk = 1
+                0, 0, 0, 1, // sample_description_index = 1
+            ],
+        );
+        let mut size_table_bytes = Vec::with_capacity(12);
+        size_table_bytes.extend_from_slice(&0_u32.to_be_bytes()); // sample_size = 0 (per-sample table)
+        size_table_bytes.extend_from_slice(&1_u32.to_be_bytes()); // sample_count = 1
+        size_table_bytes.extend_from_slice(&sample_size.to_be_bytes());
+        let sample_sizes = full_box(*b"stsz", 0, 0, &size_table_bytes);
+
+        let mut chunk_offset_bytes = Vec::with_capacity(8);
+        chunk_offset_bytes.extend_from_slice(&1_u32.to_be_bytes());
+        chunk_offset_bytes.extend_from_slice(&sample_offset.to_be_bytes());
+        let chunk_offsets = full_box(*b"stco", 0, 0, &chunk_offset_bytes);
+
+        let mut table_body = Vec::new();
+        for atom in [
+            &sample_descriptions,
+            &time_to_sample,
+            &sync_samples,
+            &sample_to_chunk,
+            &sample_sizes,
+            &chunk_offsets,
+        ] {
+            table_body.extend_from_slice(atom);
+        }
+        mp4_box(*b"stbl", &table_body)
+    }
+
+    /// Synthesizes a 1-frame 16x16 H.264 Baseline `I_PCM` solid-green MP4 at
+    /// runtime so video capture tests require no committed binary fixtures or
+    /// external encoders.
+    fn synthetic_green_mp4() -> Vec<u8> {
+        let sample = synthetic_green_avc_sample();
+
+        let mut ftyp_body = Vec::with_capacity(24);
+        ftyp_body.extend_from_slice(b"isom");
+        ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
+        for brand in [b"isom", b"iso2", b"avc1", b"mp41"] {
+            ftyp_body.extend_from_slice(brand);
+        }
+        let ftyp = mp4_box(*b"ftyp", &ftyp_body);
+        let sample_offset = u32::try_from(ftyp.len() + 8).expect("sample offset fits in u32");
+        let sample_size = u32::try_from(sample.len()).expect("sample size fits in u32");
+        let mdat = mp4_box(*b"mdat", &sample);
+
+        let mut movie_header_bytes = Vec::with_capacity(96);
+        movie_header_bytes.extend_from_slice(&0_u32.to_be_bytes()); // creation_time
+        movie_header_bytes.extend_from_slice(&0_u32.to_be_bytes()); // modification_time
+        movie_header_bytes.extend_from_slice(&30_u32.to_be_bytes()); // timescale
+        movie_header_bytes.extend_from_slice(&1_u32.to_be_bytes()); // duration
+        movie_header_bytes.extend_from_slice(&0x0001_0000_u32.to_be_bytes()); // rate 1.0
+        movie_header_bytes.extend_from_slice(&0x0100_u16.to_be_bytes()); // volume 1.0
+        movie_header_bytes.extend_from_slice(&[0_u8; 10]); // reserved
+        for entry in UNITY_MATRIX {
+            movie_header_bytes.extend_from_slice(&entry.to_be_bytes());
+        }
+        movie_header_bytes.extend_from_slice(&[0_u8; 24]); // pre_defined
+        movie_header_bytes.extend_from_slice(&2_u32.to_be_bytes()); // next_track_ID
+        let movie_header = full_box(*b"mvhd", 0, 0, &movie_header_bytes);
+
+        let mut track_header_bytes = Vec::with_capacity(80);
+        track_header_bytes.extend_from_slice(&0_u32.to_be_bytes()); // creation_time
+        track_header_bytes.extend_from_slice(&0_u32.to_be_bytes()); // modification_time
+        track_header_bytes.extend_from_slice(&1_u32.to_be_bytes()); // track_ID
+        track_header_bytes.extend_from_slice(&0_u32.to_be_bytes()); // reserved
+        track_header_bytes.extend_from_slice(&1_u32.to_be_bytes()); // duration
+        track_header_bytes.extend_from_slice(&[0_u8; 8]); // reserved
+        track_header_bytes.extend_from_slice(&0_u16.to_be_bytes()); // layer
+        track_header_bytes.extend_from_slice(&0_u16.to_be_bytes()); // alternate_group
+        track_header_bytes.extend_from_slice(&0_u16.to_be_bytes()); // volume
+        track_header_bytes.extend_from_slice(&0_u16.to_be_bytes()); // reserved
+        for entry in UNITY_MATRIX {
+            track_header_bytes.extend_from_slice(&entry.to_be_bytes());
+        }
+        track_header_bytes.extend_from_slice(&(16_u32 << 16).to_be_bytes()); // width 16.0
+        track_header_bytes.extend_from_slice(&(16_u32 << 16).to_be_bytes()); // height 16.0
+        let track_header = full_box(*b"tkhd", 0, 3, &track_header_bytes);
+
+        let mut media_header_bytes = Vec::with_capacity(20);
+        media_header_bytes.extend_from_slice(&0_u32.to_be_bytes()); // creation_time
+        media_header_bytes.extend_from_slice(&0_u32.to_be_bytes()); // modification_time
+        media_header_bytes.extend_from_slice(&30_u32.to_be_bytes()); // timescale
+        media_header_bytes.extend_from_slice(&1_u32.to_be_bytes()); // duration
+        media_header_bytes.extend_from_slice(&0x55C4_u16.to_be_bytes()); // language "und"
+        media_header_bytes.extend_from_slice(&0_u16.to_be_bytes()); // pre_defined
+        let media_header = full_box(*b"mdhd", 0, 0, &media_header_bytes);
+
+        let mut handler_bytes = Vec::with_capacity(33);
+        handler_bytes.extend_from_slice(&0_u32.to_be_bytes()); // pre_defined
+        handler_bytes.extend_from_slice(b"vide");
+        handler_bytes.extend_from_slice(&[0_u8; 12]); // reserved
+        handler_bytes.extend_from_slice(b"VideoHandler\0");
+        let handler = full_box(*b"hdlr", 0, 0, &handler_bytes);
+
+        let video_media_header = full_box(*b"vmhd", 0, 1, &[0_u8; 8]);
+        let url_entry = full_box(*b"url ", 0, 1, &[]);
+        let mut dref_bytes = Vec::with_capacity(4 + url_entry.len());
+        dref_bytes.extend_from_slice(&1_u32.to_be_bytes());
+        dref_bytes.extend_from_slice(&url_entry);
+        let data_info = mp4_box(*b"dinf", &full_box(*b"dref", 0, 0, &dref_bytes));
+        let sample_table = synthetic_avc_sample_table(sample_size, sample_offset);
+
+        let mut minf_body = Vec::new();
+        for atom in [&video_media_header, &data_info, &sample_table] {
+            minf_body.extend_from_slice(atom);
+        }
+        let media_info = mp4_box(*b"minf", &minf_body);
+
+        let mut mdia_body = Vec::new();
+        for atom in [&media_header, &handler, &media_info] {
+            mdia_body.extend_from_slice(atom);
+        }
+        let media = mp4_box(*b"mdia", &mdia_body);
+
+        let mut trak_body = Vec::new();
+        trak_body.extend_from_slice(&track_header);
+        trak_body.extend_from_slice(&media);
+        let track = mp4_box(*b"trak", &trak_body);
+
+        let mut moov_body = Vec::new();
+        moov_body.extend_from_slice(&movie_header);
+        moov_body.extend_from_slice(&track);
+        let moov = mp4_box(*b"moov", &moov_body);
+
+        let mut mp4 = Vec::with_capacity(ftyp.len() + mdat.len() + moov.len());
+        mp4.extend_from_slice(&ftyp);
+        mp4.extend_from_slice(&mdat);
+        mp4.extend_from_slice(&moov);
+        mp4
+    }
+
+    fn write_green_mp4() -> (tempfile::TempDir, Url) {
+        let dir = tempfile::tempdir().expect("create tempdir for video test clip");
+        let path = dir.path().join("green.mp4");
+        std::fs::write(&path, synthetic_green_mp4()).expect("write synthetic MP4 clip");
+        let url = Url::from_file_path_str(path.to_string_lossy().into_owned());
+        (dir, url)
+    }
+
+    fn has_green_pixel(rgba: &[u8]) -> bool {
+        rgba.as_chunks::<4>().0.iter().any(|px| {
+            px[3] > 200
+                && px[1] > 150
+                && px[1] > px[0].saturating_add(50)
+                && px[1] > px[2].saturating_add(50)
+        })
+    }
+
+    #[test]
+    fn a_capture_waits_for_a_video_first_frame() {
+        let (_dir, url) = write_green_mp4();
+        let rendered = Capture::start(video(url).size(64.0, 32.0), Duration::from_secs(15))
+            .finish()
+            .expect("capture must wait for Video's first decoded frame and rasterize it");
+        assert_eq!((rendered.width(), rendered.height()), (64, 32));
+        assert!(
+            has_green_pixel(rendered.rgba_data()),
+            "captured Video frame must contain the decoded green first frame, not an empty slot"
+        );
+    }
+
+    #[test]
+    fn a_capture_waits_for_a_video_player_first_frame() {
+        let (_dir, url) = write_green_mp4();
+        let view = VideoPlayer::new(PlaybackSession::new(Playlist::single(url)))
+            .show_controls(false)
+            .size(64.0, 32.0);
+        let rendered = Capture::start(view, Duration::from_secs(15))
+            .finish()
+            .expect("capture must wait for VideoPlayer's first decoded frame and rasterize it");
+        assert_eq!((rendered.width(), rendered.height()), (64, 32));
+        assert!(
+            has_green_pixel(rendered.rgba_data()),
+            "captured VideoPlayer frame must contain the decoded green first frame"
+        );
+    }
+
+    #[test]
+    fn a_capture_fails_naming_video_on_source_error() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let missing = dir.path().join("does-not-exist-video.mp4");
+        let url = Url::from_file_path_str(missing.to_string_lossy().into_owned());
+        let expected_detail = url.as_str().to_owned();
+
+        let Err(error) =
+            Capture::start(video(url).size(64.0, 32.0), Duration::from_secs(15)).finish()
+        else {
+            panic!("a missing Video source must fail the capture");
+        };
+        assert!(
+            matches!(
+                &error,
+                RenderError::ContentFailed {
+                    view: "Video",
+                    detail,
+                    ..
+                } if detail == &expected_detail
+            ),
+            "failure must name Video and the missing source detail: {error}"
+        );
+    }
+
+    #[test]
+    fn a_capture_fails_naming_video_player_on_source_error() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let missing = dir.path().join("does-not-exist-player.mp4");
+        let url = Url::from_file_path_str(missing.to_string_lossy().into_owned());
+        let expected_detail = url.as_str().to_owned();
+
+        let view = VideoPlayer::new(PlaybackSession::new(Playlist::single(url)))
+            .show_controls(false)
+            .size(64.0, 32.0);
+        let Err(error) = Capture::start(view, Duration::from_secs(15)).finish() else {
+            panic!("a missing VideoPlayer source must fail the capture");
+        };
+        assert!(
+            matches!(
+                &error,
+                RenderError::ContentFailed {
+                    view: "VideoPlayer",
+                    detail,
+                    ..
+                } if detail == &expected_detail
+            ),
+            "failure must name VideoPlayer and the missing source detail: {error}"
+        );
+    }
+
+    #[test]
+    fn a_capture_fails_at_deadline_naming_video_when_first_frame_stalls() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling TCP listener");
+        let port = listener.local_addr().expect("listener local addr").port();
+        let raw_url = format!("http://127.0.0.1:{port}/stalled.mp4");
+        let url: Url = raw_url.parse().expect("stalling URL parses");
+
+        let Err(error) =
+            Capture::start(video(url).size(64.0, 32.0), Duration::from_millis(150)).finish()
+        else {
+            panic!("a stalled Video source must fail at the content deadline");
+        };
+        assert!(
+            matches!(
+                &error,
+                RenderError::ContentPending { outstanding, .. }
+                    if outstanding.len() == 1
+                        && outstanding[0].view() == "Video"
+                        && outstanding[0].detail() == raw_url.as_str()
+            ),
+            "deadline error must name Video and the stalled URL: {error}"
+        );
+        drop(listener);
+    }
+
+    #[test]
+    fn unmounting_a_video_before_first_frame_releases_its_owed_entry() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling TCP listener");
+        let port = listener.local_addr().expect("listener local addr").port();
+        let url: Url = format!("http://127.0.0.1:{port}/unmounted.mp4")
+            .parse()
+            .expect("stalling URL parses");
+
+        let ledger = ContentLedger::new();
+        let env: Environment = capture_environment().extending(ledger.clone());
+        let shown = Binding::bool(true);
+        let watched = shown.clone();
+        let mut runtime = crate::runner::HeadlessRuntime::new_for_tests(
+            env,
+            move || {
+                let url = url.clone();
+                Dynamic::watch(watched.clone(), move |visible: bool| {
+                    if visible {
+                        AnyView::new(video(url.clone()).size(64.0, 32.0))
+                    } else {
+                        AnyView::new(())
+                    }
+                })
+            },
+            64,
+            32,
+            MinimalTestTheme::default(),
+        );
+        let _ = runtime.pump_offscreen();
+        assert_eq!(ledger.outstanding().len(), 1);
+        assert_eq!(ledger.outstanding()[0].view(), "Video");
+
+        shown.set(false);
+        let _ = runtime.pump_offscreen();
+        assert_eq!(
+            ledger.outstanding(),
+            [],
+            "unmounting Video before its first frame must release its owed entry"
+        );
+        let mut settled = pin!(ledger.settled());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(settled.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
+            "releasing on unmount must settle cleanly without failure"
+        );
+        drop((runtime, listener));
+    }
+}
