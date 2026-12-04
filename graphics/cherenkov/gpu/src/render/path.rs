@@ -102,16 +102,20 @@ pub enum CoverageRoute {
 /// Minimum flattened workload that amortizes GPU coverage dispatch.
 pub const GPU_ROUTE_MIN_ELEMENTS: usize = 4096;
 
-/// Source element count used before device-space preparation.
+/// Source element and curve counts used before device-space preparation.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Complexity {
-    elements: Option<usize>,
+    elements: Option<(usize, usize)>,
 }
 
 impl Complexity {
-    pub const fn of(elements: &[PathEl]) -> Self {
+    pub fn of(elements: &[PathEl]) -> Self {
+        let curves = elements
+            .iter()
+            .filter(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)))
+            .count();
         Self {
-            elements: Some(elements.len()),
+            elements: Some((elements.len(), curves)),
         }
     }
 
@@ -124,7 +128,11 @@ impl Complexity {
 
     pub const fn fill_candidate(self) -> bool {
         match self.elements {
-            Some(elements) => elements >= GPU_ROUTE_MIN_ELEMENTS,
+            // Each cubic/quad verb can flatten into many segments at device
+            // scale; `automatic_gpu_leaf` checks exact `bound.segments` next.
+            Some((elements, curves)) => {
+                elements.saturating_add(curves.saturating_mul(15)) >= GPU_ROUTE_MIN_ELEMENTS
+            }
             None => true,
         }
     }
@@ -134,13 +142,14 @@ impl Complexity {
         reason = "a conservative workload estimate, not a buffer size"
     )]
     pub fn stroke_candidate(self, stroke: &kurbo::Stroke, raster: Affine) -> bool {
-        let Some(elements) = self.elements else {
+        let Some((elements, curves)) = self.elements else {
             return true;
         };
         if !stroke.dash_pattern.is_empty() {
             return true;
         }
-        // Plain polylines keep the two-sided centerline cost estimate.
+        // Each stroked polyline segment emits two offset sides plus join
+        // segments at each vertex (up to two for miter, one for bevel).
         // For round arcs, acos(1-x) >= sqrt(2*x) bounds the chord count
         // without expanding the outline. The compute stroker uses tolerance/2.
         let expansion = if matches!(stroke.join, kurbo::Join::Round)
@@ -153,10 +162,13 @@ impl Complexity {
                 .ceil()
                 .max(1.0);
             4.0_f64.mul_add(arc, 2.0)
+        } else if matches!(stroke.join, kurbo::Join::Miter) {
+            4.0
         } else {
-            2.0
+            3.0
         };
-        elements as f64 * expansion >= GPU_ROUTE_MIN_ELEMENTS as f64
+        let effective = elements.saturating_add(curves.saturating_mul(7));
+        effective as f64 * expansion >= GPU_ROUTE_MIN_ELEMENTS as f64
     }
 }
 
@@ -2187,12 +2199,16 @@ pub fn hash_stroke(shape: &ShapeData, stroke: &kurbo::Stroke, tolerance: f64) ->
     hasher.finish()
 }
 
-fn stroke_into(
-    hasher: &mut impl Hasher,
-    shape: &ShapeData,
-    stroke: &kurbo::Stroke,
-    tolerance: f64,
-) {
+/// Scale-independent semantic hash of a stroked shape for GPU coverage
+/// retention, where `CoverageKey` already carries the raster's linear 2×2.
+pub fn hash_stroke_identity(shape: &ShapeData, stroke: &kurbo::Stroke) -> u64 {
+    let mut hasher = FxHasher::default();
+    stroke_prefix_into(&mut hasher, shape, stroke);
+    hasher.write(&stroke.dash_offset.to_bits().to_ne_bytes());
+    hasher.finish()
+}
+
+fn stroke_prefix_into(hasher: &mut impl Hasher, shape: &ShapeData, stroke: &kurbo::Stroke) {
     2u64.hash(hasher);
     hash_shape_fields(hasher, shape);
     // The original field sequence, coalesced into native-endian byte writes.
@@ -2205,6 +2221,15 @@ fn stroke_into(
     style[19..].copy_from_slice(&(stroke.dash_pattern.len() as u64).to_ne_bytes());
     hasher.write(&style);
     hasher.write(bytemuck::cast_slice(stroke.dash_pattern.as_slice()));
+}
+
+fn stroke_into(
+    hasher: &mut impl Hasher,
+    shape: &ShapeData,
+    stroke: &kurbo::Stroke,
+    tolerance: f64,
+) {
+    stroke_prefix_into(hasher, shape, stroke);
     let mut tail = [0; 16];
     tail[..8].copy_from_slice(&stroke.dash_offset.to_bits().to_ne_bytes());
     tail[8..].copy_from_slice(&tolerance.to_bits().to_ne_bytes());

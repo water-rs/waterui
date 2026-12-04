@@ -1301,30 +1301,105 @@ struct GeometryEntry {
     used: u64,
 }
 
+/// One prepared path's rasterized coverage emission and cell texel ranges
+/// inside its worker chunk's texel arena.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct PreparedPathEmit {
+    key: u64,
+    emit: PathEmit,
+    cells: Vec<glyph::CellTexels>,
+}
+
+/// One worker's accumulated outputs from [`prepare_geometry_batch`]: a single
+/// shared texel arena across every path the worker processed (avoiding
+/// per-path heap allocations) plus the indexed results for deterministic
+/// admission order.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct PreparedGeometryChunk {
+    items: Vec<(usize, NonZeroU64, GeometryEntry, Option<PreparedPathEmit>)>,
+    texels: Vec<u8>,
+}
+
+/// One path preparation job in draw order.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+struct PathPrepJob<'a> {
+    key: GeometryKey,
+    digest: NonZeroU64,
+    outline: OutlineRef<'a>,
+    placement: path::Placement,
+    tolerance: f64,
+}
+
 /// One joined batch, kept as a symbol so Callgrind can include worker work.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline(never)]
 fn prepare_geometry_batch(
-    jobs: FxHashMap<GeometryKey, (NonZeroU64, OutlineRef<'_>, Affine, f64)>,
+    jobs: Vec<PathPrepJob<'_>>,
     surface: (f64, f64),
-) -> Vec<(NonZeroU64, GeometryEntry)> {
+) -> Result<Vec<PreparedGeometryChunk>, RenderError> {
     use rayon::prelude::*;
     jobs.into_par_iter()
-        .map(|(key, (digest, outline, raster, tolerance))| {
-            let mut geometry = RetainedGeometry::new(outline.build(tolerance), raster, key.rule);
-            let [.., x, y] = raster.as_coeffs();
-            if path::grid(geometry.placed(Vec2::new(x, y)).1, surface).is_some() {
-                geometry.state.resolve();
-            }
-            (
-                digest,
-                GeometryEntry {
-                    key,
-                    geometry,
-                    used: 0,
-                },
-            )
-        })
+        .enumerate()
+        .fold(
+            || {
+                Ok((
+                    path::EmitScratch::new(),
+                    PreparedGeometryChunk {
+                        items: Vec::new(),
+                        texels: Vec::new(),
+                    },
+                ))
+            },
+            |acc: Result<_, RenderError>, (job_index, job)| {
+                let (mut scratch, mut chunk) = acc?;
+                let mut geometry = RetainedGeometry::new(
+                    job.outline.build(job.tolerance),
+                    job.placement.raster,
+                    job.key.rule,
+                );
+                let [.., x, y] = job.placement.raster.as_coeffs();
+                let (to_device, device_bbox) = geometry.placed(Vec2::new(x, y));
+                let emitted = if let Some(grid @ (x0, y0, ..)) = path::grid(device_bbox, surface) {
+                    geometry.state.resolve();
+                    let (segments, resolved_rule) = geometry.state.segments();
+                    let (emit, cells, clipped) = path::emit_resolved(
+                        segments,
+                        to_device - Vec2::new(x0, y0),
+                        grid,
+                        resolved_rule,
+                        &mut scratch,
+                        &mut chunk.texels,
+                    )?;
+                    let mut stored =
+                        emit.translated(-job.placement.offset.x, -job.placement.offset.y);
+                    stored.geometry = Some(job.digest);
+                    let path_key = if clipped {
+                        job.placement.key_exact()
+                    } else {
+                        job.placement.key
+                    };
+                    Some(PreparedPathEmit {
+                        key: path_key,
+                        emit: stored,
+                        cells,
+                    })
+                } else {
+                    None
+                };
+                chunk.items.push((
+                    job_index,
+                    job.digest,
+                    GeometryEntry {
+                        key: job.key,
+                        geometry,
+                        used: 0,
+                    },
+                    emitted,
+                ));
+                Ok((scratch, chunk))
+            },
+        )
+        .map(|chunk| chunk.map(|(_, chunk)| chunk))
         .collect()
 }
 
@@ -5563,28 +5638,34 @@ impl<'a> Lowering<'a> {
         Ok(())
     }
 
-    /// Prepare independent CPU-route geometry before ordered leaf emission.
-    /// The pool owns only geometry work; atlas updates and painting stay here.
+    /// Prepare independent CPU-route geometry and coverage emissions before
+    /// ordered leaf emission. The pool owns pure geometry + strip raster work;
+    /// atlas updates and painting stay here.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     fn prepare_paths(
-        &self,
+        &mut self,
         source: &cherenkov::DisplayList,
         ops: &[Op],
         emissions: &[Realization<Emission>],
         storage: &mut EmissionStorage,
         glyphs: &GlyphContext<'_>,
-    ) {
+    ) -> Result<(), RenderError> {
         let Some(pool) = self.preparation else {
-            return;
+            return Ok(());
         };
         if self.coverage_route == path::CoverageRoute::Gpu {
-            return;
+            return Ok(());
         }
-        let mut jobs = FxHashMap::default();
+        let mut seen = rustc_hash::FxHashSet::default();
+        let mut jobs = Vec::new();
         for (op, emission) in ops.iter().zip(emissions) {
             if matches!(
                 op,
-                Op::BeginClip { .. } | Op::BeginIsolate { .. } | Op::BeginShadow { .. } | Op::End
+                Op::BeginPicture { .. }
+                    | Op::BeginClip { .. }
+                    | Op::BeginIsolate { .. }
+                    | Op::BeginShadow { .. }
+                    | Op::End
             ) {
                 break;
             }
@@ -5640,20 +5721,80 @@ impl<'a> Lowering<'a> {
                 .get(&digest)
                 .is_some_and(|entry| entry.key == key)
                 || !self.path_visible(outline.bounds(), raster)
+                || !seen.insert(key)
             {
                 continue;
             }
-            jobs.entry(key)
-                .or_insert((digest, outline, placement.raster, tolerance));
+            jobs.push(PathPrepJob {
+                key,
+                digest,
+                outline,
+                placement,
+                tolerance,
+            });
         }
         // One path has no independent peer: its existing lazy builder avoids
         // dispatch and temporary result storage.
         if jobs.len() < 2 {
-            return;
+            return Ok(());
         }
         let surface = (f64::from(self.width), f64::from(self.height));
-        let prepared = pool.install(|| prepare_geometry_batch(jobs, surface));
-        storage.geometry.entries.extend(prepared);
+        let prepared = pool.install(|| prepare_geometry_batch(jobs, surface))?;
+        self.admit_prepared_paths(prepared, storage);
+        Ok(())
+    }
+
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    fn admit_prepared_paths(
+        &mut self,
+        mut chunks: Vec<PreparedGeometryChunk>,
+        storage: &mut EmissionStorage,
+    ) {
+        let total_items: usize = chunks.iter().map(|chunk| chunk.items.len()).sum();
+        let mut bases = Vec::with_capacity(chunks.len());
+        if chunks.len() == 1 && self.path_arena.is_empty() {
+            bases.push(0);
+            self.path_arena = std::mem::take(&mut chunks[0].texels);
+        } else {
+            let total_texels: usize = chunks.iter().map(|chunk| chunk.texels.len()).sum();
+            self.path_arena.reserve(total_texels);
+            for chunk in &chunks {
+                bases.push(self.path_arena.len());
+                self.path_arena.extend_from_slice(&chunk.texels);
+            }
+        }
+        let mut ordered = Vec::with_capacity(total_items);
+        for (chunk, base) in chunks.into_iter().zip(bases) {
+            for (job_index, digest, entry, emitted) in chunk.items {
+                ordered.push((job_index, base, digest, entry, emitted));
+            }
+        }
+        ordered.sort_unstable_by_key(|(job_index, ..)| *job_index);
+        for (_, base, digest, entry, emitted) in ordered {
+            storage.geometry.entries.insert(digest, entry);
+            if let Some(PreparedPathEmit {
+                key: path_key,
+                emit,
+                mut cells,
+            }) = emitted
+                && !self.pending_paths.contains_key(&path_key)
+            {
+                if base > 0 {
+                    for (_, _, range) in &mut cells {
+                        range.start += base;
+                        range.end += base;
+                    }
+                }
+                let pending = u32::try_from(self.pending.len()).expect("pending count fits u32");
+                self.pending.push(PendingRaster::Path {
+                    key: path_key,
+                    emit,
+                    cells,
+                });
+                self.pending_paths.insert(path_key, pending);
+                self.paths += 1;
+            }
+        }
     }
 
     /// Consecutive leaves share provenance; their operation indices follow
@@ -5700,7 +5841,7 @@ impl<'a> Lowering<'a> {
                     &emissions[i..range.end],
                     storage,
                     glyphs,
-                );
+                )?;
                 prepared = true;
             }
         }
@@ -6007,7 +6148,7 @@ impl<'a> Lowering<'a> {
             return Ok(false);
         }
         let tolerance = path::FLATTEN / raster.spectral_norm().max(1e-12);
-        let content = outline.content(tolerance);
+        let content = outline.gpu_content();
         let [a, b, c, d, tx, ty] = raster.as_coeffs();
         let linear = [a, b, c, d];
         let linear_bits = linear.map(f64::to_bits);
@@ -6593,7 +6734,7 @@ impl<'a> Lowering<'a> {
             tolerance,
             (f64::from(surface.0), f64::from(surface.1)),
         )?;
-        let content = path::hash_stroke(shape, stroke, tolerance);
+        let content = path::hash_stroke_identity(shape, stroke);
         self.emit_gpu_path(rule, content, prepared, paint, None, surface);
         Ok(())
     }
