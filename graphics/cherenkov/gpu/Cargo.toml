@@ -46,7 +46,7 @@ rustc-hash = "2"
 waterui-contract.workspace = true
 waterui-frame-rate.workspace = true
 # Caller-side validation of user shaders, at the naga version wgpu 30 links.
-naga = { version = "30.0.1", features = ["wgsl-in"] }
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 
 # Retained external frames: IOSurface/CVPixelBuffer import and
 # MTLSharedEvent waits on the shared device and queue (#165).
@@ -129,7 +129,7 @@ cherenkov-record = { version = "0.1.0", path = "../record" }
 cherenkov-shader = { version = "0.1.0", path = "../shader" }
 # The WGSL engine shaders are compiled once at build time (issue #57), at
 # the naga version wgpu 30 links.
-naga = { version = "30.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
+naga = { version = "30.0.2", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out"] }
 rspirv = "0.13"
 proc-macro2 = { version = "1", default-features = false }
 quote = { version = "1", default-features = false }
@@ -153,7 +153,7 @@ toml.workspace = true
 cherenkov-oracle = { path = "../oracle" }
 # `tests/corner_distance.rs` runs `shared.wgsl` functions on the CPU.
 cherenkov-shader = { path = "../shader", features = ["eval"] }
-naga = { version = "30.0.1", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
+naga = { version = "30.0.2", features = ["wgsl-in", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
 cherenkov-scene = { path = "../scene" }
 
 cherenkov = { path = "..", features = ["testing"] }

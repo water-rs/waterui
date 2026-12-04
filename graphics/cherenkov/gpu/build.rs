@@ -846,7 +846,10 @@ fn helper_specs(m: &Modules<'_>, specs: &mut Vec<Spec>) {
             source: source.into(),
             groups,
             programs,
-            metal: true,
+            // TODO(water-rs/waterui#5446): re-enable Metal passthrough for
+            // `coverage` once upstream wgpu ships gfx-rs/wgpu#10800
+            // (threadgroup-memory sizes on `PassthroughShaderEntryPoint`).
+            metal: name != "coverage",
             merge_pair: None,
             attachment: false,
         });
@@ -1002,8 +1005,17 @@ fn compile(
         validated
     };
     check_programs(spec, &module);
+    let uses_workgroup = module
+        .global_variables
+        .iter()
+        .any(|(_, variable)| variable.space == naga::AddressSpace::WorkGroup);
+    assert!(
+        !(spec.metal && uses_workgroup),
+        "{}: declares `var<workgroup>`, which cannot use Metal passthrough on wgpu 30.0.2 (gfx-rs/wgpu#10673 / #10800)",
+        spec.name
+    );
     if !spec.programs.is_empty() {
-        dxil::write_entries(&spec.name, &module, &info, entries);
+        dxil::write_entries(&spec.name, &module, entries);
     }
     if wasm {
         return;
