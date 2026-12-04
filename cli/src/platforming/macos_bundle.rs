@@ -117,6 +117,19 @@ impl<'a> MacOsAppNames<'a> {
     }
 }
 
+/// Bundle `Info.plist` metadata passed to [`package_binary_as_app`].
+#[derive(Debug, Clone, Copy)]
+pub struct MacOsAppMetadata<'a> {
+    /// Apple `CFBundleIdentifier`.
+    pub bundle_id: &'a AppleBundleIdentifier,
+    /// Display name and shipped executable name.
+    pub names: MacOsAppNames<'a>,
+    /// Usage descriptions written to `Info.plist`.
+    pub usage_descriptions: &'a [MacOsUsageDescription],
+    /// Optional `NSAppTransportSecurity` dictionary written to `Info.plist`.
+    pub ats: Option<&'a plist::Dictionary>,
+}
+
 /// Package a compiled binary as a macOS `.app` bundle.
 ///
 /// `resources_dir` is optional and copied to `Contents/Resources` when
@@ -127,13 +140,17 @@ impl<'a> MacOsAppNames<'a> {
 /// Returns an error if the binary is missing, template rendering fails, or bundle files cannot be created.
 pub async fn package_binary_as_app(
     binary_path: &Path,
-    bundle_id: &AppleBundleIdentifier,
-    names: MacOsAppNames<'_>,
-    usage_descriptions: &[MacOsUsageDescription],
+    metadata: MacOsAppMetadata<'_>,
     resources_dir: Option<&Path>,
     icns: &[u8],
     output_root: &Path,
 ) -> eyre::Result<PathBuf> {
+    let MacOsAppMetadata {
+        bundle_id,
+        names,
+        usage_descriptions,
+        ats,
+    } = metadata;
     if !binary_path.exists() {
         bail!(
             "Binary not found at {}. Build must succeed before packaging.",
@@ -169,7 +186,7 @@ pub async fn package_binary_as_app(
 
     fs::write(bundle_resources_dir.join("AppIcon.icns"), icns).await?;
 
-    let plist = InfoPlistTemplate {
+    let plist_xml = InfoPlistTemplate {
         bundle_identifier: bundle_id.as_str(),
         app_name: names.app_name,
         executable_name: names.executable_name,
@@ -177,7 +194,23 @@ pub async fn package_binary_as_app(
     }
     .render()
     .map_err(|error| eyre::eyre!("Failed to render Info.plist template: {error}"))?;
-    fs::write(contents_dir.join("Info.plist"), plist).await?;
+    let plist_bytes = if let Some(ats) = ats {
+        let mut dict = plist::Value::from_reader_xml(plist_xml.as_bytes())
+            .map_err(|error| eyre::eyre!("Failed to parse rendered Info.plist: {error}"))?
+            .into_dictionary()
+            .ok_or_else(|| eyre::eyre!("Rendered Info.plist root is not a dictionary"))?;
+        dict.insert(
+            "NSAppTransportSecurity".to_owned(),
+            plist::Value::Dictionary(ats.clone()),
+        );
+        let mut encoded = Vec::new();
+        plist::to_writer_xml(&mut encoded, &plist::Value::Dictionary(dict))
+            .map_err(|error| eyre::eyre!("Failed to serialize Info.plist with ATS: {error}"))?;
+        encoded
+    } else {
+        plist_xml.into_bytes()
+    };
+    fs::write(contents_dir.join("Info.plist"), plist_bytes).await?;
 
     Ok(app_dir)
 }
@@ -1379,12 +1412,17 @@ mod tests {
             std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
                 .expect("fake executable must be executable");
 
+            let bundle_id =
+                crate::project_types::AppleBundleIdentifier::try_from("dev.waterui.demo")
+                    .expect("bundle identifier");
             let app = super::package_binary_as_app(
                 &binary,
-                &crate::project_types::AppleBundleIdentifier::try_from("dev.waterui.demo")
-                    .expect("bundle identifier"),
-                super::MacOsAppNames::new("Demo", "demo-hydrolysis"),
-                &[],
+                super::MacOsAppMetadata {
+                    bundle_id: &bundle_id,
+                    names: super::MacOsAppNames::new("Demo", "demo-hydrolysis"),
+                    usage_descriptions: &[],
+                    ats: None,
+                },
                 None,
                 b"fake-icns-bytes",
                 temporary.path(),
@@ -1405,6 +1443,68 @@ mod tests {
             assert!(plist.contains("<key>CFBundleIconName</key>"));
             assert!(plist.contains("<string>demo-hydrolysis</string>"));
             assert!(!plist.contains("deadbeef"));
+            assert!(!plist.contains("NSAppTransportSecurity"));
+        });
+    }
+
+    #[test]
+    fn packaged_macos_app_writes_ns_app_transport_security_when_configured() {
+        smol::block_on(async {
+            let temporary = tempfile::tempdir().expect("temporary directory must be available");
+            let binary = temporary.path().join("demo-hydrolysis");
+            std::fs::write(&binary, b"demo").expect("fake executable must be written");
+            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+                .expect("fake executable must be executable");
+
+            let network: crate::network::NetworkConfig = toml::from_str(
+                r#"
+                allow_local_networking = true
+                allow_arbitrary_loads_in_web_content = true
+                cleartext_domains = ["staging.example.test"]
+                "#,
+            )
+            .expect("parse network config");
+            let ats = network.apple_ats_dictionary().expect("ats dictionary");
+
+            let bundle_id =
+                crate::project_types::AppleBundleIdentifier::try_from("dev.waterui.demo")
+                    .expect("bundle identifier");
+            let app = super::package_binary_as_app(
+                &binary,
+                super::MacOsAppMetadata {
+                    bundle_id: &bundle_id,
+                    names: super::MacOsAppNames::new("Demo", "demo-hydrolysis"),
+                    usage_descriptions: &[],
+                    ats: Some(&ats),
+                },
+                None,
+                b"fake-icns-bytes",
+                temporary.path(),
+            )
+            .await
+            .expect("bundle must package");
+
+            let dict = plist::Value::from_file(app.join("Contents/Info.plist"))
+                .expect("plist parses")
+                .into_dictionary()
+                .expect("plist root dict");
+            let emitted_ats = dict
+                .get("NSAppTransportSecurity")
+                .and_then(plist::Value::as_dictionary)
+                .expect("NSAppTransportSecurity must be present");
+            assert_eq!(
+                emitted_ats.get("NSAllowsLocalNetworking"),
+                Some(&plist::Value::Boolean(true))
+            );
+            assert_eq!(
+                emitted_ats.get("NSAllowsArbitraryLoadsInWebContent"),
+                Some(&plist::Value::Boolean(true))
+            );
+            let domains = emitted_ats
+                .get("NSExceptionDomains")
+                .and_then(plist::Value::as_dictionary)
+                .expect("NSExceptionDomains must be present");
+            assert!(domains.contains_key("staging.example.test"));
         });
     }
 

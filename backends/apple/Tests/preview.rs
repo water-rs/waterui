@@ -140,6 +140,12 @@ mod suite {
                 "content_deadline",
                 "still owes content after 200ms",
             ),
+            #[cfg(feature = "map")]
+            failure_trial(
+                "preview::fails_naming_map_still_owed_at_the_deadline",
+                "map_content_deadline",
+                "Map (first full render) still owes content after",
+            ),
             failure_trial(
                 "preview::fails_naming_content_that_failed_to_load",
                 "content_failed",
@@ -613,6 +619,13 @@ mod suite {
                 "content_deadline",
                 Duration::from_millis(200),
                 never_loading_view,
+            )
+            .map_err(Into::into),
+            #[cfg(feature = "map")]
+            "map_content_deadline" => content_run(
+                "map_content_deadline",
+                Duration::from_millis(1),
+                map_preview_view,
             )
             .map_err(Into::into),
             "content_failed" => content_run(
@@ -1155,6 +1168,16 @@ mod suite {
     fn never_loading_view() -> impl View {
         waterui::widget::suspense::Suspense::new(core::future::pending::<waterui::text::Text>())
             .loading(text("loading"))
+    }
+
+    /// A `MapKit` map whose first full render is owed under the capture's
+    /// `ContentLedger`: with a 1ms deadline the capture fails naming `Map`.
+    #[cfg(feature = "map")]
+    fn map_preview_view() -> impl View {
+        let coord = waterui_map::Coordinate::from_degrees(37.7749, -122.4194)
+            .expect("valid test coordinate");
+        let camera = Binding::container(waterui_map::Region::new(coord, 0.05, 0.05));
+        waterui_map::Map::new(&camera)
     }
 
     /// An image asset whose file does not exist: its load fails and the

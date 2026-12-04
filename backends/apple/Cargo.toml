@@ -114,13 +114,14 @@ inspector = ["waterui-backend-core/inspector", "dep:tracing-subscriber"]
 # `native_test_support` module (private windows + embedding internals),
 # never part of a production build. Forwards cocoa-ui's gate so one
 # invocation selects both crates' `native` suites. `preview` joins so the
-# `Tests/preview.rs` binary runs `preview::run` end to end; `video` joins so
-# the suite can verify `AVPlayer` capture readiness and failure paths;
-# `webview` joins so the suite can drive a real `WKWebView` for the bridge
-# cases, `waterui-webview/conformance` supplying the engine checks it runs.
+# `Tests/preview.rs` binary runs `preview::run` end to end; `map`, `video`,
+# and `webview` join so the suites can drive real `MKMapView`, `AVPlayer`,
+# and `WKWebView` bridge and capture cases, `waterui-webview/conformance`
+# supplying the engine checks it runs.
 native-test = [
     "cocoa-ui/native-test",
     "inspector",
+    "map",
     "preview",
     "video",
     "webview",

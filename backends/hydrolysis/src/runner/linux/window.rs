@@ -88,6 +88,7 @@ pub struct WindowShared {
     pub(crate) frame_rate_vote: Cell<Option<FrameRate>>,
     pub(crate) last_frame: Cell<Option<Instant>>,
     pub(crate) present_ready: Cell<bool>,
+    pub(crate) frame_callback_pending: Cell<bool>,
     titlebar_theme: RefCell<Option<TitlebarThemeState>>,
 }
 
@@ -112,9 +113,11 @@ impl WindowShared {
             f64_as_u32(f64::from(logical_size.0) * scale).max(1),
             f64_as_u32(f64::from(logical_size.1) * scale).max(1),
         );
+        let transaction = FrameTransaction::default();
+        transaction.sync_occlusion(false);
         Rc::new(Self {
             id,
-            transaction: FrameTransaction::default(),
+            transaction,
             redraw_pending: Arc::new(AtomicBool::new(false)),
             events: RefCell::new(Vec::new()),
             frame_queue,
@@ -133,6 +136,7 @@ impl WindowShared {
             frame_rate_vote: Cell::new(None),
             last_frame: Cell::new(None),
             present_ready: Cell::new(false),
+            frame_callback_pending: Cell::new(false),
             titlebar_theme: RefCell::new(None),
         })
     }
@@ -207,6 +211,10 @@ impl WindowShared {
 
     pub(crate) fn take_redraw_pending(&self) -> bool {
         self.redraw_pending.swap(false, Ordering::AcqRel)
+    }
+
+    pub(crate) fn has_redraw_pending(&self) -> bool {
+        self.redraw_pending.load(Ordering::Acquire)
     }
 
     pub(crate) fn redraw_latch(&self) -> Arc<AtomicBool> {
@@ -371,7 +379,7 @@ impl LinuxWindow {
             LinuxWindowKind::Wayland(window) => window.show_at_mount(activates, activation),
             LinuxWindowKind::X11(window) => window.show_at_mount(activates, activation),
         }
-        self.shared.request_frame();
+        self.shared.request_redraw();
     }
 
     pub(crate) fn focus(&mut self) {
@@ -528,11 +536,10 @@ impl PaintedWindow for LinuxWindow {
     }
 
     fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
+        let blur = level.is_some();
         match &mut self.kind {
-            LinuxWindowKind::Wayland(native) => native.set_blur_behind(level.is_some()),
-            LinuxWindowKind::X11(_) => {
-                let _ = level;
-            }
+            LinuxWindowKind::Wayland(native) => native.set_blur_behind(blur),
+            LinuxWindowKind::X11(native) => native.set_blur_behind(blur),
         }
     }
 }

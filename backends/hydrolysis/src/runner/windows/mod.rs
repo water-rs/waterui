@@ -160,20 +160,50 @@ fn drain_notifications(notifications: &Notifications) -> Vec<HostNotification> {
     )
 }
 
-pub(super) fn set_backdrop(
-    hwnd: HWND,
-    level: Option<crate::renderer::material::BehindWindowLevel>,
-) {
+/// The Windows build on which `DWMWA_SYSTEMBACKDROP_TYPE` exists: Windows 11 22H2.
+const SYSTEM_BACKDROP_BUILD: u32 = 22621;
+
+fn os_version() -> (u32, u32) {
+    use windows::Wdk::System::SystemServices::RtlGetVersion;
+    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
+    let mut info = OSVERSIONINFOW {
+        dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOW>()).unwrap_or(u32::MAX),
+        ..Default::default()
+    };
+    // SAFETY: `info` is a live `OSVERSIONINFOW` whose `dwOSVersionInfoSize` is set.
+    let status = unsafe { RtlGetVersion(&raw mut info) };
+    assert_eq!(
+        status,
+        NTSTATUS(0),
+        "hydrolysis Win32 could not determine the Windows version"
+    );
+    (info.dwMajorVersion, info.dwBuildNumber)
+}
+
+/// Applies or clears the DWM acrylic system backdrop (`DWMSBT_TRANSIENTWINDOW`)
+/// that blurs what lies behind a translucent behind-window `Material` window on
+/// Windows 11 22H2 and later, extending the frame across the whole client area
+/// while active and restoring `full_size` margins when cleared. Older builds
+/// keep the translucent, unblurred window.
+pub(super) fn set_backdrop(hwnd: HWND, blur: bool, full_size: bool) {
     use windows::Win32::Graphics::Dwm::{
-        DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
-        DwmSetWindowAttribute,
+        DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DwmExtendFrameIntoClientArea, DwmSetWindowAttribute,
     };
-    let value = match level {
-        None => DWMSBT_NONE,
-        Some(crate::renderer::material::BehindWindowLevel::Thin) => DWMSBT_MAINWINDOW,
-        Some(crate::renderer::material::BehindWindowLevel::UltraThin) => DWMSBT_TABBEDWINDOW,
+    use windows::Win32::UI::Controls::MARGINS;
+
+    let (major, build) = os_version();
+    if major < 10 || (major == 10 && build < SYSTEM_BACKDROP_BUILD) {
+        return;
+    }
+
+    let value = if blur {
+        DWMSBT_TRANSIENTWINDOW
+    } else {
+        DWMSBT_NONE
     };
-    // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
+    // SAFETY: `hwnd` is owned by the live `Win32HostWindow`, and `value` is a
+    // valid `DWM_SYSTEMBACKDROP_TYPE` of size `size_of_val(&value)`.
     unsafe {
         if let Err(error) = DwmSetWindowAttribute(
             hwnd,
@@ -182,6 +212,25 @@ pub(super) fn set_backdrop(
             u32::try_from(size_of_val(&value)).unwrap_or(u32::MAX),
         ) {
             tracing::debug!("hydrolysis Win32 backdrop update failed: {error}");
+            return;
+        }
+        let margins = if blur {
+            MARGINS {
+                cxLeftWidth: -1,
+                cxRightWidth: -1,
+                cyTopHeight: -1,
+                cyBottomHeight: -1,
+            }
+        } else {
+            MARGINS {
+                cxLeftWidth: 0,
+                cxRightWidth: 0,
+                cyTopHeight: i32::from(full_size),
+                cyBottomHeight: 0,
+            }
+        };
+        if let Err(error) = DwmExtendFrameIntoClientArea(hwnd, &raw const margins) {
+            tracing::debug!("hydrolysis Win32 DwmExtendFrameIntoClientArea failed: {error}");
         }
     }
 }
@@ -1096,23 +1145,10 @@ fn register_class(
 }
 
 fn check_os_floor() {
-    use windows::Wdk::System::SystemServices::RtlGetVersion;
-    use windows::Win32::System::SystemInformation::OSVERSIONINFOW;
-    let mut info = OSVERSIONINFOW {
-        dwOSVersionInfoSize: u32::try_from(size_of::<OSVERSIONINFOW>()).unwrap_or(u32::MAX),
-        ..Default::default()
-    };
-    // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
-    let status = unsafe { RtlGetVersion(&raw mut info) };
-    assert_eq!(
-        status,
-        NTSTATUS(0),
-        "hydrolysis Win32 could not determine the Windows version"
-    );
+    let (major, build) = os_version();
     assert!(
-        info.dwMajorVersion > 10 || (info.dwMajorVersion == 10 && info.dwBuildNumber >= 22502),
-        "hydrolysis requires Windows 11 build 22502 or newer on Windows; this system reports build {}",
-        info.dwBuildNumber
+        major > 10 || (major == 10 && build >= 22502),
+        "hydrolysis requires Windows 11 build 22502 or newer on Windows; this system reports build {build}"
     );
 }
 
@@ -1340,8 +1376,6 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     #[cfg(not(hydrolysis_inspector))]
     let _main_thread_context = super::init_global_executor();
 
-    waterui_locale::start_system_locale_listener();
-
     // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
     let instance = unsafe {
         GetModuleHandleW(None).map_or_else(|_| HINSTANCE::default(), |module| HINSTANCE(module.0))
@@ -1387,6 +1421,7 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
             inspector_probe,
         ),
     );
+    waterui_locale::start_system_locale_listener();
 
     let notifications: Notifications = Rc::new(Mutex::new(Vec::new()));
     let pacer = CompositorPacer::new(message_hwnd.0 as usize, Arc::clone(&clock_api));
