@@ -33,6 +33,7 @@ use cherenkov_record::{
     GlyphStyle, Group, ImageId, ImagePattern, Interpolation, LinearGradient, Paint, Picture,
     RadialGradient, Recorder, Sampling, Shadow, ShapeData, SweepGradient, WorkingColor,
 };
+#[cfg(any(hydrolysis_cherenkov, test))]
 use cherenkov_record::{Content, LayoutSize};
 use waterui_core::contract_violation;
 use waterui_graphics::backend::{
