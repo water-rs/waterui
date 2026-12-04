@@ -26,7 +26,6 @@ use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspe
 use waterui_backend_core::task::{sleep, yield_now};
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderResult;
-use waterui_core::AnyView;
 use waterui_preview_protocol::run::{
     Alpha, PreviewColorScheme, PreviewRunConfig, PreviewRunMode, RawFrameStreamWriter,
     ScenarioEvent, ScenarioEventKind, VideoCaptureConfig, plan_scenario_timeline, write_hdr_png,
@@ -44,7 +43,9 @@ use crate::fonts::FontRegistrations;
 #[cfg(feature = "gpu_surface")]
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
-use crate::preview::{PreviewError, RunTask, write_scenario_hdr_sample, write_scenario_sdr_sample};
+use crate::preview::{
+    ComposeFn, PreviewError, RunTask, ViewFn, write_scenario_hdr_sample, write_scenario_sdr_sample,
+};
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
 use crate::startup::initialize_for_preview;
@@ -89,8 +90,8 @@ unsafe extern "C" {
 }
 
 struct LaunchPayload {
-    compose: Box<dyn FnOnce(Environment) -> Environment>,
-    view: Box<dyn FnOnce() -> AnyView>,
+    compose: ComposeFn,
+    view: ViewFn,
     resources: ResourceContext,
     color_scheme: Option<ColorScheme>,
     content_deadline: Duration,
@@ -103,8 +104,8 @@ struct LaunchPayload {
 
 /// Runs the iOS Simulator preview inside `UIApplicationMain`.
 pub(super) fn drive(
-    compose: impl FnOnce(Environment) -> Environment + 'static,
-    view: impl FnOnce() -> AnyView + 'static,
+    compose: ComposeFn,
+    view: ViewFn,
     resources: ResourceContext,
     config: PreviewRunConfig,
 ) -> Result<(), PreviewError> {
@@ -160,8 +161,8 @@ pub(super) fn drive(
     initialize_for_preview();
 
     let payload = Box::new(LaunchPayload {
-        compose: Box::new(compose),
-        view: Box::new(view),
+        compose,
+        view,
         resources,
         color_scheme,
         content_deadline,
@@ -279,7 +280,7 @@ async fn execute_sim_task(
     mtm: MainThreadMarker,
     window: Retained<UIWindow>,
     installed_theme: Rc<theme::ThemeSignals>,
-    view: Box<dyn FnOnce() -> AnyView>,
+    view: ViewFn,
     color_scheme: Option<ColorScheme>,
     content_deadline: Duration,
     hdr: bool,
