@@ -413,9 +413,9 @@ pub(crate) async fn build_rust_lib_with_links(
         // The shared runtime's lib build emits every crate type the
         // manifest declares — not a `--crate-type` selection, which
         // writes only the chosen artifact — because this build feeds
-        // two consumers: the staged cdylib and the unhashed
-        // `deps/lib<companion>.rlib` that `localize_archive_symbols` edits
-        // below and the entry binary's `--extern` resolves. Selecting
+        // two consumers: the staged cdylib and the companion `.rlib`
+        // artifacts Cargo reports in `library_rlibs` (localized below
+        // before the entry binary links). Selecting
         // `cdylib` alone leaves the rlib unwritten on a clean target
         // dir; the dylib is picked out of Cargo's report by extension.
         AppleHostLibrary::Dynamic => build.build_dylib(options.is_release()).await?,
@@ -528,14 +528,18 @@ pub(crate) async fn build_rust_lib_with_links(
     // and app exports into one image.
     #[cfg(target_os = "macos")]
     if host_library == AppleHostLibrary::Dynamic {
-        let ffi_rlib = deps_dir.join(format!(
-            "lib{}.rlib",
-            project.apple_crate_name().as_str().replace('-', "_")
-        ));
+        if built_target.library_rlibs.is_empty() {
+            eyre::bail!(
+                "Cargo reported no `.rlib` artifact for {}",
+                project.apple_crate_path().display()
+            );
+        }
         // The rlib's codegen units also export `rust_eh_personality`. The
         // copy lives in the build dir and is only consumed by this link, so
         // localize it in place.
-        localize_archive_symbols(project.host(), &ffi_rlib, &["rust_eh_personality"]).await?;
+        for ffi_rlib in &built_target.library_rlibs {
+            localize_archive_symbols(project.host(), ffi_rlib, &["rust_eh_personality"]).await?;
+        }
     }
 
     let mut executable = build
@@ -984,6 +988,7 @@ pub async fn package_apple(
             entry_binary: None,
             shared_runtime: built.shared_runtime.clone(),
             app_library: None,
+            library_rlibs: Vec::new(),
             cef_helper: None,
         };
         let libraries = RustDynamicLibraries::resolve(&bin_built, &triple, project).await?;

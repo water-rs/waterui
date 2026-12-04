@@ -169,6 +169,10 @@ pub struct BuiltTarget {
     /// exports `crate::artifact_symbols::ArtifactSymbols` reads. `None` when
     /// no project is attached or Cargo reported no library unit for it.
     pub app_library: Option<PathBuf>,
+    /// The `.rlib` artifacts Cargo reported writing for this build's own
+    /// library target — the paths `compiler-artifact` named for this crate's
+    /// manifest (empty for `--bin` or non-rlib builds).
+    pub library_rlibs: Vec<PathBuf>,
     /// The `executable` Cargo's `compiler-artifact` message reported for the
     /// selected binary target — the unhashed `<profile>/<name>` uplift.
     /// `None` when this build selected a library target, which emits no
@@ -2124,6 +2128,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
         };
 
         let shared_runtime = reported_shared_runtime(&reported)?;
+        let library_rlibs = target_rlib_artifacts(&reported, &self.path, cargo_target)?;
         let app_library = match self.project.as_ref() {
             Some(project) => app_library_artifact(&reported, &project.root().join("Cargo.toml"))?,
             None => None,
@@ -2140,6 +2145,7 @@ Automatic meson installation failed: {install_err}\n\n{}",
             entry_binary: None,
             shared_runtime,
             app_library,
+            library_rlibs,
             cef_helper: None,
         })
     }
@@ -3144,6 +3150,33 @@ pub(crate) fn app_library_artifact(
     )))
 }
 
+fn target_rlib_artifacts(
+    artifacts: &[cargo_metadata::Artifact],
+    crate_dir: &Path,
+    cargo_target: CargoTarget<'_>,
+) -> Result<Vec<PathBuf>, RustBuildError> {
+    if !matches!(cargo_target, CargoTarget::Lib) {
+        return Ok(Vec::new());
+    }
+    let manifest_path = canonical_manifest_path(crate_dir)?;
+    let manifest = BuiltManifest::open(&manifest_path)?;
+    let mut rlibs = BTreeSet::new();
+    for artifact in artifacts {
+        if !cargo_target.matches(&artifact.target)
+            || !manifest.is(artifact.manifest_path.as_std_path())
+        {
+            continue;
+        }
+        for filename in &artifact.filenames {
+            let path = filename.as_std_path();
+            if path.extension().is_some_and(|ext| ext == "rlib") {
+                rlibs.insert(path.to_path_buf());
+            }
+        }
+    }
+    Ok(rlibs.into_iter().collect())
+}
+
 /// The readability rank of a library filename, or `None` for a file that is
 /// not a library artifact (`.rmeta`, executables, `.d` dep-info). `.rlib` and
 /// `.a` archives read as full object collections; `.so`/`.dylib`/`.dll` are
@@ -4014,6 +4047,7 @@ mod tests {
             entry_binary: None,
             shared_runtime: None,
             app_library: None,
+            library_rlibs: Vec::new(),
             cef_helper: None,
         }
         .shared_runtime()
