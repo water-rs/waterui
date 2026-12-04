@@ -319,9 +319,13 @@ pub async fn build_preview_with_apple(
     // The Apple companion is scaffolded too: its manifest owns the shared
     // runtime's feature forwards and the font declarations the resources
     // scan reads, and its build already lives in the shared target
-    // directory.
-    project.scaffold_apple_companion().await?;
-    project.scaffold_apple_preview_companion().await?;
+    // directory. The two generated crates live in disjoint directories and
+    // share the project's `Facts` cache, so scaffolding them concurrently
+    // avoids serializing their manifest and patch resolution.
+    futures_util::try_join!(
+        Box::pin(project.scaffold_apple_companion()),
+        Box::pin(project.scaffold_apple_preview_companion()),
+    )?;
     write_apple_preview_target(&project, &request.source).await?;
 
     let triple = request.platform.triple();

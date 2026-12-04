@@ -2060,7 +2060,7 @@ impl Project {
         self.seed_managed_crate_lock(&crate_path, framework).await?;
 
         templates::apple_companion::scaffold(
-            self.host(),
+            self.facts(),
             &crate_path,
             &ctx,
             &self.apple_crate_name(),
@@ -2105,7 +2105,7 @@ impl Project {
         self.seed_managed_crate_lock(&crate_path, framework).await?;
 
         templates::apple_preview::scaffold(
-            self.host(),
+            self.facts(),
             &crate_path,
             &ctx,
             &self.apple_preview_crate_name(),
