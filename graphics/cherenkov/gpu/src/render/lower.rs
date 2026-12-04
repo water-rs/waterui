@@ -2026,6 +2026,9 @@ pub(super) struct AnchorScratch {
     links: Vec<(LayerId, u64)>,
     /// The layers that show nothing, and which of them the walk skips.
     hidden: HiddenLayers,
+    /// Glyph keys admitted during the current lowering, before atlas commit,
+    /// so repeated misses within the same frame reuse one pending raster.
+    pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
 }
 
 impl AnchorScratch {
@@ -2035,6 +2038,7 @@ impl AnchorScratch {
         self.members.clear();
         self.links.clear();
         self.hidden.clear();
+        self.pending_glyphs.clear();
     }
 
     /// Collects `groups`' anchor layers into the scratch `clear` emptied.
@@ -2048,7 +2052,8 @@ impl AnchorScratch {
         (self.refs.capacity() * size_of::<LayerId>()
             + self.pos.capacity() * size_of::<(LayerId, (Option<LayerId>, usize))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
-            + self.links.capacity() * size_of::<(LayerId, u64)>()) as u64
+            + self.links.capacity() * size_of::<(LayerId, u64)>()
+            + self.pending_glyphs.capacity() * size_of::<(glyph::GlyphKey, u32)>()) as u64
             + self.hidden.heap_bytes()
     }
 }
@@ -2226,10 +2231,6 @@ pub struct Lowering<'a> {
     /// Path identities admitted during this lowering, before atlas commit.
     /// A second use must replay the admitted layout as well as its texels.
     pending_paths: FxHashMap<u64, u32>,
-    /// Glyph keys admitted during this lowering, before atlas commit, so
-    /// repeated misses within the same frame reuse one pending raster.
-    /// Boxed lazily so glyph-free frames pay neither stack size nor drop work.
-    pending_glyphs: Option<Box<FxHashMap<glyph::GlyphKey, u32>>>,
     /// Per-`command_run` miss flags (`bit 0` = path geometry miss,
     /// `bit 1` = glyph miss).
     run_misses: u8,
@@ -2344,7 +2345,6 @@ impl<'a> Lowering<'a> {
             pending: Vec::new(),
             path_arena: Vec::new(),
             pending_paths: FxHashMap::default(),
-            pending_glyphs: None,
             run_misses: 0,
             commands_lowered: 0,
             layers_composed: 0,
@@ -5665,6 +5665,8 @@ impl<'a> Lowering<'a> {
     /// in a command run so outline extraction, winding resolution and
     /// rasterization deduplicate globally and run in parallel on the
     /// preparation pool.
+    #[cold]
+    #[inline(never)]
     fn prepare_glyphs(
         &mut self,
         source: &cherenkov::DisplayList,
@@ -5710,10 +5712,7 @@ impl<'a> Lowering<'a> {
                 let (_, subpixel) = glyph::quantize_position(o.x, o.y);
                 let key = base_key.at(g.id, subpixel);
                 if glyphs.atlas.get(&key).is_some()
-                    || self
-                        .pending_glyphs
-                        .as_deref()
-                        .is_some_and(|map| map.contains_key(&key))
+                    || self.anchor_scratch.pending_glyphs.contains_key(&key)
                     || !seen_cells.insert(key)
                 {
                     continue;
@@ -5753,6 +5752,8 @@ impl<'a> Lowering<'a> {
 
     /// Prepare all remaining missing glyphs in a single `GlyphRun` starting at
     /// `start`, deduplicating outlines and subpixel cells before rasterizing.
+    #[cold]
+    #[inline(never)]
     fn prepare_run_glyphs(
         &mut self,
         run: &GlyphRun,
@@ -5771,10 +5772,7 @@ impl<'a> Lowering<'a> {
             let (_, subpixel) = glyph::quantize_position(o.x, o.y);
             let key = base_key.at(g.id, subpixel);
             if glyphs.atlas.get(&key).is_some()
-                || self
-                    .pending_glyphs
-                    .as_deref()
-                    .is_some_and(|map| map.contains_key(&key))
+                || self.anchor_scratch.pending_glyphs.contains_key(&key)
                 || !seen_cells.insert(key)
             {
                 continue;
@@ -5812,14 +5810,13 @@ impl<'a> Lowering<'a> {
     }
 
     /// Appends a prepared glyph batch to `self.pending` and indexes every
-    /// admitted key in `self.pending_glyphs`.
+    /// admitted key in `self.anchor_scratch.pending_glyphs`.
+    #[cold]
+    #[inline(never)]
     fn admit_glyph_batch(&mut self, batch: Vec<PendingRaster>) {
         self.glyphs += u32::try_from(batch.len()).expect("pending glyph count fits u32");
         self.pending.reserve(batch.len());
-        let map = self
-            .pending_glyphs
-            .get_or_insert_with(|| Box::new(FxHashMap::default()));
-        map.reserve(batch.len());
+        self.anchor_scratch.pending_glyphs.reserve(batch.len());
         for raster in batch {
             let PendingRaster::Glyph { key, .. } = &raster else {
                 unreachable!("glyph batch contains only glyph rasters");
@@ -5827,7 +5824,7 @@ impl<'a> Lowering<'a> {
             let key = *key;
             let idx = u32::try_from(self.pending.len()).expect("pending count fits u32");
             self.pending.push(raster);
-            map.insert(key, idx);
+            self.anchor_scratch.pending_glyphs.insert(key, idx);
         }
     }
 
@@ -7699,17 +7696,12 @@ impl<'a> Lowering<'a> {
             let key = base_key.at(glyph.id, fraction);
             let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
                 (entry, None)
-            } else if let Some(&pending) =
-                self.pending_glyphs.as_deref().and_then(|map| map.get(&key))
-            {
+            } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
                 (self.pending_glyph_entry(pending), Some(pending))
             } else {
                 self.run_misses |= 2;
                 self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
-                let pending = self
-                    .pending_glyphs
-                    .as_deref()
-                    .expect("prepare_run_glyphs admitted the missing key")[&key];
+                let pending = self.anchor_scratch.pending_glyphs[&key];
                 (self.pending_glyph_entry(pending), Some(pending))
             };
             if entry.w == 0 || entry.h == 0 {
@@ -7776,17 +7768,12 @@ impl<'a> Lowering<'a> {
             let key = base_key.at(glyph.id, fraction);
             let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
                 (entry, None)
-            } else if let Some(&pending) =
-                self.pending_glyphs.as_deref().and_then(|map| map.get(&key))
-            {
+            } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
                 (self.pending_glyph_entry(pending), Some(pending))
             } else {
                 self.run_misses |= 2;
                 self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
-                let pending = self
-                    .pending_glyphs
-                    .as_deref()
-                    .expect("prepare_run_glyphs admitted the missing key")[&key];
+                let pending = self.anchor_scratch.pending_glyphs[&key];
                 (self.pending_glyph_entry(pending), Some(pending))
             };
             if entry.w == 0 || entry.h == 0 {

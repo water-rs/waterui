@@ -8593,13 +8593,8 @@ impl GpuRenderer {
         // The frame's GPU coverage context restarts with its lowers
         // (issue #2543).
         self.gpu_cov.begin_frame(cherenkov::Instant::now());
-        let total_pending: usize = results
-            .iter()
-            .filter_map(|r| r.as_ref().ok())
-            .map(|l| l.pending.len())
-            .sum();
-        let mut rasters: Vec<&glyph::PendingRaster> = Vec::with_capacity(total_pending);
-        for lowered in results.iter().filter_map(|r| r.as_ref().ok()) {
+        let mut rasters: Vec<&glyph::PendingRaster> = Vec::new();
+        for lowered in results.iter().flatten() {
             rasters.extend(lowered.pending.iter());
         }
         // The frame's live GPU-coverage entries touch before any miss
@@ -8939,10 +8934,13 @@ impl GpuRenderer {
         mut f: impl FnMut(u32),
     ) {
         let mut hint = None;
+        let mut last = None;
         for inst in instances {
             if matches!(inst.kind, instance::KIND_GLYPH | instance::KIND_REGION)
                 && let Some(slot) = atlas.shelf_at_hint(inst.uv[0], inst.uv[1], &mut hint)
+                && last != Some(slot)
             {
+                last = Some(slot);
                 f(slot);
             }
         }
@@ -8988,6 +8986,8 @@ impl GpuRenderer {
         let arena = writes.push_arena(std::mem::take(&mut lowered.path_arena));
         let mut origins = std::mem::take(&mut self.pending_origins);
         origins.clear();
+        origins.reserve(pending.len());
+        writes.reserve(pending.len());
         for raster in pending {
             origins.push(self.apply_raster(raster, arena, writes)?);
         }
