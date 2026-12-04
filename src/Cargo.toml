@@ -55,6 +55,7 @@ waterui-svg = { workspace = true, optional = true }
 waterui-chart = { workspace = true, optional = true }
 waterui-barcode = { workspace = true, optional = true }
 waterui-particle = { workspace = true, optional = true }
+waterui-transition = { workspace = true, optional = true }
 waterui-math = { workspace = true, optional = true }
 waterui-markdown = { workspace = true, optional = true }
 waterui-assets = { workspace = true, optional = true }
@@ -256,6 +257,7 @@ canvas = ["waterui-core/canvas", "waterui-graphics/input"]
 chart = ["dep:waterui-chart", "waterui-core/chart"]
 barcode = ["dep:waterui-barcode", "waterui-core/barcode"]
 particle = ["dep:waterui-particle", "waterui-core/particle"]
+transition = ["gpu", "dep:waterui-transition", "waterui-core/transition"]
 tokio = ["waterui-backend-core/tokio"]
 # Build strategy: erase views at generic dispatch boundaries.
 erased-dispatch = ["waterui-core/erased-dispatch", "waterui-layout/erased-dispatch"]
@@ -288,6 +290,7 @@ all = [
     "chart",
     "barcode",
     "particle",
+    "transition",
     "haptics",
     "hotkey",
     "std",

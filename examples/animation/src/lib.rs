@@ -63,6 +63,23 @@ struct ScaleRotation {
     rotation: Binding<Angle>,
 }
 
+/// One row in the `ForEach` structural transition demo.
+#[derive(Clone, Identifiable)]
+struct TransitionItem {
+    #[id]
+    id: u64,
+    label: Str,
+}
+
+/// State for the `when` + `ForEach` structural view transitions demo.
+#[state]
+#[derive(Clone)]
+struct ViewTransitionDemo {
+    show_banner: Binding<bool>,
+    items: BindingList<TransitionItem>,
+    next_id: Binding<u64>,
+}
+
 /// Demo: Scale animation - visual transform on colored boxes
 fn scale_animation_section(scale: &Binding<f32>) -> impl View + use<> {
     let animated_scale = scale.with(Animation::snappy());
@@ -486,6 +503,59 @@ fn custom_gpu_animation_section() -> impl View {
     .padding()
 }
 
+/// Demo: Structural view insertion and removal transitions on `when` and `ForEach`.
+fn view_transitions_section(demo: &ViewTransitionDemo) -> impl View + use<> {
+    let show_banner = demo.show_banner.clone();
+    let items = demo.items.clone();
+    let banner_transition =
+        PropertyTransition::move_in(Edge::Bottom).combined(PropertyTransition::opacity());
+    let row_transition = AnyTransition::asymmetric(
+        PropertyTransition::move_in(Edge::Leading).combined(PropertyTransition::opacity()),
+        PropertyTransition::scale(0.85).combined(PropertyTransition::opacity()),
+    );
+
+    vstack((
+        text("View Transitions").headline(),
+        text("Property transitions on conditional `when` branches and `ForEach` rows").body(),
+        hstack((
+            button("Toggle Banner").action(|state: ViewTransitionDemo| state.show_banner.toggle()),
+            button("Add Item").action(|mut state: ViewTransitionDemo| {
+                let id = state.next_id.snapshot();
+                state.next_id.set(id + 1);
+                state.items.push(TransitionItem {
+                    id,
+                    label: format!("Item #{id}").into(),
+                });
+            }),
+            button("Remove First").action(|mut state: ViewTransitionDemo| {
+                if !state.items.snapshot().is_empty() {
+                    let _ = state.items.remove(0);
+                }
+            }),
+        )),
+        when(show_banner, move || {
+            text("Animated banner enters from the bottom and fades out on removal")
+                .padding()
+                .background(Color::srgb_hex("#2563EB"))
+                .foreground(Color::srgb_hex("#FFFFFF"))
+                .transition(banner_transition.clone())
+                .animation(Animation::snappy())
+        }),
+        VStack::for_each(items, move |item: TransitionItem| {
+            text(item.label)
+                .padding_with(EdgeInsets::vertical(6.0).with_horizontal(12.0))
+                .background(Color::srgb_hex("#10B981"))
+                .foreground(Color::srgb_hex("#FFFFFF"))
+                .transition(row_transition.clone())
+                .animation(Animation::ease_in_out(Duration::from_millis(260)))
+        })
+        .spacing(6.0),
+    ))
+    .spacing(8.0)
+    .padding()
+    .state(demo)
+}
+
 /// The animation examples page, with one section per animation topic.
 #[preview]
 pub fn demo() -> impl View {
@@ -504,6 +574,20 @@ pub fn demo() -> impl View {
     let toggle_state = Binding::bool(false);
     let staggered_expanded = Binding::bool(true);
     let size_value = Binding::f64(50.0);
+    let transition_demo = ViewTransitionDemo {
+        show_banner: Binding::bool(true),
+        items: BindingList::from(vec![
+            TransitionItem {
+                id: 1,
+                label: Str::from_static("Item #1"),
+            },
+            TransitionItem {
+                id: 2,
+                label: Str::from_static("Item #2"),
+            },
+        ]),
+        next_id: Binding::u64(3),
+    };
 
     scroll(
         vstack((
@@ -522,6 +606,8 @@ pub fn demo() -> impl View {
                 combined_transform_section(&combined_scale, &combined_rotation),
                 Divider,
                 custom_gpu_animation_section(),
+                Divider,
+                view_transitions_section(&transition_demo),
             )),
             // Progress and value animations
             vstack((

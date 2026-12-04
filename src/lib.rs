@@ -120,6 +120,7 @@ pub mod prelude {
     pub use super::key::{Key, KeyHandling, KeyPress, Modifiers, NamedKey};
     pub use super::reactive::signal::IntoSignal;
     pub use super::shape::{Capsule, Circle, Rectangle, RoundedRectangle, ShapeExt};
+    pub use super::{AnyTransition, Edge, PropertyTransition, ReduceMotion, Transition};
     pub use waterui_signal::IntoSignalF32;
 
     pub use super::text::{IntoText, TextConfig, TextSelectable, font, highlight, styled};
@@ -218,6 +219,8 @@ pub use waterui_graphics::{SHADER_MAX_PARAMS, ShaderError, ShaderPaintView};
 pub use waterui_icon as icon;
 #[cfg(feature = "particle")]
 pub use waterui_particle as particle;
+#[cfg(feature = "transition")]
+pub use waterui_transition as transition;
 
 #[cfg(feature = "assets")]
 pub use waterui_assets as assets;
@@ -349,8 +352,8 @@ pub use waterui_core::{
 #[doc(inline)]
 pub use waterui_interaction::{Dismiss, event, key};
 
-// Selective re-exports only: `waterui::transition` stays free for the
-// `waterui-transition` pixel-effects crate re-export (#1389).
+// Selective re-exports only: `waterui::transition` holds the optional
+// `waterui-transition` pixel-effects crate re-export.
 pub use waterui_structural_transition::{
     AnyTransition, Edge, PropertyTransition, ReduceMotion, Transition, TransitionContext,
     TransitionFrame, TransitionGeometry, TransitionPhase, TransitionProperties, Transitioned,

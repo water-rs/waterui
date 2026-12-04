@@ -107,6 +107,7 @@ canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
+transition = ["waterui-internal/transition"]
 all = [
     "avatar",
     "cpu-time",
@@ -132,6 +133,7 @@ all = [
     "chart",
     "barcode",
     "particle",
+    "transition",
     "haptics",
     "hotkey",
     "std",

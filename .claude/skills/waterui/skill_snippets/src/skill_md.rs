@@ -432,6 +432,40 @@ pub fn skill_block_14() {
 }
 
 // ---------------------------------------------------------------------------
+// SKILL.md § "### View transitions" — rust block (between Conditionals & Modifiers)
+// ---------------------------------------------------------------------------
+pub fn skill_block_transitions() {
+    let show_banner = Binding::bool(true);
+    let rows = BindingList::<GlueRow>::new();
+
+    use core::time::Duration;
+    use waterui::transition::Disintegrate;
+
+    let _ = {
+        when(show_banner.clone(), || {
+            text("Saved")
+                .transition(
+                    PropertyTransition::move_in(Edge::Bottom)
+                        .combined(PropertyTransition::opacity()),
+                )
+                .animation(Animation::snappy())
+        })
+    };
+
+    let _ = {
+        VStack::for_each(rows.clone(), |row| {
+            text(row.title)
+                .transition(AnyTransition::asymmetric(
+                    PropertyTransition::move_in(Edge::Leading)
+                        .combined(PropertyTransition::opacity()),
+                    Disintegrate::new().sweep(Edge::Trailing),
+                ))
+                .animation(Animation::ease_in_out(Duration::from_millis(320)))
+        })
+    };
+}
+
+// ---------------------------------------------------------------------------
 // SKILL.md § "### Modifiers" — rust block 15/18
 //
 // A signature listing: every line is a `/`-separated set of alternatives, each
@@ -498,6 +532,9 @@ pub fn skill_block_15() {
     let factor = 1.5_f32;
     let view = Divider;
     let _ = { view.scale(factor) };
+    let t = PropertyTransition::opacity();
+    let view = Divider;
+    let _ = { view.transition(t) };
     let view = Divider;
     let _ = { view.scale_xy(x, y) };
     let view = Divider;
