@@ -33,6 +33,7 @@ use cherenkov_record::{
     GlyphStyle, Group, ImageId, ImagePattern, Interpolation, LinearGradient, Paint, Picture,
     RadialGradient, Recorder, Sampling, Shadow, ShapeData, SweepGradient, WorkingColor,
 };
+#[cfg(any(hydrolysis_cherenkov, test))]
 use cherenkov_record::{Content, LayoutSize};
 use waterui_core::contract_violation;
 use waterui_graphics::backend::{
@@ -2225,13 +2226,14 @@ impl Recording {
         true
     }
 
-    /// Records `body` into a picture drawn under `transform` — how detached
-    /// chrome (context menus, caret overlays, navigation bars) splices a
-    /// sealed subtree into the scene. A [`Recorder`] exists only inside a
+    /// Records `body` into a picture drawn under `transform` — how flat
+    /// detached overlays (such as text selection highlights) splice a sealed
+    /// subtree into the scene. A [`Recorder`] exists only inside a
     /// [`Content::record`] closure under the engine's target contract, so
     /// `body` runs there and the finished content freezes into the picture.
     /// Chrome does not bind to a layer's layout size, so the recording reads
     /// a fresh [`LayoutSize`].
+    #[cfg(any(hydrolysis_cherenkov, test))]
     pub(crate) fn record_picture(&mut self, transform: Affine, body: impl FnOnce(&mut Recorder)) {
         let picture = Content::record(&LayoutSize::new(), body).into_picture();
         if !picture.display_list().is_empty() {
