@@ -56,16 +56,131 @@ fn main() {
 }
 
 fn trials() -> Vec<Trial> {
-    #[cfg(target_os = "macos")]
-    {
-        appkit::trials()
+    let all = {
+        #[cfg(target_os = "macos")]
+        {
+            appkit::trials()
+        }
+        #[cfg(target_os = "ios")]
+        {
+            uikit::trials()
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        {
+            Vec::new()
+        }
+    };
+    extend_optional_trials(all)
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "map"))]
+fn extend_optional_trials(mut all: Vec<Trial>) -> Vec<Trial> {
+    all.extend(map::trials());
+    all
+}
+
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), feature = "map")))]
+const fn extend_optional_trials(all: Vec<Trial>) -> Vec<Trial> {
+    all
+}
+
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "map"))]
+mod map {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use cocoa_ui::map::{LoadStatus, MapObservation, MapView, RenderEvent};
+    use libtest_mimic::Trial;
+
+    use super::harness;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("map::delegate_forwards_render_and_load_events", || {
+                delegate_forwards_render_and_load_events();
+                Ok(())
+            }),
+            Trial::test(
+                "map::reentrant_observation_drop_inside_callbacks_does_not_panic",
+                || {
+                    reentrant_observation_drop_inside_callbacks_does_not_panic();
+                    Ok(())
+                },
+            ),
+        ]
     }
-    #[cfg(target_os = "ios")]
-    {
-        uikit::trials()
+
+    fn delegate_forwards_render_and_load_events() {
+        let map = MapView::new(harness::marker());
+        let render_events = Rc::new(RefCell::new(Vec::new()));
+        let load_events = Rc::new(RefCell::new(Vec::new()));
+
+        let _render = map.on_render({
+            let render_events = Rc::clone(&render_events);
+            move |event| render_events.borrow_mut().push(event)
+        });
+        let _load = map.on_load_status({
+            let load_events = Rc::clone(&load_events);
+            move |status| load_events.borrow_mut().push(status)
+        });
+
+        map.notify_will_start_rendering_for_test();
+        map.notify_did_finish_loading_for_test();
+        map.notify_did_finish_rendering_for_test(false);
+        map.notify_did_finish_rendering_for_test(true);
+        map.notify_did_fail_loading_for_test("tiles unavailable");
+
+        assert_eq!(
+            *render_events.borrow(),
+            vec![
+                RenderEvent::Started,
+                RenderEvent::Finished {
+                    fully_rendered: false
+                },
+                RenderEvent::Finished {
+                    fully_rendered: true
+                },
+            ]
+        );
+        assert_eq!(
+            *load_events.borrow(),
+            vec![
+                LoadStatus::Ready,
+                LoadStatus::Failed("tiles unavailable".to_owned()),
+            ]
+        );
     }
-    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
-    {
-        Vec::new()
+
+    fn reentrant_observation_drop_inside_callbacks_does_not_panic() {
+        let map = MapView::new(harness::marker());
+        let render_obs: Rc<RefCell<Option<MapObservation>>> = Rc::new(RefCell::new(None));
+        let load_obs: Rc<RefCell<Option<MapObservation>>> = Rc::new(RefCell::new(None));
+
+        *render_obs.borrow_mut() = Some(map.on_render({
+            let render_obs = Rc::clone(&render_obs);
+            move |event| {
+                if matches!(
+                    event,
+                    RenderEvent::Finished {
+                        fully_rendered: true
+                    }
+                ) {
+                    drop(render_obs.borrow_mut().take());
+                }
+            }
+        }));
+        *load_obs.borrow_mut() = Some(map.on_load_status({
+            let load_obs = Rc::clone(&load_obs);
+            move |status| {
+                if matches!(status, LoadStatus::Failed(_)) {
+                    drop(load_obs.borrow_mut().take());
+                }
+            }
+        }));
+
+        map.notify_did_finish_rendering_for_test(true);
+        assert!(render_obs.borrow().is_none());
+        map.notify_did_fail_loading_for_test("offline");
+        assert!(load_obs.borrow().is_none());
     }
 }

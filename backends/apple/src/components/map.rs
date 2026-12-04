@@ -8,30 +8,35 @@
 //! identity, removed when absent, added when new — optional `selection` syncs
 //! two-way with `MapKit` annotation selection, an application-supplied
 //! `user_location` replaces `showsUserLocation` tracking with the map's own
-//! marker and accuracy circle, and a `status` `Binding` receives `MapKit`'s
-//! load lifecycle. Every update is an imperative kit call inside a watcher —
+//! marker and accuracy circle, a `status` `Binding` receives `MapKit`'s
+//! load lifecycle, and under a capture [`ContentLedger`] the leaf owes its
+//! first full render until `mapViewDidFinishRenderingMap:fullyRendered:` fires
+//! with `fully_rendered = true` (or fails it when `MapKit` reports a load
+//! failure). Every update is an imperative kit call inside a watcher —
 //! no signal type crosses into `cocoa-ui`.
 
 use alloc::rc::Rc;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::cell::{Cell, RefCell};
 use std::collections::HashMap;
 
 use cocoa_ui::map::{
     Annotation as KitAnnotation, AnnotationMarker, AnnotationSelectionEvent,
-    Coordinate as KitCoordinate, LoadStatus, MapView, Region as KitRegion, Span as KitSpan,
-    Style as KitStyle, SuppliedLocation,
+    Coordinate as KitCoordinate, LoadStatus, MapView, Region as KitRegion, RenderEvent,
+    Span as KitSpan, Style as KitStyle, SuppliedLocation,
 };
 use nami::Signal;
 use nami::watcher::Metadata;
 use objc2::rc::Retained;
 use waterui_animation::animation::ChangeAnimation;
-use waterui_core::Str;
+use waterui_capture::ContentLedger;
 use waterui_core::id::Id;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
-use waterui_map::{Coordinate, MapConfig, MapStatus, MapStyle, Region, ResolvedAnnotation};
+use waterui_core::{Environment, Str};
+use waterui_map::{Coordinate, Map, MapConfig, MapStatus, MapStyle, Region, ResolvedAnnotation};
 
 use crate::contract::{NativeLeaf, RenderContext};
 
@@ -382,6 +387,63 @@ fn bind_selection(
     }
 }
 
+/// The load failure `MapKit` reported through `mapViewDidFailLoadingMap:withError:`.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+struct MapLoadError(String);
+
+/// Records the map's first full render in `env`'s [`ContentLedger`] (when
+/// capturing) and wires `MapKit`'s render and load callbacks to settle it and
+/// mirror `config.status()`.
+fn bind_load_and_render(
+    map: &Retained<MapView>,
+    leaf: &mut NativeLeaf,
+    config: &MapConfig,
+    env: &Environment,
+) {
+    let owed = ContentLedger::owe::<Map>(env, "first full render")
+        .map(|entry| Rc::new(RefCell::new(Some(entry))));
+
+    if let Some(owed) = owed.as_ref() {
+        let owed = Rc::clone(owed);
+        let observation = map.on_render(move |event| {
+            if matches!(
+                event,
+                RenderEvent::Finished {
+                    fully_rendered: true
+                }
+            ) {
+                let entry = owed.borrow_mut().take();
+                if let Some(entry) = entry {
+                    entry.fulfil();
+                }
+            }
+        });
+        leaf.keep(observation);
+    }
+
+    // `status` is caller-observed only: outside a capture, no binding means
+    // no allocation and no load delegate beyond what region/location watches
+    // installed.
+    let status = config.status().cloned();
+    if status.is_some() || owed.is_some() {
+        let observation = map.on_load_status(move |load| {
+            if let LoadStatus::Failed(reason) = &load
+                && let Some(owed) = owed.as_ref()
+            {
+                let entry = owed.borrow_mut().take();
+                if let Some(entry) = entry {
+                    entry.fail(MapLoadError(reason.clone()));
+                }
+            }
+            if let Some(status) = status.as_ref() {
+                status.set(map_status(&load));
+            }
+        });
+        leaf.keep(observation);
+    }
+}
+
 /// The `map` realization: `Native<MapConfig>` maps to
 /// a kit `MKMapView` with two-way camera, identity-reconciled selectable
 /// annotations, supplied location and load status, plus the one-shot style and
@@ -408,6 +470,7 @@ pub fn realize_map_config(config: MapConfig, ctx: &RenderContext<'_>) -> NativeL
     leaf.keep(Rc::clone(&state));
     leaf.keep(Rc::clone(&suppressing_selection));
 
+    bind_load_and_render(&map, &mut leaf, &config, ctx.env());
     bind_camera(&map, &mut leaf, &config);
 
     // The initial annotation set: the watcher fires on change only.
@@ -446,16 +509,6 @@ pub fn realize_map_config(config: MapConfig, ctx: &RenderContext<'_>) -> NativeL
                 horizontal_accuracy: location.horizontal_accuracy(),
             }));
         });
-    }
-
-    // `status` is caller-observed only: no binding means no allocation
-    // and no delegate beyond what region/location watches installed.
-    if let Some(status) = config.status() {
-        let status = status.clone();
-        let observation = map.on_load_status(move |load| {
-            status.set(map_status(&load));
-        });
-        leaf.keep(observation);
     }
 
     leaf
