@@ -8908,6 +8908,19 @@ impl GpuRenderer {
                     }
                 }
             }
+            // Placed `KIND_GLYPH` / `KIND_REGION` frame instances whose
+            // retained emission slot was later overwritten (for example across
+            // cells of a multi-tile `Picture`) still sample their atlas cells
+            // during this commit and are remapped by `remap_surface`.
+            let cell_pending = lowered.cell_patches.iter().map(|&(inst, ..)| inst as usize);
+            let mut hint = None;
+            for inst in Self::placed(surf.frame.instances.iter(), cell_pending) {
+                if matches!(inst.meta[0], instance::KIND_GLYPH | instance::KIND_REGION)
+                    && let Some(slot) = self.atlas.shelf_at_hint(inst.uv[0], inst.uv[1], &mut hint)
+                {
+                    touches.push(slot);
+                }
+            }
             // Clip masks bound through `uv[2..3]` pin the same way:
             // the frame's masked instances recover their shelf from
             // the stored atlas coordinates. A mask still pending its

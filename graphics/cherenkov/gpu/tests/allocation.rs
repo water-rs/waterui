@@ -812,3 +812,93 @@ fn damage_report_overlay_preserves_retained_pixels() -> Result<(), Box<dyn std::
     Ok(())
 }
 }
+
+split_test! {
+/// A multi-cell `Picture` realization overwrites `emissions[i]` as later cells
+/// cull leaves emitted by earlier cells, leaving earlier cells' placed
+/// `KIND_GLYPH` / `KIND_REGION` atlas hits only in `surf.frame.instances`.
+/// `replay_pins` must pin those placed frame cells so an atlas repack in the
+/// same commit relocates them instead of dropping them and panicking in
+/// `remap_surface`.
+fn picture_realization_pins_cached_atlas_cells_across_repack()
+-> Result<(), Box<dyn std::error::Error>> {
+    use cherenkov::{FontSource, Glyph, GlyphRun, GlyphStyle, Picture, kurbo::Affine};
+    const SLIVER: u32 = 256;
+    const FONT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../scenes/fonts/NotoSans.ttf");
+    let sink = Sink::new();
+    let engine = wait!(diag_engine(&sink))?;
+    let font = engine.font(FontSource::bytes(std::fs::read(FONT_PATH)?))?;
+    let surface =
+        wait!(engine.surface(Offscreen::new((1024, 512), OffscreenFormat::LinearF16), || {}))?;
+    surface.clear_color(WorkingColor::new([0.0, 0.0, 0.0, 1.0]));
+    let ink = WorkingColor::new([0.9, 0.2, 0.1, 1.0]);
+    let glyph_run = GlyphRun {
+        font: font.id(),
+        size: 32.0,
+        coords: Vec::new().into(),
+        glyphs: vec![Glyph {
+            id: 36,
+            x: 16.0,
+            y: 34.0,
+            transform: None,
+        }]
+        .into(),
+        style: GlyphStyle::Fill,
+    };
+
+    // Frame 1: rasterize the glyph in cell 0 of a 2-cell retained Picture.
+    let pic_a = Picture::record(|r| {
+        r.glyphs(glyph_run.clone(), ink);
+        r.fill(Rect::new(0.0, 0.0, 4.0, 4.0), WorkingColor::new([0.0, 0.0, 0.8, 1.0]));
+        r.fill(Rect::new(900.0, 0.0, 904.0, 4.0), WorkingColor::new([0.0, 0.0, 0.8, 1.0]));
+    });
+    let pic_layer = surface.layer();
+    let overflow_layer = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()].push(&pic_layer);
+        tx[surface.root()].push(&overflow_layer);
+        tx[&pic_layer].content(surface.record(|r| r.picture(&pic_a, Affine::IDENTITY)));
+    });
+    wait!(engine.render(FrameTime::now()))?;
+    let start = atlas_creates(&sink.take())
+        .into_iter()
+        .next()
+        .expect("the first frame creates the glyph atlas");
+    let baseline = wait!(surface.readback())?;
+
+    // Frame 2: realize a new 2-cell Picture reusing the cached glyph in cell 0
+    // (placed in `surf.frame.instances`, then cleared from `emissions` when
+    // cell 1 culls the off-cell `Op::Glyphs`) while `overflow_layer` forces an
+    // atlas repack in the same commit.
+    let pic_b = Picture::record(|r| {
+        r.glyphs(glyph_run.clone(), ink);
+        r.fill(Rect::new(0.0, 0.0, 4.0, 4.0), WorkingColor::new([0.0, 0.8, 0.0, 1.0]));
+        r.fill(Rect::new(900.0, 0.0, 904.0, 4.0), WorkingColor::new([0.0, 0.8, 0.0, 1.0]));
+    });
+    let count = u32::try_from(start.div_ceil(2 * u64::from(SLIVER)))? + 1;
+    surface.update(|tx| {
+        tx[&pic_layer].content(surface.record(|r| r.picture(&pic_b, Affine::IDENTITY)));
+        tx[&overflow_layer].content(surface.record(|r| {
+            for i in 0..count {
+                let x = f64::from(80 + i / 120);
+                let y = f64::from(4 * (i % 120) + 8);
+                let right = x + f64::from(SLIVER);
+                r.fill(
+                    polygon(&[(x, y + 0.5), (right, y + 0.5), (right, y + 2.5), (x, y + 2.5)]),
+                    WorkingColor::new([0.1, 0.3, 0.8, 1.0]),
+                );
+            }
+        }));
+    });
+    let _ = sink.take();
+    wait!(engine.render(FrameTime::now()))?;
+    let events = sink.take();
+    assert!(
+        grows(&events, "glyph atlas").iter().any(|new| *new > start),
+        "test must trigger an atlas repack"
+    );
+    let after = wait!(surface.readback())?;
+    assert_images_match(&baseline.crop(8..48, 4..44), &after.crop(8..48, 4..44));
+    Ok(())
+}
+}
