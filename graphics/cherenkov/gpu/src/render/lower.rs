@@ -2166,8 +2166,6 @@ pub struct Lowering<'a> {
     pub pictures: Option<PictureInputs<'a>>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) preparation: Option<&'a rayon::ThreadPool>,
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    geometry_miss: bool,
     frame: &'a mut Frame,
     anchor_scratch: &'a mut AnchorScratch,
     /// Path emission buffers, owned by the surface so their capacity
@@ -2230,9 +2228,10 @@ pub struct Lowering<'a> {
     pending_paths: FxHashMap<u64, u32>,
     /// Glyph keys admitted during this lowering, before atlas commit, so
     /// repeated misses within the same frame reuse one pending raster.
-    pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
-    /// Whether the active command run missed a path geometry or glyph in cache
-    /// (`bit 0` = path geometry miss, `bit 1` = glyph miss).
+    /// Boxed lazily so glyph-free frames pay neither stack size nor drop work.
+    pending_glyphs: Option<Box<FxHashMap<glyph::GlyphKey, u32>>>,
+    /// Per-`command_run` miss flags (`bit 0` = path geometry miss,
+    /// `bit 1` = glyph miss).
     run_misses: u8,
     pub commands_lowered: u32,
     pub layers_composed: u32,
@@ -2326,8 +2325,6 @@ impl<'a> Lowering<'a> {
             raster_scratch,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             preparation: None,
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            geometry_miss: false,
             width: size.0 as f32,
             height: size.1 as f32,
             transform: Affine::IDENTITY,
@@ -2347,7 +2344,7 @@ impl<'a> Lowering<'a> {
             pending: Vec::new(),
             path_arena: Vec::new(),
             pending_paths: FxHashMap::default(),
-            pending_glyphs: FxHashMap::default(),
+            pending_glyphs: None,
             run_misses: 0,
             commands_lowered: 0,
             layers_composed: 0,
@@ -5713,7 +5710,10 @@ impl<'a> Lowering<'a> {
                 let (_, subpixel) = glyph::quantize_position(o.x, o.y);
                 let key = base_key.at(g.id, subpixel);
                 if glyphs.atlas.get(&key).is_some()
-                    || self.pending_glyphs.contains_key(&key)
+                    || self
+                        .pending_glyphs
+                        .as_deref()
+                        .is_some_and(|map| map.contains_key(&key))
                     || !seen_cells.insert(key)
                 {
                     continue;
@@ -5771,7 +5771,10 @@ impl<'a> Lowering<'a> {
             let (_, subpixel) = glyph::quantize_position(o.x, o.y);
             let key = base_key.at(g.id, subpixel);
             if glyphs.atlas.get(&key).is_some()
-                || self.pending_glyphs.contains_key(&key)
+                || self
+                    .pending_glyphs
+                    .as_deref()
+                    .is_some_and(|map| map.contains_key(&key))
                 || !seen_cells.insert(key)
             {
                 continue;
@@ -5813,7 +5816,10 @@ impl<'a> Lowering<'a> {
     fn admit_glyph_batch(&mut self, batch: Vec<PendingRaster>) {
         self.glyphs += u32::try_from(batch.len()).expect("pending glyph count fits u32");
         self.pending.reserve(batch.len());
-        self.pending_glyphs.reserve(batch.len());
+        let map = self
+            .pending_glyphs
+            .get_or_insert_with(|| Box::new(FxHashMap::default()));
+        map.reserve(batch.len());
         for raster in batch {
             let PendingRaster::Glyph { key, .. } = &raster else {
                 unreachable!("glyph batch contains only glyph rasters");
@@ -5821,7 +5827,7 @@ impl<'a> Lowering<'a> {
             let key = *key;
             let idx = u32::try_from(self.pending.len()).expect("pending count fits u32");
             self.pending.push(raster);
-            self.pending_glyphs.insert(key, idx);
+            map.insert(key, idx);
         }
     }
 
@@ -5860,12 +5866,8 @@ impl<'a> Lowering<'a> {
     ) -> Result<(usize, bool), RenderError> {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let mut prepared = false;
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        {
-            self.geometry_miss = false;
-        }
         let mut glyphs_prepared = false;
-        self.run_misses &= !2;
+        self.run_misses = 0;
         let first_command = self.frame.commands.len();
         let first_instance = self.frame.instances.len();
         let mut i = range.start;
@@ -5885,20 +5887,29 @@ impl<'a> Lowering<'a> {
             }
             changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
             i += 1;
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            if !prepared && self.geometry_miss {
-                self.prepare_paths(
-                    source,
-                    &ops[i..range.end],
-                    &emissions[i..range.end],
-                    storage,
-                    glyphs,
-                );
-                prepared = true;
-            }
-            if !glyphs_prepared && (self.run_misses & 2) != 0 {
-                self.prepare_glyphs(source, &ops[i..range.end], &emissions[i..range.end], glyphs)?;
-                glyphs_prepared = true;
+            if self.run_misses != 0 {
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                if !prepared && (self.run_misses & 1) != 0 {
+                    self.prepare_paths(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        storage,
+                        glyphs,
+                    );
+                    prepared = true;
+                    self.run_misses &= !1;
+                }
+                if !glyphs_prepared && (self.run_misses & 2) != 0 {
+                    self.prepare_glyphs(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        glyphs,
+                    )?;
+                    glyphs_prepared = true;
+                    self.run_misses &= !2;
+                }
             }
         }
         self.frame
@@ -7183,7 +7194,7 @@ impl<'a> Lowering<'a> {
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
                 {
-                    self.geometry_miss = true;
+                    self.run_misses |= 1;
                 }
                 let local = shader_path.unwrap_or_else(|| make.take().expect("path factory")());
                 Some(RetainedGeometry::new(local, pl.raster, rule))
@@ -7688,12 +7699,17 @@ impl<'a> Lowering<'a> {
             let key = base_key.at(glyph.id, fraction);
             let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
                 (entry, None)
-            } else if let Some(&pending) = self.pending_glyphs.get(&key) {
+            } else if let Some(&pending) =
+                self.pending_glyphs.as_deref().and_then(|map| map.get(&key))
+            {
                 (self.pending_glyph_entry(pending), Some(pending))
             } else {
                 self.run_misses |= 2;
                 self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
-                let pending = self.pending_glyphs[&key];
+                let pending = self
+                    .pending_glyphs
+                    .as_deref()
+                    .expect("prepare_run_glyphs admitted the missing key")[&key];
                 (self.pending_glyph_entry(pending), Some(pending))
             };
             if entry.w == 0 || entry.h == 0 {
@@ -7760,12 +7776,17 @@ impl<'a> Lowering<'a> {
             let key = base_key.at(glyph.id, fraction);
             let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
                 (entry, None)
-            } else if let Some(&pending) = self.pending_glyphs.get(&key) {
+            } else if let Some(&pending) =
+                self.pending_glyphs.as_deref().and_then(|map| map.get(&key))
+            {
                 (self.pending_glyph_entry(pending), Some(pending))
             } else {
                 self.run_misses |= 2;
                 self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
-                let pending = self.pending_glyphs[&key];
+                let pending = self
+                    .pending_glyphs
+                    .as_deref()
+                    .expect("prepare_run_glyphs admitted the missing key")[&key];
                 (self.pending_glyph_entry(pending), Some(pending))
             };
             if entry.w == 0 || entry.h == 0 {

@@ -8593,11 +8593,15 @@ impl GpuRenderer {
         // The frame's GPU coverage context restarts with its lowers
         // (issue #2543).
         self.gpu_cov.begin_frame(cherenkov::Instant::now());
-        let rasters: Vec<&glyph::PendingRaster> = results
+        let total_pending: usize = results
             .iter()
             .filter_map(|r| r.as_ref().ok())
-            .flat_map(|l| l.pending.iter())
-            .collect();
+            .map(|l| l.pending.len())
+            .sum();
+        let mut rasters: Vec<&glyph::PendingRaster> = Vec::with_capacity(total_pending);
+        for lowered in results.iter().filter_map(|r| r.as_ref().ok()) {
+            rasters.extend(lowered.pending.iter());
+        }
         // The frame's live GPU-coverage entries touch before any miss
         // may allocate, so an eviction can never take a block this
         // frame draws (water-rs/waterui#3081).
