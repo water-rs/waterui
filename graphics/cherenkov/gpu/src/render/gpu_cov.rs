@@ -2411,6 +2411,18 @@ impl CoverageLimit {
         self.bytes / 4
     }
 
+    /// Divides the binding limit evenly across `surfaces` concurrently lowered
+    /// surfaces so their combined automatic GPU coverage stays within the
+    /// device arena cap (water-rs/waterui#5450).
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn with_surface_share(self, surfaces: usize) -> Self {
+        let count = u64::try_from(surfaces.max(1)).expect("surface count fits u64");
+        Self {
+            bytes: (self.words() / count) * 4,
+        }
+    }
+
     /// The capacity term of the automatic route's predicate (decisions R1
     /// and R2, as water-rs/waterui#2544 amended them): whether the rows the
     /// single draw of `path`, placed at `bound`, would add to an otherwise

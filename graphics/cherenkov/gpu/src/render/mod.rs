@@ -7771,7 +7771,12 @@ impl GpuRenderer {
             .collect();
         let producers = &currents;
         let mut results: Vec<Result<Lowered, RenderError>> = if pending.len() > 1 {
-            let surface_count = pending.len();
+            let coverage_options = (
+                coverage_options
+                    .0
+                    .map(|limit| limit.with_surface_share(pending.len())),
+                coverage_options.1,
+            );
             let (atlas, images, bitmaps, device) =
                 (&self.atlas, &self.images, &self.bitmaps, &self.device);
             let text = &self.text_layouts;
@@ -7813,7 +7818,6 @@ impl GpuRenderer {
                                 inputs,
                                 ready,
                                 coverage_options,
-                                surface_count,
                                 &mut prepared,
                             );
                             (result.map(|()| prepared), fonts)
@@ -7858,7 +7862,6 @@ impl GpuRenderer {
                         inputs,
                         ready,
                         coverage_options,
-                        1,
                         &mut prepared,
                     )
                     .map(|()| prepared)
@@ -7885,8 +7888,12 @@ impl GpuRenderer {
         inputs: &[projective::Inputs],
         mut prepared: FxHashMap<SurfaceId, Lowered>,
     ) -> Vec<Result<Lowered, RenderError>> {
-        let coverage_options = self.coverage_options();
-        let surface_count = pending.len();
+        let mut coverage_options = self.coverage_options();
+        if pending.len() > 1 {
+            coverage_options.0 = coverage_options
+                .0
+                .map(|limit| limit.with_surface_share(pending.len()));
+        }
         let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
             .iter()
             .zip(frames.iter())
@@ -7921,7 +7928,6 @@ impl GpuRenderer {
                     inputs,
                     ready,
                     coverage_options,
-                    surface_count,
                     &mut prepared,
                 )
                 .map(|()| prepared)
@@ -8290,7 +8296,6 @@ impl GpuRenderer {
         inputs: &projective::Inputs,
         ready: &FxHashSet<LayerId>,
         coverage_options: (Option<gpu_cov::CoverageLimit>, path::CoverageRoute),
-        surfaces: usize,
         lowered: &mut Lowered,
     ) -> Result<(), RenderError> {
         surf.frame.reset();
@@ -8346,15 +8351,6 @@ impl GpuRenderer {
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             let _ = lowering.preparation.insert(preparation);
             lowering.coverage_route = coverage_options.1;
-            if coverage_options.1 != path::CoverageRoute::Automatic {
-                lowering.set_gpu_arena_limit(u64::MAX);
-            } else if surfaces > 1
-                && let Some(limit) = coverage_options.0
-            {
-                let share =
-                    (limit.words() / u64::try_from(surfaces).expect("surface count fits u64")) * 4;
-                lowering.set_gpu_arena_limit(share);
-            }
             lowering.pending = std::mem::take(&mut lowered.pending);
             if !lowering.pending.is_empty() {
                 lowering.sync_pending_gpu_arena();
