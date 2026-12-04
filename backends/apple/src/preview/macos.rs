@@ -23,7 +23,6 @@ use waterui_backend_core::inspector::{InspectorRuntime, install as install_inspe
 use waterui_backend_core::task::{sleep, yield_now};
 use waterui_capture::ContentLedger;
 use waterui_capture::view_renderer::RenderResult;
-use waterui_core::AnyView;
 use waterui_preview_protocol::run::{
     Alpha, PreviewColorScheme, PreviewRunConfig, PreviewRunMode, RawFrameStreamWriter,
     ScenarioEvent, ScenarioEventKind, ScenarioPointerButton, VideoCaptureConfig,
@@ -44,7 +43,8 @@ use crate::fonts::FontRegistrations;
 use crate::gpu_runtime::prepare as prepare_gpu;
 use crate::locale::install as install_locale;
 use crate::preview::{
-    CaptureFailure, PreviewError, RunTask, write_scenario_hdr_sample, write_scenario_sdr_sample,
+    CaptureFailure, ComposeFn, PreviewError, RunTask, ViewFn, write_scenario_hdr_sample,
+    write_scenario_sdr_sample,
 };
 use crate::reduce_motion::install as install_reduce_motion;
 use crate::resources::install_application;
@@ -52,8 +52,8 @@ use crate::startup::initialize_for_preview;
 use crate::{capture, theme};
 
 pub(super) fn drive_hdr(
-    compose: impl FnOnce(Environment) -> Environment + 'static,
-    view: impl FnOnce() -> AnyView + 'static,
+    compose: ComposeFn,
+    view: ViewFn,
     resources: ResourceContext,
     width: u32,
     height: u32,
@@ -125,7 +125,7 @@ pub(super) fn drive_hdr(
 async fn render_hdr(
     env: &Environment,
     mtm: MainThreadMarker,
-    view: impl FnOnce() -> AnyView,
+    view: ViewFn,
     size: Size,
     color_scheme: Option<ColorScheme>,
     content_deadline: Duration,
@@ -147,8 +147,8 @@ async fn render_hdr(
 }
 
 pub(super) fn drive(
-    compose: impl FnOnce(Environment) -> Environment + 'static,
-    view: impl FnOnce() -> AnyView + 'static,
+    compose: ComposeFn,
+    view: ViewFn,
     resources: ResourceContext,
     config: PreviewRunConfig,
 ) -> Result<(), PreviewError> {
@@ -297,7 +297,7 @@ struct Capture<'a> {
 async fn render_and_write(
     env: &Environment,
     mtm: MainThreadMarker,
-    view: impl FnOnce() -> AnyView,
+    view: ViewFn,
     capture_cfg: Capture<'_>,
 ) -> Result<(), PreviewError> {
     let render_started = Instant::now();
@@ -386,7 +386,7 @@ struct ScenarioRun<'a> {
 async fn execute_run_task(
     env: &Environment,
     mtm: MainThreadMarker,
-    view: impl FnOnce() -> AnyView,
+    view: ViewFn,
     size: Size,
     color_scheme: Option<ColorScheme>,
     content_deadline: Duration,
@@ -442,7 +442,7 @@ async fn execute_run_task(
 async fn render_scenario(
     env: &Environment,
     mtm: MainThreadMarker,
-    view: impl FnOnce() -> AnyView,
+    view: ViewFn,
     scenario: ScenarioRun<'_>,
 ) -> Result<(), PreviewError> {
     let samples = plan_scenario_timeline(scenario.captures_ms, scenario.video, scenario.events)?;
@@ -727,7 +727,7 @@ impl Stage {
     fn mount(
         env: &Environment,
         mtm: MainThreadMarker,
-        view: impl FnOnce() -> AnyView,
+        view: ViewFn,
         size: Size,
         color_scheme: Option<ColorScheme>,
         dynamic_range: DynamicRange,

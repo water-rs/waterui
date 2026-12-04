@@ -125,7 +125,15 @@ pub(super) enum RunTask {
     },
 }
 
+pub(super) type ComposeFn = Box<dyn FnOnce(Environment) -> Environment>;
+pub(super) type ViewFn = Box<dyn FnOnce() -> AnyView>;
+
 /// Runs one preview capture and answers its result.
+///
+/// Erases `compose` and `view` before entering the platform runner so the
+/// generated preview binary compiles only its entry thunk rather than
+/// monomorphizing the preview runner and async capture state machines on every
+/// edit.
 ///
 /// # Errors
 ///
@@ -135,6 +143,15 @@ pub(super) enum RunTask {
 pub fn run(
     compose: impl FnOnce(Environment) -> Environment + 'static,
     view: impl FnOnce() -> AnyView + 'static,
+    resources: ResourceContext,
+    config: PreviewRunConfig,
+) -> Result<(), PreviewError> {
+    run_erased(Box::new(compose), Box::new(view), resources, config)
+}
+
+fn run_erased(
+    compose: ComposeFn,
+    view: ViewFn,
     resources: ResourceContext,
     config: PreviewRunConfig,
 ) -> Result<(), PreviewError> {
@@ -158,6 +175,27 @@ pub fn run(
 pub fn capture_hdr(
     compose: impl FnOnce(Environment) -> Environment + 'static,
     view: impl FnOnce() -> AnyView + 'static,
+    resources: ResourceContext,
+    width: u32,
+    height: u32,
+    color_scheme: Option<PreviewColorScheme>,
+    content_deadline: Duration,
+) -> Result<HdrRaster, PreviewError> {
+    capture_hdr_erased(
+        Box::new(compose),
+        Box::new(view),
+        resources,
+        width,
+        height,
+        color_scheme,
+        content_deadline,
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn capture_hdr_erased(
+    compose: ComposeFn,
+    view: ViewFn,
     resources: ResourceContext,
     width: u32,
     height: u32,
