@@ -765,6 +765,8 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest@0.9.145
+      # .config/nextest.toml runs fixture setup scripts via `uv run`.
+      - uses: astral-sh/setup-uv@v6
 
       # The lane owns its simulator end to end: it resolves the newest iOS
       # runtime in the runner image's own inventory that supports the iPhone
