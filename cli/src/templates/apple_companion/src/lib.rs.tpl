@@ -3,10 +3,10 @@
 #[cfg(feature = "dev")]
 use waterui_dylib as _;
 
-use waterui::app::{App, Windows};
+use waterui::app::{App, AppMenuBar, Windows};
 use waterui::env::Environment;
 
-fn app(env: Environment) -> App<impl Windows> {
+fn app(env: Environment) -> App<impl Windows, impl AppMenuBar> {
     {{ ctx.crate_name_ident() }}::app(env)
 }
 
