@@ -1521,7 +1521,7 @@ mod tests {
             .expect("get_property reply");
         assert_eq!(reply.type_, Atom::from(AtomEnum::CARDINAL));
         assert_eq!(reply.format, 32);
-        assert!(reply.value.is_empty());
+        assert_eq!(reply.value, [] as [u8; 0]);
 
         window.set_blur_behind(false);
         let cleared = conn
