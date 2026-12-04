@@ -809,8 +809,24 @@ jobs:
       - name: Clippy (examples)
         if: runner.os == 'Linux'
         run: cargo clippy --timings --locked --profile ci-check -p '*-example' --all-targets -- -D warnings
-      - run: cargo nextest run --timings --locked -p '*-example' --profile ci
-      - run: cargo test --timings --locked --doc -p '*-example'
+      - if: runner.os != 'macOS'
+        run: cargo nextest run --timings --locked -p '*-example' --profile ci
+      - if: runner.os != 'macOS'
+        run: cargo test --timings --locked --doc -p '*-example'
+      - name: Test examples (macOS, excluding icons-example)
+        if: runner.os == 'macOS'
+        run: |
+          example_args=()
+          while IFS= read -r pkg; do
+            example_args+=(-p "$pkg")
+          done < <(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; [print(p["name"]) for p in sorted(json.load(sys.stdin)["packages"], key=lambda p: p["name"]) if p["name"].endswith("-example") and p["name"] != "icons-example"]')
+          cargo nextest run --timings --locked "${example_args[@]}" --profile ci
+          cargo test --timings --locked --doc "${example_args[@]}"
+      - name: Test icons-example (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo nextest run --timings --locked -p icons-example --profile ci
+          cargo test --timings --locked --doc -p icons-example
       - name: Upload Test Snapshots
         if: always()
         uses: actions/upload-artifact@v4
