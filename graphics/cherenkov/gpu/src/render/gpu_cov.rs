@@ -1242,25 +1242,33 @@ impl GpuCoverage {
     /// allocates nothing (water-rs/waterui#4108). A replacement is only
     /// planned: `ensure` creates it once, after layout planning and
     /// admission, however many repacks the commit ran. Generated entries
+    #[cold]
+    #[inline(never)]
+    fn evict_undrawn_to_fit(&mut self, extra: u32) {
+        let mut undrawn: Vec<CoverageKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| e.last_used < self.epoch)
+            .map(|(&key, _)| key)
+            .collect();
+        undrawn.sort_by_key(|&key| self.entries[&key].last_used);
+        for key in undrawn {
+            if self.live_words + u64::from(extra) <= self.limit.words() {
+                break;
+            }
+            let entry = self.entries.remove(&key).expect("undrawn entry");
+            self.undrawn_bytes -= u64::from(entry.words) * 4;
+            self.live_words -= u64::from(entry.words);
+        }
+    }
+
     /// schedule one copy each into the coverage prologue; ungenerated
     /// ones redirect their dispatch record to the new block.
+    #[cold]
+    #[inline(never)]
     fn compact(&mut self, extra: u32) -> Result<(), RenderError> {
         if self.live_words + u64::from(extra) > self.limit.words() {
-            let mut undrawn: Vec<CoverageKey> = self
-                .entries
-                .iter()
-                .filter(|(_, e)| e.last_used < self.epoch)
-                .map(|(&key, _)| key)
-                .collect();
-            undrawn.sort_by_key(|&key| self.entries[&key].last_used);
-            for key in undrawn {
-                if self.live_words + u64::from(extra) <= self.limit.words() {
-                    break;
-                }
-                let entry = self.entries.remove(&key).expect("undrawn entry");
-                self.undrawn_bytes -= u64::from(entry.words) * 4;
-                self.live_words -= u64::from(entry.words);
-            }
+            self.evict_undrawn_to_fit(extra);
         }
         let mut order: Vec<CoverageKey> = self.entries.keys().copied().collect();
         order.sort_by_key(|key| self.entries[key].base);
@@ -2513,6 +2521,7 @@ impl FrameTotals {
 }
 
 /// The aligned coverage-arena bytes one path at `bound` allocates.
+#[inline]
 pub fn block_bytes(bound: &GpuBound) -> u64 {
     let to64 = |n: usize| u64::try_from(n).expect("bound fits u64");
     let arena_words = (u64::from(BLOCK_HEADER_WORDS)
