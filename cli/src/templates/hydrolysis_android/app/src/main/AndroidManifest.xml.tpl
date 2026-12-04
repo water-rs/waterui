@@ -13,7 +13,9 @@
         android:resizeableActivity="true"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
-        android:theme="@style/Theme.WaterUIApp">
+        android:theme="@style/Theme.WaterUIApp"{% if ctx.android_uses_cleartext_traffic() %}
+        android:usesCleartextTraffic="true"{% endif %}{% if ctx.android_has_network_security_config() %}
+        android:networkSecurityConfig="@xml/waterui_network_security_config"{% endif %}>
         <activity
             android:name=".MainActivity"
             android:configChanges="screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|uiMode|locale|layoutDirection"

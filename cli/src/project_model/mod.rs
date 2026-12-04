@@ -7,6 +7,7 @@ pub mod assets;
 pub mod facts;
 pub mod framework;
 pub mod gradle_wrapper;
+pub mod network;
 pub mod patch_tables;
 pub mod platforms;
 pub mod project;

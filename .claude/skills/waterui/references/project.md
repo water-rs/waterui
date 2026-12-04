@@ -205,6 +205,12 @@ description = "Required to download map tiles"
 [permissions.location]
 enable = true
 description = "Required to show user location on the map"
+
+[network]                                 # optional: transport security / cleartext HTTP (WebView, local servers)
+allow_local_networking = false            # Apple: NSAllowsLocalNetworking; Android: localhost/127.0.0.1/10.0.2.2 cleartext
+allow_arbitrary_loads = false             # Apple: NSAllowsArbitraryLoads; Android: usesCleartextTraffic="true"
+allow_arbitrary_loads_in_web_content = false # Apple: NSAllowsArbitraryLoadsInWebContent
+cleartext_domains = []                    # Apple: NSExceptionDomains; Android: <domain-config cleartextTrafficPermitted="true">
 ```
 
 The `[theme]` slots seed the same tokens described in `references/styling.md`, so setting
