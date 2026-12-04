@@ -34,7 +34,17 @@ pub struct Raster {
 }
 
 impl Raster {
+    /// An empty reusable raster; [`Self::reset`] sizes it before drawing.
+    pub const fn empty() -> Self {
+        Self {
+            w: 0,
+            h: 0,
+            a: Vec::new(),
+        }
+    }
+
     /// A raster of `w` × `h` cells.
+    #[cfg(test)]
     pub fn new(w: usize, h: usize) -> Self {
         Self {
             w,
@@ -43,11 +53,36 @@ impl Raster {
         }
     }
 
+    /// Reuses the accumulation buffer for a `w` × `h` raster.
+    pub fn reset(&mut self, w: usize, h: usize) {
+        self.w = w;
+        self.h = h;
+        let len = (w + 1) * h;
+        if self.a.len() >= len {
+            self.a.truncate(len);
+            self.a.fill(0.0);
+        } else {
+            self.a.clear();
+            self.a.resize(len, 0.0);
+        }
+    }
+
     /// Accumulates the signed area of the segment `p0 -> p1`.
+    #[cfg(test)]
     pub fn draw_line(&mut self, x0: f32, y0: f32, x1: f32, y1: f32) {
         walk_rows(Line {
             raster: self,
             p: [x0, y0, x1, y1],
+        });
+    }
+
+    /// Accumulates all `segments`, each shifted by `offset`, inside one
+    /// [`walk_rows`] dispatch.
+    pub fn draw_lines(&mut self, segments: &[(f32, f32, f32, f32)], offset: (f32, f32)) {
+        walk_rows(Lines {
+            raster: self,
+            segments,
+            offset,
         });
     }
 
@@ -88,6 +123,7 @@ impl Raster {
     }
 
     /// The accumulated coverage per cell, non-zero winding rule.
+    #[cfg(test)]
     pub fn coverage(&self) -> Vec<f32> {
         self.coverage_rule(FillRule::NonZero)
     }
@@ -96,6 +132,7 @@ impl Raster {
     ///
     /// Non-zero clamps the winding magnitude; even-odd folds it into a
     /// triangle wave of period 2 so odd windings cover and even ones don't.
+    #[cfg(test)]
     pub fn coverage_rule(&self, rule: FillRule) -> Vec<f32> {
         let mut out = vec![0.0; self.w * self.h];
         for y in 0..self.h {
@@ -114,14 +151,33 @@ impl Raster {
         }
         out
     }
+    /// Prefix-sums the accumulation grid directly into R8 coverage texels
+    /// under `FillRule::NonZero`, without an intermediate `Vec<f32>`.
+    pub fn coverage_texels(&self) -> Vec<u8> {
+        let mut out = vec![0u8; self.w * self.h];
+        let stride = self.w + 1;
+        for (dst_row, src_row) in out
+            .chunks_exact_mut(self.w)
+            .zip(self.a.chunks_exact(stride))
+        {
+            let mut acc = 0.0f32;
+            for (dst, &delta) in dst_row.iter_mut().zip(&src_row[..self.w]) {
+                acc += delta;
+                *dst = texel(acc.abs().min(1.0));
+            }
+        }
+        out
+    }
 }
 
 /// One [`Raster::draw_line`] call, run by [`walk_rows`].
+#[cfg(test)]
 struct Line<'a> {
     raster: &'a mut Raster,
     p: [f32; 4],
 }
 
+#[cfg(test)]
 impl RowWalk for Line<'_> {
     type Output = ();
 
@@ -130,6 +186,27 @@ impl RowWalk for Line<'_> {
     fn walk<E: EdgeX>(self) {
         let [x0, y0, x1, y1] = self.p;
         self.raster.accumulate::<E>(x0, y0, x1, y1);
+    }
+}
+
+/// One [`Raster::draw_lines`] batch, run by [`walk_rows`].
+struct Lines<'a> {
+    raster: &'a mut Raster,
+    segments: &'a [(f32, f32, f32, f32)],
+    offset: (f32, f32),
+}
+
+impl RowWalk for Lines<'_> {
+    type Output = ();
+
+    #[inline(always)]
+    #[expect(clippy::inline_always, reason = "see `RowWalk::walk`")]
+    fn walk<E: EdgeX>(self) {
+        let (dx, dy) = self.offset;
+        for &(x0, y0, x1, y1) in self.segments {
+            self.raster
+                .accumulate::<E>(x0 + dx, y0 + dy, x1 + dx, y1 + dy);
+        }
     }
 }
 

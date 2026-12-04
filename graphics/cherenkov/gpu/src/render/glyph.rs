@@ -16,7 +16,7 @@ use skrifa::outline::{DrawSettings, OutlinePen};
 use skrifa::raw::TableProvider;
 use skrifa::raw::types::F2Dot14;
 
-use crate::render::raster::{self, Raster};
+use crate::render::raster::Raster;
 use cherenkov::RenderError;
 
 /// Initial atlas edge length.
@@ -181,12 +181,57 @@ impl Hash for GlyphKey {
     }
 }
 
+/// Quantizes a device-space glyph origin `(x, y)` onto the 1/4-pixel subpixel
+/// grid, matching industry subpixel glyph strike granularity (≤ 1/8 px shift).
+/// Returns `((ix, iy), (fx, fy))` with integer `(ix, iy)` and
+/// `fx, fy ∈ {0.0, 0.25, 0.5, 0.75}`.
+#[inline]
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "quantized subpixel fractions are exact quarter-pixel values in [0, 0.75]"
+)]
+pub fn quantize_position(x: f64, y: f64) -> ((f64, f64), (f32, f32)) {
+    const BINS: f64 = 4.0;
+    const INV_BINS: f64 = 0.25;
+    let qx = x.mul_add(BINS, 0.5).floor();
+    let qy = y.mul_add(BINS, 0.5).floor();
+    let ix = (qx * INV_BINS).floor();
+    let iy = (qy * INV_BINS).floor();
+    let fx = (ix.mul_add(-BINS, qx) * INV_BINS) as f32;
+    let fy = (iy.mul_add(-BINS, qy) * INV_BINS) as f32;
+    ((ix, iy), (fx, fy))
+}
+
+/// Translation-invariant glyph outline identity: [`GlyphKey`] without its
+/// subpixel phase. All subpixel placements of one outline share a single
+/// outline extraction, flattening, and winding resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GlyphOutlineKey {
+    font: u64,
+    glyph: u32,
+    size_bits: u32,
+    matrix: [u32; 4],
+    coords_hash: u64,
+}
+
 impl GlyphKey {
     /// Change just the glyph and subpixel position; run identity stays exact.
     pub fn at(mut self, glyph: u32, subpixel: (f32, f32)) -> Self {
         self.glyph = glyph;
         self.subpixel = u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32);
         self
+    }
+
+    /// The translation-invariant outline key shared across all subpixel phases.
+    #[inline]
+    pub const fn outline_key(self) -> GlyphOutlineKey {
+        GlyphOutlineKey {
+            font: self.font,
+            glyph: self.glyph,
+            size_bits: self.size_bits,
+            matrix: self.matrix,
+            coords_hash: self.coords_hash,
+        }
     }
 }
 
@@ -3217,6 +3262,7 @@ impl DrawPlacement {
 /// [`PendingRaster::Glyph`], and the returned entry's `x`/`y` stay zero
 /// until the render thread stores the cell — the caller records an
 /// instance patch against the pending index.
+#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
     reason = "mirrors glyph_key's inputs; grouping them would only rename the bundle"
@@ -3265,68 +3311,106 @@ pub fn entry(
     ))
 }
 
-/// Rasterizes the glyph's outline into coverage texels — pure CPU work
-/// that touches no atlas state. `None` for glyphs with no outline.
-#[expect(
-    clippy::many_single_char_names,
-    reason = "matrix coefficient names follow the Affine convention"
-)]
+/// One unique glyph outline job in a missing-glyph batch.
+pub struct GlyphOutlineJob<'a> {
+    /// Font file bytes (`Arc<[u8]>` slice — `Sync` for parallel workers).
+    pub data: &'a [u8],
+    /// Font collection index.
+    pub index: u32,
+    /// Font `units_per_em`, validated at font registration.
+    pub units_per_em: u16,
+    /// Glyph index.
+    pub glyph_id: u32,
+    /// Run font size in local units.
+    pub size: f32,
+    /// Device transform (only its linear 2×2 is read).
+    pub transform: Affine,
+    /// Variation coordinates (`F2Dot14` raw bits).
+    pub coords: &'a [i16],
+}
+
+/// One unique missing glyph cell job referencing an outline in the same batch.
+#[derive(Clone, Copy)]
+pub struct GlyphCellJob {
+    /// Target atlas key (including quantized subpixel phase).
+    pub key: GlyphKey,
+    /// Index into the batch's `outlines` slice.
+    pub outline: usize,
+    /// Quantized subpixel offset `(fx, fy)`.
+    pub subpixel: (f32, f32),
+}
+
+/// Reusable scratch buffers for glyph outline extraction and rasterization.
+struct GlyphScratch {
+    pen: PathPen,
+    location: Vec<F2Dot14>,
+    segments: Vec<(f32, f32, f32, f32)>,
+    raster: Raster,
+}
+
+impl Default for GlyphScratch {
+    fn default() -> Self {
+        Self {
+            pen: PathPen {
+                path: kurbo::BezPath::new(),
+            },
+            location: Vec::new(),
+            segments: Vec::new(),
+            raster: Raster::empty(),
+        }
+    }
+}
+
+/// A flattened, winding-resolved glyph outline at `(0, 0)` subpixel phase.
+struct ResolvedOutline {
+    segments: Vec<(f32, f32, f32, f32)>,
+    bbox: kurbo::Rect,
+}
+
+/// Extracts, flattens and winding-resolves one glyph outline at `(0, 0)`
+/// subpixel phase so every subpixel placement of the same glyph reuses it.
 #[expect(
     clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "coverage math runs in f64; cells, bearings and segments are bounded by the atlas size"
+    reason = "flattened device coordinates fit f32"
 )]
-fn rasterize_texels(
-    font: &FontData,
-    glyph_id: u32,
-    size: f32,
-    subpixel: (f32, f32),
-    transform: Affine,
-    coords: &[i16],
-) -> Result<Option<CellRaster>, RenderError> {
-    let font_ref = skrifa::FontRef::from_index(&font.data, font.index)
+fn resolve_outline(
+    job: &GlyphOutlineJob<'_>,
+    scratch: &mut GlyphScratch,
+) -> Result<Option<ResolvedOutline>, RenderError> {
+    let font_ref = skrifa::FontRef::from_index(job.data, job.index)
         .map_err(|e| RenderError::Font(format!("{e}")))?;
-    let upem = font_ref
-        .head()
-        .map_err(|e| RenderError::Font(format!("head: {e}")))?
-        .units_per_em();
     let outlines = font_ref.outline_glyphs();
-    let Some(outline) = outlines.get(skrifa::GlyphId::new(glyph_id)) else {
+    let Some(outline) = outlines.get(skrifa::GlyphId::new(job.glyph_id)) else {
         return Ok(None);
     };
-    let location: Vec<F2Dot14> = coords.iter().map(|c| F2Dot14::from_bits(*c)).collect();
-    let mut pen = PathPen {
-        path: kurbo::BezPath::new(),
-    };
+    scratch.location.clear();
+    scratch
+        .location
+        .extend(job.coords.iter().map(|c| F2Dot14::from_bits(*c)));
+    scratch.pen.path.truncate(0);
     let settings = DrawSettings::unhinted(
         skrifa::instance::Size::unscaled(),
-        skrifa::instance::LocationRef::new(&location),
+        skrifa::instance::LocationRef::new(&scratch.location),
     );
-    if outline.draw(settings, &mut pen).is_err() {
-        return Ok(None);
-    }
-    if pen.path.is_empty() {
+    if outline.draw(settings, &mut scratch.pen).is_err() || scratch.pen.path.is_empty() {
         return Ok(None);
     }
     // Font units to device pixels: y flips, scale is size per em, then the
-    // run's transform's linear part.
-    let scale = f64::from(size) / f64::from(upem);
-    let [a, b, c, d, ..] = transform.as_coeffs();
-    let m = Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::scale_non_uniform(scale, -scale);
-    let (fx, fy) = subpixel;
-    // Flatten to 0.05 px in device space.
-    let mut segments: Vec<(f32, f32, f32, f32)> = Vec::new();
+    // run's transform's linear part. Canonicalize pure positive uniform scale
+    // to the same 1/64th-pixel quantized size used by `glyph_key` so shared
+    // keys produce bit-identical texels regardless of insertion order.
+    let m = glyph_outline_transform(job.size, job.transform, job.units_per_em);
+    scratch.segments.clear();
     let mut bbox = kurbo::Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     let mut last = kurbo::Point::ORIGIN;
     let mut start = kurbo::Point::ORIGIN;
-    let offset = Vec2::new(f64::from(fx), f64::from(fy));
+    let segments = &mut scratch.segments;
     let mut line = |p0: kurbo::Point, p1: kurbo::Point| {
         if p0 == p1 {
             return;
         }
-        let a = m * p0 + offset;
-        let b = m * p1 + offset;
+        let a = m * p0;
+        let b = m * p1;
         bbox = bbox.union_pt(a).union_pt(b);
         segments.push((a.x as f32, a.y as f32, b.x as f32, b.y as f32));
     };
@@ -3336,7 +3420,7 @@ fn rasterize_texels(
     let lmax = ma.hypot(mb).max(mc.hypot(md)).max(1e-9);
     let tol = 0.05 / lmax;
     // Every subpath is closed: an open contour is closed implicitly.
-    kurbo::flatten(&pen.path, tol, |el| match el {
+    kurbo::flatten(&scratch.pen.path, tol, |el| match el {
         PathEl::MoveTo(p) => {
             line(last, start);
             start = p;
@@ -3358,31 +3442,148 @@ fn rasterize_texels(
     }
     // Overlapping contours resolve to the union's boundary edges, like
     // `path::rasterize`: `None` keeps the glyph bit-identical.
-    let resolved = cherenkov::lowering::resolve_winding(&segments, cherenkov::FillRule::NonZero)
+    let resolved = cherenkov::lowering::resolve_winding(segments, cherenkov::FillRule::NonZero)
         .into_resolved();
-    let segments = resolved.as_deref().unwrap_or(&segments);
-    let left = bbox.x0.floor() as i32 - 1;
-    let top = bbox.y0.floor() as i32 - 1;
-    let right = bbox.x1.ceil() as i32 + 1;
-    let bottom = bbox.y1.ceil() as i32 + 1;
+    let out_segments = resolved.unwrap_or_else(|| segments.clone());
+    Ok(Some(ResolvedOutline {
+        segments: out_segments,
+        bbox,
+    }))
+}
+
+/// Rasterizes a resolved glyph outline at `subpixel` into R8 texels using the
+/// reusable `raster` accumulation buffer.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "cell bounds and bearings are bounded by the atlas size"
+)]
+fn rasterize_resolved(
+    outline: &ResolvedOutline,
+    subpixel: (f32, f32),
+    raster: &mut Raster,
+) -> CellRaster {
+    let (fx, fy) = subpixel;
+    let dx = f64::from(fx);
+    let dy = f64::from(fy);
+    let left = (outline.bbox.x0 + dx).floor() as i32 - 1;
+    let top = (outline.bbox.y0 + dy).floor() as i32 - 1;
+    let right = (outline.bbox.x1 + dx).ceil() as i32 + 1;
+    let bottom = (outline.bbox.y1 + dy).ceil() as i32 + 1;
     let w = (right - left) as u32;
     let h = (bottom - top) as u32;
-    // Rasterize in cell space.
-    let mut raster = Raster::new(w as usize, h as usize);
-    let ox = left as f32;
-    let oy = top as f32;
-    for &(x0, y0, x1, y1) in segments {
-        raster.draw_line(x0 - ox, y0 - oy, x1 - ox, y1 - oy);
-    }
-    let coverage = raster.coverage();
-    let texels: Vec<u8> = coverage.iter().copied().map(raster::texel).collect();
-    Ok(Some(CellRaster {
+    raster.reset(w as usize, h as usize);
+    raster.draw_lines(&outline.segments, (fx - left as f32, fy - top as f32));
+    let texels = raster.coverage_texels();
+    CellRaster {
         left,
         top,
         w,
         h,
         texels,
-    }))
+    }
+}
+
+/// Resolves every unique outline in `outlines` once and rasterizes every cell
+/// in `cells`, running in parallel on `pool` when available and large enough.
+#[inline(never)]
+pub fn prepare_glyph_batch(
+    outlines: &[GlyphOutlineJob<'_>],
+    cells: &[GlyphCellJob],
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))] pool: Option<&rayon::ThreadPool>,
+) -> Result<Vec<PendingRaster>, RenderError> {
+    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    if let Some(pool) = pool
+        && (outlines.len() >= 2 || cells.len() >= 4)
+    {
+        use rayon::prelude::*;
+        let resolved: Vec<Option<ResolvedOutline>> = pool.install(|| {
+            outlines
+                .par_iter()
+                .map_init(GlyphScratch::default, |scratch, job| {
+                    resolve_outline(job, scratch)
+                })
+                .collect::<Result<Vec<_>, RenderError>>()
+        })?;
+        return Ok(pool.install(|| {
+            cells
+                .par_iter()
+                .map_init(Raster::empty, |raster, cell| {
+                    let (left, top, w, h, texels) = resolved[cell.outline].as_ref().map_or(
+                        (0, 0, 0, 0, Vec::new()),
+                        |outline| {
+                            let c = rasterize_resolved(outline, cell.subpixel, raster);
+                            (c.left, c.top, c.w, c.h, c.texels)
+                        },
+                    );
+                    PendingRaster::Glyph {
+                        key: cell.key,
+                        left,
+                        top,
+                        w,
+                        h,
+                        texels,
+                    }
+                })
+                .collect()
+        }));
+    }
+    let mut scratch = GlyphScratch::default();
+    let mut resolved = Vec::with_capacity(outlines.len());
+    for job in outlines {
+        resolved.push(resolve_outline(job, &mut scratch)?);
+    }
+    let mut out = Vec::with_capacity(cells.len());
+    for cell in cells {
+        let (left, top, w, h, texels) =
+            resolved[cell.outline]
+                .as_ref()
+                .map_or((0, 0, 0, 0, Vec::new()), |outline| {
+                    let c = rasterize_resolved(outline, cell.subpixel, &mut scratch.raster);
+                    (c.left, c.top, c.w, c.h, c.texels)
+                });
+        out.push(PendingRaster::Glyph {
+            key: cell.key,
+            left,
+            top,
+            w,
+            h,
+            texels,
+        });
+    }
+    Ok(out)
+}
+
+/// Rasterizes the glyph's outline into coverage texels — pure CPU work
+/// that touches no atlas state. `None` for glyphs with no outline.
+#[cfg(test)]
+fn rasterize_texels(
+    font: &FontData,
+    glyph_id: u32,
+    size: f32,
+    subpixel: (f32, f32),
+    transform: Affine,
+    coords: &[i16],
+) -> Result<Option<CellRaster>, RenderError> {
+    let mut scratch = GlyphScratch::default();
+    let job = GlyphOutlineJob {
+        data: &font.data,
+        index: font.index,
+        units_per_em: font.units_per_em,
+        glyph_id,
+        size,
+        transform,
+        coords,
+    };
+    let Some(outline) = resolve_outline(&job, &mut scratch)? else {
+        return Ok(None);
+    };
+    Ok(Some(rasterize_resolved(
+        &outline,
+        subpixel,
+        &mut scratch.raster,
+    )))
 }
 
 /// One glyph's unhinted outline in font units, or `None` when the font
@@ -3580,9 +3781,54 @@ pub fn run_bounds(font: &FontData, run: &cherenkov::GlyphRun) -> Result<kurbo::R
     Ok(bounds.unwrap_or(kurbo::Rect::ZERO))
 }
 
-/// The cache key for a glyph at a quantized device position.
+/// Canonicalizes a glyph run's `(size, transform)` into a cache key's
+/// `(size_bits, matrix)` pair. Pure positive uniform scale (display DPR scale,
+/// uniform zoom) folds into `size_bits` at the existing 1/64th-pixel strike
+/// granularity with an identity 2×2, so `12pt @ 2×` shares one strike with
+/// `24pt @ 1×`.
+#[inline]
 #[expect(clippy::cast_possible_truncation)]
 #[expect(clippy::cast_sign_loss)]
+fn canonical_glyph_scale(size: f32, transform: Affine) -> (u32, [u32; 4], Option<f64>) {
+    let [a, b, c, d, ..] = transform.as_coeffs();
+    if a.to_bits() == d.to_bits() && b == 0.0 && c == 0.0 && a > 0.0 && a.is_finite() {
+        let scaled = (f64::from(size) * a * 64.0).round();
+        if scaled >= 0.0 && scaled <= f64::from(u32::MAX) {
+            let size_bits = scaled as u32;
+            return (
+                size_bits,
+                [1.0f32.to_bits(), 0, 0, 1.0f32.to_bits()],
+                Some(f64::from(size_bits) / 64.0),
+            );
+        }
+    }
+    (
+        (size * 64.0).round() as u32,
+        [
+            (a as f32).to_bits(),
+            (b as f32).to_bits(),
+            (c as f32).to_bits(),
+            (d as f32).to_bits(),
+        ],
+        None,
+    )
+}
+
+/// Font-unit to device-pixel linear transform matching [`canonical_glyph_scale`].
+#[inline]
+fn glyph_outline_transform(size: f32, transform: Affine, units_per_em: u16) -> Affine {
+    let upem = f64::from(units_per_em);
+    if let (_, _, Some(effective_size)) = canonical_glyph_scale(size, transform) {
+        let scale = effective_size / upem;
+        Affine::scale_non_uniform(scale, -scale)
+    } else {
+        let scale = f64::from(size) / upem;
+        let [a, b, c, d, ..] = transform.as_coeffs();
+        Affine::new([a, b, c, d, 0.0, 0.0]) * Affine::scale_non_uniform(scale, -scale)
+    }
+}
+
+/// The cache key for a glyph at a quantized device position.
 pub fn glyph_key(
     run: &cherenkov::GlyphRun,
     glyph: u32,
@@ -3591,18 +3837,13 @@ pub fn glyph_key(
 ) -> GlyphKey {
     let mut hasher = DefaultHasher::new();
     run.coords.hash(&mut hasher);
-    let [a, b, c, d, ..] = transform.as_coeffs();
+    let (size_bits, matrix, _) = canonical_glyph_scale(run.size, transform);
     GlyphKey {
         font: run.font.raw(),
         glyph,
-        size_bits: (run.size * 64.0).round() as u32,
+        size_bits,
         subpixel: u64::from(subpixel.0.to_bits()) | (u64::from(subpixel.1.to_bits()) << 32),
-        matrix: [
-            (a as f32).to_bits(),
-            (b as f32).to_bits(),
-            (c as f32).to_bits(),
-            (d as f32).to_bits(),
-        ],
+        matrix,
         coords_hash: hasher.finish(),
     }
 }
@@ -3654,6 +3895,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn uniform_scale_folds_into_size_bits() {
+        let base_run = |size: f32| cherenkov::GlyphRun {
+            font: cherenkov::FontId::new(7),
+            size,
+            coords: Vec::new().into(),
+            glyphs: Vec::new().into(),
+            style: cherenkov::GlyphStyle::Fill,
+        };
+        assert_eq!(
+            glyph_key(&base_run(12.0), 42, (0.25, 0.5), Affine::scale(2.0)),
+            glyph_key(&base_run(24.0), 42, (0.25, 0.5), Affine::IDENTITY),
+            "12pt at 2x shares one strike with 24pt at 1x",
+        );
+        assert_eq!(
+            glyph_key(
+                &base_run(14.0),
+                42,
+                (0.0, 0.0),
+                Affine::scale(1.0 + f64::from(2.0f32.powi(-20)))
+            ),
+            glyph_key(&base_run(14.0), 42, (0.0, 0.0), Affine::IDENTITY),
+            "sub-1/64-px uniform scale drift hits the same quantized strike",
+        );
+        assert_ne!(
+            glyph_key(&base_run(14.0), 42, (0.0, 0.0), Affine::scale(1.01)),
+            glyph_key(&base_run(14.0), 42, (0.0, 0.0), Affine::IDENTITY),
+            "perceptible scale change produces a distinct strike",
+        );
+        assert_ne!(
+            glyph_key(
+                &base_run(14.0),
+                42,
+                (0.0, 0.0),
+                Affine::scale_non_uniform(2.0, 1.0)
+            ),
+            glyph_key(&base_run(28.0), 42, (0.0, 0.0), Affine::IDENTITY),
+            "non-uniform scale preserves its exact 2x2 matrix",
+        );
     }
 
     /// An adapter plus device, or `None` where no GPU exists.
