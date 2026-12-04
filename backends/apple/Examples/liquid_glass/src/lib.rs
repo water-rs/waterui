@@ -20,7 +20,53 @@ use waterui::reactive::binding;
 use waterui::shape::{Circle, CornerRadius, RoundedRectangle, ShapeExt};
 use waterui::theme::color::Accent;
 use waterui::views::ForEach;
+#[cfg(target_vendor = "apple")]
 use waterui_backend_core::SfSymbol;
+#[cfg(not(target_vendor = "apple"))]
+use waterui_icons_lucide as lucide;
+
+#[cfg(target_vendor = "apple")]
+type PlatformIcon = SfSymbol;
+#[cfg(not(target_vendor = "apple"))]
+type PlatformIcon = waterui::icon::Icon;
+
+#[derive(Clone, Copy)]
+enum GlassIcon {
+    Surfaces,
+    Controls,
+    About,
+    Search,
+    Play,
+    Share,
+}
+
+#[cfg_attr(
+    target_vendor = "apple",
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "non-Apple targets construct waterui::icon::Icon at runtime"
+    )
+)]
+fn glass_icon(icon: GlassIcon) -> PlatformIcon {
+    #[cfg(target_vendor = "apple")]
+    match icon {
+        GlassIcon::Surfaces => SfSymbol::SQUARE_ON_SQUARE,
+        GlassIcon::Controls => SfSymbol::BUTTON_HORIZONTAL,
+        GlassIcon::About => SfSymbol::INFO_CIRCLE,
+        GlassIcon::Search => SfSymbol::MAGNIFYINGGLASS,
+        GlassIcon::Play => SfSymbol::PLAY_FILL,
+        GlassIcon::Share => SfSymbol::SQUARE_AND_ARROW_UP,
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    match icon {
+        GlassIcon::Surfaces => lucide::square_square(),
+        GlassIcon::Controls => lucide::rectangle_horizontal(),
+        GlassIcon::About => lucide::info(),
+        GlassIcon::Search => lucide::search(),
+        GlassIcon::Play => lucide::play(),
+        GlassIcon::Share => lucide::share(),
+    }
+}
 
 /// Tab identity. `Tabs` is generic over it, so no `Id` reaches app code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -53,13 +99,14 @@ pub fn main() -> impl View {
 
 /// The tab for `pane`. Every tab shares one root builder, whose page is the
 /// variant of one `OneOf4` its pane picks.
-fn pane_tab(pane: Pane) -> Tab<impl ViewBuilder, IconLabel<SfSymbol>> {
-    let (title, symbol) = match pane {
-        Pane::Surfaces => ("Surfaces", SfSymbol::SQUARE_ON_SQUARE),
-        Pane::Controls => ("Controls", SfSymbol::BUTTON_HORIZONTAL),
-        Pane::About => ("About", SfSymbol::INFO_CIRCLE),
-        Pane::Search => ("Search", SfSymbol::MAGNIFYINGGLASS),
+fn pane_tab(pane: Pane) -> Tab<impl ViewBuilder, IconLabel<PlatformIcon>> {
+    let (title, icon) = match pane {
+        Pane::Surfaces => ("Surfaces", GlassIcon::Surfaces),
+        Pane::Controls => ("Controls", GlassIcon::Controls),
+        Pane::About => ("About", GlassIcon::About),
+        Pane::Search => ("Search", GlassIcon::Search),
     };
+    let symbol = glass_icon(icon);
     let tab = Tab::new(label(title).icon(symbol), move || match pane {
         Pane::Surfaces => OneOf4::A(surfaces_page()),
         Pane::Controls => OneOf4::B(controls_page()),
@@ -81,7 +128,7 @@ fn pane_tab(pane: Pane) -> Tab<impl ViewBuilder, IconLabel<SfSymbol>> {
 /// its subtitle stacked at the sizes a now-playing bar uses.
 fn now_playing() -> impl View {
     hstack((
-        label("Play").icon(SfSymbol::PLAY_FILL),
+        label("Play").icon(glass_icon(GlassIcon::Play)),
         vstack((
             text("Now Playing").bold(true).font_size(15.0),
             text("Liquid Glass — Surfaces").font_size(12.0),
@@ -173,10 +220,10 @@ fn controls_root() -> NavigationView<impl View> {
                 .spacing(12.0),
                 caption("Labels with symbols get the same capsule."),
                 hstack((
-                    button(label("Share").icon(SfSymbol::SQUARE_AND_ARROW_UP))
+                    button(label("Share").icon(glass_icon(GlassIcon::Share)))
                         .style(ButtonStyle::Glass)
                         .action(|| {}),
-                    button(label("Play").icon(SfSymbol::PLAY_FILL))
+                    button(label("Play").icon(glass_icon(GlassIcon::Play)))
                         .style(ButtonStyle::GlassProminent)
                         .action(|| {}),
                 ))
