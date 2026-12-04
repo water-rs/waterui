@@ -868,7 +868,7 @@ fn variant_of(inst: &Instance) -> ShaderVariant {
         }
         if inst.meta[0] == KIND_SPAN
             && inst.meta[1] == PAINT_TEXTURE
-            && (inst.meta[3] & !(FLAG_TEX_SRGB << 24)) == 0
+            && (inst.meta[3] & !((FLAG_TEX_SRGB | FLAG_BLEND_SRC) << 24)) == 0
         {
             return ShaderVariant::Composite;
         }
