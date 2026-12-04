@@ -205,7 +205,7 @@ fn about_page() -> impl View {
 /// The search tab's root: a stack whose bar carries the search field, so the
 /// system search tab has a field to present.
 fn search_page() -> impl View {
-    let query = binding(Str::default());
+    let query: Binding<Str> = binding(Str::default());
     NavigationStack::new(
         vstack((
             text!("Results for “{query}”"),
