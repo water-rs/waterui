@@ -1808,10 +1808,12 @@ pub(super) fn handle_device_event(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::check_toolchain_for_backend;
     use super::{
         Args, DeviceCandidate, DeviceChoice, SelectedDevice, TargetBackend, TargetPlatform,
-        check_toolchain_for_backend, device_android_abi, device_choice, handle_device_event,
-        lib_platform, resolve_platform, run_profile, stream_running_events, validate_device_arg,
+        device_android_abi, device_choice, handle_device_event, lib_platform, resolve_platform,
+        run_profile, stream_running_events, validate_device_arg,
     };
     use crate::commands::prompt_for_device;
     use clap::Parser as _;
