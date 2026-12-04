@@ -162,6 +162,18 @@ jobs:
       pull-requests: write
       issues: write
 
+  # The in-tree Hydrolysis Android packaged-example suite (#2207) — packages
+  # every non-skip fixture and dogfood example once for x86_64, runs them on
+  # Android emulators at the framework's API floor and newest API level, and
+  # runs the examples' `#[waterui::test]` suites.
+  android-e2e:
+    name: Android e2e
+    uses: ./.github/workflows/android-e2e.yml
+    needs: [target, cli-build]
+    with:
+      ref: ${{ needs.target.outputs.sha }}
+      cli_artifact: water-cli-Linux-X64
+
   # The whole-workspace MSRV sweep: the per-change gate runs this check
   # only when a diff touches a toolchain boundary, so the nightly carries
   # the standing signal that `main` still compiles on the declared
@@ -1726,7 +1738,7 @@ jobs:
 
   promote:
     name: Certify nightly
-    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, test-report, apple-e2e, cli-e2e, reachability]
+    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, test-report, apple-e2e, android-e2e, cli-e2e, reachability]
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1815,7 +1827,7 @@ jobs:
   # failure that nobody was watching at 08:11 UTC is on the board by morning.
   report:
     name: Report failure
-    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, promote, apple-e2e, cli-e2e, reachability]
+    needs: [target, test, coverage, feature-checks, webview-js, ts-js, msrv, promote, apple-e2e, android-e2e, cli-e2e, reachability]
     if: failure() && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
