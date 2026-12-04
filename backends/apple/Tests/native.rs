@@ -6289,13 +6289,22 @@ mod capture_colour {
 
     /// The `capture_colour::` trials.
     pub fn trials() -> Vec<Trial> {
-        vec![Trial::test(
-            "capture_colour::a_capture_realized_identity_filter_preserves_colour",
-            || {
-                a_capture_realized_identity_filter_preserves_colour();
-                Ok(())
-            },
-        )]
+        vec![
+            Trial::test(
+                "capture_colour::a_capture_realized_identity_filter_preserves_colour",
+                || {
+                    a_capture_realized_identity_filter_preserves_colour();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "capture_colour::a_reactive_output_size_resizes_without_rebuilding_subtree",
+                || {
+                    a_reactive_output_size_resizes_without_rebuilding_subtree();
+                    Ok(())
+                },
+            ),
+        ]
     }
 
     /// The asymmetric marker rectangle, (40,20)–(140,120) in the
@@ -6477,6 +6486,121 @@ mod capture_colour {
         );
 
         assert_columns_match(root);
+    }
+
+    struct RecordingOutputSizeEffect {
+        observed_outputs: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    }
+
+    impl waterui_graphics::backend::filtrate::Effect for RecordingOutputSizeEffect {
+        fn setup(
+            &mut self,
+            _ctx: &waterui_graphics::backend::filtrate::EffectContext<'_>,
+        ) -> impl core::future::Future<Output = waterui_graphics::backend::filtrate::EffectSetupResult>
+        {
+            core::future::ready(Ok(()))
+        }
+
+        fn encode_render(
+            &mut self,
+            _input: &waterui_graphics::backend::filtrate::EffectInput<'_>,
+            output: &waterui_graphics::backend::filtrate::EffectOutput<'_>,
+            encoder: &mut waterui_graphics::gpu::wgpu::CommandEncoder,
+        ) -> waterui_graphics::backend::filtrate::EffectRenderResult {
+            use waterui_graphics::gpu::wgpu;
+
+            self.observed_outputs
+                .lock()
+                .expect("observed outputs lock")
+                .push((output.texture().width(), output.texture().height()));
+            let view = output
+                .texture()
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("apple-recording-output-size-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            Ok(false)
+        }
+
+        fn retained_memory(&self) -> waterui_graphics::backend::filtrate::RetainedMemory {
+            waterui_graphics::backend::filtrate::RetainedMemory::default()
+        }
+
+        fn trim(&mut self) {}
+    }
+
+    /// Updating a reactive `OutputSize` binding on a `FilteredView` updates the
+    /// Metal drawable and effect output dimensions without rebuilding the
+    /// filtered subtree.
+    pub fn a_reactive_output_size_resizes_without_rebuilding_subtree() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use waterui::layout::{PinConstraints, PositionExt};
+        use waterui_graphics::filter_view::{OutputSize, WithEffect};
+
+        let _mtm = mtm();
+        let output_size = waterui::reactive::binding(OutputSize::Fixed {
+            width: 96,
+            height: 64,
+        });
+        let observed_outputs = Arc::new(Mutex::new(Vec::new()));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let effect = RecordingOutputSizeEffect {
+            observed_outputs: Arc::clone(&observed_outputs),
+        };
+        builds.fetch_add(1, Ordering::SeqCst);
+        let filtered = WithEffect::new(column_subtree(), effect)
+            .output_size(output_size.clone())
+            .pin(
+                PinConstraints::new()
+                    .leading(0.0)
+                    .top(0.0)
+                    .width(COLUMN_EDGE)
+                    .height(COLUMN_EDGE),
+            );
+        let leaf = gpu_leaf(filtered);
+        let _window = super::mount_and_order_front(leaf.view());
+
+        assert!(
+            pump_main_until(10.0, || {
+                observed_outputs
+                    .lock()
+                    .expect("observed outputs lock")
+                    .contains(&(96, 64))
+            }),
+            "initial Fixed(96, 64) output size must render at (96, 64), saw {:?}",
+            observed_outputs.lock().expect("observed outputs lock")
+        );
+
+        output_size.set(OutputSize::Fixed {
+            width: 48,
+            height: 32,
+        });
+
+        assert!(
+            pump_main_until(10.0, || {
+                observed_outputs
+                    .lock()
+                    .expect("observed outputs lock")
+                    .contains(&(48, 32))
+            }),
+            "reactive Fixed(48, 32) output size must resize drawable and re-render, saw {:?}",
+            observed_outputs.lock().expect("observed outputs lock")
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 
     /// Captures both `200×200` columns of `root` through

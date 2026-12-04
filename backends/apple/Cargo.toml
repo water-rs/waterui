@@ -47,7 +47,7 @@ avatar = ["waterui-backend-core/avatar"]
 calendar = ["waterui-backend-core/calendar"]
 # The Core Animation realization of `Canvas`.
 canvas = ["dep:block2", "dep:skrifa", "waterui-graphics/text", "waterui-graphics/input", "waterui-backend-core/canvas"]
-gpu_surface = ["dep:block2", "dep:futures", "dep:half", "objc2-metal/block2", "dep:wgpu-hal", "waterui-backend-core/gpu", "waterui-graphics/gpu"]
+gpu_surface = ["cocoa-ui/wgpu", "dep:block2", "dep:futures", "dep:half", "objc2-metal/block2", "dep:wgpu-hal", "waterui-backend-core/gpu", "waterui-graphics/gpu"]
 color_picker = ["waterui-backend-core/color-picker"]
 context_menu = ["waterui-backend-core/menu"]
 date_picker = ["waterui-backend-core/date-picker"]

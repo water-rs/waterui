@@ -150,10 +150,19 @@ impl<E: crate::text::TextEngine> LayerTarget<E> for cherenkov_gpu::Gpu {
     }
 
     fn filter(host: &CherenkovHost, runtime: &mut FilteredRuntime) -> Option<FilterId> {
+        let frozen_captured = runtime.take_frozen_captured();
         runtime.filter(|source| {
-            Some(FilterHandle::new(host.engine.effect(
-                crate::renderer::effects::EngineEffect::new(source, Arc::clone(&host.metrics)),
-            )))
+            let effect = match frozen_captured {
+                Some(captured) => crate::renderer::effects::EngineEffect::new_frozen(
+                    source,
+                    Arc::clone(&host.metrics),
+                    captured,
+                ),
+                None => {
+                    crate::renderer::effects::EngineEffect::new(source, Arc::clone(&host.metrics))
+                }
+            };
+            Some(FilterHandle::new(host.engine.effect(effect)))
         })
     }
 

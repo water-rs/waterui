@@ -290,6 +290,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         self.hit_test.begin_rebuild_frame();
         self.gesture_group_ids.clear();
         self.next_gesture_group_id = 0;
+        self.pixel_transition_overlays.clear();
         self.begin_animation_rebuild();
         self.lazy.begin_rebuild_frame();
         #[cfg(feature = "navigation")]
@@ -434,7 +435,10 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     }
 
     /// Display scale factor (physical pixels per logical point) of the active window transform.
-    #[cfg(all(target_vendor = "apple", hydrolysis_cherenkov))]
+    #[cfg(any(
+        all(target_vendor = "apple", hydrolysis_cherenkov),
+        all(waterui_feature = "effects", hydrolysis_gpu_painter),
+    ))]
     pub(crate) fn display_scale(&self) -> f64 {
         let [a, b, c, d, ..] = self.window_display_transform.as_coeffs();
         let scale = a.hypot(b).max(c.hypot(d));
