@@ -201,83 +201,101 @@ pub async fn check_android_build_or_package_for_abis(
     host: &Host,
     required_abis: &[AndroidAbi],
 ) -> Result<KotlinToolchain> {
+    check_android_build_components(host, required_abis, AndroidCheckScope::BuildOrPackage).await
+}
+
+async fn check_android_build_components(
+    host: &Host,
+    required_abis: &[AndroidAbi],
+    scope: AndroidCheckScope,
+) -> Result<KotlinToolchain> {
     let sdk = AndroidSdk;
     if let Err(e) = sdk.check(host).await {
         bail!(
             "{}",
-            android_failure_message(host, "Android SDK", &e, AndroidCheckScope::BuildOrPackage)
-                .await
+            android_failure_message(host, "Android SDK", &e, scope).await
         );
     }
     let platforms = AndroidSdkPlatforms;
     if let Err(e) = platforms.check(host).await {
         bail!(
             "{}",
-            android_failure_message(
-                host,
-                "Android SDK Platforms",
-                &e,
-                AndroidCheckScope::BuildOrPackage
-            )
-            .await
+            android_failure_message(host, "Android SDK Platforms", &e, scope).await
         );
     }
     let build_tools = AndroidBuildTools;
     if let Err(e) = build_tools.check(host).await {
         bail!(
             "{}",
-            android_failure_message(
-                host,
-                "Android SDK Build-Tools (d8)",
-                &e,
-                AndroidCheckScope::BuildOrPackage
-            )
-            .await
+            android_failure_message(host, "Android SDK Build-Tools (d8)", &e, scope).await
         );
     }
     let ndk = AndroidNdk;
     if let Err(e) = ndk.check(host).await {
         bail!(
             "{}",
-            android_failure_message(host, "Android NDK", &e, AndroidCheckScope::BuildOrPackage)
-                .await
+            android_failure_message(host, "Android NDK", &e, scope).await
         );
     }
     let cmake = Cmake::default();
     if let Err(e) = cmake.check(host).await {
         bail!(
             "{}",
-            android_failure_message(host, "Host CMake", &e, AndroidCheckScope::BuildOrPackage)
-                .await
+            android_failure_message(host, "Host CMake", &e, scope).await
         );
     }
     let java = Java;
     if let Err(e) = java.check(host).await {
-        bail!(
-            "{}",
-            android_failure_message(host, "Java", &e, AndroidCheckScope::BuildOrPackage).await
-        );
+        bail!("{}", android_failure_message(host, "Java", &e, scope).await);
     }
     let rust_targets = AndroidRustTargets::for_abis(required_abis);
     if let Err(e) = rust_targets.check(host).await {
         bail!(
             "{}",
-            android_failure_message(
-                host,
-                "Android Rust Targets",
-                &e,
-                AndroidCheckScope::BuildOrPackage
-            )
-            .await
+            android_failure_message(host, "Android Rust Targets", &e, scope).await
         );
     }
     let kotlin = match Kotlin::verify(host).await {
         Ok(kotlin) => kotlin,
         Err(e) => bail!(
             "{}",
-            android_failure_message(host, "Kotlin", &e, AndroidCheckScope::BuildOrPackage).await
+            android_failure_message(host, "Kotlin", &e, scope).await
         ),
     };
+    Ok(kotlin)
+}
+
+/// Verify Android Platform-Tools (`adb`) are installed.
+///
+/// # Errors
+/// Returns an error describing the missing platform-tools component and the `water doctor --fix` remedy.
+pub async fn check_android_platform_tools(host: &Host) -> Result<()> {
+    let platform_tools = AndroidPlatformTools;
+    if let Err(e) = platform_tools.check(host).await {
+        bail!(
+            "{}",
+            android_failure_message(host, "Android Platform-Tools", &e, AndroidCheckScope::Run)
+                .await
+        );
+    }
+    Ok(())
+}
+
+/// Verify the Android toolchain covers running an app for `required_abis`
+/// (adds `adb` to the build requirements).
+///
+/// Returns the Kotlin toolchain the check resolved — the build consumes it
+/// instead of probing `kotlinc` again for the same invocation.
+///
+/// # Errors
+/// Returns an error describing any missing toolchain component and the `water doctor --fix` remedy.
+pub async fn check_android_run_for_abis(
+    host: &Host,
+    required_abis: &[AndroidAbi],
+) -> Result<KotlinToolchain> {
+    let kotlin =
+        check_android_build_components(host, required_abis, AndroidCheckScope::Run).await?;
+    check_android_platform_tools(host).await?;
     Ok(kotlin)
 }
 
@@ -289,16 +307,7 @@ pub async fn check_android_build_or_package_for_abis(
 /// # Errors
 /// Returns an error describing any missing toolchain component and the `water doctor --fix` remedy.
 pub async fn check_android_run(host: &Host) -> Result<KotlinToolchain> {
-    let kotlin = check_android_build_or_package(host).await?;
-    let platform_tools = AndroidPlatformTools;
-    if let Err(e) = platform_tools.check(host).await {
-        bail!(
-            "{}",
-            android_failure_message(host, "Android Platform-Tools", &e, AndroidCheckScope::Run)
-                .await
-        );
-    }
-    Ok(kotlin)
+    check_android_run_for_abis(host, ALL_ABIS).await
 }
 
 /// Verify the Linux system packages and native modules the project at
@@ -498,5 +507,115 @@ mod tests {
         let host = machine.host(Vec::<(String, String)>::new());
         block_on(check_apple_preview(&host, TargetPlatform::IOSSimulator))
             .expect("an installed ios-sim target satisfies the check");
+    }
+
+    /// A scratch machine with the full Android run toolchain (SDK, platform,
+    /// build-tools, NDK, `CMake`, Java, Kotlin, `adb`, and rustup) and the
+    /// requested Rust targets installed.
+    #[cfg(unix)]
+    fn android_run_machine(
+        installed_targets: &[&str],
+        with_adb: bool,
+    ) -> (TestMachine, crate::toolchain::Host) {
+        use std::ffi::OsString;
+
+        let machine = TestMachine::new();
+        let sdk = machine.install_android_sdk();
+        machine.install_android_platform("android-36");
+        machine.install_android_build_tools("36.0.0");
+        machine.install_android_ndk("29.0.14206865");
+        if with_adb {
+            machine.install_adb();
+        }
+        machine.install("cmake");
+        machine.install("java");
+        machine.install("kotlinc");
+        machine.install("rustup");
+        machine.respond(
+            "RUSTUP_ACTIVE_TOOLCHAIN",
+            "stable-x86_64-unknown-fake (default)",
+        );
+        machine.respond("RUSTUP_INSTALLED_TARGETS", &installed_targets.join("\n"));
+        let host = machine.host([
+            (OsString::from("ANDROID_SDK_ROOT"), sdk.into_os_string()),
+            (
+                OsString::from("WATERUI_FAKE_JAVA_VERSION"),
+                OsString::from(crate::build_info::ANDROID_JDK_VERSION),
+            ),
+            (
+                OsString::from("WATERUI_FAKE_KOTLINC_VERSION"),
+                OsString::from(crate::build_info::ANDROID_KOTLIN_VERSION),
+            ),
+        ]);
+        (machine, host)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_run_for_single_abi_requires_only_that_target() {
+        use crate::android::platform::AndroidAbi;
+
+        let (_machine, host) = android_run_machine(&["x86_64-linux-android"], true);
+        smol::block_on(super::check_android_run_for_abis(
+            &host,
+            &[AndroidAbi::X86_64],
+        ))
+        .expect("single-ABI run check must pass when only the target ABI is installed");
+
+        let error = smol::block_on(super::check_android_run(&host))
+            .expect_err("all-ABI run check must still reject missing targets");
+        assert!(
+            error.to_string().contains("Android Rust Targets"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_run_for_single_abi_fails_when_requested_target_is_missing() {
+        use crate::android::platform::AndroidAbi;
+
+        let (_machine, host) = android_run_machine(&["aarch64-linux-android"], true);
+        let error = smol::block_on(super::check_android_run_for_abis(
+            &host,
+            &[AndroidAbi::X86_64],
+        ))
+        .expect_err("missing target ABI must fail the single-ABI run check");
+        let message = error.to_string();
+        assert!(message.contains("Android Rust Targets"), "{message}");
+        assert!(message.contains("water doctor --fix"), "{message}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_run_for_single_abi_still_requires_platform_tools() {
+        use crate::android::platform::AndroidAbi;
+
+        let (_machine, host) = android_run_machine(&["x86_64-linux-android"], false);
+        let error = smol::block_on(super::check_android_run_for_abis(
+            &host,
+            &[AndroidAbi::X86_64],
+        ))
+        .expect_err("missing adb must fail the single-ABI run check");
+        assert!(
+            error.to_string().contains("Android Platform-Tools"),
+            "{error}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn android_platform_tools_check_verifies_adb_before_device_selection() {
+        let (_machine_ok, host_ok) = android_run_machine(&[], true);
+        smol::block_on(super::check_android_platform_tools(&host_ok))
+            .expect("installed adb satisfies platform-tools check");
+
+        let (_machine_missing, host_missing) = android_run_machine(&[], false);
+        let error = smol::block_on(super::check_android_platform_tools(&host_missing))
+            .expect_err("missing adb fails platform-tools check");
+        assert!(
+            error.to_string().contains("Android Platform-Tools"),
+            "{error}"
+        );
     }
 }
