@@ -5550,15 +5550,6 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         }
     }
 
-    #[cfg(any(
-        all(hydrolysis_hosted, hydrolysis_gpu),
-        feature = "navigation",
-        feature = "color-picker",
-        feature = "date-picker",
-        feature = "picker",
-        feature = "toggle",
-        feature = "list"
-    ))]
     pub(crate) fn register_interactive_pointer_target<F>(
         &mut self,
         bounds: kurbo::Rect,
