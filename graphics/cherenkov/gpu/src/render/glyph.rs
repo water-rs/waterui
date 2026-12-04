@@ -1179,7 +1179,6 @@ impl Atlas {
             self.bucket_counts[cell.shelf] += 1;
         }
         self.bucket_next.clear();
-        self.bucket_next.reserve(n);
         let mut acc = 0u32;
         for &count in &self.bucket_counts {
             self.bucket_next.push(acc);
@@ -2952,11 +2951,6 @@ pub struct CellWrites {
 }
 
 impl CellWrites {
-    /// Reserves capacity for at least `additional` upcoming staged cell writes.
-    pub fn reserve(&mut self, additional: usize) {
-        self.cells.reserve(additional);
-    }
-
     /// Moves `arena` in and returns its index for [`CellWrite::arena`].
     /// The buffer is dropped when the commit's upload consumes the
     /// batch.
