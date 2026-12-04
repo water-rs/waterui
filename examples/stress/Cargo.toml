@@ -2,6 +2,7 @@
 name = "stress-example"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Lexo Liu"]
 description = "High-pressure stress test app for WaterUI rendering and animation pipelines"
 license.workspace = true

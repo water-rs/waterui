@@ -2,6 +2,7 @@
 name = "multi-window-example"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Lexo Liu"]
 description = "Multi-window example demonstrating different window styles and backgrounds for WaterUI"
 license.workspace = true

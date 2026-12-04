@@ -3,6 +3,7 @@ name = "cherenkov-cpu"
 version = "0.1.0"
 description = "CPU raster backend for the Cherenkov 2D rendering engine"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 readme = "../README.md"

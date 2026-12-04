@@ -446,11 +446,7 @@ struct RawAttrs {
 
 impl RawAttrs {
     fn parse(&mut self, meta: &ParseNestedMeta<'_>) -> syn::Result<()> {
-        let key = meta
-            .path
-            .get_ident()
-            .map(ToString::to_string)
-            .unwrap_or_default();
+        let key = meta.path.get_ident().map_or_default(ToString::to_string);
         match key.as_str() {
             "color" | "spatial" => {
                 let spatial = key == "spatial";

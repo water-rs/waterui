@@ -3,6 +3,7 @@ name = "android-planes"
 version = "0.0.0"
 description = "On-device verification harness for Android system-compositor planes (#90)"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 publish = false
 

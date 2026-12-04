@@ -2,6 +2,7 @@
 name = "waterkit-camera-filters-example"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Lexo Liu"]
 description = "WaterUI + Waterkit camera filter example"
 license.workspace = true
