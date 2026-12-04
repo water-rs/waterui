@@ -1,9 +1,10 @@
-//! Metal↔wgpu format and texture bridging for the GPU surfaces.
+//! Metal colour-space metadata and, with the `wgpu` feature, Metal↔wgpu format
+//! and texture bridging for GPU surfaces.
 //!
-//! [`metal_to_wgpu_format`], [`wgpu_to_metal_format`], [`color_space`],
-//! [`shader_color`] and [`import_texture`] are the bridge a renderer living
-//! in wgpu uses to draw into a Metal texture it does not own. Presentation
-//! lives in [`crate::metal_presenter`].
+//! [`color_space`] and [`shader_color`] describe the Core Animation colour
+//! contract for Metal textures; the `wgpu` feature adds `metal_to_wgpu_format`,
+//! `wgpu_to_metal_format`, and `import_texture`. Presentation lives in
+//! [`crate::metal_presenter`].
 //!
 //! # Safety
 //!
@@ -11,11 +12,15 @@
 //! import, whose caller contract is reproduced on each function's own
 //! `# Safety` section.
 
+#[cfg(feature = "wgpu")]
 use objc2::rc::Retained;
+#[cfg(feature = "wgpu")]
 use objc2::runtime::ProtocolObject;
 use objc2_core_foundation::CFRetained;
 use objc2_core_graphics::{CGColorSpace, kCGColorSpaceExtendedLinearDisplayP3, kCGColorSpaceSRGB};
-use objc2_metal::{MTLPixelFormat, MTLTexture};
+use objc2_metal::MTLPixelFormat;
+#[cfg(feature = "wgpu")]
+use objc2_metal::MTLTexture;
 use waterui_contract::contract_violation;
 
 /// The wgpu format matching `format`, or `None` for a Metal format wgpu
@@ -24,6 +29,7 @@ use waterui_contract::contract_violation;
 /// Only the formats the presentation paths produce are mapped: the sRGB
 /// pair an ordinary surface uses and the half-float linear target an
 /// extended-range one does.
+#[cfg(feature = "wgpu")]
 #[must_use]
 pub const fn metal_to_wgpu_format(format: MTLPixelFormat) -> Option<wgpu::TextureFormat> {
     match format {
@@ -40,6 +46,7 @@ pub const fn metal_to_wgpu_format(format: MTLPixelFormat) -> Option<wgpu::Textur
 /// no Metal equivalent a presentation uses: that breaks the contract, is
 /// reported and answers [`MTLPixelFormat::Invalid`], which no texture is
 /// made in.
+#[cfg(feature = "wgpu")]
 #[must_use]
 pub fn wgpu_to_metal_format(format: wgpu::TextureFormat) -> MTLPixelFormat {
     match format {
@@ -70,6 +77,7 @@ pub fn wgpu_to_metal_format(format: wgpu::TextureFormat) -> MTLPixelFormat {
 /// `initial_state` must describe the texture's actual state at handoff, not
 /// the union of its permitted usages. All prior writes must have completed
 /// before wgpu accesses it, and foreign access must be synchronized with wgpu.
+#[cfg(feature = "wgpu")]
 #[must_use]
 #[expect(
     clippy::too_many_arguments,
@@ -214,6 +222,7 @@ pub fn shader_color(format: MTLPixelFormat) -> ShaderColor {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "wgpu")]
     #[test]
     #[cfg_attr(debug_assertions, should_panic(expected = "no Metal equivalent"))]
     fn an_unmapped_wgpu_format_answers_the_invalid_pixel_format() {

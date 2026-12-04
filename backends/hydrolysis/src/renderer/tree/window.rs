@@ -619,6 +619,18 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 renderer.render_dialogs(transform, safe_area);
             });
         }
+        // Pixel-capture transitions (`captures_content`) draw in a window-filling
+        // overlay above all clips and presentations so emitted particles and
+        // displaced pixels are never clipped by ancestors (layout-spec.md §4.5).
+        let host = self.core.presentation_hosts.pixel_transitions.clone();
+        self.record_host(&host, |renderer| {
+            let overlays = core::mem::take(&mut renderer.pixel_transition_overlays);
+            let anchor = renderer.program().anchor();
+            for overlay in overlays {
+                *overlay.retained.anchor.borrow_mut() = Some(Rc::clone(&anchor));
+                renderer.program().push_node(Rc::clone(&overlay.cell));
+            }
+        });
     }
 }
 

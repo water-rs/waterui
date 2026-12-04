@@ -75,6 +75,10 @@ native-test = [
 # unified log under the caller's subsystem. Opt-in so a consumer without a
 # `tracing` subscriber links no `tracing-subscriber`.
 tracing = ["dep:tracing-subscriber"]
+# Metal↔wgpu format conversion and `MTLTexture` HAL import (`metal` module).
+# Opt-in so Apple builds without GPU surfaces or filters exclude `wgpu` and
+# `wgpu-hal` from their dependency graph.
+wgpu = ["dep:wgpu", "dep:wgpu-hal"]
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 # The spring and curve definition `core_animation::Timing` plays, the one
@@ -230,7 +234,9 @@ objc2-metal = { version = "0.3", default-features = false, features = [
     "MTLBuffer",
     "MTLAllocation",
     "MTLDrawable",
+    "MTLPixelFormat",
     "MTLResource",
+    "MTLTypes",
     "objc2-io-surface",
     "block2",
     "dispatch2",
@@ -254,6 +260,7 @@ objc2-quartz-core = { version = "0.3", default-features = false, features = [
     "objc2-core-foundation",
     "objc2-core-graphics",
     "objc2-core-video",
+    "objc2-metal",
     "block2",
 ] }
 objc2-core-location = { version = "0.3", default-features = false, features = [
@@ -307,10 +314,10 @@ kurbo = { version = "0.13" }
 # source into its target's colour with — the filter working space's own
 # definition, so the two cannot drift apart.
 filtrate-core = { workspace = true }
-wgpu = { version = "30.0.2", default-features = false }
+wgpu = { version = "30.0.2", default-features = false, optional = true }
 wgpu-hal = { version = "30.0.2", default-features = false, features = [
     "metal",
-] }
+], optional = true }
 # `os_log` is a family of C macros; this crate compiles the one-line wrapper
 # that forwards a preformatted `%{public}s` message through them.
 oslog = { version = "0.2", default-features = false }
