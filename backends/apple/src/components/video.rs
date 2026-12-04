@@ -42,9 +42,16 @@ use waterkit_audio::{
     MediaCommand, MediaMetadata as SessionMetadata, MediaSession, PlaybackState as SessionState,
     PlaybackStatus as SessionStatus, QueueNavigationControls,
 };
+use waterui_capture::ContentLedger;
+use waterui_capture::content_ledger::OwedContent;
+use waterui_core::Environment;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, SubView, ViewDimensions,
 };
+#[cfg(feature = "video")]
+use waterui_video::Video;
+#[cfg(feature = "video_player")]
+use waterui_video::VideoPlayer;
 #[cfg(feature = "video")]
 use waterui_video::video::NativeVideoConfig;
 #[cfg(feature = "video_player")]
@@ -351,6 +358,41 @@ fn update(state: &Rc<RefCell<State>>, f: impl FnOnce(&mut State)) {
     }
 }
 
+/// Why a video source did not load, as a capture reports it.
+#[derive(Debug)]
+struct VideoLoadError(String);
+
+impl core::fmt::Display for VideoLoadError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl core::error::Error for VideoLoadError {}
+
+/// Capture-ledger binding for a video realization, installed at mount when the
+/// rendering environment carries a [`ContentLedger`].
+struct CaptureLedger {
+    env: Environment,
+    owe: fn(&Environment, String) -> Option<OwedContent>,
+}
+
+impl CaptureLedger {
+    fn new<V: 'static>(env: &Environment) -> Option<Self> {
+        let ledger = env.get::<ContentLedger>()?.clone();
+        let mut ledger_env = Environment::new();
+        ledger_env.insert(ledger);
+        Some(Self {
+            env: ledger_env,
+            owe: |env, detail| ContentLedger::owe::<V>(env, detail),
+        })
+    }
+
+    fn owe(&self, detail: String) -> Option<OwedContent> {
+        (self.owe)(&self.env, detail)
+    }
+}
+
 /// The coordinator's whole state; touched only on the main thread.
 #[allow(clippy::struct_excessive_bools)]
 struct State {
@@ -384,6 +426,14 @@ struct State {
     /// Relayouts the leaf after `source_size` changed; installed once the
     /// leaf's view exists.
     relayout: Option<Box<dyn Fn()>>,
+    /// Capture ledger installed at mount; `None` outside a capture.
+    capture: Option<CaptureLedger>,
+    /// The current source's first frame, owed to a capture until the surface
+    /// reports `readyForDisplay` or the item fails. Dropping it releases the
+    /// entry.
+    owed: Option<OwedContent>,
+    /// Reads whether the presentation surface is currently ready for display.
+    is_ready_for_display: Option<Box<dyn Fn() -> bool>>,
     /// Binding writes, events, and session pushes queued while this cell
     /// is borrowed; [`update`] applies them after it is released.
     deferred: Vec<Deferred>,
@@ -473,6 +523,44 @@ impl State {
         }
     }
 
+    /// Records the current source's first frame as owed when mounted under a
+    /// capture environment.
+    fn owe_first_frame(&self, detail: String) -> Option<OwedContent> {
+        self.capture.as_ref()?.owe(detail)
+    }
+
+    /// Reports a source load failure to the capture ledger if mounted under a
+    /// capture environment.
+    fn fail_source_load(&mut self, detail: String, message: impl Into<String>) {
+        if let Some(owed) = self.owed.take().or_else(|| self.owe_first_frame(detail)) {
+            owed.fail(VideoLoadError(message.into()));
+        }
+    }
+
+    /// Whether the presentation surface reports a decoded frame ready for
+    /// display.
+    fn is_surface_ready_for_display(&self) -> bool {
+        self.is_ready_for_display
+            .as_ref()
+            .is_some_and(|ready| ready())
+    }
+
+    /// Resolves the owed first-frame token once the current item is ready to
+    /// play and the presentation surface reports `readyForDisplay`.
+    fn settle_owed_if_ready(&mut self) {
+        let Some(item) = &self.item else {
+            return;
+        };
+        if item.status() != ItemStatus::ReadyToPlay || !item.is_current(&self.player) {
+            return;
+        }
+        if self.is_surface_ready_for_display()
+            && let Some(owed) = self.owed.take()
+        {
+            owed.fulfil();
+        }
+    }
+
     /// Loads `media` into the shared player — the Swift `update(from:)`.
     fn load(&mut self, media: MediaItem) {
         let url = media.source().to_string();
@@ -483,6 +571,7 @@ impl State {
         self.source_key = Some(key);
         self.guards.clear();
         self.item = None;
+        self.owed = None;
         self.ended = false;
         self.set_source_size(None);
         self.buffering = false;
@@ -495,26 +584,41 @@ impl State {
             .push(Deferred::TrackCatalog(TrackCatalog::default()));
         self.push_metadata(&media);
 
-        if media.get_delivery() == Delivery::Dash {
+        if url.is_empty() {
             self.media = Some(media);
-            self.emit_error(
-                "MPEG-DASH is not supported by the Apple AVPlayer realization; \
-                 select the WaterKit self-drawn video realization",
-            );
+            self.set_phase(PlaybackPhase::Idle);
+            self.player.set_item(None);
+            return;
+        }
+
+        if media.get_delivery() == Delivery::Dash {
+            let message = "MPEG-DASH is not supported by the Apple AVPlayer realization; \
+                           select the WaterKit self-drawn video realization";
+            self.media = Some(media);
+            self.emit_error(message);
+            self.fail_source_load(url, message);
             self.set_phase(PlaybackPhase::Failed);
             self.player.set_item(None);
             return;
         }
 
-        let Some(item) = PlayerItem::from_url_string(&url, self.mtm) else {
+        let item = if media.source().is_local() {
+            Some(PlayerItem::from_file_path(&url, self.mtm))
+        } else {
+            PlayerItem::from_url_string(&url, self.mtm)
+        };
+        let Some(item) = item else {
+            let message = format!("invalid media URL: {url}");
             self.media = Some(media);
-            self.emit_error(format!("invalid media URL: {url}"));
+            self.emit_error(message.clone());
+            self.fail_source_load(url, message);
             self.set_phase(PlaybackPhase::Failed);
             self.player.set_item(None);
             return;
         };
         let item = Rc::new(item);
 
+        self.owed = self.owe_first_frame(url);
         self.configure_policy(&item);
         self.attach_item_observations(&item);
         self.media = Some(media);
@@ -523,6 +627,7 @@ impl State {
         self.player
             .set_item(self.item.as_deref().map(PlayerItem::raw));
         self.apply_audio();
+        self.settle_owed_if_ready();
         self.defer_push_playback_state();
     }
 
@@ -650,13 +755,17 @@ impl State {
                 if self.bindings.desired_playing.snapshot() {
                     self.start_playing();
                 }
+                self.settle_owed_if_ready();
                 self.defer_push_playback_state();
             }
             ItemStatus::Failed => {
                 let message = item
                     .error_message()
                     .unwrap_or_else(|| "AVPlayerItem failed without an error description".into());
-                self.emit_error(message);
+                self.emit_error(message.clone());
+                if let Some(owed) = self.owed.take() {
+                    owed.fail(VideoLoadError(message));
+                }
                 self.set_phase(PlaybackPhase::Failed);
                 self.defer_push_playback_state();
             }
@@ -1276,6 +1385,8 @@ impl State {
     /// Full teardown — the Swift coordinator's `deinit`: player released,
     /// session cleared, pump stopped.
     fn teardown(&mut self) {
+        self.owed = None;
+        self.is_ready_for_display = None;
         self.player.pause();
         self.item = None;
         self.guards.clear();
@@ -1449,6 +1560,7 @@ impl Drop for Coordinator {
 fn coordinator(
     mtm: MainThreadMarker,
     playback: waterui_video::video::PlaybackConfiguration<Option<BoundVideoEventHandler>>,
+    capture: Option<CaptureLedger>,
 ) -> (Coordinator, Rc<Player>) {
     let player = Rc::new(Player::new(mtm));
     let state = Rc::new(RefCell::new(State {
@@ -1499,6 +1611,9 @@ fn coordinator(
         ended: false,
         source_size: Rc::new(core::cell::Cell::new(None)),
         relayout: None,
+        capture,
+        owed: None,
+        is_ready_for_display: None,
     }));
     state.borrow_mut().weak = Rc::downgrade(&state);
 
@@ -1707,9 +1822,24 @@ fn render_video(config: NativeVideoConfig, ctx: &RenderContext<'_>) -> NativeLea
     }
     let content_mode = config.content_mode;
     let mtm = ctx.mtm();
-    let surface = PlayerLayerView::new(mtm, gravity(content_mode));
-    let (coordinator, player) = coordinator(mtm, config.playback);
+    let surface = Rc::new(PlayerLayerView::new(mtm, gravity(content_mode)));
+    let capture = CaptureLedger::new::<Video>(ctx.env());
+    let has_capture = capture.is_some();
+    let (coordinator, player) = coordinator(mtm, config.playback, capture);
     surface.set_player(Some(&player));
+    if has_capture {
+        let surface_for_query = Rc::clone(&surface);
+        coordinator.state.borrow_mut().is_ready_for_display =
+            Some(Box::new(move || surface_for_query.is_ready_for_display()));
+        surface.on_ready_for_display_change({
+            let state = Rc::downgrade(&coordinator.state);
+            move |_| {
+                if let Some(state) = state.upgrade() {
+                    update(&state, State::settle_owed_if_ready);
+                }
+            }
+        });
+    }
     update(&coordinator.state, |state| {
         state.emit(VideoEvent::PlaybackOutputPathChanged {
             path: PlaybackOutputPath::PlatformManaged,
@@ -1744,8 +1874,23 @@ fn render_video_player(config: NativeVideoPlayerConfig, ctx: &RenderContext<'_>)
     let view = Rc::new(PlayerView::new(mtm, gravity(content_mode)));
     view.set_shows_controls(config.show_controls);
     view.set_allows_picture_in_picture(true);
-    let (coordinator, player) = coordinator(mtm, config.playback);
+    let capture = CaptureLedger::new::<VideoPlayer>(ctx.env());
+    let has_capture = capture.is_some();
+    let (coordinator, player) = coordinator(mtm, config.playback, capture);
     view.set_player(Some(&player));
+    if has_capture {
+        let view_for_query = Rc::clone(&view);
+        coordinator.state.borrow_mut().is_ready_for_display =
+            Some(Box::new(move || view_for_query.is_ready_for_display()));
+        view.on_ready_for_display_change({
+            let state = Rc::downgrade(&coordinator.state);
+            move |_| {
+                if let Some(state) = state.upgrade() {
+                    update(&state, State::settle_owed_if_ready);
+                }
+            }
+        });
+    }
     update(&coordinator.state, |state| {
         state.emit(VideoEvent::PlaybackOutputPathChanged {
             path: PlaybackOutputPath::PlatformManaged,
@@ -1767,8 +1912,8 @@ fn render_video_player(config: NativeVideoPlayerConfig, ctx: &RenderContext<'_>)
     let mut leaf = build_player_leaf(&view, content_mode, source, mtm);
     install_relayout(&leaf, &coordinator);
     bind(&mut leaf, &coordinator);
-    leaf.keep(coordinator);
     leaf.keep(view);
+    leaf.keep(coordinator);
     leaf
 }
 
