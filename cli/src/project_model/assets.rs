@@ -419,6 +419,21 @@ pub async fn seed_managed_crate_lock(
     project: &Project,
     build_manifest: &Path,
 ) -> eyre::Result<bool> {
+    seed_managed_crate_lock_for_features(project, build_manifest, &[]).await
+}
+
+/// Seed a managed crate's `Cargo.lock` for a specific Cargo `features` set.
+///
+/// # Errors
+///
+/// Returns an error naming the path when `build_manifest` does not exist —
+/// every caller resolves a manifest it scaffolded first — and when the
+/// certified lock or the seed cannot be read or written.
+pub async fn seed_managed_crate_lock_for_features(
+    project: &Project,
+    build_manifest: &Path,
+    features: &[String],
+) -> eyre::Result<bool> {
     let Some(dir) = build_manifest.parent().filter(|dir| *dir != project.root()) else {
         return Ok(false);
     };
@@ -443,8 +458,13 @@ pub async fn seed_managed_crate_lock(
     } else {
         None
     };
-    crate::templates::seed_lockfile(dir, &project.lockfile_path().await?, canonical.as_ref())
-        .await?;
+    crate::templates::seed_lockfile_for_features(
+        dir,
+        &project.lockfile_path().await?,
+        canonical.as_ref(),
+        features,
+    )
+    .await?;
     Ok(true)
 }
 
@@ -750,7 +770,7 @@ pub async fn scan_android_declarations(
     build_manifest: &Path,
     features: &[String],
 ) -> eyre::Result<AndroidDeclarations> {
-    seed_managed_crate_lock(project, build_manifest).await?;
+    seed_managed_crate_lock_for_features(project, build_manifest, features).await?;
     let metadata = project_crate_metadata(project, build_manifest, features)
         .await
         .wrap_err_with(|| {
@@ -875,7 +895,7 @@ pub async fn scan_apple_declarations(
     build_manifest: &Path,
     features: &[String],
 ) -> eyre::Result<AppleDeclarations> {
-    seed_managed_crate_lock(project, build_manifest).await?;
+    seed_managed_crate_lock_for_features(project, build_manifest, features).await?;
     let metadata = project_crate_metadata(project, build_manifest, features)
         .await
         .wrap_err_with(|| {
@@ -2700,7 +2720,7 @@ pub async fn backend_features(
     features: &[String],
     destinations: &[&str],
 ) -> eyre::Result<Vec<String>> {
-    seed_managed_crate_lock(project, build_manifest).await?;
+    seed_managed_crate_lock_for_features(project, build_manifest, features).await?;
     let graph = project
         .generated_manifest_features(build_manifest, target, features)
         .await?;
@@ -2724,7 +2744,7 @@ pub async fn shared_runtime_features(
     target: &Triple,
     features: &[String],
 ) -> eyre::Result<Vec<String>> {
-    seed_managed_crate_lock(project, build_manifest).await?;
+    seed_managed_crate_lock_for_features(project, build_manifest, features).await?;
     let graph = project
         .generated_manifest_features(build_manifest, target, features)
         .await?;
@@ -3701,6 +3721,7 @@ pub async fn scan_required_permissions(
     build_manifest: &Path,
     features: &[String],
 ) -> eyre::Result<Vec<RequiredPermission>> {
+    seed_managed_crate_lock_for_features(project, build_manifest, features).await?;
     let metadata = project_crate_metadata(project, build_manifest, features)
         .await
         .wrap_err_with(|| {

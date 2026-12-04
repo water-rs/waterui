@@ -532,15 +532,66 @@ def write_metrics(
     )
 
 
-def dump_logcat(serial: str, out_path: Path) -> None:
-    """Full-buffer logcat for a failed example — the FATAL block lives in the
-    crash buffer, which a pid-filtered dump can miss once the process is gone."""
+LOGCAT_DIAGNOSTIC_RE = re.compile(
+    r"(FATAL|AndroidRuntime|F DEBUG|panicked|SIGABRT|SIGSEGV|SIGBUS|hydrolysis|waterui|WaterUI|wgpu|cherenkov|Exception)",
+    re.IGNORECASE,
+)
+
+
+def configure_logcat_buffer(serial: str) -> None:
+    """Enlarge the emulator logcat ring buffer so startup crashes survive GMS chatter."""
+    subprocess.run(
+        ["adb", "-s", serial, "logcat", "-G", "16M"],
+        capture_output=True,
+    )
+
+
+def clear_logcat(serial: str) -> None:
+    """Clear logcat buffers before launching an example so captured logs belong to it."""
+    subprocess.run(
+        ["adb", "-s", serial, "logcat", "-c"],
+        capture_output=True,
+    )
+
+
+def dump_logcat(serial: str, out_path: Path) -> list[str]:
+    """Capture both the untruncated crash buffer and recent main/system logs for a failed example.
+
+    Returns a short diagnostic excerpt suitable for CI job stdout.
+    """
+    sections: list[bytes] = []
+    crash_text = ""
     try:
-        data = adb_out(serial, "logcat", "-d", "-b", "all", "-t", str(LOGCAT_TAIL_LINES))
+        crash_data = adb_out(serial, "logcat", "-d", "-b", "crash")
+        if crash_data.strip():
+            sections.append(b"=== logcat -b crash ===\n" + crash_data)
+            crash_text = crash_data.decode("utf-8", "replace")
     except subprocess.CalledProcessError:
-        return
-    if data:
-        out_path.write_bytes(data)
+        pass
+    main_text = ""
+    try:
+        main_data = adb_out(
+            serial, "logcat", "-d", "-b", "main,system,events", "-t", str(LOGCAT_TAIL_LINES)
+        )
+        if main_data:
+            sections.append(b"=== logcat -b main,system,events ===\n" + main_data)
+            main_text = main_data.decode("utf-8", "replace")
+    except subprocess.CalledProcessError:
+        pass
+    if sections:
+        out_path.write_bytes(b"\n".join(sections))
+
+    excerpt: list[str] = []
+    if crash_text.strip():
+        excerpt.extend(crash_text.splitlines()[-40:])
+    diag_lines = [
+        line for line in main_text.splitlines() if LOGCAT_DIAGNOSTIC_RE.search(line)
+    ]
+    if diag_lines:
+        if excerpt:
+            excerpt.append("--- diagnostic main/system logcat lines ---")
+        excerpt.extend(diag_lines[-40:])
+    return excerpt
 
 
 # ---------- package, sign, install, launch ----------
@@ -771,30 +822,41 @@ def dumpsys_displays(serial: str) -> str:
     ).stdout.decode("utf-8", "replace")
 
 
+def parse_statusbar_inset_px(displays_dump: str) -> int:
+    """Extract the top status-bar inset in pixels from `dumpsys window displays`."""
+    m = re.search(r"overrideNonDecorInsets=\[\d+,(\d+)\]", displays_dump)
+    if m:
+        return int(m.group(1))
+    # Android 13+ (API 33+) reports InsetsSource entries like:
+    #   InsetsSource id=... type=statusBars frame=[0,0][1080,128] visible=true
+    m = re.search(
+        r"type=statusBars\b[^\n]*frame=\[\d+,\d+\]\[\d+,(\d+)\]",
+        displays_dump,
+    )
+    if m:
+        return int(m.group(1))
+    return 0
+
+
 def statusbar_inset_px(serial: str) -> int:
     """The top inset the window manager currently grants app windows, read
     from the display's decor-insets table. A status bar that paints without
     publishing its insets provider leaves every app at top=0 — content slides
     under the bar and goldens mismatch by exactly its height."""
-    m = re.search(
-        r"overrideNonDecorInsets=\[\d+,(\d+)\]", dumpsys_displays(serial)
-    )
-    return int(m.group(1)) if m else 0
+    return parse_statusbar_inset_px(dumpsys_displays(serial))
 
 
 def ensure_system_bars(serial: str) -> bool:
-    """Restart SystemUI when it has not published a nonzero status-bar inset.
-    `am crash` drops the process; the persistent app restarts and
-    re-registers its insets providers, after which newly launched (and
-    already running) windows receive the real values."""
-    for _ in range(3):
-        if statusbar_inset_px(serial) > 0:
-            return True
-        subprocess.run(
-            ["adb", "-s", serial, "shell", "am", "crash", "com.android.systemui"],
-            capture_output=True,
-        )
-        time.sleep(6)
+    """Restart SystemUI once if it has not published a nonzero status-bar inset.
+    Multiple rapid `am crash` calls trigger Android's 'System UI keeps stopping'
+    crash dialog, so at most one restart is attempted."""
+    if statusbar_inset_px(serial) > 0:
+        return True
+    subprocess.run(
+        ["adb", "-s", serial, "shell", "am", "crash", "com.android.systemui"],
+        capture_output=True,
+    )
+    time.sleep(6)
     return statusbar_inset_px(serial) > 0
 
 
@@ -1496,6 +1558,7 @@ def _run_packaged_example(
             trace_proc, trace_remote = start_perfetto(
                 serial, example, cfg["settle_s"] + 15
             )
+        clear_logcat(serial)
         launch_device_ms = device_now_ms(serial)
         launch_t = time.monotonic()
         try:
@@ -1506,12 +1569,6 @@ def _run_packaged_example(
             return fail(f"am start rejected the activity: {launch_out.strip()}")
 
         sampler = start_proc_sampler(serial, package, cfg["settle_s"] + 20)
-        if not ensure_system_bars(serial):
-            print(
-                f"::warning::{example}: status-bar inset is zero after SystemUI "
-                "restarts — the settled frame may be offset"
-            )
-
         watch = ProcessWatch(serial, package)
         status = "PASS"
         abort = watch.abort_reason()
@@ -1646,8 +1703,9 @@ def _run_packaged_example(
             metrics["settle_ms"] = settled_at_ms
         write_metrics(artifacts_dir, example, cfg, status, metrics)
 
+        logcat_excerpt: list[str] = []
         if status == "FAIL":
-            dump_logcat(serial, artifacts_dir / f"{example}.logcat.txt")
+            logcat_excerpt = dump_logcat(serial, artifacts_dir / f"{example}.logcat.txt")
             if died:
                 detail += f"; {died} during capture — see logcat"
 
@@ -1656,7 +1714,10 @@ def _run_packaged_example(
 
         if status == "FAIL":
             print(f"::error::Example {example}: {detail}")
-            print("\n".join(log_file.read_text(errors="replace").splitlines()[-50:]))
+            if log_file.is_file():
+                print("\n".join(log_file.read_text(errors="replace").splitlines()[-50:]))
+            if logcat_excerpt:
+                print("\n".join(logcat_excerpt))
         else:
             print(f"Example {example}: {detail}")
         results.append((example, status, detail))
@@ -2033,11 +2094,12 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
     results: list[tuple[str, str, str]] = []
     failures: list[str] = []
     try:
+        configure_logcat_buffer(serial)
         enter_demo_mode(serial)
         install_proc_sampler(serial, artifacts_dir)
-        if not ensure_system_bars(serial):
+        if args.golden_mode != "smoke" and not ensure_system_bars(serial):
             print(
-                "::warning::status-bar inset is zero after SystemUI restarts — "
+                "::warning::status-bar inset is zero after SystemUI restart — "
                 "verify-mode examples on this emulator may compare offset"
             )
         for example in assigned:

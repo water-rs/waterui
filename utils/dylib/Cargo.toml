@@ -2,6 +2,7 @@
 name = "waterui-dylib"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
 readme.workspace = true
@@ -107,7 +108,8 @@ canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
-transition = ["waterui-internal/transition"]
+transition = ["gpu", "waterui-internal/transition"]
+tokio = ["waterui-internal/tokio"]
 all = [
     "avatar",
     "cpu-time",

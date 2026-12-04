@@ -321,7 +321,7 @@ where
             #[cfg(feature = "menu")]
             menu_bar,
             #[cfg(not(feature = "menu"))]
-            _menu_bar: std::marker::PhantomData,
+            _menu_bar: std::marker::PhantomData::<M>,
             last_window,
             termination,
             termination_host: TestTerminationHost {

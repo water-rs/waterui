@@ -484,6 +484,8 @@ fn trials() -> Vec<Trial> {
     tests.extend(capture_colour::trials());
     #[cfg(all(catalyst, feature = "native-test", feature = "gpu_surface"))]
     tests.extend(catalyst_view_renderer::trials());
+    #[cfg(feature = "map")]
+    tests.extend(map::trials());
     #[cfg(feature = "webview")]
     tests.extend(webview::trials());
     tests
@@ -6287,13 +6289,22 @@ mod capture_colour {
 
     /// The `capture_colour::` trials.
     pub fn trials() -> Vec<Trial> {
-        vec![Trial::test(
-            "capture_colour::a_capture_realized_identity_filter_preserves_colour",
-            || {
-                a_capture_realized_identity_filter_preserves_colour();
-                Ok(())
-            },
-        )]
+        vec![
+            Trial::test(
+                "capture_colour::a_capture_realized_identity_filter_preserves_colour",
+                || {
+                    a_capture_realized_identity_filter_preserves_colour();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "capture_colour::a_reactive_output_size_resizes_without_rebuilding_subtree",
+                || {
+                    a_reactive_output_size_resizes_without_rebuilding_subtree();
+                    Ok(())
+                },
+            ),
+        ]
     }
 
     /// The asymmetric marker rectangle, (40,20)–(140,120) in the
@@ -6475,6 +6486,121 @@ mod capture_colour {
         );
 
         assert_columns_match(root);
+    }
+
+    struct RecordingOutputSizeEffect {
+        observed_outputs: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+    }
+
+    impl waterui_graphics::backend::filtrate::Effect for RecordingOutputSizeEffect {
+        fn setup(
+            &mut self,
+            _ctx: &waterui_graphics::backend::filtrate::EffectContext<'_>,
+        ) -> impl core::future::Future<Output = waterui_graphics::backend::filtrate::EffectSetupResult>
+        {
+            core::future::ready(Ok(()))
+        }
+
+        fn encode_render(
+            &mut self,
+            _input: &waterui_graphics::backend::filtrate::EffectInput<'_>,
+            output: &waterui_graphics::backend::filtrate::EffectOutput<'_>,
+            encoder: &mut waterui_graphics::gpu::wgpu::CommandEncoder,
+        ) -> waterui_graphics::backend::filtrate::EffectRenderResult {
+            use waterui_graphics::gpu::wgpu;
+
+            self.observed_outputs
+                .lock()
+                .expect("observed outputs lock")
+                .push((output.texture().width(), output.texture().height()));
+            let view = output
+                .texture()
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("apple-recording-output-size-clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            Ok(false)
+        }
+
+        fn retained_memory(&self) -> waterui_graphics::backend::filtrate::RetainedMemory {
+            waterui_graphics::backend::filtrate::RetainedMemory::default()
+        }
+
+        fn trim(&mut self) {}
+    }
+
+    /// Updating a reactive `OutputSize` binding on a `FilteredView` updates the
+    /// Metal drawable and effect output dimensions without rebuilding the
+    /// filtered subtree.
+    pub fn a_reactive_output_size_resizes_without_rebuilding_subtree() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        use waterui::layout::{PinConstraints, PositionExt};
+        use waterui_graphics::filter_view::{OutputSize, WithEffect};
+
+        let _mtm = mtm();
+        let output_size = waterui::reactive::binding(OutputSize::Fixed {
+            width: 96,
+            height: 64,
+        });
+        let observed_outputs = Arc::new(Mutex::new(Vec::new()));
+        let builds = Arc::new(AtomicUsize::new(0));
+        let effect = RecordingOutputSizeEffect {
+            observed_outputs: Arc::clone(&observed_outputs),
+        };
+        builds.fetch_add(1, Ordering::SeqCst);
+        let filtered = WithEffect::new(column_subtree(), effect)
+            .output_size(output_size.clone())
+            .pin(
+                PinConstraints::new()
+                    .leading(0.0)
+                    .top(0.0)
+                    .width(COLUMN_EDGE)
+                    .height(COLUMN_EDGE),
+            );
+        let leaf = gpu_leaf(filtered);
+        let _window = super::mount_and_order_front(leaf.view());
+
+        assert!(
+            pump_main_until(10.0, || {
+                observed_outputs
+                    .lock()
+                    .expect("observed outputs lock")
+                    .contains(&(96, 64))
+            }),
+            "initial Fixed(96, 64) output size must render at (96, 64), saw {:?}",
+            observed_outputs.lock().expect("observed outputs lock")
+        );
+
+        output_size.set(OutputSize::Fixed {
+            width: 48,
+            height: 32,
+        });
+
+        assert!(
+            pump_main_until(10.0, || {
+                observed_outputs
+                    .lock()
+                    .expect("observed outputs lock")
+                    .contains(&(48, 32))
+            }),
+            "reactive Fixed(48, 32) output size must resize drawable and re-render, saw {:?}",
+            observed_outputs.lock().expect("observed outputs lock")
+        );
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
     }
 
     /// Captures both `200×200` columns of `root` through
@@ -9554,6 +9680,14 @@ mod owner_lifetimes {
                     Ok(())
                 },
             ),
+            #[cfg(feature = "gpu_surface")]
+            libtest_mimic::Trial::test(
+                "owner_lifetimes::a_released_gpu_surface_leaf_frees_what_its_input_handlers_captured",
+                || {
+                    a_released_gpu_surface_leaf_frees_what_its_input_handlers_captured();
+                    Ok(())
+                },
+            ),
         ]
     }
 
@@ -9681,6 +9815,108 @@ mod owner_lifetimes {
             scroll_view.layout_if_needed();
             assert_eq!(runs.get(), observed, "a cleared slot must not run again");
         });
+    }
+
+    /// The leaf's input responder subview as the kit `InputView` type.
+    #[cfg(all(feature = "gpu_surface", target_os = "macos"))]
+    fn find_input_view(
+        surface: &PlatformView,
+    ) -> Option<Retained<cocoa_ui::appkit::input_view::InputView>> {
+        cocoa_ui::view::subviews(surface)
+            .into_iter()
+            .find_map(|sub| {
+                sub.downcast::<cocoa_ui::appkit::input_view::InputView>()
+                    .ok()
+            })
+    }
+
+    /// The leaf's input responder subview as the kit `InputView` type.
+    #[cfg(all(feature = "gpu_surface", target_os = "ios"))]
+    fn find_input_view(
+        surface: &PlatformView,
+    ) -> Option<Retained<cocoa_ui::uikit::input_view::InputView>> {
+        cocoa_ui::view::subviews(surface)
+            .into_iter()
+            .find_map(|sub| {
+                sub.downcast::<cocoa_ui::uikit::input_view::InputView>()
+                    .ok()
+            })
+    }
+
+    /// #2019: a released GPU-surface leaf frees what its input responder's
+    /// handlers captured. The responder's event handler and text-input client
+    /// capture the surface state and view strongly; the `HandlerTeardown`
+    /// guard in the leaf's keepalive clears those slots at the leaf's release
+    /// boundary. Retaining both the `SurfaceView` and its `InputView` subview
+    /// past the drop proves the cleared slots, not view deallocation, release
+    /// the captured state.
+    #[cfg(feature = "gpu_surface")]
+    pub fn a_released_gpu_surface_leaf_frees_what_its_input_handlers_captured() {
+        use std::sync::Arc;
+
+        use waterui_apple::native_test_support::{block_on_main, install_gpu};
+        use waterui_graphics::{Context, Frame, GpuContent, GpuRuntime, GpuView};
+
+        struct ProbedContent {
+            _token: Arc<()>,
+        }
+
+        impl GpuContent for ProbedContent {
+            type Params = ();
+
+            fn setup(&mut self, _gpu: &Context<'_>) {}
+
+            fn render(&mut self, _frame: &mut Frame<'_>) {}
+        }
+
+        let mtm = mtm();
+        let mut env = resolve::env();
+        let runtime = block_on_main(30.0, GpuRuntime::new()).expect("the harness has a GPU");
+        install_gpu(&mut env, runtime);
+
+        let (_surface_view, _input_view, content_weak, input_weak) =
+            objc2::rc::autoreleasepool(|_| {
+                let content_token = Arc::new(());
+                let input_token = Rc::new(());
+                let content_weak = Arc::downgrade(&content_token);
+                let input_weak = Rc::downgrade(&input_token);
+
+                let view = GpuView::new(ProbedContent {
+                    _token: content_token,
+                })
+                .on_input(move |_| {
+                    assert!(Rc::strong_count(&input_token) >= 1);
+                });
+                let leaf_inst = waterui_apple::dispatch::render(
+                    waterui_backend_core::AnyView::new(view),
+                    &env,
+                    mtm,
+                );
+                let (parent, mounted) = mount_hosted(mtm, leaf_inst);
+                let _window = leaf::attach(mtm, &parent);
+                parent.set_needs_layout();
+                parent.layout_if_needed();
+
+                let surface_view = cocoa_ui::view::retain_base(mounted.view());
+                let input_view = find_input_view(&surface_view)
+                    .expect("an input-taking GPU surface installs an InputView responder");
+                assert!(
+                    content_weak.upgrade().is_some() && input_weak.upgrade().is_some(),
+                    "captured state must stay alive while the leaf is mounted"
+                );
+
+                drop(mounted);
+                (surface_view, input_view, content_weak, input_weak)
+            });
+
+        assert!(
+            input_weak.upgrade().is_none(),
+            "GPU surface input handler capture survived the leaf drop while SurfaceView and InputView stayed retained"
+        );
+        assert!(
+            content_weak.upgrade().is_none(),
+            "GPU surface content survived the leaf drop while SurfaceView and InputView stayed retained"
+        );
     }
 }
 
@@ -23068,6 +23304,365 @@ mod canvas_accessibility_children {
         {
             let mtm = mtm();
             assert!(excluded.view().accessibilityElementsHidden(mtm));
+        }
+    }
+}
+
+/// The `MapKit` leaf's `ContentLedger` contract: recording the first full
+/// render at mount, waiting until `fullyRendered = true`, failing naming
+/// `Map` on load failure or at the content deadline, and releasing cleanly
+/// on unmount.
+#[cfg(feature = "map")]
+mod map {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
+    use std::time::Duration;
+
+    use cocoa_ui::map::MapView;
+    use cocoa_ui::objc2::Message as _;
+    use libtest_mimic::Trial;
+    use waterui::reactive::{Binding, Signal as _, binding};
+    use waterui_apple::contract::NativeLeaf;
+    use waterui_capture::ContentLedger;
+    #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
+    use waterui_capture::content_ledger::ContentError;
+    use waterui_map::{Coordinate, Map, MapStatus, Region};
+
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "map::records_owed_content_and_resolves_only_on_full_render",
+                || {
+                    records_owed_content_and_resolves_only_on_full_render();
+                    Ok(())
+                },
+            ),
+            Trial::test("map::fails_owed_content_naming_map_on_load_error", || {
+                fails_owed_content_naming_map_on_load_error();
+                Ok(())
+            }),
+            Trial::test(
+                "map::unmounting_before_render_releases_owed_content",
+                || {
+                    unmounting_before_render_releases_owed_content();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "map::reentrant_unmount_from_callbacks_does_not_panic",
+                || {
+                    reentrant_unmount_from_callbacks_does_not_panic();
+                    Ok(())
+                },
+            ),
+            Trial::test("map::outside_capture_records_no_owed_content", || {
+                outside_capture_records_no_owed_content();
+                Ok(())
+            }),
+            #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
+            Trial::test(
+                "map::await_content_waits_for_full_render_and_reports_load_failure",
+                || {
+                    await_content_waits_for_full_render_and_reports_load_failure();
+                    Ok(())
+                },
+            ),
+            #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
+            Trial::test(
+                "map::view_renderer_fails_naming_map_at_content_deadline",
+                || {
+                    view_renderer_fails_naming_map_at_content_deadline();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn san_francisco() -> Binding<Region> {
+        let coord = Coordinate::from_degrees(37.7749, -122.4194).expect("valid coordinate");
+        binding(Region::new(coord, 0.05, 0.05))
+    }
+
+    fn map_view(leaf: &NativeLeaf) -> &MapView {
+        leaf.view()
+            .downcast_ref::<MapView>()
+            .expect("the map leaf's view is cocoa_ui::map::MapView")
+    }
+
+    fn records_owed_content_and_resolves_only_on_full_render() {
+        let ledger = ContentLedger::new();
+        let camera = san_francisco();
+        let status = binding(MapStatus::Loading);
+        let leaf = resolve::render_with(Map::new(&camera).status(&status), |env| {
+            env.insert(ledger.clone());
+        });
+
+        let outstanding = ledger.outstanding();
+        assert_eq!(outstanding.len(), 1);
+        assert_eq!(outstanding[0].view(), "Map");
+
+        let view = map_view(&leaf);
+        // Starting render, finishing data load, or finishing a partial render
+        // must not settle the first full render.
+        view.notify_will_start_rendering_for_test();
+        assert_eq!(ledger.outstanding().len(), 1);
+
+        view.notify_did_finish_loading_for_test();
+        assert_eq!(status.snapshot(), MapStatus::Ready);
+        assert_eq!(ledger.outstanding().len(), 1);
+
+        view.notify_did_finish_rendering_for_test(false);
+        assert_eq!(ledger.outstanding().len(), 1);
+
+        // Only `fullyRendered = true` fulfills the owed content.
+        view.notify_did_finish_rendering_for_test(true);
+        assert_eq!(ledger.outstanding(), &[]);
+        assert!(pollster::block_on(ledger.settled()).is_ok());
+
+        // A later load failure after the first full render still updates the
+        // caller's status binding without failing the already-settled ledger.
+        view.notify_did_fail_loading_for_test("later pan offline");
+        assert_eq!(
+            status.snapshot(),
+            MapStatus::Failed("later pan offline".into())
+        );
+        assert!(pollster::block_on(ledger.settled()).is_ok());
+    }
+
+    fn fails_owed_content_naming_map_on_load_error() {
+        let ledger = ContentLedger::new();
+        let camera = san_francisco();
+        let status = binding(MapStatus::Loading);
+        let leaf = resolve::render_with(Map::new(&camera).status(&status), |env| {
+            env.insert(ledger.clone());
+        });
+
+        assert_eq!(ledger.outstanding().len(), 1);
+        assert_eq!(ledger.outstanding()[0].view(), "Map");
+
+        let view = map_view(&leaf);
+        view.notify_did_fail_loading_for_test("offline tile server");
+
+        assert_eq!(ledger.outstanding(), &[]);
+        assert_eq!(
+            status.snapshot(),
+            MapStatus::Failed("offline tile server".into())
+        );
+
+        let failure = pollster::block_on(ledger.settled())
+            .expect_err("a MapKit load failure must fail the ContentLedger");
+        assert_eq!(failure.view(), "Map");
+        assert!(
+            failure.to_string().contains("Map"),
+            "failure display must name Map, got: {failure}"
+        );
+        assert!(
+            failure
+                .get_source()
+                .to_string()
+                .contains("offline tile server"),
+            "failure source must carry MapKit's error, got: {}",
+            failure.get_source()
+        );
+    }
+
+    fn unmounting_before_render_releases_owed_content() {
+        let ledger = ContentLedger::new();
+        let camera = san_francisco();
+        let leaf = resolve::render_with(Map::new(&camera), |env| {
+            env.insert(ledger.clone());
+        });
+
+        assert_eq!(ledger.outstanding().len(), 1);
+        assert_eq!(ledger.outstanding()[0].view(), "Map");
+
+        drop(leaf);
+        assert_eq!(ledger.outstanding(), &[]);
+        assert!(pollster::block_on(ledger.settled()).is_ok());
+    }
+
+    fn reentrant_unmount_from_callbacks_does_not_panic() {
+        // Dropping the leaf synchronously from a watcher triggered by `fulfil`
+        // must not panic with a RefCell borrow error inside `MapDelegate`.
+        {
+            let ledger = ContentLedger::new();
+            let camera = san_francisco();
+            let leaf: Rc<RefCell<Option<NativeLeaf>>> = Rc::new(RefCell::new(Some(
+                resolve::render_with(Map::new(&camera), |env| {
+                    env.insert(ledger.clone());
+                }),
+            )));
+            let _guard = ledger.pending().watch({
+                let leaf = Rc::clone(&leaf);
+                move |ctx| {
+                    if *ctx.value() == 0 {
+                        drop(leaf.borrow_mut().take());
+                    }
+                }
+            });
+            let view =
+                map_view(leaf.borrow().as_ref().expect("leaf mounted before render")).retain();
+            view.notify_did_finish_rendering_for_test(true);
+            assert!(leaf.borrow().is_none());
+            assert!(pollster::block_on(ledger.settled()).is_ok());
+        }
+
+        // Same when `fail` triggers unmount via `status` or `pending` watcher.
+        {
+            let ledger = ContentLedger::new();
+            let camera = san_francisco();
+            let status = binding(MapStatus::Loading);
+            let leaf: Rc<RefCell<Option<NativeLeaf>>> = Rc::new(RefCell::new(Some(
+                resolve::render_with(Map::new(&camera).status(&status), |env| {
+                    env.insert(ledger.clone());
+                }),
+            )));
+            let _guard = ledger.pending().watch({
+                let leaf = Rc::clone(&leaf);
+                move |ctx| {
+                    if *ctx.value() == 0 {
+                        drop(leaf.borrow_mut().take());
+                    }
+                }
+            });
+            let view =
+                map_view(leaf.borrow().as_ref().expect("leaf mounted before failure")).retain();
+            view.notify_did_fail_loading_for_test("cancelled");
+            assert!(leaf.borrow().is_none());
+            assert_eq!(status.snapshot(), MapStatus::Failed("cancelled".into()));
+            let failure = pollster::block_on(ledger.settled())
+                .expect_err("failure must still be recorded before re-entrant unmount");
+            assert_eq!(failure.view(), "Map");
+        }
+    }
+
+    fn outside_capture_records_no_owed_content() {
+        let camera = san_francisco();
+        let leaf = resolve::render(Map::new(&camera));
+        let view = map_view(&leaf);
+        view.notify_did_finish_rendering_for_test(false);
+        view.notify_did_finish_rendering_for_test(true);
+        view.notify_did_fail_loading_for_test("ignored outside capture");
+    }
+
+    #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
+    fn await_content_waits_for_full_render_and_reports_load_failure() {
+        use waterui_apple::native_test_support::{await_content, block_on_main};
+
+        // Case 1: partial render keeps `await_content` waiting; full render settles it.
+        {
+            let ledger = ContentLedger::new();
+            let camera = san_francisco();
+            let leaf = resolve::render_with(Map::new(&camera), |env| {
+                env.insert(ledger.clone());
+            });
+            let view = map_view(&leaf).retain();
+
+            executor_core::spawn_local(async move {
+                waterui_backend_core::task::yield_now().await;
+                view.notify_did_finish_rendering_for_test(false);
+                waterui_backend_core::task::yield_now().await;
+                view.notify_did_finish_rendering_for_test(true);
+            })
+            .detach();
+
+            let result = block_on_main(
+                10.0,
+                await_content(&ledger, leaf.view(), Duration::from_secs(5)),
+            );
+            assert!(
+                result.is_ok(),
+                "await_content must resolve once full render fires, got: {result:?}"
+            );
+        }
+
+        // Case 2: load failure fails `await_content` naming `Map`.
+        {
+            let ledger = ContentLedger::new();
+            let camera = san_francisco();
+            let leaf = resolve::render_with(Map::new(&camera), |env| {
+                env.insert(ledger.clone());
+            });
+            let view = map_view(&leaf).retain();
+
+            executor_core::spawn_local(async move {
+                waterui_backend_core::task::yield_now().await;
+                view.notify_did_fail_loading_for_test("dns failure");
+            })
+            .detach();
+
+            let err = block_on_main(
+                10.0,
+                await_content(&ledger, leaf.view(), Duration::from_secs(5)),
+            )
+            .expect_err("await_content must fail when MapKit fails loading");
+            match err {
+                ContentError::Failed(failure) => {
+                    assert_eq!(failure.view(), "Map");
+                    assert!(failure.get_source().to_string().contains("dns failure"));
+                }
+                other => panic!("expected ContentError::Failed, got {other:?}"),
+            }
+        }
+
+        // Case 3: deadline expiry fails `await_content` naming `Map`.
+        {
+            let ledger = ContentLedger::new();
+            let camera = san_francisco();
+            let leaf = resolve::render_with(Map::new(&camera), |env| {
+                env.insert(ledger.clone());
+            });
+
+            let err = block_on_main(
+                10.0,
+                await_content(&ledger, leaf.view(), Duration::from_millis(1)),
+            )
+            .expect_err("await_content must fail at deadline when render never completes");
+            match err {
+                ContentError::Pending { outstanding, .. } => {
+                    assert_eq!(outstanding.len(), 1);
+                    assert_eq!(outstanding[0].view(), "Map");
+                }
+                other => panic!("expected ContentError::Pending, got {other:?}"),
+            }
+        }
+    }
+
+    #[cfg(all(target_os = "macos", feature = "gpu_surface"))]
+    fn view_renderer_fails_naming_map_at_content_deadline() {
+        use waterui_apple::native_test_support::view_renderer::{AppleBackend, GpuRuntime};
+        use waterui_apple::native_test_support::{block_on_main, install_gpu, window_environment};
+        use waterui_backend_core::NativeBackend as _;
+        use waterui_capture::view_renderer::{RenderError, RenderRequest, ViewRenderer as _};
+
+        let mtm = super::mtm();
+        let (mut env, _theme) = window_environment(mtm);
+        let runtime = block_on_main(30.0, GpuRuntime::new()).expect("GPU runtime initializes");
+        install_gpu(&mut env, runtime);
+        let renderer = AppleBackend::new(mtm).offscreen(&env);
+        let camera = san_francisco();
+
+        let err = block_on_main(
+            30.0,
+            renderer.render_to_rgba(
+                Map::new(&camera),
+                &env,
+                RenderRequest::new(
+                    waterui_core::layout::Size::new(160.0, 120.0),
+                    Duration::from_millis(1),
+                ),
+            ),
+        )
+        .expect_err("ViewRenderer must fail at content deadline naming Map");
+        match err {
+            RenderError::ContentPending { outstanding, .. } => {
+                assert_eq!(outstanding.len(), 1);
+                assert_eq!(outstanding[0].view(), "Map");
+            }
+            other => panic!("expected RenderError::ContentPending, got {other:?}"),
         }
     }
 }

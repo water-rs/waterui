@@ -12,7 +12,7 @@ use core::hash::{Hash, Hasher};
 use core::ops::Range;
 use std::sync::Arc;
 
-use nami::Signal as _;
+use nami::Signal;
 use rustc_hash::FxHasher;
 use waterui_controls::theme;
 use waterui_core::Environment;
@@ -128,11 +128,61 @@ pub(in crate::text) struct ResolvedTextStyleSpec {
     pub(in crate::text) strikethrough: bool,
 }
 
+/// Reads the reactive signals a text layout depends on, separating
+/// layout-affecting inputs from paint-only inputs so callers can subscribe with
+/// the matching invalidation granularity.
+pub trait TextSignalReader {
+    /// Reads a layout-affecting signal (run font, default font, locale, or
+    /// layout direction).
+    fn read_layout<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static;
+
+    /// Reads a paint-only signal (run foreground colour, run background colour,
+    /// or default foreground brush).
+    fn read_paint<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static;
+}
+
+/// Non-subscribing reader for one-shot callers outside a reactive renderer pass
+/// (canvas text registration and standalone unit tests).
+struct SnapshotTextSignals;
+
+impl TextSignalReader for SnapshotTextSignals {
+    fn read_layout<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        signal.snapshot()
+    }
+
+    fn read_paint<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        signal.snapshot()
+    }
+}
+
 /// Resolve a [`StyledStr`] into a `Send` [`ResolvedTextLayoutInput`].
 ///
-/// Reads the environment and reactive signals, so it must run on the main
-/// thread. The returned value can then be shaped on any thread.
+/// Reads the environment and reactive signals without subscribing to them, so
+/// it must run on the main thread. Renderer layout and flush paths go through
+/// [`resolve_text_layout_input_with`] to observe the resolved signals.
 pub fn resolve_text_layout_input(
+    styled: &StyledStr,
+    alignment: HorizontalAlignment,
+    env: &Environment,
+) -> ResolvedTextLayoutInput {
+    resolve_text_layout_input_with(&mut SnapshotTextSignals, styled, alignment, env)
+}
+
+/// Resolve a [`StyledStr`] into a `Send` [`ResolvedTextLayoutInput`], reading
+/// every reactive font, colour, locale and layout-direction signal through
+/// `reader`.
+pub fn resolve_text_layout_input_with<R: TextSignalReader>(
+    reader: &mut R,
     styled: &StyledStr,
     alignment: HorizontalAlignment,
     env: &Environment,
@@ -143,13 +193,16 @@ pub fn resolve_text_layout_input(
         let start = plain.len();
         plain.push_str(chunk.as_str());
         let end = plain.len();
-        spans.push((start..end, resolve_text_style(style, env)));
+        spans.push((start..end, resolve_text_style_with(reader, style, env)));
     }
 
-    let default_font = font_spec(&waterui_text::font::Font::default().resolve(env).snapshot());
-    let default_brush = default_text_brush(env);
-    let locale = text_layout_locale(env);
-    let right_to_left = layout_direction(env).snapshot().is_right_to_left();
+    let default_font =
+        font_spec(&reader.read_layout(&waterui_text::font::Font::default().resolve(env)));
+    let default_brush = default_text_brush_with(reader, env);
+    let locale = text_layout_locale_with(reader, env);
+    let right_to_left = reader
+        .read_layout(&layout_direction(env))
+        .is_right_to_left();
     let alignment_id = alignment.stable_id();
     let identity = Arc::new(TextLayoutIdentity::new(
         plain.clone(),
@@ -204,35 +257,44 @@ pub(in crate::text) fn font_spec(font: &waterui_text::font::ResolvedFont) -> Res
     }
 }
 
-fn resolve_text_style(style: &TextStyle, env: &Environment) -> ResolvedTextStyleSpec {
+fn resolve_text_style_with<R: TextSignalReader>(
+    reader: &mut R,
+    style: &TextStyle,
+    env: &Environment,
+) -> ResolvedTextStyleSpec {
     ResolvedTextStyleSpec {
-        font: font_spec(&style.get_font().resolve(env).snapshot()),
+        font: font_spec(&reader.read_layout(&style.get_font().resolve(env))),
         foreground: style
             .get_foreground()
-            .map(|color| working_color_to_rgba8(color.resolve(env).snapshot())),
+            .map(|color| working_color_to_rgba8(reader.read_paint(&color.resolve(env)))),
         background: style
             .get_background()
-            .map(|color| working_color_to_rgba8(color.resolve(env).snapshot())),
+            .map(|color| working_color_to_rgba8(reader.read_paint(&color.resolve(env)))),
         italic: style.get_italic(),
         underline: style.get_underline(),
         strikethrough: style.get_strikethrough(),
     }
 }
 
-fn default_text_brush(env: &Environment) -> [u8; 4] {
+fn default_text_brush_with<R: TextSignalReader>(reader: &mut R, env: &Environment) -> [u8; 4] {
     let color = theme::installed_color_signal::<theme::color::Foreground>(env).map_or_else(
         || Color::srgb(0, 0, 0).resolve(env).snapshot(),
-        |signal| signal.snapshot(),
+        |signal| reader.read_paint(&signal),
     );
     working_color_to_rgba8(color)
 }
 
 /// The BCP 47 tag the environment's locale resolves to — the language shaping
 /// runs under.
-pub(in crate::text) fn text_layout_locale(env: &Environment) -> String {
-    waterui_locale::locale_binding(env)
-        .snapshot()
+fn text_layout_locale_with<R: TextSignalReader>(reader: &mut R, env: &Environment) -> String {
+    reader
+        .read_layout(&waterui_locale::locale_binding(env))
         .canonical_tag()
+}
+
+#[cfg(test)]
+pub(in crate::text) fn text_layout_locale(env: &Environment) -> String {
+    text_layout_locale_with(&mut SnapshotTextSignals, env)
 }
 
 fn text_layout_font_cache_key(font: &ResolvedFontSpec) -> TextLayoutFontCacheKey {
@@ -422,14 +484,18 @@ impl core::fmt::Debug for ResolvedTextLayoutInput {
 #[cfg(test)]
 mod tests {
     use super::{
-        DESKTOP_BOLD, android_bold, resolve_text_layout_input, shaped_weight, text_layout_locale,
+        DESKTOP_BOLD, TextSignalReader, android_bold, resolve_text_layout_input,
+        resolve_text_layout_input_with, shaped_weight, text_layout_locale,
     };
     use nami::{Binding, Computed, Signal};
+    use waterui_controls::theme;
     use waterui_core::Environment;
-    use waterui_core::layout::HorizontalAlignment;
+    use waterui_core::layout::{HorizontalAlignment, LayoutDirection};
+    use waterui_graphics::color::Color;
     use waterui_locale::locales;
     use waterui_text::Text;
-    use waterui_text::font::{Body, Font, FontWeight, ResolvedFont};
+    use waterui_text::font::{Body, Font, FontFamily, FontWeight, ResolvedFont};
+    use waterui_text::styled::{Style as TextStyle, StyledStr};
 
     fn resolve(slot: ResolvedFont, font: &Font) -> ResolvedFont {
         let env = Environment::new()
@@ -507,5 +573,129 @@ mod tests {
         let struck =
             resolve_text_layout_input(&content.snapshot(), HorizontalAlignment::Leading, &env);
         assert!(struck.spans[0].1.strikethrough);
+    }
+
+    #[derive(Default)]
+    struct CountingSignalReader {
+        layout_reads: usize,
+        paint_reads: usize,
+        layout_dirty: std::rc::Rc<core::cell::Cell<bool>>,
+        paint_dirty: std::rc::Rc<core::cell::Cell<bool>>,
+        guards: Vec<waterui_core::Retain>,
+    }
+
+    impl TextSignalReader for CountingSignalReader {
+        fn read_layout<S>(&mut self, signal: &S) -> S::Output
+        where
+            S: Signal + Clone + 'static,
+        {
+            self.layout_reads += 1;
+            let dirty = std::rc::Rc::clone(&self.layout_dirty);
+            self.guards
+                .push(waterui_core::Retain::new(signal.watch(move |_| {
+                    dirty.set(true);
+                })));
+            signal.snapshot()
+        }
+
+        fn read_paint<S>(&mut self, signal: &S) -> S::Output
+        where
+            S: Signal + Clone + 'static,
+        {
+            self.paint_reads += 1;
+            let dirty = std::rc::Rc::clone(&self.paint_dirty);
+            self.guards
+                .push(waterui_core::Retain::new(signal.watch(move |_| {
+                    dirty.set(true);
+                })));
+            signal.snapshot()
+        }
+    }
+
+    #[test]
+    fn resolve_text_layout_input_with_observes_layout_and_paint_signals_separately() {
+        let body_slot = Binding::container(ResolvedFont::new(16.0, FontWeight::Normal));
+        let fg_slot = Binding::container(
+            Color::srgb(10, 20, 30)
+                .resolve(&Environment::new())
+                .snapshot(),
+        );
+        let locale = Binding::container(locales::EN_US);
+        let direction = Binding::container(LayoutDirection::LeftToRight);
+
+        let mut env = Environment::new();
+        theme::install_font_signal::<Body>(&mut env, body_slot.clone().into());
+        theme::install_color_signal::<theme::color::Foreground>(&mut env, fg_slot.clone().into());
+        env.insert(locale.clone());
+        env.insert(direction.clone());
+
+        let run_size = Binding::f32(18.0);
+        let run_weight = Binding::container(FontWeight::Normal);
+        let run_bold = Binding::bool(false);
+        let run_line_height = Binding::f32(24.0);
+        let run_letter_spacing = Binding::f32(0.0);
+        let run_family = Binding::container(FontFamily::from("sans-serif"));
+        let run_foreground = Binding::container(Color::srgb(200, 10, 10));
+        let run_background = Binding::container(Color::srgb(10, 200, 10));
+
+        let mut styled = StyledStr::empty();
+        styled.push("plain ", TextStyle::new());
+        styled.push(
+            "styled",
+            TextStyle::new()
+                .font(
+                    Font::default()
+                        .font_size(run_size.clone())
+                        .weight(run_weight.clone())
+                        .bold(run_bold.clone())
+                        .line_height(run_line_height.clone())
+                        .letter_spacing(run_letter_spacing.clone())
+                        .family(run_family.clone()),
+                )
+                .foreground(Color::from_signal(run_foreground.clone()))
+                .background(Color::from_signal(run_background.clone())),
+        );
+
+        let mut reader = CountingSignalReader::default();
+        let _input = resolve_text_layout_input_with(
+            &mut reader,
+            &styled,
+            HorizontalAlignment::Leading,
+            &env,
+        );
+        // 2 run fonts + default font + locale + layout_direction = 5 layout reads.
+        assert_eq!(reader.layout_reads, 5);
+        // 1 run foreground + 1 run background + default Foreground slot = 3 paint reads.
+        assert_eq!(reader.paint_reads, 3);
+
+        // Paint-only signals must trip paint_dirty without tripping layout_dirty.
+        run_foreground.set(Color::srgb(0, 0, 255));
+        assert!(reader.paint_dirty.replace(false));
+        assert!(!reader.layout_dirty.get());
+
+        run_background.set(Color::srgb(255, 255, 0));
+        assert!(reader.paint_dirty.replace(false));
+        assert!(!reader.layout_dirty.get());
+
+        fg_slot.set(Color::srgb(90, 90, 90).resolve(&env).snapshot());
+        assert!(reader.paint_dirty.replace(false));
+        assert!(!reader.layout_dirty.get());
+
+        // Layout-affecting signals must trip layout_dirty without tripping paint_dirty.
+        for trigger in [
+            Box::new(move || run_size.set(28.0)) as Box<dyn FnOnce()>,
+            Box::new(move || run_weight.set(FontWeight::Bold)),
+            Box::new(move || run_bold.set(true)),
+            Box::new(move || run_line_height.set(36.0)),
+            Box::new(move || run_letter_spacing.set(3.0)),
+            Box::new(move || run_family.set(FontFamily::from("monospace"))),
+            Box::new(move || body_slot.set(ResolvedFont::new(22.0, FontWeight::Medium))),
+            Box::new(move || locale.set(locales::ZH_TW)),
+            Box::new(move || direction.set(LayoutDirection::RightToLeft)),
+        ] {
+            trigger();
+            assert!(reader.layout_dirty.replace(false));
+            assert!(!reader.paint_dirty.get());
+        }
     }
 }

@@ -1541,6 +1541,11 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         env: &Environment,
         transform: kurbo::Affine,
     ) {
+        assert!(
+            self.material_group_scopes.is_empty(),
+            "hydrolysis renderer: the text-context-menu overlay pass must start \
+             with an empty material-scope stack — the tree flush leaves no scope open"
+        );
         let Some(ActiveTextContextMenu::Overlay { overlay, .. }) =
             self.text_editing.active_text_context_menu.clone()
         else {
@@ -1553,15 +1558,14 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
 
         let menu = menu_look(&self.theme(), &overlay.env);
         let metrics = menu.layout();
-        {
-            self.scene_mut().record_picture(transform, |draw| {
-                crate::renderer::chrome::record_surface_at_rest(
-                    menu.panel(),
-                    &mut *draw,
-                    overlay.bounds,
-                );
-            });
-        }
+        let panel_ctx = RenderContext::new(transform, overlay.bounds);
+        let panel_sample =
+            crate::theme::MenuPresentationSample::at_rest(overlay.bounds, overlay.bounds);
+        self.draw_context(panel_ctx, |draw| {
+            if !menu.record_presentation_panel(draw, &panel_sample) {
+                crate::renderer::chrome::record_surface_at_rest(menu.panel(), draw, overlay.bounds);
+            }
+        });
         for (index, row) in overlay.rows.iter().enumerate() {
             let next_is_divider = overlay
                 .rows
@@ -1578,8 +1582,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                     row.bounds.x1 - f64::from(metrics.separator_horizontal_inset),
                     row.bounds.y1,
                 );
-                self.scene_mut().record_picture(transform, |draw| {
-                    menu.record_separator(&mut *draw, separator);
+                self.draw_context(panel_ctx, |draw| {
+                    menu.record_separator(draw, separator);
                 });
             }
 
@@ -1591,7 +1595,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                         f64::from(metrics.horizontal_padding),
                         f64::from(metrics.vertical_padding),
                     );
-                    let ctx = RenderContext::new(transform, overlay.bounds).child(
+                    let ctx = panel_ctx.child(
                         kurbo::Affine::translate((text_rect.x0, text_rect.y0)),
                         kurbo::Rect::new(0.0, 0.0, text_rect.width(), text_rect.height()),
                     );
@@ -1604,8 +1608,8 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
                 }
                 PopupMenuNode::Divider => {
                     let separator = menu.separator_rect(row.bounds);
-                    self.scene_mut().record_picture(transform, |draw| {
-                        menu.record_separator(&mut *draw, separator);
+                    self.draw_context(panel_ctx, |draw| {
+                        menu.record_separator(draw, separator);
                     });
                 }
             }

@@ -656,6 +656,21 @@ impl PlayerItem {
         })
     }
 
+    /// Builds an item for a local filesystem `path`.
+    #[must_use]
+    pub fn from_file_path(path: &str, mtm: MainThreadMarker) -> Self {
+        let string = NSString::from_str(path);
+        let url = objc2_foundation::NSURL::fileURLWithPath(&string);
+        // SAFETY: the file URL is live; construction is a single message send.
+        let item = unsafe { AVPlayerItem::playerItemWithURL(&url, mtm) };
+        Self {
+            item,
+            mtm,
+            observations: RefCell::new(Vec::new()),
+            did_end: RefCell::new(None),
+        }
+    }
+
     /// The wrapped `AVPlayerItem`.
     #[must_use]
     pub fn raw(&self) -> &AVPlayerItem {
@@ -1196,8 +1211,10 @@ pub fn variant_is_hdr(variant: &AVAssetVariant) -> bool {
 /// `AVPlayerLayer` resized in the layout pass.
 #[derive(Debug)]
 pub struct PlayerLayerView {
+    observations: RefCell<Vec<PathObservation>>,
     view: Retained<HostView>,
     player_layer: Retained<AVPlayerLayer>,
+    mtm: MainThreadMarker,
 }
 
 impl PlayerLayerView {
@@ -1228,7 +1245,12 @@ impl PlayerLayerView {
                 &view_for_layout,
             );
         });
-        Self { view, player_layer }
+        Self {
+            observations: RefCell::new(Vec::new()),
+            view,
+            player_layer,
+            mtm,
+        }
     }
 
     /// The view to mount; on macOS it is an `NSView`, on iOS a `UIView`.
@@ -1253,6 +1275,30 @@ impl PlayerLayerView {
     pub fn set_video_gravity(&self, gravity: VideoGravity) {
         // SAFETY: property write on a live layer.
         unsafe { self.player_layer.setVideoGravity(video_gravity(gravity)) };
+    }
+
+    /// Whether the first video frame for the player's current item is ready
+    /// for display on the layer.
+    #[must_use]
+    pub fn is_ready_for_display(&self) -> bool {
+        // SAFETY: property read on a live `AVPlayerLayer` on the main thread.
+        unsafe { self.player_layer.isReadyForDisplay() }
+    }
+
+    /// Calls `handler` (on the main queue) when `readyForDisplay` changes,
+    /// once immediately then on each change.
+    pub fn on_ready_for_display_change(&self, handler: impl Fn(bool) + 'static) {
+        let layer = self.player_layer.clone();
+        self.observations.borrow_mut().push(observe_on_main(
+            self.mtm,
+            &self.player_layer,
+            "readyForDisplay",
+            true,
+            move || {
+                // SAFETY: property read on a live `AVPlayerLayer` on the main thread.
+                handler(unsafe { layer.isReadyForDisplay() });
+            },
+        ));
     }
 }
 
@@ -1414,6 +1460,7 @@ mod platform {
     /// `AVPlayerView`-backed controls surface.
     #[derive(Debug)]
     pub struct PlayerView {
+        observations: RefCell<Vec<PathObservation>>,
         view: Retained<PlayerContentView>,
         delegate: RefCell<Option<Retained<PipDelegate>>>,
         mtm: MainThreadMarker,
@@ -1434,6 +1481,7 @@ mod platform {
                 view.setWantsLayer(true);
             }
             Self {
+                observations: RefCell::new(Vec::new()),
                 view,
                 delegate: RefCell::new(None),
                 mtm,
@@ -1450,6 +1498,30 @@ mod platform {
         pub fn set_player(&self, player: Option<&Player>) {
             // SAFETY: property write on a live view.
             unsafe { self.view.setPlayer(player.map(Player::raw)) };
+        }
+
+        /// Whether the first video frame for the player's current item is
+        /// ready for display.
+        #[must_use]
+        pub fn is_ready_for_display(&self) -> bool {
+            // SAFETY: property read on a live `AVPlayerView` on the main thread.
+            unsafe { self.view.isReadyForDisplay() }
+        }
+
+        /// Calls `handler` (on the main queue) when `readyForDisplay` changes,
+        /// once immediately then on each change.
+        pub fn on_ready_for_display_change(&self, handler: impl Fn(bool) + 'static) {
+            let view = self.view.clone();
+            self.observations.borrow_mut().push(observe_on_main(
+                self.mtm,
+                &self.view,
+                "readyForDisplay",
+                true,
+                move || {
+                    // SAFETY: property read on a live `AVPlayerView` on the main thread.
+                    handler(unsafe { view.isReadyForDisplay() });
+                },
+            ));
         }
 
         /// `true` shows the inline transport controls; `false` hides them.
@@ -1592,7 +1664,8 @@ mod platform {
     /// held by its class at runtime because `objc2-av-kit` is macOS-only.
     #[derive(Debug)]
     pub struct PlayerView {
-        controller: Retained<AnyObject>,
+        observations: RefCell<Vec<PathObservation>>,
+        controller: Retained<NSObject>,
         delegate: RefCell<Option<Retained<PipDelegate>>>,
         mtm: MainThreadMarker,
     }
@@ -1603,10 +1676,12 @@ mod platform {
         pub fn new(mtm: MainThreadMarker, gravity: VideoGravity) -> Self {
             let class = player_view_controller_class();
             // SAFETY: `AVPlayerViewController` responds to `new`; it is a
-            // `UIViewController` subclass so `new` returns a live instance.
-            let controller: Retained<AnyObject> = unsafe { msg_send![class, new] };
+            // `UIViewController` subclass (inheriting from `NSObject`) so
+            // `new` returns a live instance.
+            let controller: Retained<NSObject> = unsafe { msg_send![class, new] };
             let view = Self::controller_view(&controller);
             let this = Self {
+                observations: RefCell::new(Vec::new()),
                 controller,
                 delegate: RefCell::new(None),
                 mtm,
@@ -1616,7 +1691,7 @@ mod platform {
             this
         }
 
-        fn controller_view(controller: &AnyObject) -> Retained<UIView> {
+        fn controller_view(controller: &NSObject) -> Retained<UIView> {
             // SAFETY: `AVPlayerViewController.view` is a live `UIView`.
             unsafe { msg_send![controller, view] }
         }
@@ -1633,6 +1708,33 @@ mod platform {
             unsafe {
                 let _: () = msg_send![&*self.controller, setPlayer: player.map(Player::raw)];
             }
+        }
+
+        /// Whether the first video frame for the player's current item is
+        /// ready for display.
+        #[must_use]
+        pub fn is_ready_for_display(&self) -> bool {
+            // SAFETY: `isReadyForDisplay` is a `BOOL` property declared on
+            // `AVPlayerViewController` on every supported iOS version.
+            unsafe { msg_send![&*self.controller, isReadyForDisplay] }
+        }
+
+        /// Calls `handler` (on the main queue) when `readyForDisplay` changes,
+        /// once immediately then on each change.
+        pub fn on_ready_for_display_change(&self, handler: impl Fn(bool) + 'static) {
+            let controller = self.controller.clone();
+            self.observations.borrow_mut().push(observe_on_main(
+                self.mtm,
+                &self.controller,
+                "readyForDisplay",
+                true,
+                move || {
+                    // SAFETY: `isReadyForDisplay` is a `BOOL` property declared on
+                    // `AVPlayerViewController` on every supported iOS version.
+                    let ready: bool = unsafe { msg_send![&*controller, isReadyForDisplay] };
+                    handler(ready);
+                },
+            ));
         }
 
         /// `true` shows the transport controls and enables interaction.
@@ -1713,7 +1815,7 @@ mod platform {
                 // enclosing hierarchy — `UIKit` raises when a controller is
                 // added as its own child.
                 let is_self = Retained::as_ptr(&current).cast::<AnyObject>()
-                    == Retained::as_ptr(&self.controller);
+                    == Retained::as_ptr(&self.controller).cast::<AnyObject>();
                 // SAFETY: `isKindOfClass:` on a live responder.
                 if current.isKindOfClass(UIViewController::class()) && !is_self {
                     break current

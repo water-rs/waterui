@@ -36,8 +36,15 @@ compile_error!(
 mod android;
 #[cfg(any(test, hydrolysis_android_system_webview))]
 mod android_protocol;
+#[cfg(any(test, hydrolysis_webview_engine, hydrolysis_android_system_webview))]
+mod ledger;
 #[cfg(hydrolysis_macos_system_webview)]
 mod macos;
+
+#[cfg(any(hydrolysis_webview_engine, hydrolysis_android_system_webview))]
+pub use ledger::open_webview_with_ledger;
+#[cfg(test)]
+pub use ledger::test_support as ledger_test_support;
 
 #[cfg(hydrolysis_android_system_webview)]
 pub use android::AndroidSystemWebViewController;

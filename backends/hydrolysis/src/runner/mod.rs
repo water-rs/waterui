@@ -587,7 +587,8 @@ pub fn run<W: Windows, M: AppMenuBar>(
     {
         menu_bar::register_menu_bar::<crate::text::ParleyEngine>(menu_bar, &env);
     }
-    let theme: Rc<dyn crate::theme::WidgetTheme> = Rc::new(style);
+    let theme: Rc<dyn crate::theme::WidgetTheme> =
+        crate::theme::resolve_runtime_style(&mut env, Rc::new(style));
     // The application's fonts, discovered once. Every window's renderer is
     // seeded from this collection, and a self-drawn component that typesets
     // text itself reads it out of the environment instead of enumerating the

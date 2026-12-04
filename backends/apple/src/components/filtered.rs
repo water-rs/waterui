@@ -371,6 +371,54 @@ pub fn pixel_size(view: &PlatformView, scale: f64) -> (u32, u32) {
     (w, h)
 }
 
+/// Resolves the presentation drawable size for `state` given the host view's
+/// physical pixel dimensions `(input_width, input_height)`.
+///
+/// Ordinary filtered leaves (`ContentOwner::Leaf`) chain every effect's
+/// `output_size(width, height)` in presentation order so declarative and
+/// reactive [`waterui_graphics::filter_view::OutputSize`] policies resize the
+/// drawable without rebuilding the subtree. Transition overlays (`Frozen` /
+/// `ContentOwner::Effect`) keep the full window overlay dimensions so particles
+/// and displaced pixels can extend beyond the captured slot.
+fn resolved_output_size(state: &FilteredState, input_width: u32, input_height: u32) -> (u32, u32) {
+    if !matches!(
+        state.input,
+        FilteredInput::Captured {
+            owner: ContentOwner::Leaf(_),
+            ..
+        }
+    ) {
+        return (input_width, input_height);
+    }
+    let effects = state.effects.borrow();
+    let Some(effects) = effects.as_ref() else {
+        return (input_width, input_height);
+    };
+    let (mut width, mut height) = (input_width.max(1), input_height.max(1));
+    for effect in effects {
+        let (next_w, next_h) = effect.output_size(width, height);
+        width = next_w.max(1);
+        height = next_h.max(1);
+    }
+    (width, height)
+}
+
+/// Synchronizes the live presenter's drawable size to the current view pixel
+/// size and resolved effect output size.
+fn sync_drawable_size(state: &FilteredState) {
+    if state.collapsed.get() {
+        return;
+    }
+    let (input_w, input_h) = pixel_size(&state.view, state.current_scale.get());
+    if input_w == 0 || input_h == 0 {
+        return;
+    }
+    let (out_w, out_h) = resolved_output_size(state, input_w, input_h);
+    if let Some(presenter) = state.presenter.borrow().as_ref() {
+        presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(out_w, out_h));
+    }
+}
+
 /// `outputPixelFormat`: the Metal format the effects render their output in.
 fn output_pixel_format() -> objc2_metal::MTLPixelFormat {
     cocoa_ui::metal::wgpu_to_metal_format(PRESENTATION_FORMAT)
@@ -573,8 +621,11 @@ fn attach_if_needed(
         Rc::clone(&state.frame_sink),
         state.armed.is_some(),
     );
+    let (out_width, out_height) = resolved_output_size(state, width, height);
     presenter.set_device(&crate::gpu_runtime::raw_metal_device(context));
-    presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(width, height));
+    presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(
+        out_width, out_height,
+    ));
     *state.presenter.borrow_mut() = Some(presenter);
     apply_filtered_rate(state);
     *state.vote_listener.borrow_mut() = state.window_votes.as_ref().map(|votes| {
@@ -833,10 +884,7 @@ fn update_output_frame(state: &FilteredState) {
     if state.collapsed.get() {
         return;
     }
-    let (width, height) = pixel_size(&state.view, state.current_scale.get());
-    if let Some(presenter) = state.presenter.borrow().as_ref() {
-        presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(width, height));
-    }
+    sync_drawable_size(state);
 }
 
 /// An owed reveal frame does not permit drawing after the host is hidden.
@@ -903,6 +951,41 @@ fn request_render_if_geometry_changed(state: &Rc<FilteredState>) {
     request_render(state);
 }
 
+/// Resolves the capture texture size for `render_frame`, or `None` when the
+/// drawable size is stale relative to a reactive `OutputSize` change (in which
+/// case the presenter is resized and the frame is deferred to the next drawable).
+fn resolve_frame_capture_size(
+    state: &FilteredState,
+    drawable_size: (u32, u32),
+) -> Option<(u32, u32)> {
+    match &state.input {
+        FilteredInput::Captured {
+            owner: ContentOwner::Leaf(_),
+            ..
+        } => {
+            let (input_w, input_h) = pixel_size(&state.view, state.current_scale.get());
+            if input_w == 0 || input_h == 0 {
+                return None;
+            }
+            let expected = resolved_output_size(state, input_w, input_h);
+            if drawable_size != expected {
+                if let Some(presenter) = state.presenter.borrow().as_ref() {
+                    presenter.set_drawable_size(cocoa_ui::metal_presenter::drawable_size(
+                        expected.0, expected.1,
+                    ));
+                }
+                return None;
+            }
+            Some((input_w, input_h))
+        }
+        FilteredInput::Captured {
+            owner: ContentOwner::Effect,
+            ..
+        }
+        | FilteredInput::Frozen { .. } => Some(drawable_size),
+    }
+}
+
 /// The link-issued frame: `frame` is the unique drawable lease — held
 /// across the hidden-content capture, the effect encode, the submission
 /// and its completion. Dropping it at any gate releases the lease without
@@ -945,6 +1028,11 @@ fn render_frame(state: &Rc<FilteredState>, frame: DrawableFrame) {
         return;
     }
     let (width, height) = frame.drawable_size();
+    let Some(capture_size) = resolve_frame_capture_size(state, (width, height)) else {
+        drop(frame);
+        update_link_demand(state);
+        return;
+    };
     state.needs_render.set(false);
     state.render_in_flight.set(true);
     // A frame in flight pauses the link: `deliver_update` returns early
@@ -966,7 +1054,7 @@ fn render_frame(state: &Rc<FilteredState>, frame: DrawableFrame) {
     let FilteredInput::Captured { capture, .. } = &state.input else {
         unreachable!("the frozen input returns above")
     };
-    let input = match ensure_capture_texture(state, &context, width, height) {
+    let input = match ensure_capture_texture(state, &context, capture_size.0, capture_size.1) {
         Ok(input) => input,
         Err(error) => {
             // The frame's lease releases unpresented and the view settles
@@ -1238,7 +1326,6 @@ fn encode_effects(
     output_texture: &wgpu::Texture,
     timing: EffectFrameTiming,
 ) -> (bool, wgpu::CommandEncoder) {
-    let (output_width, output_height) = (output_texture.width(), output_texture.height());
     let device = context.device();
     let queue = context.queue();
     let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1249,15 +1336,22 @@ fn encode_effects(
     let effects = effects
         .as_mut()
         .expect("FilteredView ready state is missing its effects");
+    let effect_count = effects.len();
     // An effect after the first renders the previous one's output:
-    // `effects.len() - 1` private intermediates chain the passes.
-    let intermediates: Vec<wgpu::Texture> = (0..effects.len().saturating_sub(1))
-        .map(|_| {
+    // `effects.len() - 1` private intermediates chain the passes, each sized
+    // by the preceding effect's `output_size` contract.
+    let mut stage_size = (input_texture.width().max(1), input_texture.height().max(1));
+    let intermediates: Vec<wgpu::Texture> = effects
+        .iter()
+        .take(effect_count.saturating_sub(1))
+        .map(|effect| {
+            let (next_w, next_h) = effect.output_size(stage_size.0, stage_size.1);
+            stage_size = (next_w.max(1), next_h.max(1));
             device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("FilteredView Intermediate"),
                 size: wgpu::Extent3d {
-                    width: output_width,
-                    height: output_height,
+                    width: stage_size.0,
+                    height: stage_size.1,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -1270,7 +1364,6 @@ fn encode_effects(
             })
         })
         .collect();
-    let effect_count = effects.len();
     for (index, effect) in effects.iter_mut().enumerate() {
         let last = index + 1 == effect_count;
         let input_source = if index == 0 {
@@ -1728,6 +1821,7 @@ fn spawn_setup(state: &Rc<FilteredState>) {
         slot.borrow_mut().replace(effects);
         setup_generation.set(Some(context.generation()));
         if let Some(state) = weak.get().upgrade() {
+            sync_drawable_size(&state);
             update_link_demand(&state);
         }
         fire_redraw();
@@ -1756,6 +1850,7 @@ fn redraw_callback_for(state: &Rc<FilteredState>) -> impl Fn() + Send + Sync + '
 
 /// `handleRendererRedraw` — the semantic redraw wake.
 fn handle_redraw(state: &Rc<FilteredState>) {
+    sync_drawable_size(state);
     request_render(state);
 }
 

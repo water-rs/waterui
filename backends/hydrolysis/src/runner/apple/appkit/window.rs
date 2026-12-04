@@ -728,6 +728,13 @@ impl AppKitHostWindow {
 
         let (shared, initial_max_fps, request_frame) = create_window_shared(mtm, &window, &view);
 
+        #[cfg(not(any(
+            feature = "text-field",
+            feature = "secure-field",
+            feature = "accessibility"
+        )))]
+        let _ = request_frame;
+
         #[cfg(any(feature = "text-field", feature = "secure-field"))]
         let ime = {
             let ime = ImeShared::new(view.text_input_notifier(), Rc::clone(&request_frame));

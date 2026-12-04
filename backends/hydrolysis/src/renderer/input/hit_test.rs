@@ -5268,7 +5268,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// engine-realized ([`LiveToggle`](crate::renderer::live_toggle::LiveToggle))
     /// from `control`, on its touch `target`: the same live binding
     /// [`Self::bind_live_chrome_target`] makes.
-    #[cfg(any(feature = "toggle", feature = "picker"))]
+    #[cfg(any(feature = "toggle", feature = "picker", feature = "list"))]
     pub(crate) fn bind_live_toggle_target(
         &mut self,
         key: InteractionKey,

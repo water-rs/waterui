@@ -1,6 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use askama::Template;
 use cargo_toml::Manifest as CargoManifest;
@@ -148,20 +148,38 @@ pub async fn render_preview_with_hydrolysis(
         .await;
     }
     let theme = request.theme;
+    let build_started = Instant::now();
     let (project, built) = build_preview_session(&request, None, false).await?;
-    let symbols = built.app_symbols().await?;
-    let (width, height) = effective_preview_frame(
-        &symbols,
-        request.source,
-        request.explicit_frame,
-        request.width,
-        request.height,
+    tracing::info!(
+        phase = "build",
+        elapsed_ms = build_started.elapsed().as_millis(),
+        "Hydrolysis preview phase"
+    );
+    let staging_started = Instant::now();
+    let ((), (width, height)) = futures_util::try_join!(
+        stage_hydrolysis_shared_runtime(&project, &built, request.platform),
+        async {
+            let symbols = built.app_symbols().await?;
+            let frame = effective_preview_frame(
+                &symbols,
+                request.source,
+                request.explicit_frame,
+                request.width,
+                request.height,
+            )?;
+            stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
+            eyre::Ok(frame)
+        },
     )?;
+    tracing::info!(
+        phase = "staging",
+        elapsed_ms = staging_started.elapsed().as_millis(),
+        "Hydrolysis preview phase"
+    );
     let mut request = request;
     request.width = width;
     request.height = height;
-    stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
-    stage_hydrolysis_shared_runtime(&project, &built, request.platform).await?;
+    let process_started = Instant::now();
     run_preview_binary(
         &project,
         built.executable()?,
@@ -169,7 +187,13 @@ pub async fn render_preview_with_hydrolysis(
         output_path,
         scenario,
     )
-    .await
+    .await?;
+    tracing::info!(
+        phase = "process",
+        elapsed_ms = process_started.elapsed().as_millis(),
+        "Hydrolysis preview phase"
+    );
+    Ok(())
 }
 
 /// Run a semantic preview test session via the managed Hydrolysis backend binary.

@@ -872,9 +872,13 @@ def profile(binary, tag, scene, repo, out, pause_at, warmup, icd=None, phases=No
     assert not [p for p in out.glob(prefix.name + '.*') if not p.name.endswith('.progress.log')], f'existing run: {prefix}'
     symbols = symbols_of(binary)
     roots = gpu_roots(symbols, tag)
-    # The joined geometry batch finishes before lower_content returns. With
-    # one pool worker its entire computation is below this worker root.
-    workers = tuple(s for s in symbols if s.endswith('22prepare_geometry_batch') and 'cherenkov_gpu' in s)
+    # The joined geometry and glyph batches finish before lower_content returns.
+    # With one pool worker their entire computation sits below these worker roots.
+    workers = tuple(
+        s for s in symbols
+        if s.endswith(('22prepare_geometry_batch', '19prepare_glyph_batch'))
+        and 'cherenkov_gpu' in s
+    )
     # Each profile owns its loader files; parallel scenes must not rewrite
     # a manifest while another process is loading it.
     layer_dir = out / (prefix.name + '.vk_layer')

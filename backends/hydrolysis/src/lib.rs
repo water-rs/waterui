@@ -149,7 +149,7 @@ pub const TARGET_FRAME_INTERVAL: Duration = Duration::from_nanos(8_333_333);
 pub use cherenkov::OutputAlpha;
 #[cfg(hydrolysis_gpu_painter)]
 pub use cherenkov_gpu::interop::OutputColor;
-pub use hydrolysis_style::{Style, draw, theme};
+pub use hydrolysis_style::{RuntimeStyle, Style, draw, theme};
 /// The W3C UI Events key vocabulary this backend speaks, re-exported so hosts
 /// that synthesize key events use the same version of it.
 pub use keyboard_types;

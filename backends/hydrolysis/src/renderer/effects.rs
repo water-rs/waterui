@@ -16,7 +16,9 @@
 //! write them.
 
 #[cfg(hydrolysis_gpu_painter)]
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::Arc;
+#[cfg(hydrolysis_gpu_painter)]
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 #[cfg(hydrolysis_gpu_painter)]
 use std::time::Duration;
 
@@ -98,6 +100,8 @@ pub struct FilteredRuntime {
         )
     )]
     filter: Option<FilterHandle>,
+    #[cfg(hydrolysis_gpu_painter)]
+    frozen_captured: Option<Arc<AtomicBool>>,
     _guards: ParamGuards,
 }
 
@@ -113,8 +117,34 @@ impl FilteredRuntime {
         Self {
             source: Some(effect),
             filter: None,
+            #[cfg(hydrolysis_gpu_painter)]
+            frozen_captured: None,
             _guards: guards,
         }
+    }
+
+    /// A runtime whose GPU effect captures its first rendered input texture
+    /// once and keeps that frozen snapshot for its entire lifetime (used by
+    /// removal pixel transitions).
+    #[cfg(hydrolysis_gpu_painter)]
+    pub(crate) fn new_frozen(effect: AnyEffect, guards: ParamGuards) -> (Self, Arc<AtomicBool>) {
+        let captured = Arc::new(AtomicBool::new(false));
+        (
+            Self {
+                source: Some(effect),
+                filter: None,
+                frozen_captured: Some(Arc::clone(&captured)),
+                _guards: guards,
+            },
+            captured,
+        )
+    }
+
+    /// Returns the frozen-capture readiness flag when this runtime freezes its
+    /// first GPU input frame.
+    #[cfg(hydrolysis_gpu_painter)]
+    pub(crate) const fn take_frozen_captured(&mut self) -> Option<Arc<AtomicBool>> {
+        self.frozen_captured.take()
     }
 
     /// The filter handle this mount installs on its wrapper layer.

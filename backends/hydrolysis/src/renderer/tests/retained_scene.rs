@@ -1488,11 +1488,21 @@ impl waterui_structural_transition::Transition for CaptureOnlyTransition {
     }
 }
 
-/// The removal event on a capture-requiring spec is reported where the
-/// ghost starts — the capture overlay is water-rs/waterui#1388 — and the
-/// removal runs without it.
+/// A capture-requiring transition whose `body` does not expand to a
+/// `FilteredView` chain over the empty content is rejected with a contract
+/// violation when its overlay initializes.
 #[test]
-#[cfg_attr(debug_assertions, should_panic(expected = "pixel-capture transitions"))]
+#[cfg_attr(
+    all(debug_assertions, waterui_feature = "effects", hydrolysis_gpu_painter),
+    should_panic(expected = "`FilteredView` chain over the empty content")
+)]
+#[cfg_attr(
+    all(
+        debug_assertions,
+        not(all(waterui_feature = "effects", hydrolysis_gpu_painter))
+    ),
+    should_panic(expected = "pixel-capture transitions")
+)]
 fn pixel_transition_on_a_collection_item_is_reported_and_runs_without_the_overlay() {
     let mut list: BindingList<SelfId<u64>> =
         BindingList::from(vec![SelfId::new(0), SelfId::new(1)]);
@@ -1586,6 +1596,260 @@ fn reduced_pixel_transition_runs_as_opacity() {
     assert!(
         settled_edge + 20 < resting_edge,
         "after the reduced removal completes the sibling must move up (rest {resting_edge}, settled {settled_edge})"
+    );
+}
+
+#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[derive(Clone, Copy)]
+struct InvertPixelTransition;
+
+#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+impl waterui_structural_transition::Transition for InvertPixelTransition {
+    fn captures_content(&self, _phase: waterui_structural_transition::TransitionPhase) -> bool {
+        true
+    }
+
+    fn body<V: waterui_core::View>(
+        &self,
+        content: V,
+        _transition_context: waterui_structural_transition::TransitionContext,
+    ) -> impl waterui_core::View {
+        use waterui_graphics::FilterViewExt as _;
+        content.invert()
+    }
+}
+
+/// A pixel-capture removal transition captures the outgoing subtree once on
+/// the GPU, renders through `FilteredView` in the window-level overlay while
+/// holding its slot, and ignores subsequent reactive mutations to the removed
+/// subtree until the transition completes.
+#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[test]
+fn pixel_transition_removal_freezes_capture_and_renders_in_overlay() {
+    let row0_color = Binding::container(Color::srgb(240, 20, 20));
+    let mut list: BindingList<SelfId<u64>> =
+        BindingList::from(vec![SelfId::new(0), SelfId::new(1)]);
+    let builder = {
+        let list = list.clone();
+        let row0_color = row0_color.clone();
+        AnyViewBuilder::<AnyView>::new(move || {
+            let row0_color = row0_color.clone();
+            AnyView::new(
+                VStack::for_each(list.clone(), move |id: SelfId<u64>| {
+                    let fill: AnyView = if *id == 0 {
+                        AnyView::new(().size(400.0, 50.0).background(row0_color.clone()))
+                    } else {
+                        AnyView::new(().size(400.0, 50.0).background(Color::srgb(20, 40, 240)))
+                    };
+                    fill.transition(InvertPixelTransition)
+                        .animation(Animation::linear(Duration::from_millis(1_000)))
+                })
+                .spacing(0.0),
+            )
+        })
+    };
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        test_environment(),
+        builder,
+        400,
+        640,
+        MinimalTestTheme::default(),
+    );
+    let start = Instant::now();
+    let before = runtime
+        .pump_at(true, start)
+        .into_snapshot()
+        .expect("initial frame must produce a snapshot");
+    let sibling = bottom_row_color(&before);
+    let resting_edge = top_edge(&before, sibling).expect("bottom row renders at rest");
+    let band_y = resting_edge.saturating_sub(25);
+    let initial = pixel_at(&before, 200, band_y);
+    assert!(
+        initial[0] > 200 && initial[1] < 60 && initial[2] < 60,
+        "row 0 starts bright red, got {initial:?}"
+    );
+
+    // Remove row 0 and pump until the async filter pipeline finishes setup and
+    // captures the frozen removal frame.
+    let _ = list.remove(0);
+    let mut now = start + Duration::from_millis(16);
+    let mut mid = runtime
+        .pump_at(true, now)
+        .into_snapshot()
+        .expect("removal event frame must produce a snapshot");
+    for _ in 0..40 {
+        if runtime.renderer().applied_filter_stats().0 > 0 {
+            break;
+        }
+        now += Duration::from_millis(16);
+        mid = runtime
+            .pump_at(true, now)
+            .into_snapshot()
+            .expect("filter warmup frame must produce a snapshot");
+    }
+    assert!(
+        runtime.renderer().applied_filter_stats().0 > 0,
+        "pixel removal overlay must encode its filter pass"
+    );
+    let mid_edge = top_edge(&mid, sibling).expect("bottom row stays placed during removal");
+    assert!(
+        mid_edge.abs_diff(resting_edge) <= 1,
+        "pixel removal ghost must keep its slot (rest {resting_edge}, mid {mid_edge})"
+    );
+    // Linear-light ColorInvert of srgb(240, 20, 20) encodes to ~[101, 254, 254, 255].
+    let inverted_red = pixel_at(&mid, 200, band_y);
+    assert!(
+        inverted_red[0] < 130 && inverted_red[1] > 220 && inverted_red[2] > 220,
+        "inverted red ghost must appear cyan in the overlay, got {inverted_red:?}"
+    );
+
+    // Mutate the removed row's color binding to bright green: a live capture
+    // would invert green to magenta (~[254, 101, 254, 255]), whereas a single
+    // frozen capture keeps the original inverted-red cyan snapshot.
+    row0_color.set(Color::srgb(20, 240, 20));
+    now += Duration::from_millis(100);
+    let after_mutate = runtime
+        .pump_at(true, now)
+        .into_snapshot()
+        .expect("post-mutation removal frame must produce a snapshot");
+    let still_frozen = pixel_at(&after_mutate, 200, band_y);
+    assert!(
+        still_frozen[0] < 130 && still_frozen[1] > 220 && still_frozen[2] > 220,
+        "frozen removal capture must ignore post-removal mutations, got {still_frozen:?}"
+    );
+
+    // After completion the ghost slot releases and the sibling moves up.
+    let settled = runtime
+        .pump_at(true, start + Duration::from_millis(1_600))
+        .into_snapshot()
+        .expect("settled frame must produce a snapshot");
+    let settled_edge = top_edge(&settled, sibling).expect("bottom row renders after removal");
+    assert!(
+        settled_edge + 20 < resting_edge,
+        "sibling must move up after pixel removal completes (rest {resting_edge}, settled {settled_edge})"
+    );
+}
+
+#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+struct RecordingOutputSizeEffect {
+    observed_outputs: std::sync::Arc<std::sync::Mutex<Vec<(u32, u32)>>>,
+}
+
+#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+impl waterui_graphics::backend::filtrate::Effect for RecordingOutputSizeEffect {
+    fn setup(
+        &mut self,
+        _ctx: &waterui_graphics::backend::filtrate::EffectContext<'_>,
+    ) -> impl core::future::Future<Output = waterui_graphics::backend::filtrate::EffectSetupResult>
+    {
+        core::future::ready(Ok(()))
+    }
+
+    fn encode_render(
+        &mut self,
+        _input: &waterui_graphics::backend::filtrate::EffectInput<'_>,
+        output: &waterui_graphics::backend::filtrate::EffectOutput<'_>,
+        encoder: &mut waterui_graphics::gpu::wgpu::CommandEncoder,
+    ) -> waterui_graphics::backend::filtrate::EffectRenderResult {
+        use waterui_graphics::gpu::wgpu;
+
+        self.observed_outputs
+            .lock()
+            .expect("observed outputs lock")
+            .push((output.texture().width(), output.texture().height()));
+        let view = output
+            .texture()
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("recording-output-size-clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLUE),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        Ok(false)
+    }
+
+    fn retained_memory(&self) -> waterui_graphics::backend::filtrate::RetainedMemory {
+        waterui_graphics::backend::filtrate::RetainedMemory::default()
+    }
+
+    fn trim(&mut self) {}
+}
+
+/// Updating a reactive `OutputSize` binding on a `FilteredView` updates the
+/// filter's GPU output texture size and redraws without rebuilding the subtree.
+#[cfg(all(waterui_feature = "effects", hydrolysis_gpu_painter))]
+#[test]
+fn filtered_view_reactive_output_size_updates_without_rebuilding_subtree() {
+    use std::sync::{Arc, Mutex};
+    use waterui_graphics::filter_view::{OutputSize, WithEffect};
+
+    let output_size = Binding::container(OutputSize::Scale(1.0));
+    let builds = Rc::new(Cell::new(0_usize));
+    let observed_outputs = Arc::new(Mutex::new(Vec::new()));
+    let builder = {
+        let output_size = output_size.clone();
+        let builds = Rc::clone(&builds);
+        let observed_outputs = Arc::clone(&observed_outputs);
+        AnyViewBuilder::<AnyView>::new(move || {
+            builds.set(builds.get() + 1);
+            let effect = RecordingOutputSizeEffect {
+                observed_outputs: Arc::clone(&observed_outputs),
+            };
+            AnyView::new(
+                WithEffect::new(
+                    ().size(120.0, 80.0).background(Color::srgb(220, 30, 30)),
+                    effect,
+                )
+                .output_size(output_size.clone()),
+            )
+        })
+    };
+    let mut runtime = HeadlessRuntime::new_for_tests(
+        test_environment(),
+        builder,
+        240,
+        160,
+        MinimalTestTheme::default(),
+    );
+    let _ = pump_until_filters_render(&mut runtime, 1);
+    assert_eq!(
+        builds.get(),
+        1,
+        "initial mount builds the filtered subtree once"
+    );
+    // `HeadlessRuntime::new_for_tests` renders at 2x scale, so a 120×80 logical
+    // subtree captures at 240×160 physical pixels under `OutputSize::Scale(1.0)`.
+    assert_eq!(
+        observed_outputs.lock().expect("lock").last().copied(),
+        Some((240, 160)),
+        "initial OutputSize::Scale(1.0) must render at physical input size (240, 160)"
+    );
+
+    output_size.set(OutputSize::Fixed {
+        width: 64,
+        height: 32,
+    });
+    let _ = pump_until_filters_render(&mut runtime, 1);
+    assert_eq!(
+        builds.get(),
+        1,
+        "changing reactive OutputSize must not rebuild the filtered subtree"
+    );
+    assert_eq!(
+        observed_outputs.lock().expect("lock").last().copied(),
+        Some((64, 32)),
+        "reactive OutputSize::Fixed must update the GPU output texture dimensions"
     );
 }
 

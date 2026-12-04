@@ -298,6 +298,7 @@ pub fn real_toolchain_host(home: impl AsRef<Path>) -> Host {
     Host::new(real.path_entries(), vars)
         .without_cargo_target_dir()
         .without_compile_wrapper()
+        .without_env("OUT_DIR")
         .with_home(home.as_ref())
         .with_cwd(home.as_ref().to_path_buf())
 }

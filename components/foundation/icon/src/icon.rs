@@ -264,9 +264,14 @@ mod tests {
     use core::any::TypeId;
 
     use waterui_core::backend::{Backend, ChildSlot, cast};
+    #[cfg(feature = "erased-dispatch")]
+    use waterui_core::backend::{DynBackend, ErasedPayload};
     use waterui_core::layout::LayoutDirection;
     use waterui_core::metadata::MetadataKey;
+    #[cfg(feature = "svg")]
     use waterui_core::plugin::Plugin;
+    #[cfg(feature = "erased-dispatch")]
+    use waterui_core::view::hook::{ComposeErased, ErasedHooks};
     use waterui_core::view::hook::{HookList, HookableView};
     use waterui_core::{
         AnyView, Binding, Computed, Environment, Metadata, NativeView, Signal as _, View,
@@ -276,7 +281,9 @@ mod tests {
     #[cfg(feature = "svg")]
     use waterui_svg::Svg;
 
-    use crate::{Icon, IconGlyph, IconSize};
+    #[cfg(feature = "svg")]
+    use crate::IconSize;
+    use crate::{Icon, IconGlyph};
 
     type StaticDispatch = Box<dyn FnOnce(&mut StaticOnlyBackend, &Environment)>;
 
@@ -287,8 +294,14 @@ mod tests {
 
     impl ChildSlot for RecordedSlot {
         fn from_view<V: View>(view: V) -> Self {
+            let mut view = Some(view);
+            let type_id = (&mut view as &mut dyn core::any::Any)
+                .downcast_mut::<Option<AnyView>>()
+                .and_then(|slot| slot.as_ref().map(AnyView::type_id))
+                .unwrap_or_else(TypeId::of::<V>);
+            let view = view.expect("type probe leaves view intact");
             Self {
-                type_id: TypeId::of::<V>(),
+                type_id,
                 dispatch: Box::new(move |backend, env| {
                     view.dispatch(backend, env, ());
                 }),
@@ -340,8 +353,14 @@ mod tests {
             (content.dispatch)(self, env);
         }
 
+        #[cfg(not(feature = "erased-dispatch"))]
         fn erased(&mut self, _view: AnyView, _env: &Environment, (): ()) {
             panic!("Icon must dispatch statically without AnyView erasure");
+        }
+
+        #[cfg(feature = "erased-dispatch")]
+        fn erased(&mut self, view: AnyView, env: &Environment, (): ()) {
+            let _ = view.dispatch_dyn(self, env, Box::new(()));
         }
 
         fn scoped<H: HookList, V: View>(&mut self, _hooks: H, view: V, env: &Environment, (): ()) {
@@ -350,6 +369,74 @@ mod tests {
 
         fn hookable<T: HookableView>(&mut self, view: T, env: &Environment, (): ()) {
             self.native(view, env, ());
+        }
+    }
+
+    #[cfg(feature = "erased-dispatch")]
+    impl DynBackend for StaticOnlyBackend {
+        fn native_dyn(
+            &mut self,
+            mut native: ErasedPayload<'_>,
+            _env: &Environment,
+            _cx: Box<dyn core::any::Any>,
+        ) -> Box<dyn core::any::Any> {
+            self.reached += 1;
+            if let Some(container) = native.take::<FixedContainer<Vec<AnyView>>>() {
+                let (_, children) = container.into_inner();
+                self.child_types
+                    .extend(children.iter().map(AnyView::type_id));
+            }
+            #[cfg(feature = "svg")]
+            if native.take::<Svg>().is_some() {
+                self.child_types.push(TypeId::of::<Svg>());
+            }
+            Box::new(())
+        }
+
+        fn metadata_dyn(
+            &mut self,
+            mut metadata: ErasedPayload<'_>,
+            env: &Environment,
+            _cx: Box<dyn core::any::Any>,
+        ) -> Box<dyn core::any::Any> {
+            self.reached += 1;
+            if let Some(Metadata { content, value }) = metadata.take::<Metadata<Scale, AnyView>>() {
+                self.scales.push((value.x().clone(), value.y().clone()));
+                self.erased(content, env, ());
+            }
+            Box::new(())
+        }
+
+        fn erased_dyn(
+            &mut self,
+            view: AnyView,
+            env: &Environment,
+            _cx: Box<dyn core::any::Any>,
+        ) -> Box<dyn core::any::Any> {
+            self.erased(view, env, ());
+            Box::new(())
+        }
+
+        fn scoped_dyn(
+            &mut self,
+            _hooks: ErasedHooks,
+            view: AnyView,
+            env: &Environment,
+            _cx: Box<dyn core::any::Any>,
+        ) -> Box<dyn core::any::Any> {
+            self.erased(view, env, ());
+            Box::new(())
+        }
+
+        fn hookable_dyn(
+            &mut self,
+            _view: ErasedPayload<'_>,
+            _compose: ComposeErased,
+            _env: &Environment,
+            _cx: Box<dyn core::any::Any>,
+        ) -> Box<dyn core::any::Any> {
+            self.reached += 1;
+            Box::new(())
         }
     }
 

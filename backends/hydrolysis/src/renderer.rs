@@ -158,11 +158,13 @@ use cherenkov_record::Paint;
 use executor_core::spawn_local;
 use nami::{Binding, Signal};
 use waterkit_clipboard::Clipboard;
+#[cfg(feature = "accessibility")]
+use waterui_accessibility::LiveRegion;
 use waterui_accessibility::{
     AccessibilityAdjustable, AccessibilityChildren, AccessibilityCustomActions,
     AccessibilityGeometry, AccessibilityHidden, AccessibilityHint, AccessibilityIdentifier,
     AccessibilityLabel, AccessibilityLiveRegion, AccessibilityRole, AccessibilityState,
-    AccessibilityStateSignal, AccessibilityValue, LiveRegion,
+    AccessibilityStateSignal, AccessibilityValue,
 };
 use waterui_animation::animation::Animation;
 #[cfg(feature = "navigation")]
@@ -275,11 +277,22 @@ const ROTATION_ANIMATION_KEY: usize = 0x0100_0004;
 const OFFSET_X_ANIMATION_KEY: usize = 0x0100_0005;
 const OFFSET_Y_ANIMATION_KEY: usize = 0x0100_0006;
 
+#[cfg(all(
+    feature = "accessibility",
+    any(
+        feature = "slider",
+        feature = "text-field",
+        feature = "secure-field",
+        feature = "date-picker",
+        feature = "color-picker",
+        hydrolysis_canvas
+    )
+))]
+pub use accessibility::strip_control_accessibility_env;
 #[cfg(feature = "accessibility")]
 pub use accessibility::{
     AccessibilityActionTarget, AccessibilityActivation, NodePlacement,
     ScopedAccessibilitySemantics, accessibility_container_child_environment,
-    strip_control_accessibility_env,
 };
 /// Environment for an internal label or accessory sub-view owned by a control
 /// that already emits its own accessibility node, stripping control-scoped
@@ -509,6 +522,8 @@ pub struct PresentationHosts<E: crate::text::TextEngine> {
     /// The `.dialog` modal layer's host.
     #[cfg(waterui_feature = "dialog")]
     pub(crate) dialog: NodeCore<E>,
+    /// The window-level pixel-transition overlay's host (`captures_content`).
+    pub(crate) pixel_transitions: NodeCore<E>,
 }
 
 impl<E: crate::text::TextEngine> PresentationHosts<E> {
@@ -525,6 +540,7 @@ impl<E: crate::text::TextEngine> PresentationHosts<E> {
         self.sheet.cell.unmount_subtree();
         #[cfg(waterui_feature = "dialog")]
         self.dialog.cell.unmount_subtree();
+        self.pixel_transitions.cell.unmount_subtree();
     }
 }
 
@@ -857,6 +873,9 @@ pub struct HydrolysisRenderer<E: crate::text::TextEngine> {
     mirror: Option<tests::mirror::MirrorWindow>,
     /// The node programs open while recording, innermost last (§C).
     program: Vec<mount::ProgramBuilder<E>>,
+    /// Active pixel-transition overlay roots collected during the tree flush
+    /// and linked into `presentation_hosts.pixel_transitions` above all clips.
+    pixel_transition_overlays: Vec<NodeCore<E>>,
     /// The engine's frame scheduling answer from the last presented frame.
     /// The pump follows it: `Next::Idle` means no animation is running and
     /// the display link may sleep.
@@ -1031,6 +1050,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
             sheet: host(),
             #[cfg(waterui_feature = "dialog")]
             dialog: host(),
+            pixel_transitions: host(),
         }
     }
 
@@ -1051,11 +1071,11 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let root_core = NodeCore::for_cell(&root);
         let cells = RefCell::new(vec![Rc::downgrade(&root)]);
         // The window's item space is pinned, not cursor-dealt: slot 0 is
-        // the root content's, slots 1..=5 the presentation hosts'
+        // the root content's, slots 1..=6 the presentation hosts'
         // (hosts rank above all content — their path compares greater),
         // and the cursor advances past them so a window-anchored
         // registration ranks above the fixed set as "registered last".
-        for _ in 0..5 {
+        for _ in 0..6 {
             let _ = window_placement.take_item();
         }
         let presentation_hosts = Self::build_presentation_hosts(
@@ -2324,7 +2344,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     pub(crate) fn mount_roots(
         &self,
     ) -> [Rc<NodeCell<E>>;
-        4 + cfg!(feature = "menu") as usize + cfg!(waterui_feature = "dialog") as usize] {
+        5 + cfg!(feature = "menu") as usize + cfg!(waterui_feature = "dialog") as usize] {
         let hosts = &self.core.presentation_hosts;
         [
             Rc::clone(&self.core.root_core.cell),
@@ -2335,6 +2355,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             Rc::clone(&hosts.sheet.cell),
             #[cfg(waterui_feature = "dialog")]
             Rc::clone(&hosts.dialog.cell),
+            Rc::clone(&hosts.pixel_transitions.cell),
         ]
     }
 
@@ -2403,6 +2424,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             #[cfg(all(test, hydrolysis_gpu_painter))]
             mirror: None,
             program: Vec::new(),
+            pixel_transition_overlays: Vec::new(),
             #[cfg(hydrolysis_cherenkov)]
             engine_next: None,
             #[cfg(any(feature = "text-field", feature = "secure-field"))]

@@ -101,6 +101,7 @@ chart = []
 barcode = []
 particle = []
 transition = []
+tokio = []
 all = [
     "avatar",
     "cpu-time",

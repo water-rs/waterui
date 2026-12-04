@@ -2,6 +2,7 @@
 name = "chromium-example"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 authors = ["Lexo Liu"]
 description = "Advanced Chromium and CDP example for WaterUI"
 license.workspace = true

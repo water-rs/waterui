@@ -480,18 +480,20 @@ impl Host {
             .fold(self.clone(), |host, key| host.without_env(key))
     }
 
-    /// A host whose environment carries no compiler wrapper: `RUSTC_WRAPPER`
-    /// and its config spelling `CARGO_BUILD_RUSTC_WRAPPER` are both removed.
+    /// A host whose environment disables compiler wrappers (`RUSTC_WRAPPER`
+    /// and its config spelling `CARGO_BUILD_RUSTC_WRAPPER` set to empty).
     ///
-    /// Test fixtures that redirect the home directory strip these too: the
-    /// developer's wrapper is configured for the real home, and sccache on
-    /// Windows panics resolving its config directory under a scratch
-    /// `USERPROFILE`, failing every `cargo` the fixture spawns
-    /// (water-rs/waterui#3124). The real CLI keeps honoring the wrapper.
+    /// Test fixtures that redirect the home directory must override both
+    /// keys to empty rather than simply unsetting them: `stow setup` and
+    /// user global Cargo configurations declare `[build] rustc-wrapper` in
+    /// `$CARGO_HOME/config.toml`, which an unset env var still honors even
+    /// when `HOME`/`USERPROFILE` points at a scratch directory (causing
+    /// `stow-rustc-wrapper` / `sccache` failures, water-rs/waterui#3124).
+    /// The real CLI keeps honoring the wrapper.
     #[must_use]
     pub fn without_compile_wrapper(&self) -> Self {
-        self.without_env("RUSTC_WRAPPER")
-            .without_env("CARGO_BUILD_RUSTC_WRAPPER")
+        self.with_env("RUSTC_WRAPPER", "")
+            .with_env("CARGO_BUILD_RUSTC_WRAPPER", "")
     }
 
     /// Every environment variable on this host, in map order.

@@ -467,11 +467,13 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
         {
             let controller =
                 crate::widgets::platform::webview::SelectedWebViewController::default();
-            let Some(opened) = open.open_with(&controller, env) else {
+            let Some((opened, guard)) =
+                crate::widgets::platform::webview::open_webview_with_ledger(open, &controller, env)
+            else {
                 return Self::build_empty(renderer, env);
             };
             let hosted = crate::widgets::platform::webview::hosted_from_handle(opened.handle());
-            Self::build_hosted_retained(hosted, env, renderer, opened.into_webview())
+            Self::build_hosted_retained(hosted, env, renderer, (opened.into_webview(), guard))
         }
         #[cfg(hydrolysis_android_system_webview)]
         {
@@ -480,11 +482,13 @@ impl<E: crate::text::TextEngine> RenderNode<E> {
 
             let stretch = waterui_core::NativeView::stretch_axis(&open);
             let controller = renderer.android_webview_controller();
-            let Some(opened) = open.open_with(&controller, env) else {
+            let Some((opened, guard)) =
+                crate::widgets::platform::webview::open_webview_with_ledger(open, &controller, env)
+            else {
                 return Self::build_empty(renderer, env);
             };
             let instance = AndroidSystemWebViewHandle::instance(opened.handle());
-            let owner: Rc<dyn core::any::Any> = Rc::new(opened.into_webview());
+            let owner: Rc<dyn core::any::Any> = Rc::new((opened.into_webview(), guard));
             let Some(state) = PlatformViewRenderState::from_instance(instance, owner, env) else {
                 return Self::build_empty(renderer, env);
             };

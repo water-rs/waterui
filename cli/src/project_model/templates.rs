@@ -15,6 +15,7 @@ use crate::framework::{
     APPLE_BACKEND, FRAMEWORK_MEMBERS, FrameworkMember, HYDROLYSIS, ResolvedFramework,
 };
 use crate::project::ResolvedWebViewBackend;
+use crate::project_model::facts::{Fact, Facts, Scope};
 
 use include_dir::{Dir, include_dir};
 use smol::fs;
@@ -3123,7 +3124,7 @@ mod tests {
         )
         .expect("hydrolysis outputs render with the glass theme");
 
-        for relative in ["src/main.rs", "src/lib.rs"] {
+        for relative in ["src/main.rs", "src/lib.rs", "src/mcp_runtime.rs"] {
             let source = outputs
                 .iter()
                 .find_map(|(path, content)| {
@@ -3135,7 +3136,7 @@ mod tests {
                 panic!("generated {relative} must parse: {error}\n{source}")
             });
             assert!(
-                source.contains("hydrolysis_glass::Glass::from_environment(&env)"),
+                source.contains("hydrolysis_glass::Glass::from_environment("),
                 "generated {relative} constructs the glass theme before moving env:\n{source}"
             );
             assert!(
@@ -3657,6 +3658,16 @@ mod tests {
         );
     }
 
+    fn test_facts(base_dir: &Path) -> crate::project_model::facts::Facts {
+        let root = base_dir.parent().unwrap_or(base_dir);
+        crate::project_model::facts::Facts::new(
+            &crate::toolchain::Host::current(),
+            root,
+            &root.join(".test-facts"),
+        )
+        .expect("construct test facts")
+    }
+
     #[test]
     fn apple_companion_scaffold_resolves_the_framework_from_the_build_cache_path() {
         let tempdir = tempdir().expect("temporary Apple companion scaffold dir");
@@ -3677,7 +3688,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -3929,7 +3940,7 @@ mod tests {
 
         let backend_dir = tempdir.path().join("backend");
         let tables = smol::block_on(crate::templates::hydrolysis::resolved_painter_tables(
-            &crate::toolchain::Host::current(),
+            &test_facts(&backend_dir),
             &backend_dir,
             &ctx,
             "waterui-test-hydrolysis",
@@ -3959,7 +3970,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -4019,7 +4030,7 @@ mod tests {
         ctx.embedded = true;
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -4119,6 +4130,12 @@ mod tests {
         // developer's real one.
         let host = crate::toolchain::Host::current()
             .with_env("CARGO_HOME", tempdir.path().join("cargo-home"));
+        let facts = crate::project_model::facts::Facts::new(
+            &host,
+            tempdir.path(),
+            &tempdir.path().join(".test-facts"),
+        )
+        .expect("construct probe facts");
         for (dir_name, version, features) in [
             ("apple-0.5.2", "0.5.2", vec!["map", "video"]),
             ("apple-0.6.0", "0.6.0", vec!["map", "video", "inspector"]),
@@ -4126,7 +4143,7 @@ mod tests {
             let (git_url, rev) = write_backend(dir_name, version, &features)?;
             let manifest = manifest_for(&git_url, &rev);
             let tables = smol::block_on(super::resolved_forward_tables(
-                &host,
+                &facts,
                 &manifest,
                 tempdir.path(),
                 &["waterui-apple"],
@@ -4151,7 +4168,7 @@ mod tests {
             "0000000000000000000000000000000000000000",
         );
         let error = smol::block_on(super::resolved_forward_tables(
-            &host,
+            &facts,
             &manifest,
             tempdir.path(),
             &["waterui-apple"],
@@ -4278,6 +4295,141 @@ mod tests {
         Ok(())
     }
 
+    fn backdate_tree(root: &Path) {
+        let past = filetime::FileTime::from_unix_time(1_700_000_000, 0);
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let _ = filetime::set_file_mtime(&path, past);
+                }
+            }
+        }
+    }
+
+    fn probe_cache_fixture_manifest() -> cargo_toml::Manifest<()> {
+        let mut manifest = cargo_toml::Manifest::<()>::default();
+        let mut package =
+            cargo_toml::Package::new("probe-cache-app".to_string(), super::cargo_semver("0.1.0"));
+        package.edition = cargo_toml::Inheritable::Set(cargo_toml::Edition::E2024);
+        manifest.package = Some(package);
+        manifest.dependencies.insert(
+            "useddep".to_string(),
+            cargo_toml::Dependency::Detailed(Box::new(cargo_toml::DependencyDetail {
+                path: Some("useddep".to_string()),
+                ..Default::default()
+            })),
+        );
+        manifest
+            .patch
+            .entry("crates-io".to_string())
+            .or_default()
+            .insert(
+                "unusedpatch".to_string(),
+                cargo_toml::Dependency::Detailed(Box::new(cargo_toml::DependencyDetail {
+                    path: Some("unusedpatch".to_string()),
+                    ..Default::default()
+                })),
+            );
+        manifest
+    }
+
+    #[test]
+    fn project_source_patches_reuses_settled_projection_and_invalidates_inputs()
+    -> std::io::Result<()> {
+        let tempdir = tempdir().expect("temporary probe cache fixture dir");
+        let project_root = tempdir.path().join("project");
+        let base_dir = tempdir.path().join("managed/apple");
+        let records = tempdir.path().join("facts");
+        let cargo_home = tempdir.path().join("cargo-home");
+        std::fs::create_dir_all(&project_root)?;
+        std::fs::create_dir_all(&base_dir)?;
+
+        write_fixture_crate(&base_dir.join("useddep"), "useddep", &[]);
+        write_fixture_crate(&base_dir.join("unusedpatch"), "unusedpatch", &[]);
+        std::fs::write(base_dir.join("Cargo.lock"), "# initial lock\nversion = 4\n")?;
+
+        let base_manifest = probe_cache_fixture_manifest();
+        backdate_tree(tempdir.path());
+
+        let live_host = crate::toolchain::Host::current()
+            .with_env("CARGO_HOME", &cargo_home)
+            .with_env("CARGO_NET_OFFLINE", "true");
+        let run_projection = || -> std::io::Result<cargo_toml::Manifest<()>> {
+            let facts =
+                crate::project_model::facts::Facts::new(&live_host, &project_root, &records)
+                    .expect("construct facts");
+            let mut manifest = base_manifest.clone();
+            smol::block_on(super::project_source_patches(
+                &facts,
+                &mut manifest,
+                &base_dir,
+            ))?;
+            Ok(manifest)
+        };
+
+        let first_manifest = run_projection()?;
+        assert!(
+            first_manifest.patch.is_empty(),
+            "unused path patch must be projected out on first resolve: {:?}",
+            first_manifest.patch
+        );
+
+        // A fresh Facts instance on the same inputs replays the recorded
+        // projection without creating a new probe directory under `base_dir/target`.
+        let target_dir = base_dir.join("target");
+        if target_dir.exists() {
+            std::fs::remove_dir_all(&target_dir)?;
+        }
+        let replay_manifest = run_projection()?;
+        assert_eq!(replay_manifest.patch, first_manifest.patch);
+        assert!(
+            !target_dir.exists(),
+            "replayed projection must not create a new probe directory under {}",
+            target_dir.display()
+        );
+
+        // Editing the managed Cargo.lock must invalidate the record and re-run the probe.
+        std::fs::write(base_dir.join("Cargo.lock"), "# edited lock\nversion = 4\n")?;
+        backdate_tree(&base_dir);
+        let _ = run_projection()?;
+        assert!(
+            target_dir.exists(),
+            "editing Cargo.lock must invalidate the cached projection and run the probe"
+        );
+
+        // Editing an unused patch target's Cargo.toml must also invalidate.
+        std::fs::remove_dir_all(&target_dir)?;
+        std::fs::write(
+            base_dir.join("unusedpatch/Cargo.toml"),
+            "[package]\nname = \"unusedpatch\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
+        )?;
+        backdate_tree(&base_dir.join("unusedpatch"));
+        let _ = run_projection()?;
+        assert!(
+            target_dir.exists(),
+            "editing a patch target manifest must invalidate the cached projection"
+        );
+
+        // Editing Cargo configuration in the project chain must also invalidate.
+        std::fs::remove_dir_all(&target_dir)?;
+        std::fs::create_dir_all(project_root.join(".cargo"))?;
+        std::fs::write(project_root.join(".cargo/config.toml"), "# config change\n")?;
+        backdate_tree(&project_root.join(".cargo"));
+        let _ = run_projection()?;
+        assert!(
+            target_dir.exists(),
+            "adding .cargo/config.toml must invalidate the cached projection"
+        );
+        Ok(())
+    }
+
     /// The manifest the probe-preparation test isolates — the same
     /// dependency shapes as the liveness fixture plus every product and a
     /// `patch` row.
@@ -4370,11 +4522,8 @@ mod tests {
         let manifest = probe_isolation_manifest();
         let original = manifest.clone();
 
-        let probe = smol::block_on(super::prepare_generated_probe(
-            &manifest,
-            &base_dir,
-            &["optdep"],
-        ))?;
+        let (_, probe_toml) = super::prepare_probe_manifest(&manifest, &base_dir, &["optdep"])?;
+        let probe = smol::block_on(super::write_generated_probe(&probe_toml, &base_dir))?;
         let probe_manifest: cargo_toml::Manifest<()> =
             toml::from_str(&std::fs::read_to_string(probe.path().join("Cargo.toml"))?)
                 .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
@@ -4506,7 +4655,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -4554,7 +4703,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -4622,7 +4771,7 @@ mod tests {
         )));
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "chromium-apple",
@@ -4771,7 +4920,7 @@ mod tests {
         .with_apple_pieces(false);
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -4992,6 +5141,181 @@ mod tests {
         );
     }
 
+    /// An earlier `cargo metadata` run under a narrower feature set (or an
+    /// older generated `Cargo.toml`) prunes inactive packages — such as
+    /// `hyper-util`, `rustls-platform-verifier`, or `xcb` — from the managed
+    /// `Cargo.lock`. Changing the feature selection or managed manifest must
+    /// invalidate the seed stamp and restore those canonical `Water.lock` pins
+    /// so Cargo never drifts off the channel lock, while repeating the same
+    /// inputs still leaves the lockfile untouched (#1648).
+    #[test]
+    fn changed_features_or_managed_manifest_reseed_pruned_canonical_packages() {
+        let tempdir = tempdir().expect("temporary companion seed dir");
+        let checkout_dir = tempdir.path().join("checkout");
+        let project_lock = tempdir.path().join("Cargo.lock");
+        let managed_dir = tempdir.path().join("managed_backends/hydrolysis");
+        std::fs::create_dir_all(&checkout_dir).expect("checkout dir");
+        std::fs::create_dir_all(&managed_dir).expect("managed dir");
+
+        let extra_canonical_packages = "\
+\n[[package]]
+name = \"hyper-util\"
+version = \"0.1.20\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+
+[[package]]
+name = \"rustls-platform-verifier\"
+version = \"0.7.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+
+[[package]]
+name = \"xcb\"
+version = \"1.7.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+";
+        write_local_checkout(&checkout_dir).expect("write local checkout");
+        let existing_lock = std::fs::read_to_string(checkout_dir.join("Cargo.lock"))
+            .expect("read local checkout Cargo.lock");
+        std::fs::write(
+            checkout_dir.join("Cargo.lock"),
+            format!("{existing_lock}{extra_canonical_packages}"),
+        )
+        .expect("checkout Cargo.lock");
+        std::fs::write(
+            &project_lock,
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("project Cargo.lock");
+        std::fs::write(
+            managed_dir.join("Cargo.toml"),
+            "[package]\nname = \"managed\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("managed Cargo.toml");
+
+        let framework = smol::block_on(ResolvedFramework::for_local_checkout(
+            &crate::toolchain::Host::current(),
+            &checkout_dir,
+        ))
+        .expect("resolve local checkout framework");
+        let canonical = smol::block_on(framework.canonical_lock(tempdir.path()))
+            .expect("canonical lock loads")
+            .expect("local checkout supplies canonical lock");
+
+        let seed = |features: &[String]| {
+            smol::block_on(crate::templates::seed_lockfile_for_features(
+                &managed_dir,
+                &project_lock,
+                Some(&canonical),
+                features,
+            ))
+            .expect("seed managed lockfile");
+        };
+        let managed_lock = managed_dir.join("Cargo.lock");
+        let lock_names = || -> BTreeSet<String> {
+            let lock: cargo_lock::Lockfile = std::fs::read_to_string(&managed_lock)
+                .expect("read managed lock")
+                .parse()
+                .expect("parse managed lock");
+            lock.packages
+                .into_iter()
+                .map(|p| p.name.as_str().to_owned())
+                .collect()
+        };
+
+        // Initial seed with no extra features writes all canonical pins.
+        seed(&[]);
+
+        // Simulate Cargo pruning inactive feature packages out of managed Cargo.lock.
+        let pruned = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        std::fs::write(&managed_lock, pruned).expect("write pruned lock");
+
+        // Enabling `video` changes the feature selection and restores the pruned canonical pins.
+        let video_features = vec!["video".to_owned()];
+        seed(&video_features);
+        let names = lock_names();
+        for expected in ["hyper-util", "rustls-platform-verifier", "xcb"] {
+            assert!(
+                names.contains(expected),
+                "{expected} missing from {names:?}"
+            );
+        }
+
+        // Repeating the exact same feature set writes nothing over the pruned lock.
+        std::fs::write(&managed_lock, pruned).expect("write pruned lock again");
+        seed(&video_features);
+        assert_eq!(
+            std::fs::read_to_string(&managed_lock).expect("lock stays pruned"),
+            pruned
+        );
+
+        // Updating managed Cargo.toml invalidates the stamp and restores canonical pins again.
+        std::fs::write(
+            managed_dir.join("Cargo.toml"),
+            "[package]\nname = \"managed\"\nversion = \"0.1.0\"\n[features]\nvideo = []\n",
+        )
+        .expect("update managed Cargo.toml");
+        seed(&video_features);
+        assert!(lock_names().contains("hyper-util"));
+    }
+
+    #[test]
+    fn scaffold_seed_lockfile_preserves_feature_qualified_stamp() {
+        let tempdir = tempfile::tempdir().expect("tempdir");
+        let managed_dir = tempdir.path().join("managed");
+        let project_lock = tempdir.path().join("project.lock");
+        std::fs::create_dir_all(&managed_dir).expect("managed dir");
+        std::fs::write(
+            &project_lock,
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("project Cargo.lock");
+        std::fs::write(
+            managed_dir.join("Cargo.toml"),
+            "[package]\nname = \"managed\"\nversion = \"0.1.0\"\n[features]\ngpu = []\ndev = []\n",
+        )
+        .expect("managed Cargo.toml");
+
+        let features = vec!["gpu".to_owned(), "dev".to_owned()];
+        smol::block_on(crate::templates::seed_lockfile_for_features(
+            &managed_dir,
+            &project_lock,
+            None,
+            &features,
+        ))
+        .expect("initial feature-qualified seed");
+
+        // Simulate Cargo rewriting `Cargo.lock` in its own layout.
+        let managed_lock = managed_dir.join("Cargo.lock");
+        let cargo_layout = "# This file is automatically @generated by Cargo.\nversion = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        std::fs::write(&managed_lock, cargo_layout).expect("write Cargo layout");
+
+        // Unqualified scaffold seeding must leave both `Cargo.lock` and the
+        // feature-qualified stamp intact so repeat runs never ping-pong.
+        smol::block_on(crate::templates::seed_lockfile(
+            &managed_dir,
+            &project_lock,
+            None,
+        ))
+        .expect("scaffold seed");
+        assert_eq!(
+            std::fs::read_to_string(&managed_lock).expect("lock after scaffold"),
+            cargo_layout
+        );
+
+        // Repeat build with the same feature set also writes nothing.
+        smol::block_on(crate::templates::seed_lockfile_for_features(
+            &managed_dir,
+            &project_lock,
+            None,
+            &features,
+        ))
+        .expect("repeat feature-qualified seed");
+        assert_eq!(
+            std::fs::read_to_string(&managed_lock).expect("lock after repeat build"),
+            cargo_layout
+        );
+    }
+
     /// A post-seed failure restores the `Cargo.lock`/`Cargo.lock.seed` pair
     /// to the bytes the run found — the stamp included. Restoring the lock
     /// alone would leave the stamp claiming the failed run's inputs already
@@ -5164,7 +5488,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -5221,7 +5545,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -5254,7 +5578,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -5294,7 +5618,7 @@ mod tests {
         );
 
         smol::block_on(crate::templates::apple_companion::scaffold(
-            &crate::toolchain::Host::current(),
+            &test_facts(&companion_dir),
             &companion_dir,
             &ctx,
             "app-apple",
@@ -6305,12 +6629,12 @@ async fn write_generated_cargo_toml(base_dir: &Path, toml_string: String) -> io:
 /// probe that learns the resolved tables runs on the manifest being
 /// written, so every dependency and patch must already be in place.
 async fn configure_capability_forwards(
-    host: &crate::toolchain::Host,
+    facts: &Facts,
     manifest: &mut cargo_toml::Manifest<()>,
     base_dir: &Path,
 ) -> io::Result<()> {
     let tables = Box::pin(resolved_forward_tables(
-        host,
+        facts,
         manifest,
         base_dir,
         &forward_targets(manifest),
@@ -6341,7 +6665,7 @@ async fn configure_capability_forwards(
 /// resolved feature tables runs on the manifest being written, so every
 /// dependency and patch must already be in place.
 async fn configure_apple_target_tables(
-    host: &crate::toolchain::Host,
+    facts: &Facts,
     manifest: &mut cargo_toml::Manifest<()>,
     ctx: &TemplateContext,
     base_dir: &Path,
@@ -6444,13 +6768,22 @@ async fn configure_apple_target_tables(
         smol::unblock(move || generated_crate_patches(&ctx)).await?
     };
 
-    configure_capability_forwards(host, manifest, base_dir).await?;
+    configure_capability_forwards(facts, manifest, base_dir).await?;
 
     // The resolved graph decides which source patches Cargo will actually
     // apply — a row whose target never enters it is the `patch ... was
     // not used` warning, so the manifest writes only the rows an
     // all-features resolve of itself selects.
-    project_source_patches(host, manifest, base_dir).await
+    project_source_patches(facts, manifest, base_dir).await
+}
+
+/// Wrapper serializing a [`cargo_toml::PatchSet`] under its TOML `[patch]`
+/// table shape so [`ProjectedSourcePatches`] persists exact patch entries
+/// without JSON/TOML representation drift.
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
+struct PatchSetDocument {
+    #[serde(default)]
+    patch: cargo_toml::PatchSet,
 }
 
 /// Replaces `manifest`'s patch tables with the rows a full resolve of the
@@ -6458,11 +6791,15 @@ async fn configure_apple_target_tables(
 /// about. Skipped entirely when the merged set has no `path`/`git` rows
 /// to project.
 ///
+/// Reused through [`Facts`] while the generated manifest, managed lockfile,
+/// dependency and patch manifests, Cargo configuration chain and toolchain
+/// remain unchanged.
+///
 /// # Errors
 ///
 /// The probe resolve and the selection must succeed.
 async fn project_source_patches(
-    host: &crate::toolchain::Host,
+    facts: &Facts,
     manifest: &mut cargo_toml::Manifest<()>,
     base_dir: &Path,
 ) -> io::Result<()> {
@@ -6480,18 +6817,27 @@ async fn project_source_patches(
     if !has_source_rows {
         return Ok(());
     }
-    let probe = resolve_generated_probe(
-        host,
-        manifest,
-        base_dir,
-        &[],
-        cargo_metadata::CargoOpt::AllFeatures,
-    )
-    .await?;
-    let projected =
-        crate::patch_tables::resolved_source_patches(&manifest.patch, &probe.metadata, base_dir)
-            .await?;
-    manifest.patch = projected;
+    let (probe_manifest, probe_manifest_toml) = prepare_probe_manifest(manifest, base_dir, &[])?;
+    let patches_toml = toml::to_string(&PatchSetDocument {
+        patch: manifest.patch.clone(),
+    })
+    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    let fact = ProjectedSourcePatches {
+        question: ProjectedSourcePatchesQuestion {
+            manifest_dir: base_dir.to_path_buf(),
+            probe_manifest_toml,
+            patches_toml,
+        },
+        probe_manifest,
+        patches: manifest.patch.clone(),
+    };
+    let projected_toml = facts
+        .answer(&fact)
+        .await
+        .map_err(|error| io::Error::other(format!("{error:#}")))?;
+    let projected: PatchSetDocument = toml::from_str(projected_toml.as_str())
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    manifest.patch = projected.patch;
     Ok(())
 }
 
@@ -6827,12 +7173,12 @@ pub mod hydrolysis {
     ///
     /// Returns an error if file operations fail.
     pub async fn scaffold(
-        host: &crate::toolchain::Host,
+        facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
     ) -> io::Result<()> {
-        let tables = resolved_painter_tables(host, base_dir, ctx, package_name).await?;
+        let tables = resolved_painter_tables(facts, base_dir, ctx, package_name).await?;
         generate_cargo_toml(base_dir, ctx, package_name, &tables).await?;
         scaffold_dir(
             TemplateNamespace::Hydrolysis,
@@ -6884,7 +7230,7 @@ pub mod hydrolysis {
     /// Returns an error when a dependency's manifest cannot be read or the
     /// probe resolution fails; there is no fallback table.
     pub async fn resolved_painter_tables(
-        host: &crate::toolchain::Host,
+        facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
@@ -6902,7 +7248,7 @@ pub mod hydrolysis {
         let manifest = toml::from_str::<cargo_toml::Manifest<()>>(&rendered)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         Box::pin(super::resolved_forward_tables(
-            host,
+            facts,
             &manifest,
             base_dir,
             &["waterui", "hydrolysis"],
@@ -8141,7 +8487,7 @@ pub const LOCKFILE_SEED: &str = "Cargo.lock.seed";
 /// way the project lock is: a CLI whose rules differ must re-seed once
 /// rather than trust a stamp an older merge wrote. Bump this when the
 /// merge — or the stamp's own layout — changes.
-const LOCKFILE_SEED_FORMAT: u32 = 3;
+const LOCKFILE_SEED_FORMAT: u32 = 4;
 
 /// Seed a managed crate's `Cargo.lock` from the application's lockfile.
 ///
@@ -8180,6 +8526,38 @@ pub async fn seed_lockfile(
     project_lockfile: &Path,
     canonical: Option<&crate::framework::CanonicalLock<'_>>,
 ) -> io::Result<()> {
+    seed_lockfile_inner(base_dir, project_lockfile, canonical, None).await
+}
+
+/// Seed a managed crate's `Cargo.lock` for a specific `features` selection.
+///
+/// The stamp records the managed crate's own `Cargo.toml` digest and the
+/// sorted feature selection alongside the project and canonical locks: an
+/// earlier `cargo metadata` pass under a narrower feature set (or an earlier
+/// scaffold manifest) prunes inactive packages — such as `hyper-util`,
+/// `rustls-platform-verifier`, or `xcb` — out of the managed `Cargo.lock`.
+/// Recording both in the stamp ensures a subsequent build that enables more
+/// features or updates the manifest re-seeds those canonical pins before Cargo
+/// resolves, while an unchanged repeat run still writes nothing (#2073, #1648).
+///
+/// # Errors
+///
+/// Returns an error when the lockfiles or managed manifest cannot be read or written.
+pub async fn seed_lockfile_for_features(
+    base_dir: &Path,
+    project_lockfile: &Path,
+    canonical: Option<&crate::framework::CanonicalLock<'_>>,
+    features: &[String],
+) -> io::Result<()> {
+    seed_lockfile_inner(base_dir, project_lockfile, canonical, Some(features)).await
+}
+
+async fn seed_lockfile_inner(
+    base_dir: &Path,
+    project_lockfile: &Path,
+    canonical: Option<&crate::framework::CanonicalLock<'_>>,
+    features: Option<&[String]>,
+) -> io::Result<()> {
     let seed = match fs::read(project_lockfile).await {
         Ok(seed) => seed,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -8201,11 +8579,26 @@ pub async fn seed_lockfile(
         Err(error) => return Err(error),
     };
 
+    let managed_manifest = match fs::read(base_dir.join("Cargo.toml")).await {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
     let seed_copy = base_dir.join(LOCKFILE_SEED);
     let managed_lockfile = base_dir.join("Cargo.lock");
-    let stamp = seed_stamp(&seed, canonical);
+    let base_prefix = seed_stamp_base(&seed, canonical, managed_manifest.as_deref());
+    let stamp = seed_stamp_with_features(&base_prefix, features.unwrap_or(&[]));
     let seeded_from = match fs::read(&seed_copy).await {
-        Ok(previous) => previous == stamp,
+        Ok(previous) => match features {
+            // Unqualified scaffold seeding (`seed_lockfile`) only ensures the
+            // lock matches the current project lock, canonical lock, and
+            // managed manifest. It must not clobber a feature-qualified stamp
+            // recorded by a build, or alternating scaffold and build calls
+            // rewrite `Cargo.lock` twice on every repeat invocation.
+            None => previous.starts_with(&base_prefix),
+            Some(_) => previous == stamp,
+        },
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
     };
@@ -8297,10 +8690,13 @@ async fn restore_seeded_file(path: &Path, previous: Option<&[u8]>) -> io::Result
 /// and the canonical lock's checksum, so the stamp still parses as the
 /// lockfile it copies. A changed project lock, canonical checksum or merge
 /// format fails the byte comparison and re-seeds.
-fn seed_stamp(
+fn seed_stamp_base(
     project_lock: &[u8],
     canonical: Option<&crate::framework::CanonicalLock<'_>>,
+    managed_manifest: Option<&[u8]>,
 ) -> Vec<u8> {
+    use sha2::Digest as _;
+
     let mut stamp = project_lock.to_vec();
     if !stamp.ends_with(b"\n") {
         stamp.push(b'\n');
@@ -8311,6 +8707,29 @@ fn seed_stamp(
         Some(canonical) => stamp.extend_from_slice(canonical.digest().as_bytes()),
         None => stamp.extend_from_slice(b"none"),
     }
+    stamp.push(b'\n');
+    stamp.extend_from_slice(b"# managed-manifest: ");
+    match managed_manifest {
+        Some(bytes) => {
+            let digest = hex::encode(sha2::Sha256::digest(bytes));
+            stamp.extend_from_slice(digest.as_bytes());
+        }
+        None => stamp.extend_from_slice(b"none"),
+    }
+    stamp.push(b'\n');
+    stamp
+}
+
+fn seed_stamp_with_features(base_prefix: &[u8], features: &[String]) -> Vec<u8> {
+    let mut stamp = base_prefix.to_vec();
+    let normalized_features: BTreeSet<&str> = features
+        .iter()
+        .map(String::as_str)
+        .filter(|feature| !feature.is_empty())
+        .collect();
+    stamp.extend_from_slice(b"# features: ");
+    let joined: Vec<&str> = normalized_features.into_iter().collect();
+    stamp.extend_from_slice(joined.join(",").as_bytes());
     stamp.push(b'\n');
     stamp
 }
@@ -8753,7 +9172,7 @@ pub fn collapse_dotdot(path: &Path) -> PathBuf {
 /// graph. Emitting the forwards unfiltered would break resolution against
 /// packages that lack the feature, so there is no fallback table.
 async fn resolved_forward_tables(
-    host: &crate::toolchain::Host,
+    facts: &Facts,
     manifest: &cargo_toml::Manifest<()>,
     manifest_dir: &Path,
     targets: &[&str],
@@ -8805,7 +9224,7 @@ async fn resolved_forward_tables(
         return Ok(tables);
     }
     let probed = Box::pin(probe_forward_tables(
-        host,
+        facts,
         manifest,
         manifest_dir,
         &unresolved,
@@ -8883,60 +9302,15 @@ fn absolutize_probe_paths(
     }
 }
 
-/// Resolves a generated manifest's dependency graph in an owned probe
-/// copy — a temporary crate inside `manifest_dir`'s `target` directory
-/// (never `/tmp`) declaring a stub library, the caller's feature
-/// selection, and a copy of the managed `Cargo.lock` seed when one is
-/// already in place. The input's feature table is used as given — the
-/// forward caller clears its copy first, the patch-projection caller
-/// passes the final manifest verbatim.
-///
-/// # Errors
-///
-/// The probe directory, manifest, stub, or `cargo metadata` run must
-/// succeed.
-async fn resolve_generated_probe(
-    host: &crate::toolchain::Host,
+/// Builds the isolated probe manifest and its canonical TOML rendering —
+/// the manifest clone with its own `[workspace]`, a stub library and no other
+/// products, every relative `path` absolutized against `manifest_dir`, and
+/// each `unresolved` target held non-optional.
+fn prepare_probe_manifest(
     manifest: &cargo_toml::Manifest<()>,
     manifest_dir: &Path,
     unresolved: &[&str],
-    features: cargo_metadata::CargoOpt,
-) -> io::Result<GeneratedProbe> {
-    let probe_dir = prepare_generated_probe(manifest, manifest_dir, unresolved).await?;
-    let manifest_path = probe_dir.path().join("Cargo.toml");
-    let mut command = cargo_metadata::MetadataCommand::new();
-    command.manifest_path(&manifest_path);
-    command.current_dir(manifest_dir);
-    command.features(features);
-    let metadata = host.cargo_metadata(&command).await.map_err(|error| {
-        io::Error::other(format!(
-            "cannot resolve the dependency graph of the generated manifest at {} \
-             (probe {}): {error}",
-            manifest_dir.join("Cargo.toml").display(),
-            manifest_path.display(),
-        ))
-    })?;
-    Ok(GeneratedProbe {
-        metadata,
-        _directory: probe_dir,
-    })
-}
-
-/// Writes the isolated probe crate [`resolve_generated_probe`] resolves —
-/// the manifest clone with its own workspace, a stub library and no other
-/// products, every relative path absolutized — and copies the managed
-/// `Cargo.lock` seed into it when one exists. The returned directory
-/// keeps the probe manifest on disk until the caller drops it.
-///
-/// # Errors
-///
-/// The probe directory, lock copy, manifest write, or stub write must
-/// succeed.
-async fn prepare_generated_probe(
-    manifest: &cargo_toml::Manifest<()>,
-    manifest_dir: &Path,
-    unresolved: &[&str],
-) -> io::Result<tempfile::TempDir> {
+) -> io::Result<(cargo_toml::Manifest<()>, String)> {
     let mut probe = manifest.clone();
     probe.workspace = Some(cargo_toml::Workspace::default());
     // The probe resolves before the template sources land, so it declares
@@ -8952,7 +9326,152 @@ async fn prepare_generated_probe(
     probe.bench.clear();
     probe.example.clear();
     absolutize_probe_paths(&mut probe, manifest_dir, unresolved);
+    let toml_string = toml::to_string_pretty(&probe)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    Ok((probe, toml_string))
+}
 
+/// Every manifest behind a `path` dependency or `[patch]` entry declared by
+/// `probe` (whose paths are already absolutized). Including even currently
+/// unused path patches ensures an edit that makes one newly match invalidates
+/// any cached probe projection.
+fn probe_declared_manifests(probe: &cargo_toml::Manifest<()>) -> Vec<PathBuf> {
+    let mut manifests = Vec::new();
+    let mut push_dep = |dependency: &cargo_toml::Dependency| {
+        if let cargo_toml::Dependency::Detailed(detail) = dependency
+            && let Some(path) = detail.path.as_deref()
+        {
+            manifests.push(PathBuf::from(path).join("Cargo.toml"));
+        }
+    };
+    for dependency in probe
+        .dependencies
+        .values()
+        .chain(probe.dev_dependencies.values())
+        .chain(probe.build_dependencies.values())
+        .chain(probe.target.values().flat_map(|target| {
+            target
+                .dependencies
+                .values()
+                .chain(target.dev_dependencies.values())
+                .chain(target.build_dependencies.values())
+        }))
+    {
+        push_dep(dependency);
+    }
+    for table in probe.patch.values() {
+        for dependency in table.values() {
+            push_dep(dependency);
+        }
+    }
+    manifests
+}
+
+/// Reports every filesystem, Cargo configuration and toolchain input that a
+/// generated-manifest probe depends on, excluding the ephemeral temporary
+/// probe directory (whose manifest text is already part of the fact's
+/// question).
+fn record_probe_inputs(
+    scope: &Scope<'_>,
+    manifest_dir: &Path,
+    probe_manifest: &cargo_toml::Manifest<()>,
+    probe: &GeneratedProbe,
+) {
+    scope.toolchain(manifest_dir);
+    scope.file(&manifest_dir.join("Cargo.lock"));
+    scope.manifests(probe_declared_manifests(probe_manifest));
+    let probe_dir = probe.directory();
+    let canonical_probe_dir = dunce::canonicalize(probe_dir).ok();
+    let is_probe_path = |path: &Path| {
+        path.starts_with(probe_dir)
+            || canonical_probe_dir
+                .as_deref()
+                .is_some_and(|canon| path.starts_with(canon))
+    };
+    for package in probe
+        .metadata
+        .packages
+        .iter()
+        .filter(|package| package.source.is_none())
+    {
+        let manifest_path = package.manifest_path.as_std_path();
+        if !is_probe_path(manifest_path) {
+            scope.manifests(std::iter::once(manifest_path.to_path_buf()));
+        }
+        scope.manifests(
+            package
+                .dependencies
+                .iter()
+                .filter_map(|dependency| dependency.path.as_ref())
+                .map(|path| path.as_std_path().join("Cargo.toml"))
+                .filter(|path| !is_probe_path(path)),
+        );
+    }
+}
+
+/// Resolves a generated manifest's dependency graph in an owned probe
+/// copy — a temporary crate inside `manifest_dir`'s `target` directory
+/// (never `/tmp`) declaring a stub library, the caller's feature
+/// selection, and a copy of the managed `Cargo.lock` seed when one is
+/// already in place. The input's feature table is used as given — the
+/// forward caller clears its copy first, the patch-projection caller
+/// passes the final manifest verbatim.
+///
+/// # Errors
+///
+/// The probe directory, manifest, stub, or `cargo metadata` run must
+/// succeed.
+#[cfg(test)]
+async fn resolve_generated_probe(
+    host: &crate::toolchain::Host,
+    manifest: &cargo_toml::Manifest<()>,
+    manifest_dir: &Path,
+    unresolved: &[&str],
+    features: cargo_metadata::CargoOpt,
+) -> io::Result<GeneratedProbe> {
+    let (_, probe_toml) = prepare_probe_manifest(manifest, manifest_dir, unresolved)?;
+    resolve_prepared_probe(host, &probe_toml, manifest_dir, features).await
+}
+
+async fn resolve_prepared_probe(
+    host: &crate::toolchain::Host,
+    probe_toml: &str,
+    manifest_dir: &Path,
+    features: cargo_metadata::CargoOpt,
+) -> io::Result<GeneratedProbe> {
+    let probe_dir = write_generated_probe(probe_toml, manifest_dir).await?;
+    let manifest_path = probe_dir.path().join("Cargo.toml");
+    let mut command = cargo_metadata::MetadataCommand::new();
+    command.manifest_path(&manifest_path);
+    command.current_dir(manifest_dir);
+    command.features(features);
+    let metadata = host.cargo_metadata(&command).await.map_err(|error| {
+        io::Error::other(format!(
+            "cannot resolve the dependency graph of the generated manifest at {} \
+             (probe {}): {error}",
+            manifest_dir.join("Cargo.toml").display(),
+            manifest_path.display(),
+        ))
+    })?;
+    Ok(GeneratedProbe {
+        metadata,
+        directory: probe_dir,
+    })
+}
+
+/// Writes the isolated probe crate [`resolve_prepared_probe`] resolves and
+/// copies the managed `Cargo.lock` seed into it when one exists. The
+/// returned directory keeps the probe manifest on disk until the caller
+/// drops it.
+///
+/// # Errors
+///
+/// The probe directory, lock copy, manifest write, or stub write must
+/// succeed.
+async fn write_generated_probe(
+    probe_toml: &str,
+    manifest_dir: &Path,
+) -> io::Result<tempfile::TempDir> {
     let probe_root = manifest_dir.join("target");
     fs::create_dir_all(&probe_root).await?;
     let probe_dir = smol::unblock(move || tempfile::tempdir_in(&probe_root)).await?;
@@ -8966,13 +9485,142 @@ async fn prepare_generated_probe(
         _ => {}
     }
     let manifest_path = probe_dir.path().join("Cargo.toml");
-    let toml_string = toml::to_string_pretty(&probe)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     fs::create_dir_all(probe_dir.path().join("src")).await?;
-    let write_manifest = fs::write(&manifest_path, toml_string.as_bytes());
+    let write_manifest = fs::write(&manifest_path, probe_toml.as_bytes());
     let write_stub = fs::write(probe_dir.path().join("src/lib.rs"), "// probe target\n");
     smol::future::try_zip(write_manifest, write_stub).await?;
     Ok(probe_dir)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ProjectedSourcePatchesQuestion {
+    manifest_dir: PathBuf,
+    probe_manifest_toml: String,
+    patches_toml: String,
+}
+
+struct ProjectedSourcePatches {
+    question: ProjectedSourcePatchesQuestion,
+    probe_manifest: cargo_toml::Manifest<()>,
+    patches: cargo_toml::PatchSet,
+}
+
+impl Fact for ProjectedSourcePatches {
+    const KIND: &'static str = "projected-source-patches";
+    type Question = ProjectedSourcePatchesQuestion;
+    type Value = String;
+
+    fn question(&self) -> Self::Question {
+        self.question.clone()
+    }
+
+    async fn resolve(&self, scope: &Scope<'_>) -> eyre::Result<Self::Value> {
+        let probe = resolve_prepared_probe(
+            scope.host(),
+            &self.question.probe_manifest_toml,
+            &self.question.manifest_dir,
+            cargo_metadata::CargoOpt::AllFeatures,
+        )
+        .await?;
+        record_probe_inputs(
+            scope,
+            &self.question.manifest_dir,
+            &self.probe_manifest,
+            &probe,
+        );
+        let projected = crate::patch_tables::resolved_source_patches(
+            &self.patches,
+            &probe.metadata,
+            &self.question.manifest_dir,
+        )
+        .await?;
+        Ok(toml::to_string(&PatchSetDocument { patch: projected })?)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct ProbedForwardTablesQuestion {
+    manifest_dir: PathBuf,
+    probe_manifest_toml: String,
+    unresolved: Vec<String>,
+}
+
+struct ProbedForwardTables {
+    question: ProbedForwardTablesQuestion,
+    probe_manifest: cargo_toml::Manifest<()>,
+}
+
+impl Fact for ProbedForwardTables {
+    const KIND: &'static str = "probed-forward-tables";
+    type Question = ProbedForwardTablesQuestion;
+    type Value = FeatureTables;
+
+    fn question(&self) -> Self::Question {
+        self.question.clone()
+    }
+
+    async fn resolve(&self, scope: &Scope<'_>) -> eyre::Result<Self::Value> {
+        let generated_manifest = self.question.manifest_dir.join("Cargo.toml");
+        let probe = resolve_prepared_probe(
+            scope.host(),
+            &self.question.probe_manifest_toml,
+            &self.question.manifest_dir,
+            cargo_metadata::CargoOpt::SomeFeatures(vec![]),
+        )
+        .await?;
+        record_probe_inputs(
+            scope,
+            &self.question.manifest_dir,
+            &self.probe_manifest,
+            &probe,
+        );
+        let metadata = &probe.metadata;
+        let resolve = metadata.resolve.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the generated manifest at {} resolved no dependency graph",
+                    generated_manifest.display(),
+                ),
+            )
+        })?;
+        let root = resolve
+            .root
+            .as_ref()
+            .and_then(|root_id| resolve.nodes.iter().find(|node| &node.id == root_id))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "the generated manifest at {} resolved without a root node",
+                        generated_manifest.display(),
+                    ),
+                )
+            })?;
+        let mut tables = FeatureTables::new();
+        for target in &self.question.unresolved {
+            let package =
+                root.deps
+                    .iter()
+                    .find_map(|dep| {
+                        metadata.packages.iter().find(|package| {
+                            package.id == dep.pkg && package.name == target.as_str()
+                        })
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "`{target}` is a dependency of the generated manifest at {} \
+                             but resolved no package named `{target}`",
+                                generated_manifest.display(),
+                            ),
+                        )
+                    })?;
+            tables.insert(target.clone(), package.features.keys().cloned().collect());
+        }
+        Ok(tables)
+    }
 }
 
 /// A probe's resolved metadata alongside the owned directory that keeps
@@ -8982,88 +9630,42 @@ struct GeneratedProbe {
     metadata: cargo_metadata::Metadata,
     // Held for its `Drop`: the probe's manifest paths stay on disk while
     // any consumer of `metadata` may canonicalize them.
-    _directory: tempfile::TempDir,
+    directory: tempfile::TempDir,
 }
 
 impl GeneratedProbe {
-    /// The probe's owned directory, alive for as long as `self` is. The
-    /// field is underscore-named — held only for `Drop` — and the test
-    /// reads it exactly here.
-    #[cfg(test)]
-    #[allow(clippy::used_underscore_binding)]
+    /// The probe's owned directory, alive for as long as `self` is.
     fn directory(&self) -> &Path {
-        self._directory.path()
+        self.directory.path()
     }
 }
 
 async fn probe_forward_tables(
-    host: &crate::toolchain::Host,
+    facts: &Facts,
     manifest: &cargo_toml::Manifest<()>,
     manifest_dir: &Path,
     unresolved: &[&str],
 ) -> io::Result<FeatureTables> {
-    let generated_manifest = manifest_dir.join("Cargo.toml");
     let mut probe_manifest = manifest.clone();
     probe_manifest.features.clear();
-    let probe = resolve_generated_probe(
-        host,
-        &probe_manifest,
-        manifest_dir,
-        unresolved,
-        cargo_metadata::CargoOpt::SomeFeatures(vec![]),
-    )
-    .await?;
-    let metadata = &probe.metadata;
-
-    let resolve = metadata.resolve.as_ref().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "the generated manifest at {} resolved no dependency graph",
-                generated_manifest.display(),
-            ),
-        )
-    })?;
-    let root = resolve
-        .root
-        .as_ref()
-        .and_then(|root_id| resolve.nodes.iter().find(|node| &node.id == root_id))
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "the generated manifest at {} resolved without a root node",
-                    generated_manifest.display(),
-                ),
-            )
-        })?;
-    let mut tables = FeatureTables::new();
-    for &target in unresolved {
-        let package = root
-            .deps
-            .iter()
-            .find_map(|dep| {
-                metadata
-                    .packages
-                    .iter()
-                    .find(|package| package.id == dep.pkg && package.name == target)
-            })
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "`{target}` is a dependency of the generated manifest at {} \
-                         but resolved no package named `{target}`",
-                        generated_manifest.display(),
-                    ),
-                )
-            })?;
-        tables.insert(
-            target.to_string(),
-            package.features.keys().cloned().collect(),
-        );
-    }
-    Ok(tables)
+    let (prepared, probe_manifest_toml) =
+        prepare_probe_manifest(&probe_manifest, manifest_dir, unresolved)?;
+    let fact = ProbedForwardTables {
+        question: ProbedForwardTablesQuestion {
+            manifest_dir: manifest_dir.to_path_buf(),
+            probe_manifest_toml,
+            unresolved: unresolved
+                .iter()
+                .map(|target| (*target).to_string())
+                .collect(),
+        },
+        probe_manifest: prepared,
+    };
+    let tables = facts
+        .answer(&fact)
+        .await
+        .map_err(|error| io::Error::other(format!("{error:#}")))?;
+    Ok(tables.as_ref().clone())
 }
 
 /// Whether the generated manifest at `manifest_path` declares `feature` —
@@ -9094,12 +9696,12 @@ pub mod apple_companion {
     ///
     /// Returns an error if file operations fail.
     pub async fn scaffold(
-        host: &crate::toolchain::Host,
+        facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
     ) -> io::Result<()> {
-        generate_cargo_toml(host, base_dir, ctx, package_name).await?;
+        generate_cargo_toml(facts, base_dir, ctx, package_name).await?;
         scaffold_dir(
             TemplateNamespace::AppleCompanion,
             &embedded::APPLE_COMPANION,
@@ -9122,7 +9724,7 @@ pub mod apple_companion {
     }
 
     async fn generate_cargo_toml(
-        host: &crate::toolchain::Host,
+        facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
@@ -9175,7 +9777,7 @@ pub mod apple_companion {
         }
 
         super::configure_apple_target_tables(
-            host,
+            facts,
             &mut manifest,
             ctx,
             base_dir,
@@ -9241,12 +9843,12 @@ pub mod apple_preview {
     ///
     /// Returns an error if file operations fail.
     pub async fn scaffold(
-        host: &crate::toolchain::Host,
+        facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
     ) -> io::Result<()> {
-        generate_cargo_toml(host, base_dir, ctx, package_name).await?;
+        generate_cargo_toml(facts, base_dir, ctx, package_name).await?;
         let crate_name_ident = ctx.crate_name.rust_ident();
         let rendered = ApplePreviewMainTemplate {
             crate_name_ident: crate_name_ident.as_str(),
@@ -9258,7 +9860,7 @@ pub mod apple_preview {
     }
 
     async fn generate_cargo_toml(
-        host: &crate::toolchain::Host,
+        facts: &super::Facts,
         base_dir: &Path,
         ctx: &TemplateContext,
         package_name: &str,
@@ -9286,7 +9888,7 @@ pub mod apple_preview {
             Dependency::Detailed(Box::new(preview_protocol)),
         );
 
-        super::configure_apple_target_tables(host, &mut manifest, ctx, base_dir, &["preview"])
+        super::configure_apple_target_tables(facts, &mut manifest, ctx, base_dir, &["preview"])
             .await?;
 
         let toml_string = toml::to_string_pretty(&manifest)

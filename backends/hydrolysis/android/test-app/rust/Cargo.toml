@@ -2,6 +2,7 @@
 name = "hydrolysis-android-test-app"
 version = "0.0.0"
 edition.workspace = true
+rust-version.workspace = true
 publish = false
 license.workspace = true
 description = "Debug app exercising the Hydrolysis Android host on an emulator or device"
@@ -9,11 +10,6 @@ description = "Debug app exercising the Hydrolysis Android host on an emulator o
 [lib]
 crate-type = ["cdylib"]
 name = "hydrolysis_test_app"
-
-[dependencies]
-waterui-map = { workspace = true, optional = true }
-waterui-map-gpu = { workspace = true, optional = true }
-waterui-url = { workspace = true, optional = true }
 
 [features]
 default = ["gpu"]
@@ -37,6 +33,9 @@ hydrolysis = { workspace = true, default-features = false, features = ["accessib
 waterui = { workspace = true, default-features = false, features = ["secure-field", "slider", "text-field", "toggle"] }
 waterui-core.workspace = true
 jni.workspace = true
+waterui-map = { workspace = true, optional = true }
+waterui-map-gpu = { workspace = true, optional = true }
+waterui-url = { workspace = true, optional = true }
 
 [lints]
 workspace = true

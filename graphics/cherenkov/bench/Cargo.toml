@@ -3,6 +3,7 @@ name = "cherenkov-bench"
 version = "0.0.0"
 description = "Engine adapters and render/measure CLI for the Cherenkov cross-engine suite"
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish = false

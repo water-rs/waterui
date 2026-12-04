@@ -2180,6 +2180,9 @@ pub(super) struct AnchorScratch {
     links: Vec<(LayerId, u64)>,
     /// The layers that show nothing, and which of them the walk skips.
     hidden: HiddenLayers,
+    /// Glyph keys admitted during the current lowering, before atlas commit,
+    /// so repeated misses within the same frame reuse one pending raster.
+    pending_glyphs: FxHashMap<glyph::GlyphKey, u32>,
     /// Reusable per-worker scratch and texel staging for parallel CPU path
     /// emission in [`prepare_geometry_batch`].
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
@@ -2193,6 +2196,7 @@ impl AnchorScratch {
         self.members.clear();
         self.links.clear();
         self.hidden.clear();
+        self.pending_glyphs.clear();
     }
 
     /// Collects `groups`' anchor layers into the scratch `clear` emptied.
@@ -2215,7 +2219,8 @@ impl AnchorScratch {
         (self.refs.capacity() * size_of::<LayerId>()
             + self.pos.capacity() * size_of::<(LayerId, (Option<LayerId>, usize))>()
             + self.members.capacity() * size_of::<(u64, Option<LayerId>, usize)>()
-            + self.links.capacity() * size_of::<(LayerId, u64)>()) as u64
+            + self.links.capacity() * size_of::<(LayerId, u64)>()
+            + self.pending_glyphs.capacity() * size_of::<(glyph::GlyphKey, u32)>()) as u64
             + self.hidden.heap_bytes()
             + emit_worker_bytes
     }
@@ -2334,8 +2339,6 @@ pub struct Lowering<'a> {
     pub pictures: Option<PictureInputs<'a>>,
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
     pub(super) preparation: Option<&'a rayon::ThreadPool>,
-    #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-    geometry_miss: bool,
     frame: &'a mut Frame,
     anchor_scratch: &'a mut AnchorScratch,
     /// Path emission buffers, owned by the surface so their capacity
@@ -2396,6 +2399,9 @@ pub struct Lowering<'a> {
     /// Path identities admitted during this lowering, before atlas commit.
     /// A second use must replay the admitted layout as well as its texels.
     pending_paths: FxHashMap<u64, u32>,
+    /// Per-`command_run` miss flags (`bit 0` = path geometry miss,
+    /// `bit 1` = glyph miss).
+    run_misses: u8,
     pub commands_lowered: u32,
     pub layers_composed: u32,
     /// Backdrop groups planned before lowering.
@@ -2494,8 +2500,6 @@ impl<'a> Lowering<'a> {
             raster_scratch,
             #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
             preparation: None,
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            geometry_miss: false,
             width: size.0 as f32,
             height: size.1 as f32,
             transform: Affine::IDENTITY,
@@ -2515,6 +2519,7 @@ impl<'a> Lowering<'a> {
             pending: Vec::new(),
             path_arena: Vec::new(),
             pending_paths: FxHashMap::default(),
+            run_misses: 0,
             commands_lowered: 0,
             layers_composed: 0,
             backdrops: FxHashMap::default(),
@@ -5919,6 +5924,195 @@ impl<'a> Lowering<'a> {
         }
     }
 
+    /// Prepare independent missing glyphs across the remaining `Op::Glyphs`
+    /// in a command run so outline extraction, winding resolution and
+    /// rasterization deduplicate globally and run in parallel on the
+    /// preparation pool.
+    #[cold]
+    #[inline(never)]
+    fn prepare_glyphs(
+        &mut self,
+        source: &cherenkov::DisplayList,
+        ops: &[Op],
+        emissions: &[Realization<Emission>],
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<(), RenderError> {
+        let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
+        let mut outlines: Vec<glyph::GlyphOutlineJob<'_>> = Vec::new();
+        let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
+            rustc_hash::FxHashSet::default();
+        let mut cells: Vec<glyph::GlyphCellJob> = Vec::new();
+        for (op, emission) in ops.iter().zip(emissions) {
+            if matches!(
+                op,
+                Op::BeginPicture { .. }
+                    | Op::BeginClip { .. }
+                    | Op::BeginIsolate { .. }
+                    | Op::BeginShadow { .. }
+                    | Op::End
+            ) {
+                break;
+            }
+            let Op::Glyphs { local, run, .. } = op else {
+                continue;
+            };
+            if emission.valid
+                && emission
+                    .data
+                    .as_ref()
+                    .is_some_and(|e| e.transform == self.transform)
+            {
+                continue;
+            }
+            let run = run.get(source);
+            let Some(font) = glyphs.fonts.get(&run.font.raw()) else {
+                continue;
+            };
+            let run_transform = self.transform * *local;
+            let base_key = glyph_key(run, 0, (0.0, 0.0), run_transform);
+            for g in run.glyphs.iter() {
+                let o = run_transform * Point::new(f64::from(g.x), f64::from(g.y));
+                let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+                let key = base_key.at(g.id, subpixel);
+                if glyphs.atlas.get(&key).is_some()
+                    || self.anchor_scratch.pending_glyphs.contains_key(&key)
+                    || !seen_cells.insert(key)
+                {
+                    continue;
+                }
+                let outline = *outline_index.entry(key.outline_key()).or_insert_with(|| {
+                    let idx = outlines.len();
+                    outlines.push(glyph::GlyphOutlineJob {
+                        data: &font.data,
+                        index: font.index,
+                        units_per_em: font.units_per_em,
+                        glyph_id: g.id,
+                        size: run.size,
+                        transform: run_transform,
+                        coords: &run.coords,
+                    });
+                    idx
+                });
+                cells.push(glyph::GlyphCellJob {
+                    key,
+                    outline,
+                    subpixel,
+                });
+            }
+        }
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let batch = glyph::prepare_glyph_batch(
+            &outlines,
+            &cells,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            self.preparation,
+        )?;
+        self.admit_glyph_batch(batch);
+        Ok(())
+    }
+
+    /// Prepare all remaining missing glyphs in a single `GlyphRun` starting at
+    /// `start`, deduplicating outlines and subpixel cells before rasterizing.
+    #[cold]
+    #[inline(never)]
+    fn prepare_run_glyphs(
+        &mut self,
+        run: &GlyphRun,
+        font: &FontData,
+        base_key: glyph::GlyphKey,
+        start: usize,
+        glyphs: &GlyphContext<'_>,
+    ) -> Result<(), RenderError> {
+        let mut outline_index: FxHashMap<glyph::GlyphOutlineKey, usize> = FxHashMap::default();
+        let mut outlines: Vec<glyph::GlyphOutlineJob<'_>> = Vec::new();
+        let mut seen_cells: rustc_hash::FxHashSet<glyph::GlyphKey> =
+            rustc_hash::FxHashSet::default();
+        let mut cells: Vec<glyph::GlyphCellJob> = Vec::new();
+        for g in &run.glyphs[start..] {
+            let o = self.transform * Point::new(f64::from(g.x), f64::from(g.y));
+            let (_, subpixel) = glyph::quantize_position(o.x, o.y);
+            let key = base_key.at(g.id, subpixel);
+            if glyphs.atlas.get(&key).is_some()
+                || self.anchor_scratch.pending_glyphs.contains_key(&key)
+                || !seen_cells.insert(key)
+            {
+                continue;
+            }
+            let outline = *outline_index.entry(key.outline_key()).or_insert_with(|| {
+                let idx = outlines.len();
+                outlines.push(glyph::GlyphOutlineJob {
+                    data: &font.data,
+                    index: font.index,
+                    units_per_em: font.units_per_em,
+                    glyph_id: g.id,
+                    size: run.size,
+                    transform: self.transform,
+                    coords: &run.coords,
+                });
+                idx
+            });
+            cells.push(glyph::GlyphCellJob {
+                key,
+                outline,
+                subpixel,
+            });
+        }
+        if cells.is_empty() {
+            return Ok(());
+        }
+        let batch = glyph::prepare_glyph_batch(
+            &outlines,
+            &cells,
+            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+            self.preparation,
+        )?;
+        self.admit_glyph_batch(batch);
+        Ok(())
+    }
+
+    /// Appends a prepared glyph batch to `self.pending` and indexes every
+    /// admitted key in `self.anchor_scratch.pending_glyphs`.
+    #[cold]
+    #[inline(never)]
+    fn admit_glyph_batch(&mut self, batch: Vec<PendingRaster>) {
+        self.glyphs += u32::try_from(batch.len()).expect("pending glyph count fits u32");
+        self.pending.reserve(batch.len());
+        self.anchor_scratch.pending_glyphs.reserve(batch.len());
+        for raster in batch {
+            let PendingRaster::Glyph { key, .. } = &raster else {
+                unreachable!("glyph batch contains only glyph rasters");
+            };
+            let key = *key;
+            let idx = u32::try_from(self.pending.len()).expect("pending count fits u32");
+            self.pending.push(raster);
+            self.anchor_scratch.pending_glyphs.insert(key, idx);
+        }
+    }
+
+    /// Reads an already-admitted glyph's cell geometry from `self.pending`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "atlas cell dimensions fit u16"
+    )]
+    fn pending_glyph_entry(&self, idx: u32) -> glyph::Entry {
+        let PendingRaster::Glyph {
+            left, top, w, h, ..
+        } = self.pending[idx as usize]
+        else {
+            unreachable!("pending glyph index addresses a glyph");
+        };
+        glyph::Entry {
+            x: 0,
+            y: 0,
+            w: w as u16,
+            h: h as u16,
+            left,
+            top,
+        }
+    }
+
     /// Consecutive leaves share provenance; their operation indices follow
     /// from the run's first index instead of being copied into every record.
     fn command_run(
@@ -5932,10 +6126,8 @@ impl<'a> Lowering<'a> {
     ) -> Result<(usize, bool), RenderError> {
         #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
         let mut prepared = false;
-        #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-        {
-            self.geometry_miss = false;
-        }
+        let mut glyphs_prepared = false;
+        self.run_misses = 0;
         let first_command = self.frame.commands.len();
         let first_instance = self.frame.instances.len();
         let mut i = range.start;
@@ -5955,16 +6147,29 @@ impl<'a> Lowering<'a> {
             }
             changed |= self.leaf((i, op), ops.get(i + 1), cache, storage, glyphs, source)?;
             i += 1;
-            #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-            if !prepared && self.geometry_miss {
-                self.prepare_paths(
-                    source,
-                    &ops[i..range.end],
-                    &emissions[i..range.end],
-                    storage,
-                    glyphs,
-                )?;
-                prepared = true;
+            if self.run_misses != 0 {
+                #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+                if !prepared && (self.run_misses & 1) != 0 {
+                    self.prepare_paths(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        storage,
+                        glyphs,
+                    )?;
+                    prepared = true;
+                    self.run_misses &= !1;
+                }
+                if !glyphs_prepared && (self.run_misses & 2) != 0 {
+                    self.prepare_glyphs(
+                        source,
+                        &ops[i..range.end],
+                        &emissions[i..range.end],
+                        glyphs,
+                    )?;
+                    glyphs_prepared = true;
+                    self.run_misses &= !2;
+                }
             }
         }
         self.frame
@@ -7328,7 +7533,7 @@ impl<'a> Lowering<'a> {
                 }
                 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
                 {
-                    self.geometry_miss = true;
+                    self.run_misses |= 1;
                 }
                 let local = shader_path.unwrap_or_else(|| make.take().expect("path factory")());
                 Some(RetainedGeometry::new(local, pl.raster, rule))
@@ -7829,27 +8034,23 @@ impl<'a> Lowering<'a> {
         glyphs: &GlyphContext<'_>,
         font: &FontData,
     ) -> Result<(), RenderError> {
-        let key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
         let mut entries = Vec::new();
         let mut bounds = None::<Rect>;
-        for glyph in run.glyphs.iter() {
+        for (idx, glyph) in run.glyphs.iter().enumerate() {
             let origin = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-            let x = origin.x.floor();
-            let y = origin.y.floor();
-            let fraction = (f32_f64(origin.x - x), f32_f64(origin.y - y));
-            let key = key.at(glyph.id, fraction);
-            let (entry, pending) = glyph::entry(
-                glyphs.atlas,
-                font,
-                key,
-                glyph.id,
-                run.size,
-                fraction,
-                self.transform,
-                &run.coords,
-                &mut self.pending,
-            )?;
-            self.glyphs += u32::from(pending.is_some());
+            let ((x, y), fraction) = glyph::quantize_position(origin.x, origin.y);
+            let key = base_key.at(glyph.id, fraction);
+            let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
+                (entry, None)
+            } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
+                (self.pending_glyph_entry(pending), Some(pending))
+            } else {
+                self.run_misses |= 2;
+                self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                let pending = self.anchor_scratch.pending_glyphs[&key];
+                (self.pending_glyph_entry(pending), Some(pending))
+            };
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
@@ -7906,27 +8107,22 @@ impl<'a> Lowering<'a> {
         if let ResolvedPaint::Shader(shader) = paint {
             return self.shader_glyph_run(run, shader, glyphs, font);
         }
-        let key = glyph_key(run, 0, (0.0, 0.0), self.transform);
+        let base_key = glyph_key(run, 0, (0.0, 0.0), self.transform);
         let mut template = None;
-        for glyph in run.glyphs.iter() {
+        for (idx, glyph) in run.glyphs.iter().enumerate() {
             let o = self.transform * Point::new(f64::from(glyph.x), f64::from(glyph.y));
-            let ix = o.x.floor();
-            let iy = o.y.floor();
-            let fx = o.x - ix;
-            let fy = o.y - iy;
-            let key = key.at(glyph.id, (f32_f64(fx), f32_f64(fy)));
-            let (entry, pending) = glyph::entry(
-                glyphs.atlas,
-                font,
-                key,
-                glyph.id,
-                run.size,
-                (f32_f64(fx), f32_f64(fy)),
-                self.transform,
-                &run.coords,
-                &mut self.pending,
-            )?;
-            self.glyphs += u32::from(pending.is_some());
+            let ((ix, iy), fraction) = glyph::quantize_position(o.x, o.y);
+            let key = base_key.at(glyph.id, fraction);
+            let (entry, pending) = if let Some(entry) = glyphs.atlas.get(&key) {
+                (entry, None)
+            } else if let Some(&pending) = self.anchor_scratch.pending_glyphs.get(&key) {
+                (self.pending_glyph_entry(pending), Some(pending))
+            } else {
+                self.run_misses |= 2;
+                self.prepare_run_glyphs(run, font, base_key, idx, glyphs)?;
+                let pending = self.anchor_scratch.pending_glyphs[&key];
+                (self.pending_glyph_entry(pending), Some(pending))
+            };
             if entry.w == 0 || entry.h == 0 {
                 continue;
             }
