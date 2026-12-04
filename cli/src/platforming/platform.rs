@@ -636,6 +636,16 @@ pub(crate) fn wasm_target_triples() -> Vec<Triple> {
     vec![TargetPlatform::Web.triple()]
 }
 
+/// The iOS triples a generated manifest's `cfg(target_os = "ios")` table
+/// serves for Hydrolysis — physical device and simulator alike.
+#[must_use]
+pub(crate) fn ios_target_triples() -> Vec<Triple> {
+    vec![
+        TargetPlatform::IOS.triple(),
+        TargetPlatform::IOSSimulator.triple(),
+    ]
+}
+
 /// Reject a desktop platform label that does not name the host OS.
 ///
 /// `macos`, `linux` and `windows` platforms require a matching host OS.
