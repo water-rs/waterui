@@ -1320,65 +1320,55 @@ struct PreparedGeometryChunk {
     texels: Vec<u8>,
 }
 
-/// One path preparation job in draw order.
+/// Output of [`prepare_geometry_batch`]: either resolve-only geometry entries
+/// for small batches (preserving sequential emission into the warm surface
+/// scratch), or per-worker emitted chunks for large path batches like maps.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-struct PathPrepJob<'a> {
-    key: GeometryKey,
-    digest: NonZeroU64,
-    outline: OutlineRef<'a>,
-    placement: path::Placement,
-    tolerance: f64,
+enum PreparedBatch {
+    Resolved(Vec<(NonZeroU64, GeometryEntry)>),
+    Emitted(Vec<PreparedGeometryChunk>),
 }
 
 /// Minimum missing-path batch size before [`prepare_geometry_batch`] runs
 /// parallel `emit_resolved` with per-worker `EmitScratch` and texel chunks.
-/// Smaller batches (e.g. a few icons on a scrolling list) only resolve
-/// geometry in parallel and emit sequentially into the already-warm surface
+/// Smaller batches (e.g. icons on a scrolling list) only resolve geometry in
+/// parallel and emit sequentially into the already-warm surface
 /// `raster_scratch` and `path_arena`, avoiding worker scratch allocations.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
-const PARALLEL_EMIT_MIN: usize = 16;
+const PARALLEL_EMIT_MIN: usize = 64;
 
 /// One joined batch, kept as a symbol so Callgrind can include worker work.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline(never)]
 fn prepare_geometry_batch(
-    jobs: Vec<PathPrepJob<'_>>,
+    jobs: FxHashMap<GeometryKey, (usize, NonZeroU64, OutlineRef<'_>, path::Placement, f64)>,
     surface: (f64, f64),
-) -> Result<Vec<PreparedGeometryChunk>, RenderError> {
+) -> Result<PreparedBatch, RenderError> {
     use rayon::prelude::*;
     if jobs.len() < PARALLEL_EMIT_MIN {
-        let items = jobs
+        let entries = jobs
             .into_par_iter()
-            .enumerate()
-            .map(|(job_index, job)| {
-                let mut geometry = RetainedGeometry::new(
-                    job.outline.build(job.tolerance),
-                    job.placement.raster,
-                    job.key.rule,
-                );
-                let [.., x, y] = job.placement.raster.as_coeffs();
+            .map(|(key, (_, digest, outline, placement, tolerance))| {
+                let mut geometry =
+                    RetainedGeometry::new(outline.build(tolerance), placement.raster, key.rule);
+                let [.., x, y] = placement.raster.as_coeffs();
                 if path::grid(geometry.placed(Vec2::new(x, y)).1, surface).is_some() {
                     geometry.state.resolve();
                 }
                 (
-                    job_index,
-                    job.digest,
+                    digest,
                     GeometryEntry {
-                        key: job.key,
+                        key,
                         geometry,
                         used: 0,
                     },
-                    None,
                 )
             })
             .collect();
-        return Ok(vec![PreparedGeometryChunk {
-            items,
-            texels: Vec::new(),
-        }]);
+        return Ok(PreparedBatch::Resolved(entries));
     }
-    jobs.into_par_iter()
-        .enumerate()
+    let chunks = jobs
+        .into_par_iter()
         .fold(
             || {
                 Ok((
@@ -1389,14 +1379,12 @@ fn prepare_geometry_batch(
                     },
                 ))
             },
-            |acc: Result<_, RenderError>, (job_index, job)| {
+            |acc: Result<_, RenderError>,
+             (key, (job_index, digest, outline, placement, tolerance))| {
                 let (mut scratch, mut chunk) = acc?;
-                let mut geometry = RetainedGeometry::new(
-                    job.outline.build(job.tolerance),
-                    job.placement.raster,
-                    job.key.rule,
-                );
-                let [.., x, y] = job.placement.raster.as_coeffs();
+                let mut geometry =
+                    RetainedGeometry::new(outline.build(tolerance), placement.raster, key.rule);
+                let [.., x, y] = placement.raster.as_coeffs();
                 let (to_device, device_bbox) = geometry.placed(Vec2::new(x, y));
                 let emitted = if let Some(grid @ (x0, y0, ..)) = path::grid(device_bbox, surface) {
                     geometry.state.resolve();
@@ -1409,13 +1397,12 @@ fn prepare_geometry_batch(
                         &mut scratch,
                         &mut chunk.texels,
                     )?;
-                    let mut stored =
-                        emit.translated(-job.placement.offset.x, -job.placement.offset.y);
-                    stored.geometry = Some(job.digest);
+                    let mut stored = emit.translated(-placement.offset.x, -placement.offset.y);
+                    stored.geometry = Some(digest);
                     let path_key = if clipped {
-                        job.placement.key_exact()
+                        placement.key_exact()
                     } else {
-                        job.placement.key
+                        placement.key
                     };
                     Some(PreparedPathEmit {
                         key: path_key,
@@ -1427,9 +1414,9 @@ fn prepare_geometry_batch(
                 };
                 chunk.items.push((
                     job_index,
-                    job.digest,
+                    digest,
                     GeometryEntry {
-                        key: job.key,
+                        key,
                         geometry,
                         used: 0,
                     },
@@ -1439,7 +1426,8 @@ fn prepare_geometry_batch(
             },
         )
         .map(|chunk| chunk.map(|(_, chunk)| chunk))
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(PreparedBatch::Emitted(chunks))
 }
 
 /// A content's retained CPU-route path geometry
@@ -5697,8 +5685,7 @@ impl<'a> Lowering<'a> {
         if self.coverage_route == path::CoverageRoute::Gpu {
             return Ok(());
         }
-        let mut seen = rustc_hash::FxHashSet::default();
-        let mut jobs = Vec::new();
+        let mut jobs = FxHashMap::default();
         for (op, emission) in ops.iter().zip(emissions) {
             if matches!(
                 op,
@@ -5762,17 +5749,12 @@ impl<'a> Lowering<'a> {
                 .get(&digest)
                 .is_some_and(|entry| entry.key == key)
                 || !self.path_visible(outline.bounds(), raster)
-                || !seen.insert(key)
             {
                 continue;
             }
-            jobs.push(PathPrepJob {
-                key,
-                digest,
-                outline,
-                placement,
-                tolerance,
-            });
+            let next_index = jobs.len();
+            jobs.entry(key)
+                .or_insert((next_index, digest, outline, placement, tolerance));
         }
         // One path has no independent peer: its existing lazy builder avoids
         // dispatch and temporary result storage.
@@ -5780,8 +5762,10 @@ impl<'a> Lowering<'a> {
             return Ok(());
         }
         let surface = (f64::from(self.width), f64::from(self.height));
-        let prepared = pool.install(|| prepare_geometry_batch(jobs, surface))?;
-        self.admit_prepared_paths(prepared, storage);
+        match pool.install(|| prepare_geometry_batch(jobs, surface))? {
+            PreparedBatch::Resolved(entries) => storage.geometry.entries.extend(entries),
+            PreparedBatch::Emitted(chunks) => self.admit_prepared_paths(chunks, storage),
+        }
         Ok(())
     }
 
