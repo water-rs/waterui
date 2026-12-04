@@ -4556,10 +4556,46 @@ impl EngineGpuContext {
     /// # Errors
     /// [`GpuUnavailable`] when the host has no usable adapter or the
     /// adapter refuses the device.
-    #[cfg(any(target_vendor = "apple", target_os = "windows"))]
+    #[cfg(any(
+        target_vendor = "apple",
+        all(target_os = "windows", not(hydrolysis_both_painters))
+    ))]
     pub(crate) async fn request(context: &'static str) -> Result<Self, GpuUnavailable> {
         let (instance, adapter, backends) = request_instance_and_adapter(context).await?;
         Self::open(instance, adapter, backends, context).await
+    }
+
+    /// Requests a hardware adapter for a windowed host in a build with both
+    /// painters. `None` means the host has no qualifying hardware adapter —
+    /// including when `WATER_HYDROLYSIS_FORCE_FALLBACK_ADAPTER` suppresses it
+    /// — and the caller uses its CPU painter instead. Software adapters do
+    /// not qualify unless `WATER_HYDROLYSIS_FORCE_SOFTWARE_GPU_ADAPTER` is
+    /// set for a verification host.
+    ///
+    /// # Errors
+    /// [`GpuUnavailable`] when a selected hardware adapter refuses the device
+    /// or the engine cannot start on it.
+    #[cfg(all(target_os = "windows", hydrolysis_both_painters))]
+    pub(crate) async fn request_hardware(
+        context: &'static str,
+    ) -> Result<Option<Self>, GpuUnavailable> {
+        let backends = hydrolysis_backends();
+        let instance = wgpu::Instance::new(hydrolysis_instance_descriptor(backends));
+        let (adapter, inspected) = probe_hardware_adapter(&instance, context, backends).await;
+        if let Some(adapter) = adapter.filter(|_| !should_force_fallback_adapter()) {
+            log_selected_adapter(context, &adapter);
+            return Self::open(instance, adapter, backends, context)
+                .await
+                .map(Some);
+        }
+        tracing::info!(
+            target: "hydrolysis::gpu",
+            context,
+            force_fallback_adapter = should_force_fallback_adapter(),
+            inspected = %inspected.join("; "),
+            "windowed painter: no hardware adapter selected"
+        );
+        Ok(None)
     }
 
     /// Opens a device generation on `adapter` over `instance`, with its

@@ -416,8 +416,12 @@ impl DesktopHost for Win32Host<'_> {
 }
 
 fn request_painter() -> Win32Painter {
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(all(hydrolysis_gpu_painter, not(hydrolysis_cpu_painter)))]
     let gpu = pollster::block_on(crate::platform::EngineGpuContext::request(
+        "hydrolysis win32",
+    ));
+    #[cfg(hydrolysis_both_painters)]
+    let gpu = pollster::block_on(crate::platform::EngineGpuContext::request_hardware(
         "hydrolysis win32",
     ));
     #[cfg(all(hydrolysis_gpu_painter, not(hydrolysis_cpu_painter)))]
@@ -427,9 +431,14 @@ fn request_painter() -> Win32Painter {
     }
     #[cfg(hydrolysis_cpu_painter)]
     {
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_both_painters)]
         match gpu {
-            Ok(gpu) => return Win32Painter::Gpu(gpu),
+            Ok(Some(gpu)) => return Win32Painter::Gpu(gpu),
+            Ok(None) => {
+                tracing::info!(
+                    "hydrolysis Win32 has no hardware GPU adapter; using the Cherenkov CPU painter"
+                );
+            }
             Err(error) => {
                 tracing::warn!(%error, "hydrolysis Win32 GPU unavailable; using the Cherenkov CPU painter");
             }
