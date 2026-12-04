@@ -167,7 +167,14 @@ pub async fn render_preview_with_hydrolysis(
                 request.width,
                 request.height,
             )?;
-            stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
+            stage_hydrolysis_resources(
+                &project,
+                request.platform,
+                theme,
+                &symbols,
+                &built.features,
+            )
+            .await?;
             eyre::Ok(frame)
         },
     )?;
@@ -219,7 +226,8 @@ pub async fn test_preview_with_hydrolysis(
     let mut request = request;
     request.width = width;
     request.height = height;
-    stage_hydrolysis_resources(&project, request.platform, theme, &symbols).await?;
+    stage_hydrolysis_resources(&project, request.platform, theme, &symbols, &built.features)
+        .await?;
     stage_hydrolysis_shared_runtime(&project, &built, request.platform).await?;
     run_preview_test_binary(&project, built.executable()?, &request, video).await
 }
@@ -347,6 +355,7 @@ pub async fn stage_hydrolysis_resources(
     platform: TargetPlatform,
     theme: HydrolysisPreviewTheme,
     symbols: &ArtifactSymbols,
+    features: &[String],
 ) -> Result<PathBuf> {
     let resources_dir = project
         .backend_path::<HydrolysisBackend>()
@@ -355,10 +364,11 @@ pub async fn stage_hydrolysis_resources(
         assets::stage_project_assets_for_gtk(project, &resources_dir, symbols, false).await?;
 
     let backend_path = project.backend_path::<HydrolysisBackend>();
-    let mut font_declarations = assets::scan_fonts(
+    let mut font_declarations = assets::scan_fonts_with_features(
         project,
         &backend_path.join("Cargo.toml"),
         &[platform.font_platform()],
+        features,
     )
     .await?;
     font_declarations.extend(theme.font_declarations());

@@ -486,6 +486,7 @@ async fn build_and_spawn(config: &ChildConfig) -> Result<SpawnedChild> {
         platform,
         HydrolysisPreviewTheme::Material3,
         &built.app_symbols().await?,
+        &built.features,
     )
     .await?;
     stage_hydrolysis_shared_runtime(&project, &built, platform).await?;
