@@ -420,7 +420,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
     ///
     /// [`FrameError`] when the window's compositor surface cannot be
     /// created or the frame fails to render.
-    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) fn render_android_frame(
         &mut self,
         target: &FrameRenderTarget<'_>,
@@ -477,7 +477,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         Ok(Some(window.surface.submit(time)?))
     }
 
-    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) fn install_android_surface(
         &self,
         surface: crate::engine::AndroidCherenkovSurface,
@@ -493,7 +493,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
     }
 
     /// Publishes only a completed Android frame's metrics and scheduling answer.
-    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) fn complete_android_frame(
         &mut self,
         context: &crate::platform::GpuContextHandle,
@@ -934,12 +934,12 @@ pub enum FrameError {
     DeviceUnrecoverable(#[from] crate::platform::DeviceLostError),
     /// The Android compositor could not create the window's parent surface
     /// control.
-    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    #[cfg(hydrolysis_android_gpu_painter)]
     #[error("the Android compositor could not create the window's surface control")]
     Compositor(#[source] cherenkov_gpu::interop::android::CreateFailed),
     /// The Android engine surface was created on a thread without a Looper
     /// — a host contract violation.
-    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    #[cfg(hydrolysis_android_gpu_painter)]
     #[error("the Android engine surface was created off the host's Looper thread")]
     NoLooper,
     /// The engine rejected or failed the frame. The frame is skipped and the

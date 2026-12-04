@@ -14,11 +14,11 @@
 //! reaching any other presentation backend.
 
 use core::any::Any;
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 use core::cell::RefCell;
 use core::fmt;
 use std::rc::Rc;
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 use std::sync::{Arc, Weak};
 
 pub use jni;
@@ -31,22 +31,22 @@ use nami::watcher::Context;
 use waterui_accessibility::AccessibilityRole;
 use waterui_backend_core::ProvidedSemantics;
 use waterui_core::Str;
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 use waterui_core::contract_violation;
 use waterui_core::layout::{
     LayoutError, ProposalSize, Rect, ResolvedExtent, Size, StretchAxis, ViewDimensions,
 };
 use waterui_core::{Computed, Environment, Native, NativeView, View};
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 use crate::platform_view::{PlatformViewPlacement, PlatformViewSink, PlatformViewSource};
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 use crate::renderer::{
     HydroState, HydrolysisRenderer, RenderContext, SafeAreaLayout, WidgetBehavior,
 };
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 use crate::runner::android::host::AndroidHostBridge;
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 use crate::theme::WidgetTheme;
 
 /// Host `Activity` and embedding lifecycle transitions delivered to a mounted
@@ -104,7 +104,7 @@ impl Drop for KeepAlive {
 pub struct AndroidInvalidator {
     mark_layout: Rc<dyn Fn()>,
     mark_paint: Rc<dyn Fn()>,
-    #[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+    #[cfg(hydrolysis_android_painter)]
     host_invalidate: Rc<dyn Fn()>,
 }
 
@@ -124,7 +124,7 @@ impl AndroidInvalidator {
     /// Requests redraw of the mounted `android.view.View` and marks paint dirty
     /// on the host tree without invalidating layout.
     pub fn invalidate_display(&self) {
-        #[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+        #[cfg(hydrolysis_android_painter)]
         (self.host_invalidate)();
         (self.mark_paint)();
     }
@@ -477,7 +477,7 @@ impl<T: AndroidContent> NativeView for AndroidView<T> {
     }
 
     fn realize_provided(self, context: &mut dyn Any, env: &Environment) -> Result<(), Self> {
-        #[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+        #[cfg(hydrolysis_android_painter)]
         if let Some(slot) = context.downcast_mut::<AndroidProvidedSlot>() {
             let stretch = self.content.stretch_axis();
             let leaf = realize_android_view(
@@ -510,7 +510,7 @@ impl<T: AndroidContent> View for AndroidView<T> {
 /// Private receiver [`HydroBackend`](crate::renderer::HydroBackend) passes into
 /// [`NativeView::realize_provided`] to realize [`AndroidView`] monomorphized on
 /// the static path without naming the text engine type parameter `E`.
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 pub(crate) struct AndroidProvidedSlot {
     pub(crate) bridge: AndroidHostBridge,
     pub(crate) mark_layout: Rc<dyn Fn()>,
@@ -520,7 +520,7 @@ pub(crate) struct AndroidProvidedSlot {
 
 /// Non-generic widget behavior for one realized [`AndroidView<T>`] leaf,
 /// adapted to [`WidgetBehavior<E>`] in [`HydroBackend`](crate::renderer::HydroBackend).
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 pub(crate) trait AndroidLeafBehavior {
     fn measure_leaf(&self, proposal: ProposalSize) -> ViewDimensions;
 
@@ -533,10 +533,10 @@ pub(crate) trait AndroidLeafBehavior {
     fn placement(&self) -> (&PlatformViewSink, u64);
 }
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 pub(crate) struct AndroidWidgetAdapter(pub(crate) Rc<dyn AndroidLeafBehavior>);
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 impl<E: crate::text::TextEngine> WidgetBehavior<E> for AndroidWidgetAdapter {
     fn render(
         self: Rc<Self>,
@@ -575,7 +575,7 @@ impl<E: crate::text::TextEngine> WidgetBehavior<E> for AndroidWidgetAdapter {
     }
 }
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 struct AndroidLeafState<T: AndroidContent> {
     content: RefCell<T>,
     view: Arc<Global<JObject<'static>>>,
@@ -586,7 +586,7 @@ struct AndroidLeafState<T: AndroidContent> {
     keepalive: RefCell<Option<KeepAlive>>,
 }
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 impl<T: AndroidContent> AndroidLeafBehavior for AndroidLeafState<T> {
     fn measure_leaf(&self, proposal: ProposalSize) -> ViewDimensions {
         let mut measured = None;
@@ -633,7 +633,7 @@ impl<T: AndroidContent> AndroidLeafBehavior for AndroidLeafState<T> {
     }
 }
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 impl<T: AndroidContent> Drop for AndroidLeafState<T> {
     fn drop(&mut self) {
         if let Some(token) = self.lifecycle_token.borrow_mut().take() {
@@ -670,7 +670,7 @@ impl<T: AndroidContent> Drop for AndroidLeafState<T> {
     }
 }
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 fn realize_android_view<T: AndroidContent>(
     mut content: T,
     env: &Environment,
@@ -758,7 +758,7 @@ fn realize_android_view<T: AndroidContent>(
     Some(state)
 }
 
-#[cfg(any(hydrolysis_gpu_painter, hydrolysis_hwui))]
+#[cfg(hydrolysis_android_painter)]
 fn subscribe_android_lifecycle<T: AndroidContent>(
     state: &Rc<AndroidLeafState<T>>,
     bridge: &AndroidHostBridge,

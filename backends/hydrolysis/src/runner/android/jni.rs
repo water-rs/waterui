@@ -116,9 +116,16 @@ impl From<jni::errors::Error> for JniError {
     }
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_gpu_painter)]
 impl From<super::gpu::GpuError> for JniError {
     fn from(error: super::gpu::GpuError) -> Self {
+        Self(error.0)
+    }
+}
+
+#[cfg(hydrolysis_android_cpu_painter)]
+impl From<super::cpu::CpuError> for JniError {
+    fn from(error: super::cpu::CpuError) -> Self {
         Self(error.0)
     }
 }
@@ -223,7 +230,7 @@ pub(super) fn publish_application_context(
 struct SessionBox {
     entered: Cell<bool>,
     session: Option<AndroidSession>,
-    #[cfg(hydrolysis_gpu_painter)]
+    #[cfg(hydrolysis_android_gpu_painter)]
     startup: Option<super::startup::Startup>,
 }
 
@@ -315,7 +322,7 @@ fn session(ptr: jlong) -> Option<SessionGuard> {
 /// session path below handles the same update once initialization completes.
 macro_rules! initializing {
     ($ptr:expr, $pending:ident, $body:block) => {
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         {
             let Some(guard) = session($ptr) else {
                 return Ok(Default::default());
@@ -543,7 +550,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeCreateSess
         };
         let bridge = std::sync::Arc::new(super::host::HostBridge::new(env, vm, host_view)?);
         let appearance = super::host::HostAppearance::new(night, reduce_motion);
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         {
             if !painter.is_null() {
                 return Err(JniError(
@@ -558,7 +565,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeCreateSess
                 )),
             })) as jlong)
         }
-        #[cfg(hydrolysis_hwui)]
+        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
         {
             let Some(session) = AndroidSession::create(
                 env,
@@ -716,9 +723,9 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeCompleteFr
     session_ptr: jlong,
 ) {
     guard(&mut env, |_env| {
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         session!(session_ptr).complete_gpu_frame();
-        #[cfg(hydrolysis_hwui)]
+        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
         let _ = session_ptr;
         Ok(())
     });
@@ -743,9 +750,9 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeOnFrame<'l
     vsync_id: jlong,
 ) -> jlong {
     guard_val(&mut env, 0, |env| {
-        #[cfg(hydrolysis_hwui)]
+        #[cfg(any(hydrolysis_hwui, hydrolysis_android_cpu_painter))]
         let _ = env;
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_gpu_painter)]
         {
             use std::future::Future;
             let Some(guard) = session(session_ptr) else {
@@ -804,7 +811,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeFrameDeadl
     })
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceAttached<'local>(
     mut env: EnvUnowned<'local>,
@@ -841,14 +848,15 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceAtt
                 "hydrolysis android: ANativeWindow_fromSurface returned null".to_owned(),
             ));
         };
+        let refresh = super::refresh::DisplayRefresh {
+            peak: peak_refresh_hz,
+            normal: normal_refresh_hz,
+            high: high_refresh_hz,
+        };
         initializing!(session_ptr, pending, {
             pending.surface = Some(super::startup::Attachment {
                 window,
-                refresh: super::gpu::DisplayRefresh {
-                    peak: peak_refresh_hz,
-                    normal: normal_refresh_hz,
-                    high: high_refresh_hz,
-                },
+                refresh,
                 width: crate::num_cast::i32_as_u32(width.max(0)),
                 height: crate::num_cast::i32_as_u32(height.max(0)),
                 generation: crate::num_cast::i64_as_u64(generation),
@@ -858,11 +866,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceAtt
         session!(session_ptr, false)
             .surface_attached_with_generation(
                 window,
-                super::gpu::DisplayRefresh {
-                    peak: peak_refresh_hz,
-                    normal: normal_refresh_hz,
-                    high: high_refresh_hz,
-                },
+                refresh,
                 crate::num_cast::i32_as_u32(width.max(0)),
                 crate::num_cast::i32_as_u32(height.max(0)),
                 crate::num_cast::i64_as_u64(generation),
@@ -872,7 +876,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceAtt
     })
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceChanged<'local>(
     mut env: EnvUnowned<'local>,
@@ -901,7 +905,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceCha
     });
 }
 
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceDestroyed<'local>(
     mut env: EnvUnowned<'local>,
@@ -928,7 +932,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSurfaceDes
 /// whose placement id is `view` into (water-rs/waterui#2225). The band's
 /// own counter numbers each reader, so a stale detach never clears a
 /// newer one.
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_gpu_painter)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeBandAttached<'local>(
     mut env: EnvUnowned<'local>,
@@ -972,7 +976,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeBandAttach
 }
 
 /// A band `View`'s reader `generation` is about to close.
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_gpu_painter)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeBandDetached<'local>(
     mut env: EnvUnowned<'local>,
@@ -1097,7 +1101,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSetResumed
 /// a native gesture. `0` means no view is drawn there or an interactive
 /// target painted above it takes the point; non-interactive content never
 /// blocks a view.
-#[cfg(any(hydrolysis_hwui, hydrolysis_gpu_painter))]
+#[cfg(hydrolysis_android_painter)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativePlatformViewHitTest<
     'local,
@@ -1120,7 +1124,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativePlatformVi
             .renderer
             .platform_view_hit(session.hwui.surface.encoder(), point, scale)
             .map_err(|e| JniError(e.to_string()))?;
-        #[cfg(hydrolysis_gpu_painter)]
+        #[cfg(hydrolysis_android_cherenkov)]
         let id = session.runtime.renderer.platform_view_hit_gpu(point, scale);
         Ok(id.map_or(0, |id| i64::from_ne_bytes(id.to_ne_bytes())))
     })
@@ -1275,7 +1279,7 @@ pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSetHostAtt
 
 /// The host's continuous-work and touch demand. The session combines these
 /// with the current engine content-rate range before voting on its window.
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_dev_waterui_hydrolysis_NativeBridge_nativeSetFrameDemand<'local>(
     mut env: EnvUnowned<'local>,

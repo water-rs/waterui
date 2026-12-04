@@ -1916,7 +1916,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
             drop(native);
             return self.unrealized(core::any::type_name::<T>(), env);
         }
-        #[cfg(all(target_os = "android", any(hydrolysis_gpu_painter, hydrolysis_hwui)))]
+        #[cfg(hydrolysis_android_painter)]
         let native = {
             #[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
             let semantic_walk = self.renderer.semantic_walk;
@@ -1976,7 +1976,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
                 );
             }
         }
-        #[cfg(all(target_os = "android", any(hydrolysis_gpu_painter, hydrolysis_hwui)))]
+        #[cfg(hydrolysis_android_painter)]
         {
             #[cfg(all(feature = "accessibility", hydrolysis_cherenkov))]
             let semantic_walk = self.renderer.semantic_walk;
@@ -2087,7 +2087,7 @@ impl<E: crate::text::TextEngine> HydroBackend<'_, E> {
     }
 }
 
-#[cfg(all(target_os = "android", any(hydrolysis_gpu_painter, hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_painter)]
 fn android_provided_slot<E: crate::text::TextEngine>(
     core: &NodeCore<E>,
     bridge: crate::runner::android::host::AndroidHostBridge,
@@ -2110,7 +2110,7 @@ fn android_provided_slot<E: crate::text::TextEngine>(
     }
 }
 
-#[cfg(all(target_os = "android", any(hydrolysis_gpu_painter, hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_painter)]
 fn realize_android_provided_slot<E: crate::text::TextEngine>(
     renderer: &SemanticCore<E>,
     slot: crate::android_content::AndroidProvidedSlot,

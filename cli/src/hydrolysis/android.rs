@@ -52,7 +52,8 @@ use crate::{
 /// The painter the Hydrolysis Android host draws with.
 ///
 /// `gpu` is the Cherenkov GPU attachment the host's `android/gpu` module ships;
-/// `hwui` is the `RenderNode` painter of the planned `android/hwui` module.
+/// `cpu` is the Cherenkov CPU attachment the host's `android/cpu` module ships;
+/// `hwui` is the `RenderNode` painter of the `android/hwui` module.
 /// Selection is explicit — `[hydrolysis] painter` in `Water.toml`
 /// or `--painter` — and an absent module in the pinned checkout is an error
 /// at scaffold time, never a substitution.
@@ -64,6 +65,10 @@ pub enum HydrolysisAndroidPainter {
     /// generated app uses the maximum of that and the framework floor.
     #[default]
     Gpu,
+    /// The `SurfaceView`-backed Cherenkov CPU band presenting RGBA8 software
+    /// frames through `ANativeWindow`. Its own minimum is API 26; the
+    /// generated app uses the maximum of that and the framework floor.
+    Cpu,
     /// The `RenderNode` painter drawing through the host view hierarchy.
     /// Its own minimum is API 34, `Canvas.drawMesh`; the generated app uses the maximum of
     /// that and the framework floor.
@@ -76,6 +81,7 @@ impl HydrolysisAndroidPainter {
     pub const fn host_module(self) -> &'static str {
         match self {
             Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
             Self::Hwui => "hwui",
         }
     }
@@ -92,18 +98,20 @@ impl HydrolysisAndroidPainter {
         match self {
             // Painter minimums, not the framework floor. `template_entry`
             // takes the maximum of these and `android-min-api-level`.
-            Self::Gpu => 26,
+            Self::Gpu | Self::Cpu => 26,
             Self::Hwui => 34,
         }
     }
 
     /// The band `View` this painter mounts as child 0 of the host view — the
-    /// GPU painter's `HydrolysisGpuBand`. A painter that draws through the
-    /// host view hierarchy itself ships no band.
+    /// GPU painter's `HydrolysisGpuBand` or the CPU painter's
+    /// `HydrolysisCpuBand`. A painter that draws through the host view
+    /// hierarchy itself ships no band.
     #[must_use]
     pub fn band_import(self) -> Option<String> {
         match self {
             Self::Gpu => Some("dev.waterui.hydrolysis.gpu.HydrolysisGpuBand".to_string()),
+            Self::Cpu => Some("dev.waterui.hydrolysis.cpu.HydrolysisCpuBand".to_string()),
             Self::Hwui => None,
         }
     }
@@ -113,6 +121,7 @@ impl HydrolysisAndroidPainter {
     pub fn band_class(self) -> Option<String> {
         match self {
             Self::Gpu => Some("HydrolysisGpuBand".to_string()),
+            Self::Cpu => Some("HydrolysisCpuBand".to_string()),
             Self::Hwui => None,
         }
     }
@@ -121,12 +130,12 @@ impl HydrolysisAndroidPainter {
     /// after each embedded platform view — the GPU painter's
     /// `HydrolysisGpuRegionBand` shows the self-drawn content a frame
     /// paints above that view (water-rs/waterui#2225). A painter that
-    /// draws in order ships none.
+    /// draws in order or has no overlay band ships none.
     #[must_use]
     pub fn region_band_import(self) -> Option<String> {
         match self {
             Self::Gpu => Some("dev.waterui.hydrolysis.gpu.HydrolysisGpuRegionBand".to_string()),
-            Self::Hwui => None,
+            Self::Cpu | Self::Hwui => None,
         }
     }
 
@@ -136,7 +145,7 @@ impl HydrolysisAndroidPainter {
     pub fn region_band_class(self) -> Option<String> {
         match self {
             Self::Gpu => Some("HydrolysisGpuRegionBand".to_string()),
-            Self::Hwui => None,
+            Self::Cpu | Self::Hwui => None,
         }
     }
 
@@ -145,6 +154,7 @@ impl HydrolysisAndroidPainter {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
             Self::Hwui => "hwui",
         }
     }
@@ -2585,11 +2595,13 @@ mod tests {
     fn hydrolysis_android_embedded_renders_a_publishing_library() -> std::io::Result<()> {
         smol::block_on(async {
             const VERSION: &str = "0.0.0-deadbeefcafe00";
-            let (_machine, host) = machine_with_staged_host(Path::new("staged"), &["gpu", "hwui"]);
+            let (_machine, host) =
+                machine_with_staged_host(Path::new("staged"), &["gpu", "cpu", "hwui"]);
             let (_temporary, project) = fixture_project(&host, "").await?;
 
             for painter in [
                 HydrolysisAndroidPainter::Gpu,
+                HydrolysisAndroidPainter::Cpu,
                 HydrolysisAndroidPainter::Hwui,
             ] {
                 let host_project_dir = require_painter_module(&project, painter)
@@ -2639,6 +2651,12 @@ mod tests {
                         assert!(
                             waterui_kt.contains("addView(HydrolysisGpuBand(context, session), 0)"),
                             "the band is child 0 on the gpu painter: {waterui_kt}"
+                        );
+                    }
+                    HydrolysisAndroidPainter::Cpu => {
+                        assert!(
+                            waterui_kt.contains("addView(HydrolysisCpuBand(context, session), 0)"),
+                            "the band is child 0 on the cpu painter: {waterui_kt}"
                         );
                     }
                     HydrolysisAndroidPainter::Hwui => {

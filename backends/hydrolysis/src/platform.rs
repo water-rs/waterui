@@ -618,7 +618,7 @@ crate::engine::cfg_async_fn! {
 #[cfg(hydrolysis_gpu_painter)]
 impl GpuGeneration {
     /// Opens a device generation without blocking its host on engine startup.
-    #[cfg(target_os = "android")]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) async fn open_async(
         loss: DeviceLoss,
         config: cherenkov_gpu::GpuConfig,
@@ -2205,7 +2205,7 @@ pub trait EnginePresented: PresentationSurface {
     );
 }
 
-#[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+#[cfg(hydrolysis_android_gpu_painter)]
 pub struct PendingAndroidWindow {
     pub task: executor_core::async_task::AsyncTask<
         Result<crate::engine::AndroidCherenkovSurface, crate::renderer::FrameError>,
@@ -2215,8 +2215,7 @@ pub struct PendingAndroidWindow {
 }
 
 /// Android's engine-presented window, owned by its `SurfaceView` attachment.
-#[cfg(target_os = "android")]
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_gpu_painter)]
 pub struct EngineAndroidTarget<'a> {
     pub(crate) pending: &'a mut Option<PendingAndroidWindow>,
     pub(crate) executor: &'a crate::runner::host_executor::AndroidExecutor,

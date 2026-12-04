@@ -174,7 +174,7 @@ pub struct Args {
     #[arg(long, value_enum)]
     theme: Option<waterui_cli::backend::HydrolysisTheme>,
 
-    /// Android painter the Hydrolysis host draws with (gpu, hwui).
+    /// Android painter the Hydrolysis host draws with (gpu, cpu, hwui).
     /// Only valid with `--platform android --backend hydrolysis`; the
     /// `[hydrolysis] painter` table in `Water.toml` is the project
     /// default when omitted.

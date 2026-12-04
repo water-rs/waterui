@@ -299,7 +299,7 @@ pub(super) struct RuntimeWindow<P: PlatformWindow, E: crate::text::TextEngine> {
     pub(super) presented_frames: u64,
     pub(super) pointer_position: Option<(f32, f32)>,
     pub(super) render_diagnostics: RenderDiagnostics,
-    #[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(super) pending_render_diagnostic: Option<(RenderPhaseSample, Instant)>,
     /// Last display refresh rate (Hz) observed from the platform, used to detect changes
     /// and re-derive the diagnostics frame budget. `None` until first observed.
@@ -377,7 +377,7 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
             presented_frames: 0,
             pointer_position: None,
             render_diagnostics: RenderDiagnostics::new(render_diagnostics_config),
-            #[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+            #[cfg(hydrolysis_android_gpu_painter)]
             pending_render_diagnostic: None,
             refresh_rate_hz: None,
             applied_size_limits: None,
@@ -2167,7 +2167,7 @@ pub struct SurfaceRenderResult {
 
 #[cfg(hydrolysis_cherenkov)]
 impl SurfaceRenderResult {
-    #[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+    #[cfg(hydrolysis_android_gpu_painter)]
     pub(crate) const fn engine_submitted(render: Duration) -> Self {
         Self {
             presented: false,
@@ -2178,7 +2178,7 @@ impl SurfaceRenderResult {
         }
     }
 
-    #[cfg(hydrolysis_software_surface)]
+    #[cfg(any(hydrolysis_software_surface, hydrolysis_android_cpu_painter))]
     pub(crate) const fn window_presented(
         acquire: Duration,
         render: Duration,
@@ -2909,7 +2909,7 @@ crate::engine::cfg_async_fn! {
                     filtered_layers: mount_stats.filtered,
                     rebuilt: pump_outcome.built,
                 };
-            #[cfg(all(target_os = "android", hydrolysis_gpu_painter))]
+            #[cfg(hydrolysis_android_gpu_painter)]
             if rendered.presented {
                 runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
             } else {
@@ -2935,7 +2935,7 @@ crate::engine::cfg_async_fn! {
                 };
                 runtime.pending_render_diagnostic = Some((sample, now));
             }
-            #[cfg(not(all(target_os = "android", hydrolysis_gpu_painter)))]
+            #[cfg(not(hydrolysis_android_gpu_painter))]
             runtime.render_diagnostics.record_frame(window_title.as_str(), sample);
         }
     }

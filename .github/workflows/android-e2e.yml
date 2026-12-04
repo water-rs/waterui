@@ -1,14 +1,16 @@
 name: Android Hydrolysis E2E Suite
 
 # Nightly Android end-to-end suite for Hydrolysis (#2207):
-# - Packages every non-skip fixture and dogfood example in
+# - Packages every CPU-compatible fixture and dogfood example in
 #   `backends/hydrolysis/bench/android/suite.toml` once (`build-android`,
-#   8 parallel shards) with `water package --platform android --backend hydrolysis`.
+#   8 parallel shards) with `water package --platform android --backend hydrolysis --painter cpu`,
+#   and packages the GPU-device-only fixtures (`map`, `video_player`,
+#   `waterkit_camera_filters`) with `--painter gpu` (`build-android-gpu`).
 # - Boots KVM-accelerated Android emulators at both the framework's API floor
 #   (`package.metadata.waterui.android-min-api-level`) and the newest tested
-#   emulator API level (35), installs and launches each packaged APK, verifies
-#   process survival and non-blank settled rendering, and uploads all PNG
-#   captures for visual review (`emulator-shard`).
+#   emulator API level (35), installs and launches each packaged CPU-painter
+#   APK, verifies process survival and non-blank settled rendering, and uploads
+#   all PNG captures for visual review (`emulator-shard`).
 # - Runs the `#[waterui::test]` suites of the fixtures and dogfood apps
 #   (`example-tests`).
 
@@ -171,7 +173,7 @@ jobs:
           chmod +x /tmp/water-cli/water
           echo "/tmp/water-cli" >> "$GITHUB_PATH"
 
-      - name: Package assigned Hydrolysis Android fixtures
+      - name: Package assigned Hydrolysis Android fixtures (CPU painter)
         run: |
           python3 backends/hydrolysis/bench/android/scripts/e2e.py build-shard \
             --repo-root "$GITHUB_WORKSPACE" \
@@ -181,7 +183,7 @@ jobs:
             --log-dir "$GITHUB_WORKSPACE/ci-build-logs" \
             --arch x86-64 \
             --backend hydrolysis \
-            --painter gpu \
+            --painter cpu \
             --debug
 
       - name: Upload packaged APKs
@@ -200,6 +202,89 @@ jobs:
         with:
           name: android-e2e-build-logs-shard-${{ matrix.shard-index }}
           path: ci-build-logs
+          if-no-files-found: ignore
+
+  build-android-gpu:
+    name: Package GPU-only Android fixtures
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-linux-android
+          shared-key: android-e2e-build-gpu
+
+      - uses: ./.github/actions/setup-linux-deps
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - uses: gradle/actions/setup-gradle@v4
+
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: platform-tools
+
+      - uses: ./.github/actions/setup-android-ndk
+        with:
+          spirv-tools: "true"
+
+      - uses: ./.github/actions/install-android-platform
+
+      - name: Configure x86_64 Android NDK toolchain
+        run: |
+          set -euo pipefail
+          bin="$ANDROID_NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          api="$WATERUI_ANDROID_MIN_API_LEVEL"
+          "$bin/x86_64-linux-android$api-clang" --version
+          {
+            echo "CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER=$bin/x86_64-linux-android$api-clang"
+            echo "CC_x86_64_linux_android=$bin/x86_64-linux-android$api-clang"
+            echo "CXX_x86_64_linux_android=$bin/x86_64-linux-android$api-clang++"
+            echo "AR_x86_64_linux_android=$bin/llvm-ar"
+          } >> "$GITHUB_ENV"
+
+      - name: Install Android Rust targets
+        run: python3 backends/hydrolysis/bench/android/scripts/e2e.py rust-target all | xargs rustup target add
+
+      - name: Download water CLI
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.prepare.outputs.cli-artifact }}
+          path: /tmp/water-cli
+
+      - name: Add water CLI to PATH
+        run: |
+          chmod +x /tmp/water-cli/water
+          echo "/tmp/water-cli" >> "$GITHUB_PATH"
+
+      - name: Package GPU-device-only Hydrolysis Android fixtures
+        run: |
+          python3 backends/hydrolysis/bench/android/scripts/e2e.py build-shard \
+            --repo-root "$GITHUB_WORKSPACE" \
+            --shard-index 0 \
+            --shard-total 1 \
+            --out-dir "$GITHUB_WORKSPACE/ci-apks-gpu" \
+            --log-dir "$GITHUB_WORKSPACE/ci-build-logs-gpu" \
+            --arch x86-64 \
+            --backend hydrolysis \
+            --painter gpu \
+            --only-gpu-painter \
+            --debug
+
+      - name: Upload GPU build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-e2e-build-logs-gpu
+          path: ci-build-logs-gpu
           if-no-files-found: ignore
 
   emulator-shard:
@@ -272,7 +357,7 @@ jobs:
           emulator-boot-timeout: 900
           disable-animations: true
           emulator-options: -no-window -gpu lavapipe -noaudio -no-boot-anim
-          script: python3 "$GITHUB_WORKSPACE/backends/hydrolysis/bench/android/scripts/e2e.py" run-shard --repo-root "$GITHUB_WORKSPACE" --shard-index "${{ matrix.shard-index }}" --shard-total "${{ env.EMULATOR_SHARD_TOTAL }}" --backend hydrolysis --painter gpu --debug --golden-mode smoke --apk-dir /tmp/android-e2e-apks --log-dir "$GITHUB_WORKSPACE/ci-logs" --artifacts-dir "$GITHUB_WORKSPACE/ci-artifacts"
+          script: python3 "$GITHUB_WORKSPACE/backends/hydrolysis/bench/android/scripts/e2e.py" run-shard --repo-root "$GITHUB_WORKSPACE" --shard-index "${{ matrix.shard-index }}" --shard-total "${{ env.EMULATOR_SHARD_TOTAL }}" --backend hydrolysis --painter cpu --debug --golden-mode smoke --apk-dir /tmp/android-e2e-apks --log-dir "$GITHUB_WORKSPACE/ci-logs" --artifacts-dir "$GITHUB_WORKSPACE/ci-artifacts"
 
       - name: Upload emulator captures and metrics
         if: always()

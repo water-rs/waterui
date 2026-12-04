@@ -258,6 +258,127 @@ class HydrolysisE2eShardTests(unittest.TestCase):
             self.assertEqual(len(results), 1)
             self.assertEqual(results[0][1], "FAIL")
 
+    def test_build_shard_cpu_painter_skips_gpu_only_fixtures_and_only_gpu_painter_builds_them(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            repo = tmp_path / "repo"
+            for name, pkg in (
+                ("form", "com.waterui.formexample"),
+                ("map", "com.waterui.example.map"),
+            ):
+                ex = repo / "examples" / name
+                (ex / "src").mkdir(parents=True)
+                (ex / "src" / "lib.rs").write_text("", encoding="utf-8")
+                (ex / "Water.toml").write_text(
+                    f'[package]\ntype = "app"\nname = "{name}"\nbundle_identifier = "{pkg}"\n',
+                    encoding="utf-8",
+                )
+            built_apk = tmp_path / "built.apk"
+            built_apk.write_bytes(b"PK\x03\x04fake-apk")
+            calls: list[tuple[str, str]] = []
+
+            def fake_package(
+                _repo_root: Path,
+                example_path: Path,
+                _arch: str,
+                _log_file: Path,
+                *,
+                backend: str = "hydrolysis",
+                painter: str = "gpu",
+                debug: bool = False,
+            ) -> tuple[Path, int]:
+                calls.append((example_path.name, f"{backend}:{painter}:{debug}"))
+                return built_apk, 50
+
+            cpu_out = tmp_path / "cpu-out"
+            gpu_out = tmp_path / "gpu-out"
+            with (
+                mock.patch.object(e2e.subprocess, "run", return_value=mock.Mock(returncode=0)),
+                mock.patch.object(e2e, "package_example", side_effect=fake_package),
+            ):
+                rc_cpu = e2e.main(
+                    [
+                        "build-shard",
+                        "--repo-root",
+                        str(repo),
+                        "--shard-index",
+                        "0",
+                        "--shard-total",
+                        "1",
+                        "--out-dir",
+                        str(cpu_out),
+                        "--painter",
+                        "cpu",
+                        "--debug",
+                        "--suite",
+                        str(BENCH_DIR / "suite.toml"),
+                    ]
+                )
+                rc_gpu = e2e.main(
+                    [
+                        "build-shard",
+                        "--repo-root",
+                        str(repo),
+                        "--shard-index",
+                        "0",
+                        "--shard-total",
+                        "1",
+                        "--out-dir",
+                        str(gpu_out),
+                        "--painter",
+                        "gpu",
+                        "--only-gpu-painter",
+                        "--debug",
+                        "--suite",
+                        str(BENCH_DIR / "suite.toml"),
+                    ]
+                )
+            self.assertEqual(rc_cpu, 0)
+            self.assertEqual(rc_gpu, 0)
+            self.assertEqual(
+                calls,
+                [("form", "hydrolysis:cpu:True"), ("map", "hydrolysis:gpu:True")],
+            )
+            self.assertTrue((cpu_out / "form.apk").is_file())
+            self.assertFalse((cpu_out / "map.apk").exists())
+            self.assertTrue((gpu_out / "map.apk").is_file())
+            self.assertFalse((gpu_out / "form.apk").exists())
+
+    def test_run_example_skips_gpu_only_fixture_on_cpu_painter(self) -> None:
+        manifest = e2e.load_manifest(BENCH_DIR / "suite.toml")
+        cfg = e2e.example_config(manifest, "map")
+        self.assertTrue(cfg["requires_gpu_painter"])
+        results: list[tuple[str, str, str]] = []
+        ok = e2e.run_example(
+            "map",
+            cfg,
+            "emulator-5554",
+            Path("/tmp"),
+            Path("/tmp"),
+            Path("/tmp/map"),
+            Path("/tmp/map.log"),
+            "smoke",
+            Path("/tmp/goldens"),
+            Path("/tmp/artifacts"),
+            Path("/tmp/candidates"),
+            results,
+            None,
+            "x86-64",
+            None,
+            None,
+            False,
+            {},
+            backend="hydrolysis",
+            painter="cpu",
+            debug=True,
+            apk_dir=Path("/tmp/apks"),
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0][1], "SKIP")
+
 
 if __name__ == "__main__":
     unittest.main()

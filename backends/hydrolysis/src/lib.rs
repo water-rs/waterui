@@ -200,7 +200,7 @@ pub use renderer::{HydroState, HydrolysisRenderer, RenderContext};
 #[cfg(all(not(target_arch = "wasm32"), hydrolysis_cherenkov))]
 #[doc(hidden)]
 pub use runner::PreparedHeadlessState;
-#[cfg(all(target_os = "android", any(hydrolysis_gpu_painter, hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_painter)]
 pub use runner::android;
 #[cfg(all(
     hydrolysis_runtime,

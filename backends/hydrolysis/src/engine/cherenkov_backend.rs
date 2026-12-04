@@ -414,12 +414,12 @@ pub trait EngineSurface {
 }
 
 /// Android presents retained buffers directly through the system compositor.
-#[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_gpu_painter)]
 pub struct AndroidCherenkovSurface {
     core: SurfaceCore<cherenkov_gpu::Gpu>,
 }
 
-#[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_gpu_painter)]
 impl core::fmt::Debug for AndroidCherenkovSurface {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("AndroidCherenkovSurface")
@@ -428,7 +428,7 @@ impl core::fmt::Debug for AndroidCherenkovSurface {
     }
 }
 
-#[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_gpu_painter)]
 impl EngineSurface for AndroidCherenkovSurface {
     type Backend = cherenkov_gpu::Gpu;
 
@@ -441,7 +441,7 @@ impl EngineSurface for AndroidCherenkovSurface {
     }
 }
 
-#[cfg(all(target_os = "android", not(hydrolysis_hwui)))]
+#[cfg(hydrolysis_android_gpu_painter)]
 impl AndroidCherenkovSurface {
     /// Creates the engine surface presenting through a surface control
     /// parented on `window`, at `size` (physical pixels).

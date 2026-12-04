@@ -1384,6 +1384,7 @@ def example_config(manifest: dict, example: str) -> dict:
     return {
         "mode": entry.get("mode", "verify"),
         "reason": entry.get("reason", ""),
+        "requires_gpu_painter": bool(entry.get("requires_gpu_painter", False)),
         "settle_s": float(entry.get("settle_timeout_seconds",
                                     defaults.get("settle_timeout_seconds", 25))),
         "poll_s": float(entry.get("poll_interval_ms",
@@ -1431,6 +1432,11 @@ def run_example(
     if cfg["mode"] == "skip":
         print(f"Skipping {example}: {cfg['reason'] or 'no reason given'}")
         results.append((example, "SKIP", cfg["reason"]))
+        return True
+    if painter == "cpu" and cfg.get("requires_gpu_painter", False):
+        reason = "requires GPU painter (GpuView/ExternalFrameView)"
+        print(f"Skipping {example}: {reason}")
+        results.append((example, "SKIP", reason))
         return True
 
     print(f"::group::android-e2e:{example} (mode={cfg['mode']})", flush=True)
@@ -1959,6 +1965,11 @@ def cmd_build_shard(args: argparse.Namespace) -> int:
         if cfg["mode"] == "skip":
             print(f"Skipping {example}: {cfg['reason'] or 'no reason given'}")
             continue
+        if args.only_gpu_painter and not cfg["requires_gpu_painter"]:
+            continue
+        if args.painter == "cpu" and cfg["requires_gpu_painter"]:
+            print(f"Skipping {example}: requires GPU painter (GpuView/ExternalFrameView)")
+            continue
         example_path = examples_root / example
         log_file = log_dir / f"{example}.build.log"
         print(f"::group::android-e2e-build:{example}", flush=True)
@@ -2266,7 +2277,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="directory to write <example>.apk and <example>.build.json files")
     build.add_argument("--arch", choices=sorted(CLI_ARCH_FOR_ABI.values()), default="x86-64")
     build.add_argument("--backend", choices=("hydrolysis", "android"), default="hydrolysis")
-    build.add_argument("--painter", choices=("gpu", "hwui"), default="gpu")
+    build.add_argument("--painter", choices=("gpu", "cpu", "hwui"), default="gpu")
+    build.add_argument("--only-gpu-painter", action="store_true",
+                       help="package only fixtures marked requires_gpu_painter = true")
     build.add_argument("--debug", action="store_true",
                        help="package debug APKs instead of release APKs")
     build.add_argument("--log-dir")
@@ -2281,7 +2294,7 @@ def build_parser() -> argparse.ArgumentParser:
     shard.add_argument("--shard-total", required=True, type=int)
     shard.add_argument("--golden-mode", choices=("enforce", "record", "smoke"), default="enforce")
     shard.add_argument("--backend", choices=("hydrolysis", "android"), default="hydrolysis")
-    shard.add_argument("--painter", choices=("gpu", "hwui"), default="gpu")
+    shard.add_argument("--painter", choices=("gpu", "cpu", "hwui"), default="gpu")
     shard.add_argument("--debug", action="store_true",
                        help="use debug-signed APKs (skip ephemeral release signing)")
     shard.add_argument("--apk-dir",

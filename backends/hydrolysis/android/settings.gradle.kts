@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "hydrolysis-android"
-include(":host", ":gpu", ":hwui", ":preview", ":webview", ":test-app")
+include(":host", ":gpu", ":cpu", ":hwui", ":preview", ":webview", ":test-app")

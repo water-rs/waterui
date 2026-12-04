@@ -30,7 +30,9 @@
 //! host's instrumentation invokes it through `PreviewBridge`'s JNI calls.
 
 mod accessibility;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cpu_painter)]
+mod cpu;
+#[cfg(hydrolysis_android_gpu_painter)]
 mod gpu;
 pub(crate) mod host;
 #[cfg(hydrolysis_hwui_gpu)]
@@ -39,11 +41,13 @@ pub(crate) mod hosted_gpu;
 mod hwui;
 mod ime;
 pub(crate) mod jni;
-#[cfg(hydrolysis_gpu)]
+#[cfg(any(hydrolysis_android_gpu_painter, hydrolysis_hwui_gpu))]
 mod native_window;
 mod platform_views;
 mod preview;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
+mod refresh;
+#[cfg(hydrolysis_android_gpu_painter)]
 mod startup;
 #[cfg(hydrolysis_video_plane)]
 pub(crate) mod video_plane;
@@ -64,12 +68,12 @@ use waterui_core::{Environment, contract_violation};
 pub use preview::register_preview;
 
 /// The text engine this build's painter uses: the HWUI platform shaper under
-/// the HWUI backend, Parley under GPU. The choice is a build-time property —
-/// the same alias feeds the runtime, the mount and the shortcut registry so
-/// they can never disagree.
+/// the HWUI backend, Parley under Cherenkov (GPU or CPU). The choice is a
+/// build-time property — the same alias feeds the runtime, the mount and the
+/// shortcut registry so they can never disagree.
 #[cfg(hydrolysis_hwui)]
 pub(super) type AndroidTextEngine = crate::text::HwuiTextEngine<crate::hwui::text::JniTextProvider>;
-#[cfg(hydrolysis_gpu_painter)]
+#[cfg(hydrolysis_android_cherenkov)]
 pub(super) type AndroidTextEngine = crate::text::ParleyEngine;
 
 /// The app factory the Kotlin host instantiates per session create.

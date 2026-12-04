@@ -12,10 +12,11 @@ use std::pin::Pin;
 use std::rc::Rc;
 use std::task::{Context, Poll};
 
-use ndk::native_window::{ChangeFrameRateStrategy, FrameRateCompatibility, NativeWindow};
-use waterui_frame_rate::{DisplayCapabilities, FrameRate, resolve};
+use ndk::native_window::NativeWindow;
 
 use super::native_window::{AndroidDisplay, AndroidWindow};
+pub use super::refresh::{DisplayRefresh, RefreshDemand};
+use super::refresh::{WindowLease, apply_frame_rate};
 use crate::platform::{DeviceLostError, GpuGeneration, PresentationSurface, SurfaceError};
 use crate::runner::window::FrameFailure;
 
@@ -294,42 +295,6 @@ pub struct AndroidSurface {
     transparent: bool,
     /// Demand belongs to the session and is reapplied to each attachment.
     refresh_demand: RefreshDemand,
-}
-
-/// An attachment and its display's peak and content-category rates.
-struct WindowLease {
-    window: NativeWindow,
-    /// Positive and finite; the JNI boundary rejects anything else.
-    refresh: DisplayRefresh,
-}
-
-/// Display capabilities supplied by the platform at attachment.
-#[derive(Clone, Copy)]
-pub struct DisplayRefresh {
-    pub peak: f32,
-    pub normal: f32,
-    pub high: f32,
-}
-
-#[derive(Default, PartialEq, Eq)]
-pub struct RefreshDemand {
-    pub rate: Option<FrameRate>,
-}
-
-impl DisplayRefresh {
-    fn requested(self, demand: &RefreshDemand) -> (f32, FrameRateCompatibility) {
-        let Some(vote) = demand.rate else {
-            return (0.0, FrameRateCompatibility::Default);
-        };
-        let steps = [self.normal, self.high];
-        let rate = resolve(vote, DisplayCapabilities::discrete(self.peak, &steps));
-        let compatibility = if vote.is_fixed() {
-            FrameRateCompatibility::FixedSource
-        } else {
-            FrameRateCompatibility::Default
-        };
-        (rate, compatibility)
-    }
 }
 
 impl AndroidSurface {
@@ -624,21 +589,7 @@ impl AndroidSurface {
         let Some(lease) = self.native_window.as_ref() else {
             return Ok(());
         };
-        let (rate, compatibility) = lease.refresh.requested(&self.refresh_demand);
-        // `ANativeWindow_setFrameRateWithChangeStrategy` is API 31. The
-        // framework floor is API 33, so the symbol is a direct link.
-        lease
-            .window
-            .set_frame_rate_with_change_strategy(
-                rate,
-                compatibility,
-                ChangeFrameRateStrategy::OnlyIfSeamless,
-            )
-            .map_err(|error| {
-                GpuError::new(format!(
-                    "hydrolysis android: ANativeWindow_setFrameRateWithChangeStrategy({rate}) failed: {error}"
-                ))
-            })
+        apply_frame_rate(lease, &self.refresh_demand).map_err(GpuError::new)
     }
 }
 

@@ -31,6 +31,9 @@
 #   role            "fixture" (default), "dogfood" (a whole app CI dogfoods),
 #                   or "stress" (the load driver)
 #   env             extra WATERUI_* intent env the fixture receives
+#   requires_gpu_painter   optional boolean; true for fixtures that mount a
+#                   GpuView/ExternalFrameView on startup, which by Hydrolysis
+#                   contract requires a GPU painter rather than `--painter cpu`
 #   settle_timeout_seconds / poll_interval_ms / pixel_tolerance /
 #   max_diff_fraction   per-fixture overrides of [defaults]
 #
@@ -121,6 +124,7 @@ compose_twin = "registered"
 source = "examples/map"
 package = "com.waterui.example.map"
 mode = "smoke"
+requires_gpu_painter = true
 reason = "SwiftShader kills the wgpu device roughly every 35s; water-rs/waterui#914 rebuilds the runtime on loss, so this verifies survival, not pixels. Tile fetch plus a loss-recovery cycle needs well over the default window"
 settle_timeout_seconds = 120
 compose_twin = "registered"
@@ -168,6 +172,7 @@ compose_twin = "registered"
 source = "examples/video_player"
 package = "com.waterui.video_player_example"
 mode = "smoke"
+requires_gpu_painter = true
 reason = "video playback never reaches a settled frame"
 compose_twin = "registered"
 
@@ -175,6 +180,7 @@ compose_twin = "registered"
 source = "examples/waterkit_camera_filters"
 package = "com.waterui.example.waterkit_camera_filters"
 mode = "smoke"
+requires_gpu_painter = true
 reason = "camera preview stream never reaches a settled frame"
 compose_twin = "registered"
 
