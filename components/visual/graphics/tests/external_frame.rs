@@ -493,6 +493,11 @@ fn frames_are_released_once_the_host_is_done_with_them() {
         pollster::block_on(renderer.present(&target, SDR, FrameTime::now()))
             .expect("the frame presents");
     };
+    let wait_release = || {
+        release
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .ok()
+    };
 
     output
         .present(frame("unshown"))
@@ -513,7 +518,7 @@ fn frames_are_released_once_the_host_is_done_with_them() {
     output.present(frame("second")).expect("the output is live");
     pass(&mut renderer);
     assert_eq!(
-        release.try_recv().ok(),
+        wait_release(),
         Some("first"),
         "a replaced frame is released"
     );
@@ -522,9 +527,7 @@ fn frames_are_released_once_the_host_is_done_with_them() {
     // frame is released there, once the worker runs its ordered shutdown.
     drop(renderer);
     assert_eq!(
-        release
-            .recv_timeout(std::time::Duration::from_secs(30))
-            .ok(),
+        wait_release(),
         Some("second"),
         "dropping the host releases its installed frame"
     );
