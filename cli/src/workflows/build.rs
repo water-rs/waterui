@@ -1153,9 +1153,11 @@ pub enum BuildProfile {
     /// The `dev` profile as declared: unoptimized, with debug info.
     #[default]
     Debug,
-    /// The `dev` profile lifted to a light optimization level with full debug
-    /// info — the development default for self-drawn backends, whose
-    /// per-frame cost sits in rendering dependencies rather than in app code.
+    /// The `dev` profile with dependency debug assertions and overflow checks
+    /// disabled — the development default for self-drawn backends, whose
+    /// per-frame cost sits in rendering dependencies (`profile.dev.package."*"`
+    /// already lifts them to `opt-level = 2, debug = false`) rather than in
+    /// the generated launcher crate or app code.
     Optimized,
     /// The `release` profile at full speed optimization, without debug info.
     Release,
@@ -1183,11 +1185,15 @@ impl BuildProfile {
     /// declared `dev`/`release` profiles.
     ///
     /// These compose with `profile.*.package."*"` overrides a manifest may
-    /// declare: the env sets the profile's base value, so generated crates —
-    /// whose `dev` profile already lifts dependencies to `opt-level 2` — keep
-    /// that dependency optimization while the base rises to cover the root
-    /// crate and the per-unit debug-assertion switches the override table
-    /// does not mention.
+    /// declare: generated crates already lift dependencies to `opt-level = 2,
+    /// debug = false` and keep the generated root crate and project packages
+    /// at `opt-level = 0` with `debug = "line-tables-only"`. `Optimized`
+    /// disables `debug-assertions` and `overflow-checks` across the profile
+    /// (with [`RustBuild::debug_assertions_config_arg`] re-enabling
+    /// `debug-assertions` for the user's own package) without raising the
+    /// generated root crate's `opt-level` or `debug` level, so incremental
+    /// edits do not re-optimize or emit full DWARF for the generated entry
+    /// crate.
     ///
     /// A development build links the shared Rust runtime, a `dylib` crate,
     /// and a `dylib` links the toolchain's prebuilt `std`, which carries the
@@ -1201,8 +1207,6 @@ impl BuildProfile {
         let entries: &[(&str, &str)] = match self {
             Self::Debug => &[],
             Self::Optimized => &[
-                ("CARGO_PROFILE_DEV_OPT_LEVEL", "1"),
-                ("CARGO_PROFILE_DEV_DEBUG", "true"),
                 ("CARGO_PROFILE_DEV_DEBUG_ASSERTIONS", "false"),
                 ("CARGO_PROFILE_DEV_OVERFLOW_CHECKS", "false"),
             ],
@@ -1250,9 +1254,11 @@ pub struct BuildOptions {
 impl BuildOptions {
     /// Create options for a development build that uses the shared Rust runtime.
     ///
-    /// Development runs want wall-clock speed: `Optimized` lifts the dev
-    /// profile to `opt-level 1` while `Release` and `Profiling` run the
-    /// declared release profile's `opt-level 3`, and
+    /// Development runs want wall-clock speed: `Optimized` drops dependency
+    /// debug assertions and overflow checks on top of the generated manifest's
+    /// `profile.dev.package."*"` optimizations while keeping the generated
+    /// root crate unoptimized with line tables, `Release` and `Profiling` run
+    /// the declared release profile's `opt-level 3`, and
     /// `Optimized`/`Profiling`/`Release` all carry `CARGO_PROFILE_*`
     /// overrides the cargo invocation applies.
     #[must_use]
@@ -4140,11 +4146,14 @@ mod tests {
         let optimized = BuildOptions::development(BuildProfile::Optimized);
         let envs = optimized.cargo_envs();
         assert!(
-            envs.contains(&(
-                "CARGO_PROFILE_DEV_OPT_LEVEL".to_string(),
-                OsString::from("1")
-            )),
-            "optimized development lifts the dev opt-level: {envs:?}"
+            !envs
+                .iter()
+                .any(|(key, _)| key == "CARGO_PROFILE_DEV_OPT_LEVEL"),
+            "optimized development must not raise the generated root crate's opt-level: {envs:?}"
+        );
+        assert!(
+            !envs.iter().any(|(key, _)| key == "CARGO_PROFILE_DEV_DEBUG"),
+            "optimized development must not force full debug info on the generated root crate: {envs:?}"
         );
         assert!(
             envs.contains(&(
@@ -4155,10 +4164,10 @@ mod tests {
         );
         assert!(
             envs.contains(&(
-                "CARGO_PROFILE_DEV_DEBUG".to_string(),
-                OsString::from("true")
+                "CARGO_PROFILE_DEV_OVERFLOW_CHECKS".to_string(),
+                OsString::from("false")
             )),
-            "optimized development keeps full debug info: {envs:?}"
+            "optimized development drops dep overflow checks: {envs:?}"
         );
 
         let shared_runtime_envs = [

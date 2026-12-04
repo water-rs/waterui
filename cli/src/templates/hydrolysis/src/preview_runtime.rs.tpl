@@ -98,12 +98,12 @@ fn new_runtime(config: &PreviewRunConfig, ledger: &ContentLedger) -> HeadlessRun
         HeadlessColorFormat::SdrDisplayP3
     };
 
-    HeadlessRuntime::new_with_format(
+    HeadlessRuntime::new_erased_with_format(
         env,
         content,
         dimension_to_u32(config.width()),
         dimension_to_u32(config.height()),
-        preview_symbol::preview_style(color_scheme),
+        std::rc::Rc::new(preview_symbol::preview_style(color_scheme)),
         // A preview host is an application: an uninstalled named family
         // resolves the way it does under `water run`.
         FontFamilyResolution::Lenient,
