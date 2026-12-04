@@ -1125,6 +1125,7 @@ impl Atlas {
     /// buffer + `copy_buffer_to_texture` pass recorded into
     /// [`Self::take_pending_upload`] when multiple regions are dirty so the
     /// caller submits it together with the frame's command buffers.
+    #[inline(never)]
     pub fn upload_committed_deferred(
         &mut self,
         device: &wgpu::Device,

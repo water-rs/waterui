@@ -8705,9 +8705,13 @@ impl GpuRenderer {
                 },
             );
         }
-        self.commit_writes =
+        self.commit_writes = if writes.is_empty() {
+            writes.clear();
+            writes
+        } else {
             self.atlas
-                .upload_committed_deferred(&self.device, &self.queue, writes);
+                .upload_committed_deferred(&self.device, &self.queue, writes)
+        };
     }
 
     /// `AtlasPlan::Resize`'s cold path: repacks surviving coverage into
