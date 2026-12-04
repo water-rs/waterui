@@ -1046,7 +1046,7 @@ mod tests {
         let temporary = tempfile::tempdir().expect("temporary CEF build directory");
         let build = temporary.path().join("build");
         let metadata = serde_json::json!({
-            "name": "cef_binary_150.0.14+g7c1aa68+chromium-150.0.7871.129_macosarm64_minimal.tar.bz2",
+            "name": "cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_macosarm64_minimal.tar.bz2",
             "sha1": "47baa745213c938861861f0f3f65c6dd03e7254e"
         });
         for hash in ["first", "second"] {
@@ -1065,7 +1065,7 @@ mod tests {
             temporary.path(),
             TargetPlatform::MacOS,
             "aarch64",
-            "150.0.14",
+            "158.0.6",
         )
         .expect("identical CEF build outputs must be reusable");
         assert!(selected.ends_with("cef-dll-sys-first/out/cef_macos_aarch64"));
