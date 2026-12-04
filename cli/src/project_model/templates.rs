@@ -5141,6 +5141,123 @@ mod tests {
         );
     }
 
+    /// An earlier `cargo metadata` run under a narrower feature set (or an
+    /// older generated `Cargo.toml`) prunes inactive packages — such as
+    /// `hyper-util`, `rustls-platform-verifier`, or `xcb` — from the managed
+    /// `Cargo.lock`. Changing the feature selection or managed manifest must
+    /// invalidate the seed stamp and restore those canonical `Water.lock` pins
+    /// so Cargo never drifts off the channel lock, while repeating the same
+    /// inputs still leaves the lockfile untouched (#1648).
+    #[test]
+    fn changed_features_or_managed_manifest_reseed_pruned_canonical_packages() {
+        let tempdir = tempdir().expect("temporary companion seed dir");
+        let checkout_dir = tempdir.path().join("checkout");
+        let project_lock = tempdir.path().join("Cargo.lock");
+        let managed_dir = tempdir.path().join("managed_backends/hydrolysis");
+        std::fs::create_dir_all(&checkout_dir).expect("checkout dir");
+        std::fs::create_dir_all(&managed_dir).expect("managed dir");
+
+        let extra_canonical_packages = "\
+\n[[package]]
+name = \"hyper-util\"
+version = \"0.1.20\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+
+[[package]]
+name = \"rustls-platform-verifier\"
+version = \"0.7.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+
+[[package]]
+name = \"xcb\"
+version = \"1.7.0\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+";
+        write_local_checkout(&checkout_dir).expect("write local checkout");
+        let existing_lock = std::fs::read_to_string(checkout_dir.join("Cargo.lock"))
+            .expect("read local checkout Cargo.lock");
+        std::fs::write(
+            checkout_dir.join("Cargo.lock"),
+            format!("{existing_lock}{extra_canonical_packages}"),
+        )
+        .expect("checkout Cargo.lock");
+        std::fs::write(
+            &project_lock,
+            "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("project Cargo.lock");
+        std::fs::write(
+            managed_dir.join("Cargo.toml"),
+            "[package]\nname = \"managed\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("managed Cargo.toml");
+
+        let framework = smol::block_on(ResolvedFramework::for_local_checkout(
+            &crate::toolchain::Host::current(),
+            &checkout_dir,
+        ))
+        .expect("resolve local checkout framework");
+        let canonical = smol::block_on(framework.canonical_lock(tempdir.path()))
+            .expect("canonical lock loads")
+            .expect("local checkout supplies canonical lock");
+
+        let seed = |features: &[String]| {
+            smol::block_on(crate::templates::seed_lockfile_for_features(
+                &managed_dir,
+                &project_lock,
+                Some(&canonical),
+                features,
+            ))
+            .expect("seed managed lockfile");
+        };
+        let managed_lock = managed_dir.join("Cargo.lock");
+        let lock_names = || -> BTreeSet<String> {
+            let lock: cargo_lock::Lockfile = std::fs::read_to_string(&managed_lock)
+                .expect("read managed lock")
+                .parse()
+                .expect("parse managed lock");
+            lock.packages
+                .into_iter()
+                .map(|p| p.name.as_str().to_owned())
+                .collect()
+        };
+
+        // Initial seed with no extra features writes all canonical pins.
+        seed(&[]);
+
+        // Simulate Cargo pruning inactive feature packages out of managed Cargo.lock.
+        let pruned = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        std::fs::write(&managed_lock, pruned).expect("write pruned lock");
+
+        // Enabling `video` changes the feature selection and restores the pruned canonical pins.
+        let video_features = vec!["video".to_owned()];
+        seed(&video_features);
+        let names = lock_names();
+        for expected in ["hyper-util", "rustls-platform-verifier", "xcb"] {
+            assert!(
+                names.contains(expected),
+                "{expected} missing from {names:?}"
+            );
+        }
+
+        // Repeating the exact same feature set writes nothing over the pruned lock.
+        std::fs::write(&managed_lock, pruned).expect("write pruned lock again");
+        seed(&video_features);
+        assert_eq!(
+            std::fs::read_to_string(&managed_lock).expect("lock stays pruned"),
+            pruned
+        );
+
+        // Updating managed Cargo.toml invalidates the stamp and restores canonical pins again.
+        std::fs::write(
+            managed_dir.join("Cargo.toml"),
+            "[package]\nname = \"managed\"\nversion = \"0.1.0\"\n[features]\nvideo = []\n",
+        )
+        .expect("update managed Cargo.toml");
+        seed(&video_features);
+        assert!(lock_names().contains("hyper-util"));
+    }
+
     /// A post-seed failure restores the `Cargo.lock`/`Cargo.lock.seed` pair
     /// to the bytes the run found — the stamp included. Restoring the lock
     /// alone would leave the stamp claiming the failed run's inputs already
@@ -8312,7 +8429,7 @@ pub const LOCKFILE_SEED: &str = "Cargo.lock.seed";
 /// way the project lock is: a CLI whose rules differ must re-seed once
 /// rather than trust a stamp an older merge wrote. Bump this when the
 /// merge — or the stamp's own layout — changes.
-const LOCKFILE_SEED_FORMAT: u32 = 3;
+const LOCKFILE_SEED_FORMAT: u32 = 4;
 
 /// Seed a managed crate's `Cargo.lock` from the application's lockfile.
 ///
@@ -8351,6 +8468,29 @@ pub async fn seed_lockfile(
     project_lockfile: &Path,
     canonical: Option<&crate::framework::CanonicalLock<'_>>,
 ) -> io::Result<()> {
+    seed_lockfile_for_features(base_dir, project_lockfile, canonical, &[]).await
+}
+
+/// Seed a managed crate's `Cargo.lock` for a specific `features` selection.
+///
+/// The stamp records the managed crate's own `Cargo.toml` digest and the
+/// sorted feature selection alongside the project and canonical locks: an
+/// earlier `cargo metadata` pass under a narrower feature set (or an earlier
+/// scaffold manifest) prunes inactive packages — such as `hyper-util`,
+/// `rustls-platform-verifier`, or `xcb` — out of the managed `Cargo.lock`.
+/// Recording both in the stamp ensures a subsequent build that enables more
+/// features or updates the manifest re-seeds those canonical pins before Cargo
+/// resolves, while an unchanged repeat run still writes nothing (#2073, #1648).
+///
+/// # Errors
+///
+/// Returns an error when the lockfiles or managed manifest cannot be read or written.
+pub async fn seed_lockfile_for_features(
+    base_dir: &Path,
+    project_lockfile: &Path,
+    canonical: Option<&crate::framework::CanonicalLock<'_>>,
+    features: &[String],
+) -> io::Result<()> {
     let seed = match fs::read(project_lockfile).await {
         Ok(seed) => seed,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -8372,9 +8512,15 @@ pub async fn seed_lockfile(
         Err(error) => return Err(error),
     };
 
+    let managed_manifest = match fs::read(base_dir.join("Cargo.toml")).await {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+
     let seed_copy = base_dir.join(LOCKFILE_SEED);
     let managed_lockfile = base_dir.join("Cargo.lock");
-    let stamp = seed_stamp(&seed, canonical);
+    let stamp = seed_stamp(&seed, canonical, managed_manifest.as_deref(), features);
     let seeded_from = match fs::read(&seed_copy).await {
         Ok(previous) => previous == stamp,
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
@@ -8471,7 +8617,11 @@ async fn restore_seeded_file(path: &Path, previous: Option<&[u8]>) -> io::Result
 fn seed_stamp(
     project_lock: &[u8],
     canonical: Option<&crate::framework::CanonicalLock<'_>>,
+    managed_manifest: Option<&[u8]>,
+    features: &[String],
 ) -> Vec<u8> {
+    use sha2::Digest as _;
+
     let mut stamp = project_lock.to_vec();
     if !stamp.ends_with(b"\n") {
         stamp.push(b'\n');
@@ -8482,6 +8632,26 @@ fn seed_stamp(
         Some(canonical) => stamp.extend_from_slice(canonical.digest().as_bytes()),
         None => stamp.extend_from_slice(b"none"),
     }
+    stamp.push(b'\n');
+    stamp.extend_from_slice(b"# managed-manifest: ");
+    match managed_manifest {
+        Some(bytes) => {
+            let digest = hex::encode(sha2::Sha256::digest(bytes));
+            stamp.extend_from_slice(digest.as_bytes());
+        }
+        None => stamp.extend_from_slice(b"none"),
+    }
+    stamp.push(b'\n');
+    let mut normalized_features: BTreeSet<&str> = features
+        .iter()
+        .map(String::as_str)
+        .filter(|feature| !feature.is_empty())
+        .collect();
+    stamp.extend_from_slice(b"# features: ");
+    let joined: Vec<&str> = std::mem::take(&mut normalized_features)
+        .into_iter()
+        .collect();
+    stamp.extend_from_slice(joined.join(",").as_bytes());
     stamp.push(b'\n');
     stamp
 }

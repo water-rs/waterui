@@ -934,7 +934,12 @@ pub(crate) async fn build_prepared(
     )
     .await?;
     let rust_build = rust_build.with_features(backend_features);
-    assets::seed_managed_crate_lock(project, &launcher_manifest).await?;
+    assets::seed_managed_crate_lock_for_features(
+        project,
+        &launcher_manifest,
+        rust_build.features(),
+    )
+    .await?;
     // `app/src/debug/AndroidManifest.xml` already grants `INTERNET` for debug
     // builds, so audit the application's own feature graph before adding
     // `development_inspector`; explicit `inspector` selection still warns.

@@ -1647,10 +1647,11 @@ impl ResolvedFramework {
         // (#2073). The seed runs inside the scope a failure restores: a
         // seed that failed mid-write still owes the lock and stamp it
         // found their restore.
-        let seeded = crate::templates::seed_lockfile(
+        let seeded = crate::templates::seed_lockfile_for_features(
             &workspace_root,
             &project_lockfile,
             canonical_lock.as_ref(),
+            features,
         )
         .await
         .map_err(eyre::Report::from);
