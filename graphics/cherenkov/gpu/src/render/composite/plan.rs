@@ -133,18 +133,32 @@ pub enum ReadKind {
 
 /// How a reading draw combines the image it samples with its
 /// destination. It decides whether the image may take compact storage:
-/// an image a [`Combine::Blend`] reads keeps float storage (#3458).
+/// an image a [`Combine::Blend`] or [`Combine::SourceOverCrossSpace`]
+/// reads keeps float storage (#3458).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Combine {
     /// Not a composite of the image over a destination: a load, a
     /// snapshot, or a capture.
     None,
-    /// A `Normal` (source-over) composite.
+    /// A `Normal` (source-over) composite in the destination's space.
     SourceOver,
-    /// A composite under any other blend mode: an arithmetic blend
+    /// A `Normal` composite blended in the source's space because that
+    /// space differs from the destination's. Its space conversion amplifies
+    /// compact-storage quantisation rather than preserving the error at the
+    /// destination's output precision.
+    SourceOverCrossSpace,
+    /// A composite under any non-`Normal` blend mode: an arithmetic blend
     /// (plus-lighter, multiply, …) or a Porter-Duff operator that reads
     /// the destination explicitly.
     Blend,
+}
+
+impl Combine {
+    /// Whether compact storage would quantise an input this composite
+    /// consumes at float precision.
+    const fn keeps_float(self) -> bool {
+        matches!(self, Self::SourceOverCrossSpace | Self::Blend)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -555,15 +569,19 @@ impl ExecutionPlan {
             // arithmetically with the destination, so the 8-bit
             // quantisation of its input adds into a result stored at float
             // precision — about ten f16 steps off the oracle in
-            // `blend-plus-lighter-solid-p3`. A `Normal` composite's
-            // quantisation stays within the precision of an 8-bit output
-            // of the same content.
+            // `blend-plus-lighter-solid-p3`. A cross-space `Normal`
+            // composite keeps float storage too: its transfer-function
+            // conversion amplifies the source's quantised alpha and colour
+            // instead of preserving the error at the destination's output
+            // precision. A same-space `Normal` composite's quantisation
+            // stays within the precision of an 8-bit output of the same
+            // content.
             let blended = self
                 .reads
                 .iter()
                 .flatten()
                 .flatten()
-                .any(|read| read.image == id && read.combine == Combine::Blend);
+                .any(|read| read.image == id && read.combine.keeps_float());
             if formats.content
                 && image.color_range != ColorRange::HighDynamicRange
                 && image.space == cherenkov::BlendSpace::Linear
@@ -1384,7 +1402,7 @@ impl ExecutionPlan {
                 .iter()
                 .flatten()
                 .flatten()
-                .any(|r| r.image == id && r.combine == Combine::Blend);
+                .any(|r| r.image == id && r.combine.keeps_float());
             let portable_format = if formats.content
                 && image.color_range != ColorRange::HighDynamicRange
                 && image.space == cherenkov::BlendSpace::Linear
@@ -1518,19 +1536,24 @@ pub fn read_kind(frame: &Frame, range: &DrawRange) -> ReadKind {
 }
 
 /// How `range` combines the image it samples with its destination: the
-/// blend mode its composite (`PAINT_TEXTURE` / `PAINT_PROJECTIVE`)
+/// blend mode and space its composite (`PAINT_TEXTURE` / `PAINT_PROJECTIVE`)
 /// instances carry. A range without a source combines nothing.
 pub fn combine(frame: &Frame, range: &DrawRange) -> Combine {
     if range.source.is_none() {
-        Combine::None
-    } else if frame.instances[range.instances.start as usize..range.instances.end as usize]
-        .iter()
-        .any(|instance| {
-            matches!(instance.meta[1], PAINT_TEXTURE | PAINT_PROJECTIVE)
-                && composite_blend_code(instance.meta[3]) != 0
-        })
-    {
-        Combine::Blend
+        return Combine::None;
+    }
+    let mut cross_space = false;
+    for instance in &frame.instances[range.instances.start as usize..range.instances.end as usize] {
+        if !matches!(instance.meta[1], PAINT_TEXTURE | PAINT_PROJECTIVE) {
+            continue;
+        }
+        if composite_blend_code(instance.meta[3]) != 0 {
+            return Combine::Blend;
+        }
+        cross_space |= instance.meta[3] & (FLAG_BLEND_SRC << 24) != 0;
+    }
+    if cross_space {
+        Combine::SourceOverCrossSpace
     } else {
         Combine::SourceOver
     }
