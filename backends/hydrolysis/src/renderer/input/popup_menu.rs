@@ -3,11 +3,13 @@
 use super::*;
 #[cfg(feature = "menu")]
 use crate::num_cast::f64_as_f32;
+#[cfg(feature = "menu")]
 use crate::renderer::WindowId;
 #[cfg(feature = "menu")]
 use crate::text::TextEngine;
 #[cfg(feature = "menu")]
 use crate::theme::{MenuLayout, MenuLook, MenuPresentationMotion, MenuSpec, WidgetTheme};
+#[cfg(feature = "menu")]
 use crate::time::Instant;
 #[cfg(feature = "menu")]
 use crate::widgets::controls::button::{ListRowChrome, MenuRowChrome, menu_row_font};

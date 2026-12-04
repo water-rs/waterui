@@ -8,6 +8,10 @@ mod ios;
 pub mod platform;
 mod web_launch;
 
+/// Hydrolysis backend and widget-theme crates that receive resolved control and
+/// capability features derived from the application's dependency graph.
+const FEATURE_DESTINATIONS: &[&str] = &["hydrolysis", "hydrolysis-m3", "hydrolysis-glass"];
+
 async fn windows_arm64_llvm_envs(host: &Host) -> eyre::Result<Vec<(String, std::ffi::OsString)>> {
     WindowsArm64LlvmToolchain
         .cargo_envs(host)
