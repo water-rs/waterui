@@ -67,7 +67,8 @@ VsOut tile_input(TileInput v, metal::float4 position, constant Globals& globals)
 #elif defined(TILE_COMPOSITE_SOURCE_OVER)
 #define TILE_SHADE \
     metal::float4 source_pixel = metal::float4(src); \
-    return { fs_full(tile_input(v, position, globals), globals, instances, source_pixel) };
+    metal::float4 destination_pixel = metal::float4(dst); \
+    return { fs_full(tile_input(v, position, globals), globals, instances, source_pixel, destination_pixel) };
 #else
 #define TILE_SHADE \
     metal::float2 backdrop_origin = {}, backdrop_size = {}; \
@@ -91,12 +92,12 @@ VsOut tile_input(TileInput v, metal::float4 position, constant Globals& globals)
     fragment TileOutput##D tile_##D##_simple( \
         TileInput v [[stage_in]], metal::float4 position [[position]], \
         constant Globals& globals [[buffer(0)]], metal::texture2d<float> atlas [[texture(0)]]) { \
-        return { fs_simple(tile_input(v, position, globals), false, globals, atlas) }; \
+        return { fs_simple(tile_input(v, position, globals), false, atlas) }; \
     } \
     fragment TileOutput##D tile_##D##_shadow( \
         TileInput v [[stage_in]], metal::float4 position [[position]], \
         constant Globals& globals [[buffer(0)]]) { \
-        return { fs_shadow(tile_input(v, position, globals), globals) }; \
+        return { fs_shadow(tile_input(v, position, globals)) }; \
     } \
     fragment TileOutput##D tile_##D##_clear() { return { metal::float4(0) }; } \
     fragment TileOutput##D tile_##D##_##D(TILE_RESOURCES, \

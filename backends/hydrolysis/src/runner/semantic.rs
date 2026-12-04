@@ -200,6 +200,9 @@ pub struct SemanticRuntime {
     /// still-queued spawned work while this thread's locals are intact, so no
     /// runnable is ever dropped during thread-local teardown.
     _executor_teardown: DrainExecutorOnDrop,
+    /// Declared after `_executor_teardown` so drained tasks still observe the
+    /// main-thread runtime context while shutting down.
+    _main_thread_context: waterui_backend_core::task::MainThreadContextGuard,
 }
 
 impl std::fmt::Debug for SemanticRuntime {
@@ -262,16 +265,16 @@ impl SemanticRuntime {
         // The inspector endpoint is opt-in and unavailable on wasm32 —
         // without it the executor installs alone, with no probe to report to.
         #[cfg(hydrolysis_inspector)]
-        let inspector = init_main_thread_executors();
+        let (main_thread_context, inspector) = init_main_thread_executors();
         #[cfg(hydrolysis_inspector)]
         let inspector_probe = inspector.as_ref().map(|inspector| {
             inspector.task_probe() as Arc<dyn waterui_backend_core::task::RuntimeProbe>
         });
         #[cfg(not(hydrolysis_inspector))]
-        let inspector_probe: Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>> = {
-            init_global_executor();
-            None
-        };
+        let (main_thread_context, inspector_probe): (
+            waterui_backend_core::task::MainThreadContextGuard,
+            Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>>,
+        ) = (init_global_executor(), None);
         let mut env = env;
         #[cfg(not(target_arch = "wasm32"))]
         waterui_backend_core::install_application_resources(&mut env);
@@ -343,6 +346,7 @@ impl SemanticRuntime {
             fonts,
             family_resolution,
             _executor_teardown: DrainExecutorOnDrop::new(local_executor.clone()),
+            _main_thread_context: main_thread_context,
             local_executor,
         }
     }

@@ -881,9 +881,9 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let mtm = MainThreadMarker::new().expect("hydrolysis::run must be called on the main thread");
     crate::runner::init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = init_main_thread_executors();
+    let (_main_thread_context, inspector) = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
 
     #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector.as_ref().map(|inspector| {

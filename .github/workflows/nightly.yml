@@ -346,6 +346,8 @@ jobs:
     name: CLI build / ${{ matrix.name }}
     needs: target
     runs-on: ${{ matrix.os }}
+    # Empty for the non-Linux legs, which GitHub reads as "no container".
+    container: ${{ matrix.container }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -353,8 +355,12 @@ jobs:
         include:
           - name: macOS
             os: xcode-27
+          # Link inside manylinux_2_28 (glibc 2.28: Ubuntu 20.04+, Debian 10+,
+          # RHEL 8+), matching release.yml's x86_64-unknown-linux-gnu dist leg
+          # and dist-workspace.toml's min-glibc-version = "2.28" (#5316).
           - name: Linux
             os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
           - name: Windows
             os: windows-latest
     env:
@@ -1239,11 +1245,33 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # No runner XDG_CONFIG_HOME, as in the package step above.
+          # No runner XDG_CONFIG_HOME, as in the package step above, and carry
+          # the provisioned Nix compiler/pkg-config/libclang/Vulkan environment
+          # so `water run`'s toolchain check sees the host's capabilities.
+          nix_env=()
+          for var in \
+            WATERUI_NIX_PATH \
+            PKG_CONFIG_PATH \
+            NIX_CFLAGS_COMPILE \
+            NIX_LDFLAGS \
+            LIBCLANG_PATH \
+            VK_DRIVER_FILES \
+            VK_ICD_FILENAMES \
+            WGPU_BACKEND \
+            GALLIUM_OVERRIDE_CPU_CAPS \
+            FONTCONFIG_FILE; do
+            if [ -n "${!var:-}" ]; then
+              nix_env+=("${var}=${!var}")
+            fi
+          done
+          while IFS= read -r var; do
+            nix_env+=("${var}=${!var}")
+          done < <(compgen -e | grep -E '^NIX_(CC|BINTOOLS|PKG_CONFIG)_WRAPPER_TARGET_HOST_' || true)
           sudo -u "$E2E_USER" -H env -u XDG_CONFIG_HOME E2E_PLATFORM="$E2E_PLATFORM" E2E_BACKEND="$E2E_BACKEND" \
+            ${nix_env[@]+"${nix_env[@]}"} \
             bash -s <<'SCRIPT'
           set -uo pipefail
-          export PATH="$HOME/.cargo/bin:$PATH"
+          export PATH="$HOME/.cargo/bin${WATERUI_NIX_PATH:+:$WATERUI_NIX_PATH}:$PATH"
           # Same cold-ness rules as the build script: no compiler wrapper. The
           # run's own `--timings` report shows anything it still compiles on
           # top of the cold build.

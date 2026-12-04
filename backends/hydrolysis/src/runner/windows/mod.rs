@@ -1336,11 +1336,9 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     }
     super::init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = super::init_main_thread_executors();
+    let (_main_thread_context, inspector) = super::init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    super::init_global_executor();
-
-    waterui_locale::start_system_locale_listener();
+    let _main_thread_context = super::init_global_executor();
 
     // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
     let instance = unsafe {
@@ -1387,6 +1385,7 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
             inspector_probe,
         ),
     );
+    waterui_locale::start_system_locale_listener();
 
     let notifications: Notifications = Rc::new(Mutex::new(Vec::new()));
     let pacer = CompositorPacer::new(message_hwnd.0 as usize, Arc::clone(&clock_api));

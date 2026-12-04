@@ -344,9 +344,9 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let mtm = MainThreadMarker::new().expect("hydrolysis::run is called on the main thread");
     std::panic::set_hook(Box::new(tracing_panic::panic_hook));
     #[cfg(hydrolysis_inspector)]
-    let inspector = init_main_thread_executors();
+    let (_main_thread_context, inspector) = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
     #[cfg(hydrolysis_inspector)]
     init_tracing(
         inspector

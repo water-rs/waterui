@@ -33,6 +33,10 @@ overlay = []
 log = ["dep:tracing-subscriber"]
 # Build strategy propagated from `waterui/erased-dispatch`.
 erased-dispatch = ["waterui-core/erased-dispatch", "waterui-layout/erased-dispatch"]
+# Built-in Tokio runtime support: installs a Tokio runtime as the global
+# executor and enters its context on each backend's main thread. Unsupported
+# on `wasm32`.
+tokio = ["runtime", "dep:tokio"]
 # Optional component contract gates propagated from `waterui-internal` (or
 # enabled directly when checking `waterui-backend-core` standalone).
 capture = ["dep:waterui-capture", "waterui-core/capture"]
@@ -107,6 +111,7 @@ kurbo.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 waterui-inspector-runtime = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "time"], optional = true }
 
 [target.'cfg(any(unix, windows))'.dependencies]
 cpu-time = { workspace = true, optional = true }

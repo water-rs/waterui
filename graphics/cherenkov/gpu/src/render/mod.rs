@@ -168,6 +168,11 @@ impl CoveragePass {
 /// paint textures, images and tile attachments always do.
 const WORKING_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
+/// Fraction denominator of `budget.gpu` reserved as the engine-wide cap for
+/// retained picture tiles (1/2 = 256 MiB of the 512 MiB default budget, still
+/// bounded by remaining `projective_available()`).
+const PICTURE_BUDGET_SHARE: u64 = 2;
+
 /// The closed set of formats a pass renders into, by format slot: the
 /// working format, linear/encoded 8-bit scratch formats and an
 /// `Rgba32Float` offscreen target. Every format-keyed pipeline and texture array is
@@ -7135,7 +7140,7 @@ impl GpuRenderer {
             picture_bytes: self
                 .projective_available()
                 .saturating_sub(self.gpu_cov.generation_reservation())
-                .min(self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE),
+                .min(self.config.budget.gpu.0 / PICTURE_BUDGET_SHARE),
         }
     }
 
@@ -7287,7 +7292,7 @@ impl GpuRenderer {
             .map(projective::Entry::bytes)
             .sum();
         let picture_limit =
-            (self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE).saturating_sub(incoming_pictures);
+            (self.config.budget.gpu.0 / PICTURE_BUDGET_SHARE).saturating_sub(incoming_pictures);
         if total <= available && pictures <= picture_limit {
             return;
         }
@@ -7696,7 +7701,7 @@ impl GpuRenderer {
             // pictures, those of surfaces outside this batch included, are
             // never evicted, so together they must fit it.
             let picture_excess = (pictures.iter().sum::<u64>() + self.composed_picture_bytes())
-                .saturating_sub(self.config.budget.gpu.0 / gpu_cov::BUDGET_SHARE);
+                .saturating_sub(self.config.budget.gpu.0 / PICTURE_BUDGET_SHARE);
             let mut excess = required.saturating_sub(available).max(picture_excess);
             if excess == 0 {
                 break;
@@ -7766,6 +7771,12 @@ impl GpuRenderer {
             .collect();
         let producers = &currents;
         let mut results: Vec<Result<Lowered, RenderError>> = if pending.len() > 1 {
+            let coverage_options = (
+                coverage_options
+                    .0
+                    .map(|limit| limit.with_surface_share(pending.len())),
+                coverage_options.1,
+            );
             let (atlas, images, bitmaps, device) =
                 (&self.atlas, &self.images, &self.bitmaps, &self.device);
             let text = &self.text_layouts;
@@ -7877,7 +7888,12 @@ impl GpuRenderer {
         inputs: &[projective::Inputs],
         mut prepared: FxHashMap<SurfaceId, Lowered>,
     ) -> Vec<Result<Lowered, RenderError>> {
-        let coverage_options = self.coverage_options();
+        let mut coverage_options = self.coverage_options();
+        if pending.len() > 1 {
+            coverage_options.0 = coverage_options
+                .0
+                .map(|limit| limit.with_surface_share(pending.len()));
+        }
         let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
             .iter()
             .zip(frames.iter())
@@ -8336,6 +8352,9 @@ impl GpuRenderer {
             let _ = lowering.preparation.insert(preparation);
             lowering.coverage_route = coverage_options.1;
             lowering.pending = std::mem::take(&mut lowered.pending);
+            if !lowering.pending.is_empty() {
+                lowering.sync_pending_gpu_arena();
+            }
             let result = lowering
                 .prepare(&mut layers, &glyphs, resources.text)
                 .and_then(|pictures| {
@@ -8705,9 +8724,13 @@ impl GpuRenderer {
                 },
             );
         }
-        self.commit_writes = self
-            .atlas
-            .upload_committed(&self.device, &self.queue, writes);
+        self.commit_writes = if writes.is_empty() {
+            writes.clear();
+            writes
+        } else {
+            self.atlas
+                .upload_committed_deferred(&self.device, &self.queue, writes)
+        };
     }
 
     /// `AtlasPlan::Resize`'s cold path: repacks surviving coverage into
@@ -8723,6 +8746,11 @@ impl GpuRenderer {
         pending: &mut [SurfaceState],
         results: &mut [Result<Lowered, RenderError>],
     ) -> bool {
+        if let Some(atlas_upload) = self.atlas.take_pending_upload() {
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let _submit = self.submit_lock.lock().expect("submit guard");
+            self.queue.submit([atlas_upload]);
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -10386,6 +10414,9 @@ impl GpuRenderer {
         // encoder and spliced between finished wgpu buffers; queue order
         // inside the single submission preserves the intended sequence.
         let mut buffers: Vec<wgpu::CommandBuffer> = Vec::new();
+        if let Some(atlas_upload) = self.atlas.take_pending_upload() {
+            buffers.push(atlas_upload);
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
