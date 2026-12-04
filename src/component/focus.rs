@@ -26,7 +26,7 @@
 //!
 //! // Use focused states with UI elements
 //! let view = vstack((
-//!     TextField::new("Username", &binding(Str::from(""))).focused(&focus_binding, Field::Username),
+//!     TextField::new("Username", &binding::<Str>("")).focused(&focus_binding, Field::Username),
 //!     SecureField::new("Password", &binding(Secure::default()))
 //!         .focused(&focus_binding, Field::Password),
 //! ));

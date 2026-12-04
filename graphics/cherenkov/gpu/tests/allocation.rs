@@ -12,11 +12,8 @@ use cherenkov::{
 };
 use cherenkov_gpu::diag::{AllocEvent, EventKind, Sink};
 use cherenkov_gpu::{Gpu, GpuConfig};
+use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
-
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
 
 split_fn! {
 fn diag_engine(sink: &Sink) -> Result<Engine<Gpu>, Box<dyn std::error::Error>> {
@@ -221,8 +218,8 @@ fn atlas_growth_preserves_coverage_and_commits() -> Result<(), Box<dyn std::erro
     )), "growth discarded the completed coverage instead of moving it");
     let relocated = wait!(surface.readback())?;
     assert_images_match(
-        &crop(&original, 0..64, 488..512),
-        &crop(&relocated, 0..64, 488..512),
+        &original.crop(0..64, 488..512),
+        &relocated.crop(0..64, 488..512),
     );
     // Redraw the committed batch without changing its content: relocated
     // references must hit, with no new rasterization or atlas uploads.
@@ -239,8 +236,8 @@ fn atlas_growth_preserves_coverage_and_commits() -> Result<(), Box<dyn std::erro
     assert!(engine.stats().frame.is_some(), "the idle surface did not redraw");
     let idle_redrawn = wait!(idle.readback())?;
     assert_images_match(
-        &crop(&idle_original, 0..64, 0..64),
-        &crop(&idle_redrawn, 0..64, 0..64),
+        &F32Image::from(idle_original),
+        &F32Image::from(idle_redrawn),
     );
     Ok(())
 }
@@ -550,7 +547,7 @@ fn isolation_storage_follows_content_changes_and_releases_old_bindings() -> Resu
         assert_eq!(allocated[0] * ratio, float_bytes.expect("initial f16 allocation"));
         let actual = wait!(surface.readback())?;
         let expected = wait!(reference_surface.readback())?;
-        assert_images_match(&crop(&expected, 0..64, 0..64), &crop(&actual, 0..64, 0..64));
+        assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
     }
     Ok(())
 }
@@ -666,7 +663,7 @@ fn oversized_picture_keeps_visible_tiles_within_budget() -> Result<(), Box<dyn s
     // 65536 exceeds the native texture dimension on the supported mobile GPUs.
     let picture = Picture::record(|c| c.fill(Rect::new(0.0, 0.0, 65536.0, 64.0),
         WorkingColor::new([0.0, 1.0, 0.0, 1.0])));
-    let placement = Binding::new(Affine::IDENTITY);
+    let placement = Binding::container(Affine::IDENTITY);
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|c| c.picture(&picture, placement.clone())));
     });
@@ -808,9 +805,9 @@ fn damage_report_overlay_preserves_retained_pixels() -> Result<(), Box<dyn std::
         wait!(debug_engine.render(FrameTime::now()))?;
         let output = wait!(debug_surface.readback())?;
         #[cfg(not(target_arch = "wasm32"))]
-        crop(&output, 0..128, 0..64).write_png(&std::env::temp_dir().join("cherenkov-2558-damage-overlay.png"))?;
+        F32Image::from(output).write_png(&std::env::temp_dir().join("cherenkov-2558-damage-overlay.png"))?;
         let after = wait!(surface.readback())?;
-        assert_images_match(&crop(&before, 0..128, 0..64), &crop(&after, 0..128, 0..64));
+        assert_images_match(&F32Image::from(before), &F32Image::from(after));
     }
     Ok(())
 }

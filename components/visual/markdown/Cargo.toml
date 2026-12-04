@@ -34,8 +34,9 @@ waterkit-deeplink.workspace = true
 waterui-accessibility.workspace = true
 waterui-animation.workspace = true
 waterui-color.workspace = true
-waterui-controls.workspace = true
-waterui-core.workspace = true
+waterui-controls = { workspace = true, features = ["toggle"] }
+waterui-core = { workspace = true, features = ["toggle"] }
+waterui-interaction.workspace = true
 waterui-watcher-set.workspace = true
 waterui-layout.workspace = true
 waterui-math = { workspace = true, optional = true }

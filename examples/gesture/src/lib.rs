@@ -146,16 +146,12 @@ struct TabChip {
 /// A tab strip where a middle click closes a tab: each chip's
 /// `MIDDLE`-only tap runs alongside its primary selection tap without
 /// competing for the same press.
-fn middle_click_tab_section(
-    tabs: &StateList<TabChip>,
-    open_tabs: &Binding<i32>,
-) -> impl View + use<> {
+fn middle_click_tab_section(tabs: &BindingList<TabChip>) -> impl View + use<> {
     let tabs_for_rows = tabs.clone();
-    let open_tabs_for_handler = open_tabs.clone();
     vstack((
         text("Middle Click").headline(),
         "Middle-click a tab to close it",
-        text!("{count} open tabs", count = open_tabs.clone()),
+        text!("{count} open tabs", count = tabs.len_signal()),
         scroll_horizontal(
             HStack::for_each(tabs.clone(), move |tab| {
                 let tab_id = tab.id;
@@ -164,19 +160,13 @@ fn middle_click_tab_section(
                     .background(Srgb::from_hex("#607D8B").with_opacity(0.3))
                     .gesture(
                         TapGesture::new().buttons(PointerButtons::MIDDLE),
-                        move |_: TapEvent,
-                              State(mut tabs): State<StateList<TabChip>>,
-                              State(open_tabs): State<Binding<i32>>| {
-                            if let Some(index) =
-                                tabs.snapshot().iter().position(|tab| tab.id == tab_id)
-                            {
+                        move |_: TapEvent, State(mut tabs): State<BindingList<TabChip>>| {
+                            if let Some(index) = tabs.position(&tab_id) {
                                 let _ = tabs.remove(index);
-                                *open_tabs.get_mut() -= 1;
                             }
                         },
                     )
                     .state(&tabs_for_rows)
-                    .state(&open_tabs_for_handler)
             })
             .spacing(8.0),
         ),
@@ -206,13 +196,12 @@ fn on_tap_section(tap_count: &Binding<i32>) -> impl View + use<> {
 /// Panics if the tab list no longer fits in `u32` ids.
 #[preview]
 pub fn demo() -> impl View {
-    let tap_count = Binding::new(0_i32);
-    let double_tap_count = Binding::new(0_i32);
-    let long_press_count = Binding::new(0_i32);
-    let drag_count = Binding::new(0_i32);
-    let chained_status = Binding::new("Waiting for tap...");
-    let open_tabs = Binding::new(4_i32);
-    let tabs = StateList::from(
+    let tap_count = Binding::i32(0);
+    let double_tap_count = Binding::i32(0);
+    let long_press_count = Binding::i32(0);
+    let drag_count = Binding::i32(0);
+    let chained_status = Binding::container("Waiting for tap...");
+    let tabs = BindingList::from(
         ["Overview", "Details", "Activity", "Settings"]
             .iter()
             .enumerate()
@@ -242,10 +231,7 @@ pub fn demo() -> impl View {
             chained_section(&chained_status),
             Divider,
             // Grouped to stay under the tuple arity limit.
-            vstack((
-                middle_click_tab_section(&tabs, &open_tabs),
-                on_tap_section(&tap_count),
-            )),
+            vstack((middle_click_tab_section(&tabs), on_tap_section(&tap_count))),
         ))
         .padding_with(16.0),
     )

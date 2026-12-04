@@ -302,6 +302,11 @@ impl<B: cherenkov::Backend> SurfaceCore<B> {
         Rc::downgrade(&self.surface)
     }
 
+    /// Filter passes still compiling asynchronously in the last rendered frame.
+    pub fn filters_pending(&self) -> u32 {
+        self.engine.stats().filters_pending
+    }
+
     /// Opens the renderer's frame: while the scope is held, the edits it
     /// makes to the surface before the frame's render wake no host, because
     /// that render draws them.
@@ -1147,6 +1152,7 @@ impl DomCherenkovSurface {
     pub(crate) async fn new(
         engine: Rc<GpuEngine>,
         root: web_sys::HtmlElement,
+        primary_canvas: Option<web_sys::HtmlCanvasElement>,
         size: (u32, u32),
         color_space: Option<waterui_backend_core::window::WindowColorSpace>,
         wake: impl Fn() + Send + Sync + 'static,
@@ -1188,7 +1194,11 @@ impl DomCherenkovSurface {
                 ))
             }
         };
-        let target = cherenkov_gpu::interop::web::DomTarget::new(root, size).color_space(request);
+        let mut target =
+            cherenkov_gpu::interop::web::DomTarget::new(root, size).color_space(request);
+        if let Some(canvas) = primary_canvas {
+            target = target.canvas(canvas);
+        }
         let surface = match engine.surface(target, wake).await {
             Ok(surface) => surface,
             Err(cherenkov::SurfaceError::UnsupportedTarget(reason)) if color_space.is_some() => {

@@ -29,7 +29,10 @@ use super::{MinimalTestTheme, test_environment};
 use crate::HeadlessRuntime;
 use crate::platform::{InputEvent, TouchPhase};
 use crate::testing::plain_chrome;
-use crate::theme::{Custom, ListControls, ListGestures, ListLook, ListMetrics};
+use crate::theme::{
+    Custom, ListControls, ListDividerMetrics, ListGestures, ListLook, ListMetrics, ListRowMetrics,
+    ListSectionMetrics, ListTrailingControlMetrics,
+};
 
 const WINDOW_WIDTH: u32 = 400;
 const WINDOW_HEIGHT: u32 = 640;
@@ -37,7 +40,7 @@ const ROWS: usize = 200;
 const COLUMNS: usize = 2;
 
 fn list_runtime() -> HeadlessRuntime {
-    let rows = Binding::new((0..ROWS).map(SelfId::new).collect::<Vec<_>>());
+    let rows = Binding::container((0..ROWS).map(SelfId::new).collect::<Vec<_>>());
     let builder = AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(List::for_each(SignalCollection::new(rows.clone()), |id| {
             let index = id.into_inner();
@@ -151,7 +154,7 @@ const HEADER_HEIGHT: f64 = 100.0;
 /// exercised through a real placement chain instead of the degenerate
 /// full-window case (water-rs/waterui#1910 review).
 fn headered_list_runtime() -> HeadlessRuntime {
-    let rows = Binding::new((0..ROWS).map(SelfId::new).collect::<Vec<_>>());
+    let rows = Binding::container((0..ROWS).map(SelfId::new).collect::<Vec<_>>());
     let builder = AnyViewBuilder::<AnyView>::new(move || {
         AnyView::new(vstack((
             ().size(0.0, crate::num_cast::f64_as_f32(HEADER_HEIGHT)),
@@ -393,19 +396,12 @@ fn decorated_list_look() -> ListLook {
     let row_bg = WorkingColor::new([0.95, 0.95, 0.97, 1.0]);
     let divider = WorkingColor::new([0.82, 0.82, 0.85, 1.0]);
     ListLook::new(
-        ListMetrics {
-            one_line_row_height: 56.0,
-            horizontal_inset: 16.0,
-            vertical_inset: 10.0,
-            divider_leading_inset: 16.0,
-            divider_trailing_inset: 16.0,
-            move_control_width: 20.0,
-            delete_control_width: 26.0,
-            trailing_control_spacing: 6.0,
-            trailing_control_vertical_inset: 6.0,
-            section_header_height: 48.0,
-            section_footer_height: 40.0,
-        },
+        ListMetrics::new(
+            ListRowMetrics::new(56.0, 16.0, 10.0),
+            ListDividerMetrics::new(16.0, 16.0),
+            ListTrailingControlMetrics::new(20.0, 26.0, 6.0, 6.0),
+            ListSectionMetrics::new(48.0, 40.0),
+        ),
         ListGestures {
             swipe_threshold: 0.5,
             reorder_threshold: 0.5,
@@ -429,13 +425,13 @@ fn decorated_list_look() -> ListLook {
 
 #[test]
 fn a_decorated_list_scroll_frame_reuses_row_measurements_and_run_layers() {
-    let rows = Binding::new(
+    let rows = Binding::container(
         (0..ROWS)
             .map(|i| SelfId::new(u64::try_from(i).expect("row index fits in u64")))
             .collect::<Vec<_>>(),
     );
-    let selection = Binding::new(None::<u64>);
-    let grow_row_zero = Binding::new(false);
+    let selection = Binding::container(None::<u64>);
+    let grow_row_zero = Binding::bool(false);
     let selection_for_list = selection.clone();
     let grow_for_rows = grow_row_zero.clone();
     let builder = AnyViewBuilder::<AnyView>::new(move || {

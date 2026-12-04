@@ -46,7 +46,7 @@ depend on before copying from it.
 
 ### 1. Pass the signal, never a snapshot of it
 
-Reactive APIs take `impl IntoComputed<T>`, `impl IntoSignalF32`, or `&Binding<T>`.
+Reactive APIs take `impl IntoSignal<T>`, `impl IntoSignalF32`, or `&Binding<T>`.
 Handing them `.snapshot()` reads the value once and freezes it — the UI then never updates,
 and nothing fails at compile time, so this bug is silent.
 
@@ -111,7 +111,7 @@ This is the idiomatic shape for a real screen:
 #[state]
 #[derive(Clone)]
 struct Editor {
-    rows: StateList<Row>,
+    rows: BindingList<Row>,
     editing: Binding<bool>,
 }
 
@@ -141,7 +141,7 @@ its own clone (`mut state: Editor`).
 #[derive(Clone, Identifiable)]
 struct Row { #[id] id: u64, title: Str }
 
-let rows = StateList::from(seed_rows);                 // bulk-seed; .push/.insert/.remove (&mut self) diff by id
+let rows = BindingList::from(seed_rows);                 // bulk-seed; .push/.insert/.remove (&mut self) diff by id
 
 scroll(VStack::for_each(rows.clone(), |row| text(row.title))) // virtualized inside scroll
 List::for_each(rows.clone(), |row| text(row.title))           // platform list: lazy, editable; .style(ListStyle::...) or .list_style(...); Section::expanded(&binding)
@@ -178,7 +178,7 @@ use waterui::app::{App, Windows};
 use waterui::prelude::*;
 
 fn counter() -> impl View {
-    let count = Binding::new(0);
+    let count = Binding::i32(0);
 
     vstack((
         text!("Count: {count}").headline(),
@@ -196,9 +196,9 @@ pub fn app(env: Environment) -> App<impl Windows> {
 ```
 
 `use waterui::prelude::*;` brings in views, layout, colors, text (`IntoText`), controls,
-navigation, menus, `App`, `AppPhase`, `Window`, `Binding`, `Computed`, `binding` (the general constructor), `StateList`,
+navigation, menus, `App`, `AppPhase`, `Window`, `Binding`, `Computed`, `binding` (the general constructor), `BindingList`,
 `SignalCollection`, `State`, `Str`, `AnyView`, `Identifiable` (derive and trait),
-`IntoComputed`, `IntoSignal`, `IntoSignalF32`, `SignalExt`, `Animation`, `AnimationExt`,
+`IntoSignal`, `IntoSignalF32`, `SignalExt`, `Animation`, `AnimationExt`,
 built-in shapes (`Circle`, `Capsule`, `Rectangle`, `RoundedRectangle`, `ShapeExt`), keyboard
 types (`Key`, `KeyHandling`, `KeyPress`, `Modifiers`, `NamedKey`), and, with their features,
 `Dialog` and `Snackbar`. Several everyday names live outside it:
@@ -218,19 +218,20 @@ defaults are `canvas`, `gpu`, `assets`, `dialog`, `snackbar`, `highlight` (the `
 `avatar`, `cpu-time`, `link`, `list`, `table`, `navigation`, `menu`, the standard form/control
 features, and the `locale-datetime` / `locale-list` formatters. Everything else is opt-in in
 `Cargo.toml`: `image` (`Photo`, `MediaPicker`), `video` (`Video`, `VideoPlayer`; the
-generated project's own `video` feature forwards to it), `video-gpu`, `remote` (web URLs for `Photo`,
-`Url::fetch`), `webview`, `capture`, `flow-markdown`, `markdown-math`, `inspector`,
+generated project's own `video` feature forwards to it), `video-gpu`, `map`, `map-gpu`
+(Hydrolysis GPU vector maps), `remote` (web URLs for `Photo`,
+`Url::fetch`), `webview`, `capture`, `flow-markdown`, `math` (`waterui::math`), `markdown-math`, `inspector`,
 `inspector-signals`, `widgets` (home-screen widgets, `#[waterui::widget]`), `ts` / `ts-ota`
 (TypeScript views and their over-the-air update client `waterui::ts::Ota`),
 `navigation-restoration`, `haptics` (`Feedback`, `Haptic`, `Intensity`,
 `ViewExt::sensory_feedback`), and `std`. The `all` feature enables every one of these except `ts`,
-`ts-ota`, `widgets`, `markdown-math`, and `erased-dispatch`. Charts,
-barcodes, and particles have facade features `chart`, `barcode`, and `particle`, exposing the
-independent crates as `waterui::chart`, `waterui::barcode`, and `waterui::particle` (while
+`ts-ota`, `widgets`, `math`, `markdown-math`, and `erased-dispatch`. Charts,
+barcodes, particles, and math formulas have facade features `chart`, `barcode`, `particle`, and `math`, exposing the
+independent crates as `waterui::chart`, `waterui::barcode`, `waterui::particle`, and `waterui::math` (while
 `canvas` is enabled by default and exposes `waterui::canvas`, also at
 `waterui::graphics::canvas`). Direct dependencies such as `waterui-chart` remain valid and expose
 the same types as the facade, including with dynamic linking. Maps have the facade
-feature `map` (`waterui::map`, the same types as a direct `waterui-map` dependency).
+features `map` (`waterui::map`, the same types as a direct `waterui-map` dependency) and `map-gpu` (forwarded by the `water` CLI to enable Hydrolysis's GPU vector map at compile time).
 Mermaid diagrams use a direct dependency on `waterui-mermaid`, which lives
 in its own repository (water-rs/mermaid) and is a git dependency until it can be
 published. Mermaid additionally needs one modifier at the root of the app: a
@@ -289,18 +290,19 @@ view types that is genuinely open at run time.
 ### State
 
 ```rust
-let count = Binding::new(0);                     // inferred as Binding<i32>
-let flag  = binding(false);                      // Binding<bool>; equivalent to Binding::new
-let name  = binding(String::new());              // any Clone type
-let sel: Binding<Option<Media>> = Binding::default();      // empty optional
+let count = Binding::i32(0);                    // bool f32 f64 i32 i64 isize u32 u64 usize
+let flag  = Binding::bool(false);
+let name  = Binding::container(String::new());  // any Clone type
+let sel: Binding<Option<Media>> = Binding::default();   // empty optional
 
-let pane = binding(Pane::Inbox);                 // Binding<Pane>
-let settings = Settings::binding();              // #[form] types: inference-free
+let pane: Binding<Pane> = binding(Pane::Inbox); // general form, needs an inferable type
+let settings = Settings::binding();             // #[form] types: inference-free
 ```
 
-`Binding::new(v)` and `binding(v)` both take `T` directly, so Rust infers `T` from the
-argument (`binding(0)` is `Binding<i32>`, `binding(Str::from("hi"))` is `Binding<Str>`).
-Use `Binding::default()` (with an annotation or downstream pin) for empty optionals.
+There is no `Binding::new`. Prefer the typed constructors: `binding(v)` takes
+`impl Into<T>`, so `T` is frequently ambiguous and you get "type annotations needed"
+unless something downstream pins it (an annotation, a turbofish, a struct field, or a
+control like `toggle`/`slider` that takes `&Binding<bool>` / `&Binding<f64>`).
 
 Pass bindings to child views by reference (`&Binding<T>`); clone only when a value must be
 owned by a closure or a modifier.
@@ -418,7 +420,7 @@ or capturing into closures; for reactive branching on a `Binding` or `Computed`,
 ### Modifiers
 
 ```rust
-.padding() / .padding_with(16.0) / .padding_with(EdgeInsets::vertical(8.0).with_horizontal(16.0)) / .padding_horizontal(16.0)
+.padding() / .padding_with(16.0) / .padding_with(EdgeInsets::vertical(8.0).with_horizontal(16.0)) / .padding_horizontal(16.0) / .padding_on(EdgeSet::TOP, 8.0)
 .background(color) / .foreground(color) / .tint(color) / .control_size(size) / .overlay(view)
 .size(w, h) / .width(w) / .height(h) / .min_width(w) / .max_width(w) / .min_size(..) / .max_size(..)
 .scale(factor) / .scale_xy(x, y) / .rotation(angle) / .offset(x, y)
@@ -463,7 +465,7 @@ let scoped = env.extending(State(client));     // non-mutating overlay
 with(subtree_view, LayoutDirection::RightToLeft)   // free fn: scope a value to one subtree
 
 // Reading, from a view:
-use_env(|client: ApiClient| text!("API: {url}", url = Binding::new(client.base_url)))
+use_env(|client: ApiClient| text!("API: {url}", url = Binding::container(client.base_url)))
 
 // Reading, from a handler — same extractors, no ceremony:
 button("Send").action(|client: ApiClient| send(&client))
@@ -515,9 +517,9 @@ web, graphics, and data rows live in [references/media.md](references/media.md).
 | Layout | `hstack` `vstack` `zstack` `scroll` `spacer` `grid` `absolute` `overlay` `Divider` |
 | Controls | `button` `toggle` `slider` `stepper` `field`/`TextField` `progress` `Picker` |
 | Menus | `Menu` `Command` `.context_menu` `Shortcut` `GlobalShortcut` |
-| Interaction | `.on_tap` `.gesture` `TapGesture` `LongPressGesture` `DragGesture` `.draggable` `.drop_destination` `.on_hover_enter` `.cursor` |
+| Interaction | `.on_tap` `.gesture` `TapGesture` `LongPressGesture` `DragGesture` `.draggable` `.drop_destination` `.on_hover` `.on_hover_enter` `.on_hover_exit` `.on_hover_move` `.cursor` |
 | Text | `text` `text!` `StyledStr` `Code` `RichText` `include_markdown!` `FlowMarkdown` |
-| Collections | `List` `ForEach` `Lazy` `StateList` `SignalCollection` `ScrollController` `Table` `TableColumn` `TableSort` `SortDirection` `table` `col` |
+| Collections | `List` `ForEach` `Lazy` `BindingList` `SignalCollection` `ScrollController` `Table` `TableColumn` `TableSort` `SortDirection` `table` `col` |
 | Content | `Avatar` `Link` `Disclosure` `.badge(n)` `loading()` |
 | Navigation | `Tabs` `Tab` `NavigationStack` `NavigationLink` `NavigationSplitView` `Window` |
 | Forms | `#[form]` `form()` `DatePicker` `Calendar` `ColorPicker` `FilePicker` |
@@ -673,6 +675,7 @@ let view = tsx!(
 |---|---|---|
 | UI never updates | `.snapshot()` in a view body | pass the binding |
 | State resets on every keystroke | `watch` rebuilding the subtree | `text!` / signal-taking API / `VStack::for_each` |
+| `no function or associated item named 'new'` on `Binding` | `Binding::new` does not exist | `Binding::i32(v)` / `Binding::container(v)` / `Binding::default()` |
 | `cannot find function 'when'` | not in the prelude | `use waterui::widget::condition::when;` |
 | Rounded corners look wrong on non-square sizes | `CornerRadius::fraction(r)` scales with the shorter side | `RoundedRectangle::new(points)` for points, or `Capsule` |
 | A background task dies instantly | the `spawn_local` handle cancels on drop | `.detach()` it |
@@ -685,7 +688,7 @@ let view = tsx!(
 | A test's wait can never fail | query `.wait_for_existence(..)` returns `bool` | wrap it in `assert!` |
 | `use of undeclared crate 'tracing'` | logging is re-exported | `use waterui::log::debug;` then `debug!(..)` |
 | `borrowed data escapes outside of function` | views are `'static` | `&'static str` / `Str` / `impl IntoText`, or `impl View + use<>` |
-| `mismatched types: expected Str, found &str` on `binding("..")` | `binding(v)` takes `T` directly for inference | `binding(Str::from(".."))` or `Binding::new(Str::from(".."))` |
+| type annotations needed after `binding(v)` | `binding` takes `impl Into<T>` | `Binding::i32(0)` etc., turbofish, or annotate |
 
 Rust rules still apply on top of these: no `println!` (import `waterui::log::debug` and
 use `debug!`, surfaced by `water run --logs debug`), and nothing blocking on the UI thread — use

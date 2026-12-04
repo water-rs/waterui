@@ -43,12 +43,10 @@ fn fruit_basket(
     bounce: &Binding<f32>,
 ) -> impl View + use<> {
     // Scale up when hovering (SignalExt methods take &self and clone internally)
-    let hover_scale = is_hovering
-        .select(1.05, 1.0)
-        .with(Animation::spring(400.0, 15.0));
+    let hover_scale = is_hovering.select(1.05, 1.0).with(Animation::snappy());
 
     // Bounce animation on drop
-    let drop_bounce = bounce.with(Animation::spring(500.0, 10.0));
+    let drop_bounce = bounce.with(Animation::bouncy());
 
     // Combined scale for uniform scaling
     let combined_scale = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b);
@@ -138,9 +136,9 @@ fn fruit_basket(
 /// The drag-and-drop demo: draggable fruit cards and a basket that collects them.
 #[preview]
 pub fn demo() -> impl View {
-    let is_hovering = Binding::new(false);
-    let collected: Binding<Vec<String>> = Binding::new(Vec::new());
-    let bounce = Binding::new(1.0_f32);
+    let is_hovering = Binding::bool(false);
+    let collected: Binding<Vec<String>> = Binding::container(Vec::new());
+    let bounce = Binding::f32(1.0);
 
     scroll(
         vstack((

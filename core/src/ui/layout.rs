@@ -1469,11 +1469,12 @@ impl Rect {
     /// `min + (extent - size) * anchor`. Overflow is not clamped — a larger
     /// `size` crosses the edges the anchor puts it across.
     #[must_use]
+    #[allow(clippy::suboptimal_flops)] // `f32::mul_add` requires `std`
     pub fn align(&self, size: Size, anchor: UnitPoint) -> Self {
         Self::new(
             Point::new(
-                (self.size.width - size.width).mul_add(anchor.x, self.origin.x),
-                (self.size.height - size.height).mul_add(anchor.y, self.origin.y),
+                self.origin.x + (self.size.width - size.width) * anchor.x,
+                self.origin.y + (self.size.height - size.height) * anchor.y,
             ),
             size,
         )

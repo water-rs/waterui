@@ -32,7 +32,7 @@ use crate::record::{Binding, Content, ContentSpare, Live, LiveOwner, SampleFlag}
 use crate::shape::Shape;
 use crate::shape::ShapeData;
 use crate::size::LayoutSize;
-use crate::style::{BlendMode, BlendSpace, FilterId};
+use crate::style::{BlendMode, BlendSpace, FilterId, FilterSpace};
 use crate::target::{BackdropSampling, GpuInstalls, ProjectiveLayers, Queue, Target};
 use crate::tree::RunningTracks;
 use crate::{BackdropSample, ContentShaderEffect, Picture, WorkingColor};
@@ -1932,6 +1932,18 @@ impl<T: Target> LayerEdit<T> {
     /// consumer-registered id.
     pub fn filter(&mut self, filter: FilterId) -> &mut Self {
         self.queue(Op::Layer(LayerOp::Filter(self.layer, Some(filter))));
+        self
+    }
+
+    /// Sets the coordinate frame the layer's filter runs in.
+    ///
+    /// [`FilterSpace::Device`] (the default) evaluates in device pixels.
+    /// [`FilterSpace::Local`] carries the layer's resolved local-to-input
+    /// transform into filters declaring `ParamSource::Frame`, so their frame
+    /// parameters stay in the layer's own local space across display-scale and
+    /// ancestor-transform animations without re-committing.
+    pub fn filter_space(&mut self, space: FilterSpace) -> &mut Self {
+        self.queue(Op::Layer(LayerOp::FilterSpace(self.layer, space)));
         self
     }
 

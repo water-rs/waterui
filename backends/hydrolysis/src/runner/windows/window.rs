@@ -910,19 +910,19 @@ impl Win32HostWindow {
         instance: HINSTANCE,
         #[cfg(feature = "accessibility")] accessibility_active: Option<Rc<Cell<bool>>>,
     ) -> Self {
-        let frame = validated_window_frame(declaration.frame.snapshot());
-        let initial_style = declaration.style.snapshot();
+        let frame = validated_window_frame(declaration.frame().snapshot());
+        let initial_style = declaration.style().snapshot();
         let transparent = crate::runner::window_requires_transparency(declaration, env);
         let presentation = WindowPresentation::from_parts(declaration);
         let shared = WindowShared::new(id, notifications, message_hwnd, pacer);
-        let nonactivating = !activates || declaration.activation != Activation::OnShow;
+        let nonactivating = !activates || declaration.activation() != Activation::OnShow;
         shared.nonactivating.set(nonactivating);
         let title = wide(&declaration.display_title().snapshot());
         let (style, ex_style) = create_window_styles(
             initial_style,
-            declaration.closable,
-            declaration.resizable,
-            declaration.level.snapshot(),
+            declaration.is_closable(),
+            declaration.is_resizable(),
+            declaration.level().snapshot(),
             nonactivating,
         );
         let raw = Rc::into_raw(Rc::clone(&shared));
@@ -985,7 +985,7 @@ impl Win32HostWindow {
             shared,
             surface,
             surface_size: physical,
-            safe_area: nami::Binding::new(EdgeInsets::all(0.0)),
+            safe_area: nami::Binding::container(EdgeInsets::all(0.0)),
             poster,
             nonactivating,
             applying_frame: Rc::new(Cell::new(false)),
@@ -1227,7 +1227,7 @@ impl PlatformWindow for Win32HostWindow {
         reason = "window property application is one dependency-ordered synchronization sequence"
     )]
     fn apply_properties<C, T>(&mut self, window: &WindowParts<C, T>) {
-        let state = window.state.snapshot();
+        let state = window.state().snapshot();
         if state == WindowState::Closed {
             return;
         }
@@ -1240,12 +1240,12 @@ impl PlatformWindow for Win32HostWindow {
             }
             self.applied_title = Some(title.as_str().to_owned());
         }
-        let style = window.style.snapshot();
+        let style = window.style().snapshot();
         if self.applied_style != Some(style) {
-            self.apply_style(style, window.closable, window.resizable);
+            self.apply_style(style, window.is_closable(), window.is_resizable());
             self.applied_style = Some(style);
         }
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         if self.applied_frame != Some(frame) && !self.applying_frame.get() {
             self.applying_frame.set(true);
             let scale = self.shared.scale();
@@ -1268,7 +1268,7 @@ impl PlatformWindow for Win32HostWindow {
             self.apply_window_state(state);
             self.applied_state = Some(state);
         }
-        let level = window.level.snapshot();
+        let level = window.level().snapshot();
         if self.applied_level != Some(level) {
             // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
             unsafe {
@@ -1281,10 +1281,7 @@ impl PlatformWindow for Win32HostWindow {
             }
             self.applied_level = Some(level);
         }
-        let increments = window
-            .resize_increments
-            .as_ref()
-            .map(nami::Signal::snapshot);
+        let increments = window.resize_increments().map(nami::Signal::snapshot);
         if self.applied_resize_increments != Applied::Value(increments) {
             let scale = self.shared.scale();
             self.shared.set_resize_increments(increments.map(|size| {
@@ -1295,7 +1292,7 @@ impl PlatformWindow for Win32HostWindow {
             }));
             self.applied_resize_increments = Applied::Value(increments);
         }
-        let icon = window.icon.snapshot();
+        let icon = window.icon().snapshot();
         let icon_changed = match &self.applied_icon {
             Applied::Unset => true,
             Applied::Value(applied) => !same_icon(applied.as_ref(), icon.as_ref()),
@@ -1332,7 +1329,7 @@ impl PlatformWindow for Win32HostWindow {
             }
             self.applied_icon = Applied::Value(icon);
         }
-        let attention = window.attention.snapshot();
+        let attention = window.attention().snapshot();
         if self.applied_attention != Applied::Value(attention) {
             if let Some(_urgency) = attention {
                 let info = FLASHWINFO {

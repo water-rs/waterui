@@ -49,9 +49,10 @@ use alloc::{rc::Rc, string::String, vec::Vec};
 use nami::{Computed, Signal, SignalExt, impl_constant, signal::IntoSignal};
 use waterui_core::{
     Environment, Str, contract_violation,
+    plugin::Plugin,
     resolve::{AnyResolvable, Resolvable},
 };
-use waterui_signal::IntoSignalF32;
+use waterui_signal::{IntoSignalF32, flatten_signal};
 
 /// Font configuration for text rendering.
 ///
@@ -75,8 +76,47 @@ pub struct Font {
     modifiers: Vec<Modifier>,
 }
 
+/// Internal environment slot storing the resolved subtree default font
+/// installed by [`DefaultFont`].
+#[derive(Debug, Clone)]
+struct DefaultFontSlot(Computed<ResolvedFont>);
+
+/// Environment plugin setting the default [`Font`] for unstyled text in a
+/// subtree.
+///
+/// Installed on a subtree via `ViewExt::font`. Consulted only where a [`Font`]
+/// names no explicit slot ([`Font::default`] and modifiers chained on it such
+/// as `.bold()`), leaving explicitly styled text (`.body()`, `.title()`,
+/// `.caption()`, `.font(..)`) untouched. A nested `DefaultFont` replaces the
+/// outer default for its descendants, resolving relative fonts such as
+/// `Font::default().bold(true)` against the enclosing default.
+#[derive(Debug, Clone)]
+pub struct DefaultFont {
+    font: Computed<Font>,
+}
+
+impl DefaultFont {
+    /// Creates a subtree default-font plugin from a font, font slot, or
+    /// reactive font signal.
+    #[must_use]
+    pub fn new(font: impl IntoSignal<Font>) -> Self {
+        Self {
+            font: font.into_signal().computed(),
+        }
+    }
+}
+
+impl Plugin for DefaultFont {
+    fn install(self, env: &mut Environment) {
+        let outer_env = env.clone();
+        let resolved = flatten_signal(self.font.map(move |font| font.resolve(&outer_env)));
+        env.insert(DefaultFontSlot(resolved));
+    }
+}
+
 /// The resolvable a font that names no slot resolves from when nothing is
-/// inherited: the body slot, marked unstyled.
+/// inherited: the enclosing [`DefaultFont`] if installed, otherwise the body
+/// slot marked unstyled.
 #[derive(Debug, Clone, Copy)]
 struct Unstyled;
 
@@ -84,10 +124,17 @@ impl Resolvable for Unstyled {
     type Resolved = ResolvedFont;
 
     fn resolve(&self, env: &Environment) -> impl Signal<Output = Self::Resolved> {
-        Body.resolve(env).map(|mut font| {
-            font.unstyled = true;
-            font
-        })
+        env.get::<DefaultFontSlot>().map_or_else(
+            || {
+                Body.resolve(env)
+                    .map(|mut font| {
+                        font.unstyled = true;
+                        font
+                    })
+                    .computed()
+            },
+            |slot| slot.0.clone(),
+        )
     }
 }
 
@@ -488,7 +535,7 @@ impl Font {
     /// the font is no longer [`ResolvedFont::unstyled`]; a [`Self::bold`]
     /// trait stays and applies to the new weight.
     #[must_use]
-    pub fn weight(self, weight: impl IntoSignal<FontWeight> + 'static) -> Self {
+    pub fn weight(self, weight: impl IntoSignal<FontWeight>) -> Self {
         self.modified(weight.into_signal().computed(), |font, weight| {
             font.weight = weight;
             font.select_face();
@@ -530,7 +577,7 @@ impl Font {
     /// declared [`ResolvedFont::bold_weight`] and the
     /// [`ResolvedFont::unstyled`] mark.
     #[must_use]
-    pub fn family(self, family: impl IntoSignal<FontFamily> + 'static) -> Self {
+    pub fn family(self, family: impl IntoSignal<FontFamily>) -> Self {
         self.modified(family.into_signal().computed(), |font, family| {
             if let FontFamily::Named(family) = family {
                 font.family = Some(family);
@@ -544,7 +591,7 @@ impl Font {
     ///
     /// Accepts a static [`FontDesign`] or any signal of one.
     #[must_use]
-    pub fn design(self, design: impl IntoSignal<FontDesign> + 'static) -> Self {
+    pub fn design(self, design: impl IntoSignal<FontDesign>) -> Self {
         self.modified(design.into_signal().computed(), |font, design| {
             font.design = design;
         })
@@ -555,7 +602,7 @@ impl Font {
     ///
     /// Accepts a `bool` literal or any signal of one.
     #[must_use]
-    pub fn monospaced(self, monospaced: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn monospaced(self, monospaced: impl IntoSignal<bool>) -> Self {
         self.design(monospaced.into_signal().map(|enabled| {
             if enabled {
                 FontDesign::Monospaced
@@ -600,14 +647,15 @@ impl Font {
     /// The trait is independent of the weight, so it applies to whatever
     /// weight the font has, in either order.
     #[must_use]
-    pub fn bold(self, bold: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn bold(self, bold: impl IntoSignal<bool>) -> Self {
         self.modified(bold.into_signal().computed(), |font, bold| font.bold = bold)
     }
 
     /// Resolves the font in the given environment.
     ///
-    /// A font that names no slot resolves from the face of text nobody
-    /// styled: the [`Body`] slot's face, size and metrics, marked
+    /// A font that names no slot resolves from the nearest enclosing
+    /// [`DefaultFont`] scope when installed, and otherwise from the face of
+    /// text nobody styled: the [`Body`] slot's face, size and metrics, marked
     /// [`ResolvedFont::unstyled`] so a backend can tell it from text set in
     /// the body style.
     #[must_use]
@@ -755,8 +803,8 @@ mod tests {
     #[test]
     fn bold_and_monospaced_follow_signals() {
         let env = env_with_body(ResolvedFont::new(17.0, FontWeight::Normal));
-        let is_bold = Binding::new(false);
-        let is_mono = Binding::new(false);
+        let is_bold = Binding::bool(false);
+        let is_mono = Binding::bool(false);
         let resolved = Font::new(Body)
             .bold(is_bold.clone())
             .monospaced(is_mono.clone())
@@ -853,7 +901,7 @@ mod tests {
             FontWeight::Normal,
             "Inter",
         ));
-        let setting: Binding<Option<Str>> = Binding::new(None);
+        let setting: Binding<Option<Str>> = Binding::container(None);
         let resolved = Font::new(Body).family(setting.clone()).resolve(&env);
 
         let observed = Rc::new(RefCell::new(Vec::new()));
@@ -877,5 +925,79 @@ mod tests {
                 Some(Str::from_static("Inter"))
             ]
         );
+    }
+
+    fn env_with_scale() -> Environment {
+        Environment::new()
+            .store::<Body, Computed<ResolvedFont>>(Computed::constant(Body::DEFAULT))
+            .store::<Title, Computed<ResolvedFont>>(Computed::constant(Title::DEFAULT))
+            .store::<Caption, Computed<ResolvedFont>>(Computed::constant(Caption::DEFAULT))
+    }
+
+    #[test]
+    fn default_font_applies_to_unstyled_and_leaves_explicit_slots_alone() {
+        let mut env = env_with_scale();
+        DefaultFont::new(Caption).install(&mut env);
+
+        let inherited = Font::default().resolve(&env).snapshot();
+        assert!((inherited.size() - Caption::DEFAULT.size()).abs() < f32::EPSILON);
+        assert!(!inherited.unstyled());
+
+        let inherited_bold = Font::default().bold(true).resolve(&env).snapshot();
+        assert!((inherited_bold.size() - Caption::DEFAULT.size()).abs() < f32::EPSILON);
+        assert!(inherited_bold.bold());
+
+        let explicit_body = Font::new(Body).resolve(&env).snapshot();
+        assert!((explicit_body.size() - Body::DEFAULT.size()).abs() < f32::EPSILON);
+
+        let explicit_title = Font::new(Title).resolve(&env).snapshot();
+        assert!((explicit_title.size() - Title::DEFAULT.size()).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn nested_default_font_overrides_outer_and_inherits_relative_modifiers() {
+        let mut outer = env_with_scale();
+        DefaultFont::new(Caption).install(&mut outer);
+
+        let mut inner_slot = outer.clone();
+        DefaultFont::new(Title).install(&mut inner_slot);
+        assert!(
+            (Font::default().resolve(&outer).snapshot().size() - Caption::DEFAULT.size()).abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (Font::default().resolve(&inner_slot).snapshot().size() - Title::DEFAULT.size()).abs()
+                < f32::EPSILON
+        );
+
+        let mut inner_relative = outer.clone();
+        DefaultFont::new(Font::default().bold(true)).install(&mut inner_relative);
+        let resolved = Font::default().resolve(&inner_relative).snapshot();
+        assert!((resolved.size() - Caption::DEFAULT.size()).abs() < f32::EPSILON);
+        assert!(resolved.bold());
+    }
+
+    #[test]
+    fn reactive_default_font_updates_unstyled_descendants_in_place() {
+        let mut env = env_with_scale();
+        let active: Binding<Font> = Binding::container(Font::from(Caption));
+        DefaultFont::new(active.clone()).install(&mut env);
+
+        let resolved = Font::default().resolve(&env);
+        let explicit_body = Font::new(Body).resolve(&env);
+
+        let observed = Rc::new(RefCell::new(Vec::new()));
+        let _guard = resolved.watch({
+            let observed = observed.clone();
+            move |context| observed.borrow_mut().push(context.into_value().size())
+        });
+
+        assert!((resolved.snapshot().size() - Caption::DEFAULT.size()).abs() < f32::EPSILON);
+        assert!((explicit_body.snapshot().size() - Body::DEFAULT.size()).abs() < f32::EPSILON);
+
+        active.set(Font::from(Title));
+        assert!((resolved.snapshot().size() - Title::DEFAULT.size()).abs() < f32::EPSILON);
+        assert!((explicit_body.snapshot().size() - Body::DEFAULT.size()).abs() < f32::EPSILON);
+        assert_eq!(*observed.borrow(), [Title::DEFAULT.size()]);
     }
 }

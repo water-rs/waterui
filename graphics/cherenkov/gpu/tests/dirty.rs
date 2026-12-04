@@ -5,10 +5,6 @@ use cherenkov::{__engine_test as split_test, __engine_wait as wait};
 use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
-
 split_test! {
 fn randomized_incremental_matches_full_lowering() {
     let (mut renderer, _) = wait!(cherenkov_gpu::Gpu::init(cherenkov_gpu::GpuConfig::default()))
@@ -19,7 +15,13 @@ fn randomized_incremental_matches_full_lowering() {
             .into(),
         index: 0,
     };
-    wait!(cherenkov::testing::incremental::equivalence(&mut renderer, font));
+    wait!(cherenkov::testing::incremental::equivalence(
+        &mut renderer,
+        font,
+        |expected, actual| {
+            assert_images_match(&F32Image::from(expected), &F32Image::from(actual));
+        },
+    ));
 }
 }
 
@@ -95,6 +97,6 @@ fn a_glyph_keeps_its_path_clip_mask_when_composed() {
             })
             .collect(),
     };
-    assert_images_match(&expected, &crop(&masked, 0..masked.width as usize, 0..masked.height as usize));
+    assert_images_match(&expected, &F32Image::from(masked));
 }
 }

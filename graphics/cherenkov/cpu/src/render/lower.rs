@@ -2,6 +2,7 @@
 //! of rasterization [`Item`]s in device space.
 
 mod silhouette;
+pub use silhouette::SilhouetteMask;
 
 use cherenkov::lowering::hidden::HiddenLayers;
 use cherenkov::lowering::{Realization, shape_outline};
@@ -207,7 +208,7 @@ pub enum Item {
     /// footprint within the surface, positioned by its `left` and `top`.
     Silhouette {
         /// Completed immutable coverage, retained with its command.
-        slot: crate::render::glyph::GlyphSlot,
+        mask: Arc<silhouette::SilhouetteMask>,
         /// Premultiplied shadow colour.
         paint: PaintData,
         /// Clip applied after convolution.
@@ -1277,6 +1278,24 @@ fn intersection_tiles(segments: &[intersect::Segment]) -> EdgeTiles {
     EdgeTiles::from_boundaries(&intersection_boundaries(segments))
 }
 
+/// Fill construction shared by single-threaded and parallel geometry lowering.
+fn compile_fill(
+    geometry: &GeometryCache,
+    scratch: &mut EdgeScratch,
+    shape: &ShapeData,
+    transform: Affine,
+    frame: &Frame,
+) -> Option<Resolved> {
+    geometry.resolve(shape, None, transform, scratch, || {
+        let tol_u = FLATTEN_TOL / transform.spectral_norm().max(1e-12);
+        let (path, rule) = shape_outline(shape, tol_u)?;
+        Some((
+            flatten_edges(frame.map(frame.anchored(path)), FLATTEN_TOL),
+            rule,
+        ))
+    })
+}
+
 /// Stroke construction shared by realization and geometry-change benchmarks.
 fn compile_stroke(
     geometry: &GeometryCache,
@@ -1289,6 +1308,37 @@ fn compile_stroke(
     geometry.resolve(shape, Some(stroke), transform, scratch, || {
         draw_boundary(shape, Some(stroke), transform, frame)
     })
+}
+
+/// Whether a draw leaf still needs geometry compilation or already has its
+/// resolved frame geometry (carried from a prior realization or precompiled in
+/// parallel).
+enum GeometryInput {
+    Compile,
+    Ready(Option<Resolved>),
+}
+
+/// Geometry precompiled in parallel across `Lowering::pool` for one layer's
+/// uncached fill/stroke leaves, consumed in ascending op-index order.
+#[derive(Default)]
+struct Precompiled {
+    entries: Vec<(usize, Option<Resolved>)>,
+    cursor: usize,
+}
+
+impl Precompiled {
+    fn take(&mut self, index: usize) -> GeometryInput {
+        while self.cursor < self.entries.len() && self.entries[self.cursor].0 < index {
+            self.cursor += 1;
+        }
+        if self.cursor < self.entries.len() && self.entries[self.cursor].0 == index {
+            let resolved = self.entries[self.cursor].1.take();
+            self.cursor += 1;
+            GeometryInput::Ready(resolved)
+        } else {
+            GeometryInput::Compile
+        }
+    }
 }
 
 /// One retained stroke whose next realization changes its linear transform.
@@ -1931,7 +1981,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 if let std::collections::hash_map::Entry::Vacant(e) = aprons.entry(scope) {
                     let node = tree.layer(scope);
                     let filter = node.filter.expect("a scope is a filtered layer");
-                    let (_, _, footprint) = filters.prepare(filter, self.frame, (self.width, h))?;
+                    let (_, _, footprint) = filters.prepare(
+                        filter,
+                        self.frame,
+                        (self.width, h),
+                        filtrate_core::IDENTITY_AFFINE,
+                    )?;
                     if !footprint.is_finite() || footprint < 0.0 {
                         return Err(RenderError::Render(format!(
                             "filter {} has invalid CPU footprint {footprint}",
@@ -2299,9 +2354,26 @@ impl<'a, 'b> Lowering<'a, 'b> {
         result
     }
 
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "filtrate filter transforms are f32"
+    )]
+    fn layer_filter_transform(space: cherenkov::FilterSpace, transform: Affine) -> [f32; 6] {
+        match space {
+            cherenkov::FilterSpace::Device => filtrate_core::IDENTITY_AFFINE,
+            cherenkov::FilterSpace::Local => transform.as_coeffs().map(|c| c as f32),
+            other => unreachable!("unsupported FilterSpace variant: {other:?}"),
+        }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the filter isolation carries its id, coordinate frame, style, clip and body"
+    )]
     fn filter_isolate(
         &mut self,
         id: cherenkov::FilterId,
+        transform: [f32; 6],
         opacity: f32,
         blend: (BlendMode, cherenkov::BlendSpace),
         clip: Option<ClipRef>,
@@ -2312,7 +2384,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
             .filters
             .as_deref_mut()
             .ok_or_else(|| RenderError::Render(format!("unregistered filter {}", id.raw())))?
-            .prepare(id, self.frame, (self.width, self.height))?;
+            .prepare(id, self.frame, (self.width, self.height), transform)?;
         if !footprint.is_finite() || footprint < 0.0 {
             return Err(RenderError::Render(format!(
                 "filter {} has invalid CPU footprint {footprint}",
@@ -2489,6 +2561,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     let inner_clip = s.clip.clone();
                     s.filter_isolate(
                         filter,
+                        Self::layer_filter_transform(node.filter_space, transform),
                         1.0,
                         (BlendMode::Normal, blend.1),
                         inner_clip,
@@ -2670,6 +2743,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         let clip = s.clip.clone();
                         s.filter_isolate(
                             filter,
+                            Self::layer_filter_transform(node.filter_space, transform),
                             1.0,
                             (BlendMode::Normal, blend.1),
                             clip,
@@ -2689,6 +2763,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                         let clip = s.clip.clone();
                         s.filter_isolate(
                             filter,
+                            Self::layer_filter_transform(node.filter_space, transform),
                             opacity,
                             blend,
                             clip,
@@ -2888,6 +2963,68 @@ impl<'a, 'b> Lowering<'a, 'b> {
         )
     }
 
+    /// Precompiles uncached `Op::Fill` and `Op::Stroke` geometry for one layer
+    /// in parallel across `self.pool`. Returns empty when the pool has one
+    /// worker or fewer than two uncached geometry ops exist, adding zero
+    /// overhead on single-threaded and cache-hit frames.
+    fn precompile_geometry(&self, ops: &[Op], emissions: &[Realization<Emission>]) -> Precompiled {
+        use rayon::prelude::*;
+        if self.pool.current_num_threads() <= 1 || ops.len() < 2 {
+            return Precompiled::default();
+        }
+        let layer_transform = self.transform;
+        let mut jobs: Vec<usize> = Vec::new();
+        for (i, (op, cache)) in ops.iter().zip(emissions).enumerate() {
+            if !matches!(op, Op::Fill { .. } | Op::Stroke { .. }) {
+                continue;
+            }
+            if cache.valid
+                && let Some(Emission::Draw(data)) = &cache.data
+            {
+                if self.placement_matches(data) {
+                    continue;
+                }
+                if matches!(data.output.as_slice(), [Item::Draw { .. }])
+                    && same_linear(data.transform, layer_transform)
+                    && !matches!(data.clip.as_deref(), Some(ClipMask::Geometry { .. }))
+                {
+                    continue;
+                }
+            }
+            jobs.push(i);
+        }
+        if jobs.len() < 2 {
+            return Precompiled::default();
+        }
+        let geometry = &*self.geometry;
+        let entries: Vec<(usize, Option<Resolved>)> = self.pool.install(|| {
+            jobs.par_iter()
+                .map_init(EdgeScratch::default, |scratch, &idx| {
+                    let resolved = match &ops[idx] {
+                        Op::Fill { local, shape, .. } => {
+                            let transform = layer_transform * *local;
+                            let frame = Frame::new(shape, None, transform);
+                            compile_fill(geometry, scratch, shape, transform, &frame)
+                        }
+                        Op::Stroke {
+                            local,
+                            shape,
+                            stroke,
+                            ..
+                        } => {
+                            let transform = layer_transform * *local;
+                            let frame = Frame::new(shape, Some(stroke), transform);
+                            compile_stroke(geometry, scratch, shape, stroke, transform, &frame)
+                        }
+                        _ => unreachable!("precompile_geometry collects only Fill and Stroke ops"),
+                    };
+                    (idx, resolved)
+                })
+                .collect()
+        });
+        Precompiled { entries, cursor: 0 }
+    }
+
     /// Content first, then children — the engine's layer ordering.
     fn layer_items(
         &mut self,
@@ -2898,7 +3035,8 @@ impl<'a, 'b> Lowering<'a, 'b> {
     ) -> Result<(), RenderError> {
         if let Some(content) = caches.get_mut(&id) {
             let (ops, emissions) = content.prepared();
-            let changed = self.ops(ops, emissions, 0, ops.len())?;
+            let mut precompiled = self.precompile_geometry(ops, emissions);
+            let changed = self.ops(ops, emissions, 0, ops.len(), &mut precompiled)?;
             self.layers_composed += u32::from(changed);
         }
         for child in &node.children {
@@ -2914,6 +3052,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
         emissions: &mut [Realization<Emission>],
         mut i: usize,
         end: usize,
+        precompiled: &mut Precompiled,
     ) -> Result<bool, RenderError> {
         let mut changed = false;
         while i < end {
@@ -2930,7 +3069,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     self.transform = saved;
                     if let Some(clip) = clip {
                         let outer = self.clip.replace(clip);
-                        changed |= self.ops(ops, emissions, i + 1, *end as usize)?;
+                        changed |= self.ops(ops, emissions, i + 1, *end as usize, precompiled)?;
                         self.clip = outer;
                     }
                     self.transform = saved;
@@ -2952,25 +3091,27 @@ impl<'a, 'b> Lowering<'a, 'b> {
                     if let Some(filter) = filter {
                         self.filter_isolate(
                             *filter,
+                            filtrate_core::IDENTITY_AFFINE,
                             *opacity,
                             (*blend, space),
                             clip,
                             |s| {
-                                changed |= s.ops(ops, emissions, i + 1, *end as usize)?;
+                                changed |=
+                                    s.ops(ops, emissions, i + 1, *end as usize, precompiled)?;
                                 Ok(())
                             },
                             None,
                         )?;
                     } else {
                         self.isolate(*opacity, (*blend, space), clip.clone(), clip, |s| {
-                            changed |= s.ops(ops, emissions, i + 1, *end as usize)?;
+                            changed |= s.ops(ops, emissions, i + 1, *end as usize, precompiled)?;
                             Ok(())
                         })?;
                     }
                     i = *end as usize;
                 }
                 Op::End => unreachable!("paired scope consumes its end"),
-                op => changed |= self.leaf(op, &mut emissions[i])?,
+                op => changed |= self.leaf(op, &mut emissions[i], precompiled.take(i))?,
             }
             i += 1;
         }
@@ -3011,7 +3152,12 @@ impl<'a, 'b> Lowering<'a, 'b> {
     /// changes. A fill or stroke whose new placement keeps the linear part
     /// — a translation, a new clip or surface size — keeps its frame
     /// geometry and is only placed again.
-    fn leaf(&mut self, op: &Op, cache: &mut Realization<Emission>) -> Result<bool, RenderError> {
+    fn leaf(
+        &mut self,
+        op: &Op,
+        cache: &mut Realization<Emission>,
+        precompiled: GeometryInput,
+    ) -> Result<bool, RenderError> {
         if cache.valid
             && let Some(Emission::Draw(data)) = &cache.data
             && self.placement_matches(data)
@@ -3038,15 +3184,15 @@ impl<'a, 'b> Lowering<'a, 'b> {
                             && same_linear(data.transform, self.transform)
                             && !matches!(data.clip.as_deref(), Some(ClipMask::Geometry { .. })) =>
                     {
-                        Some(Resolved {
+                        GeometryInput::Ready(Some(Resolved {
                             edges: edges.clone(),
-                        })
+                        }))
                     }
-                    _ => None,
+                    _ => precompiled,
                 };
                 (data.output, carried)
             }
-            None => (Vec::new(), None),
+            None => (Vec::new(), precompiled),
             Some(Emission::Clip(_)) => unreachable!("structural changes replace the cache layout"),
         };
         items.clear();
@@ -3099,10 +3245,11 @@ impl<'a, 'b> Lowering<'a, 'b> {
         Ok(true)
     }
 
-    /// Realizes `op` under the current placement. `carried` is the frame
-    /// geometry of a fill's or stroke's previous realization under the
-    /// same linear part, placed instead of flattening again.
-    fn realize(&mut self, op: &Op, carried: Option<Resolved>) -> Result<(), RenderError> {
+    /// Realizes `op` under the current placement. `carried` is pre-resolved
+    /// frame geometry (carried from a previous realization under the same
+    /// linear part or precompiled in parallel), placed instead of flattening
+    /// again.
+    fn realize(&mut self, op: &Op, carried: GeometryInput) -> Result<(), RenderError> {
         match op {
             Op::Fill {
                 local,
@@ -3214,20 +3361,15 @@ impl<'a, 'b> Lowering<'a, 'b> {
 
     /// `Fill`: a flattened polygon of edges in the shape's frame, placed in
     /// device space. `carried` replaces flattening and resolving.
-    fn fill(&mut self, shape: &ShapeData, paint: &PaintData, carried: Option<Resolved>) {
+    fn fill(&mut self, shape: &ShapeData, paint: &PaintData, carried: GeometryInput) {
         let transform = self.transform;
         let frame = Frame::new(shape, None, transform);
-        let resolved = carried.or_else(|| {
-            self.geometry
-                .resolve(shape, None, transform, self.edge_scratch, || {
-                    let tol_u = FLATTEN_TOL / transform.spectral_norm().max(1e-12);
-                    let (path, rule) = shape_outline(shape, tol_u)?;
-                    Some((
-                        flatten_edges(frame.map(frame.anchored(path)), FLATTEN_TOL),
-                        rule,
-                    ))
-                })
-        });
+        let resolved = match carried {
+            GeometryInput::Ready(resolved) => resolved,
+            GeometryInput::Compile => {
+                compile_fill(self.geometry, self.edge_scratch, shape, transform, &frame)
+            }
+        };
         self.place(&frame, resolved, paint, true, || {
             draw_boundary(shape, None, transform, &frame)
         });
@@ -3241,20 +3383,21 @@ impl<'a, 'b> Lowering<'a, 'b> {
         shape: &ShapeData,
         stroke: &kurbo::Stroke,
         paint: &PaintData,
-        carried: Option<Resolved>,
+        carried: GeometryInput,
     ) {
         let transform = self.transform;
         let frame = Frame::new(shape, Some(stroke), transform);
-        let resolved = carried.or_else(|| {
-            compile_stroke(
+        let resolved = match carried {
+            GeometryInput::Ready(resolved) => resolved,
+            GeometryInput::Compile => compile_stroke(
                 self.geometry,
                 self.edge_scratch,
                 shape,
                 stroke,
                 transform,
                 &frame,
-            )
-        });
+            ),
+        };
         self.place(&frame, resolved, paint, false, || {
             draw_boundary(shape, Some(stroke), transform, &frame)
         });
@@ -3463,7 +3606,7 @@ impl<'a, 'b> Lowering<'a, 'b> {
                 rect.height() / f64::from(bitmap.image.height),
             );
         let paint = PaintData::bitmap(Arc::clone(&bitmap.image), image_transform);
-        self.fill(&ShapeData::Rect(rect), &paint, None);
+        self.fill(&ShapeData::Rect(rect), &paint, GeometryInput::Compile);
         Ok(())
     }
 
@@ -3532,12 +3675,10 @@ pub fn silhouette_bytes(content: &ContentData) -> u64 {
             data.output
                 .iter()
                 .filter_map(|item| {
-                    let Item::Silhouette { slot, .. } = item else {
+                    let Item::Silhouette { mask, .. } = item else {
                         return None;
                     };
-                    slot.get().map(|mask| {
-                        u64::try_from(mask.cov.capacity() * size_of::<f32>()).unwrap_or(u64::MAX)
-                    })
+                    Some(u64::try_from(mask.cov.capacity() * size_of::<f32>()).unwrap_or(u64::MAX))
                 })
                 .sum::<u64>()
         })
@@ -3619,7 +3760,9 @@ mod tests {
             &pool,
         );
         lowering.transform = transform;
-        lowering.leaf(op, cache).expect("realize");
+        lowering
+            .leaf(op, cache, super::GeometryInput::Compile)
+            .expect("realize");
         let Some(Emission::Draw(data)) = &cache.data else {
             unreachable!("a stroke realizes a draw");
         };
@@ -3771,10 +3914,9 @@ mod tests {
             items
         };
         let items = lower((512.0, 512.0));
-        let [Item::Silhouette { slot, .. }] = items.as_slice() else {
+        let [Item::Silhouette { mask, .. }] = items.as_slice() else {
             unreachable!("one silhouette");
         };
-        let mask = slot.get().expect("mask is set");
         let (left, top) = (i64::from(mask.left), i64::from(mask.top));
         let (w, h) = (i64::from(mask.w), i64::from(mask.h));
         assert!(left >= 0 && top >= 0 && left + w <= 1024 && top + h <= 1024);
@@ -3783,5 +3925,54 @@ mod tests {
         assert!(w <= 40 + pad && h <= 24 + pad, "{w} x {h}");
         assert_eq!(mask.cov.len(), mask.w as usize * mask.h as usize);
         assert!(lower((-200.0, 512.0)).is_empty());
+    }
+
+    #[test]
+    fn parallel_lowering_matches_single_threaded_output() {
+        let mut ops = Vec::new();
+        for i in 0..16 {
+            let offset = f64::from(i) * 3.25;
+            ops.push(Op::Fill {
+                local: Affine::translate((offset, offset * 0.5)),
+                shape: ShapeData::RoundedRect(kurbo::RoundedRect::new(2.0, 2.0, 24.0, 18.0, 4.0)),
+                paint: PaintData::Solid([0.2, 0.4, 0.8, 1.0]),
+            });
+            ops.push(zigzag(Vec2::new(offset, 10.0)));
+        }
+        let run_with = |threads: usize| -> Vec<Vec<[u64; 5]>> {
+            let (mut items, mut scratch) = (Vec::new(), AnchorScratch::default());
+            let (mut fonts, bitmap_fonts) = (FxHashMap::default(), FxHashMap::default());
+            let (mut bitmaps, mut geometry) = (BitmapCache::new(0), GeometryCache::default());
+            let mut edge_scratch = crate::render::tiles::EdgeScratch::default();
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .expect("lowering test pool");
+            let mut emissions: Vec<Realization<Emission>> =
+                (0..ops.len()).map(|_| Realization::default()).collect();
+            let mut lowering = Lowering::new(
+                (&mut items, &mut scratch),
+                (256, 256),
+                None,
+                FrameId::new(0),
+                &mut fonts,
+                &bitmap_fonts,
+                (&mut bitmaps, &mut geometry, &mut edge_scratch),
+                cherenkov_simd::detect(),
+                &pool,
+            );
+            let mut precompiled = lowering.precompile_geometry(&ops, &emissions);
+            lowering
+                .ops(&ops, &mut emissions, 0, ops.len(), &mut precompiled)
+                .expect("ops");
+            items
+                .iter()
+                .map(|item| match item {
+                    Item::Draw { edges, .. } => bits(edges),
+                    _ => unreachable!("only fill/stroke draws emitted"),
+                })
+                .collect()
+        };
+        assert_eq!(run_with(1), run_with(4));
     }
 }

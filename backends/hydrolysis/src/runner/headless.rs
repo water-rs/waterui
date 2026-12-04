@@ -186,6 +186,8 @@ pub(super) struct HeadlessPlatformWindow {
     inner: OffscreenWindow<HeadlessSurface>,
     pending_events: VecDeque<InputEvent>,
     redraw_requested: Arc<AtomicBool>,
+    redraw_wake_tx: std::sync::mpsc::SyncSender<()>,
+    redraw_wake_rx: std::sync::mpsc::Receiver<()>,
     #[cfg(test)]
     pub(super) frame_wake_count: Rc<Cell<u32>>,
     #[cfg(test)]
@@ -227,6 +229,7 @@ impl HeadlessPlatformWindow {
         height: u32,
         color_format: HeadlessColorFormat,
     ) -> Self {
+        let (redraw_wake_tx, redraw_wake_rx) = std::sync::mpsc::sync_channel(1);
         Self {
             inner: OffscreenWindow::new(HeadlessSurface::on_painter_with_format(
                 painter,
@@ -236,6 +239,8 @@ impl HeadlessPlatformWindow {
             )),
             pending_events: VecDeque::new(),
             redraw_requested: Arc::new(AtomicBool::new(false)),
+            redraw_wake_tx,
+            redraw_wake_rx,
             #[cfg(test)]
             frame_wake_count: Rc::new(Cell::new(0)),
             #[cfg(test)]
@@ -277,7 +282,26 @@ impl HeadlessPlatformWindow {
     }
 
     pub(super) fn take_redraw_request(&self) -> bool {
+        while self.redraw_wake_rx.try_recv().is_ok() {}
         self.redraw_requested.swap(false, Ordering::AcqRel)
+    }
+
+    /// Blocks until a host redraw wake fires (for example async filter setup
+    /// completion) or `timeout` elapses.
+    #[cfg(hydrolysis_cherenkov)]
+    pub(super) fn wait_for_redraw(&self, timeout: Duration) -> bool {
+        if self.redraw_requested.swap(false, Ordering::AcqRel) {
+            while self.redraw_wake_rx.try_recv().is_ok() {}
+            return true;
+        }
+        match self.redraw_wake_rx.recv_timeout(timeout) {
+            Ok(()) => {
+                self.redraw_requested.store(false, Ordering::Release);
+                while self.redraw_wake_rx.try_recv().is_ok() {}
+                true
+            }
+            Err(_) => self.redraw_requested.swap(false, Ordering::AcqRel),
+        }
     }
 
     /// Whether the device this window renders on was reported lost.
@@ -376,8 +400,10 @@ impl crate::platform::PaintedWindow for HeadlessPlatformWindow {
 
     fn host_redraw_handle(&self) -> Option<crate::renderer::HostRedraw> {
         let pending = Arc::clone(&self.redraw_requested);
+        let wake_tx = self.redraw_wake_tx.clone();
         Some(crate::renderer::HostRedraw::new(move || {
             pending.store(true, Ordering::Release);
+            let _ = wake_tx.try_send(());
         }))
     }
 
@@ -606,6 +632,9 @@ pub struct HeadlessRuntime {
     /// is why a probe building hundreds of runtimes on one device still ran the
     /// machine out of memory. From here, both are already gone.
     _gpu_reclaim: ReclaimGpuOnDrop,
+    /// Declared after `_executor_teardown` so drained tasks still observe the
+    /// main-thread runtime context while shutting down.
+    _main_thread_context: waterui_backend_core::task::MainThreadContextGuard,
 }
 
 // GPU context, executor and window internals carry nothing printable; a
@@ -1128,16 +1157,16 @@ impl HeadlessRuntime {
         prepared: Option<PreparedHeadlessState>,
     ) -> Self {
         #[cfg(hydrolysis_inspector)]
-        let inspector = init_main_thread_executors();
+        let (main_thread_context, inspector) = init_main_thread_executors();
         #[cfg(hydrolysis_inspector)]
         let inspector_probe = inspector.as_ref().map(|inspector| {
             inspector.task_probe() as Arc<dyn waterui_backend_core::task::RuntimeProbe>
         });
         #[cfg(not(hydrolysis_inspector))]
-        let inspector_probe: Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>> = {
-            super::init_global_executor();
-            None
-        };
+        let (main_thread_context, inspector_probe): (
+            waterui_backend_core::task::MainThreadContextGuard,
+            Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>>,
+        ) = (super::init_global_executor(), None);
         waterui_backend_core::install_application_resources(&mut env);
         #[cfg(hydrolysis_inspector)]
         waterui_backend_core::inspector::install(&mut env, inspector);
@@ -1166,7 +1195,7 @@ impl HeadlessRuntime {
             ),
         );
 
-        window.frame.set(waterui_core::layout::Rect::new(
+        window.frame().set(waterui_core::layout::Rect::new(
             waterui_core::layout::Point::zero(),
             waterui_core::layout::Size::new(
                 crate::num_cast::u32_as_f32(width.max(1)),
@@ -1194,7 +1223,7 @@ impl HeadlessRuntime {
                 .expect("install_window_registries seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
         install_core_window_openers(&mut renderer, queue_window_opener(&pending_window_queue));
         let runtime = RuntimeWindow::new_painted(
             window,
@@ -1218,6 +1247,7 @@ impl HeadlessRuntime {
             family_resolution,
             _executor_teardown: DrainExecutorOnDrop::new(local_executor.clone()),
             _gpu_reclaim: ReclaimGpuOnDrop(painter.clone()),
+            _main_thread_context: main_thread_context,
             painter,
             color_format,
             local_executor,
@@ -1232,7 +1262,7 @@ impl HeadlessRuntime {
         &self,
         window: RootWindow<crate::text::ParleyEngine>,
     ) -> RuntimeWindow<HeadlessPlatformWindow, crate::text::ParleyEngine> {
-        let frame = crate::platform::validated_window_frame(window.frame.snapshot());
+        let frame = crate::platform::validated_window_frame(window.frame().snapshot());
         let width = crate::num_cast::f32_as_u32(frame.width().max(1.0));
         let height = crate::num_cast::f32_as_u32(frame.height().max(1.0));
         let mut platform = HeadlessPlatformWindow::on_painter_with_format(
@@ -1263,7 +1293,7 @@ impl HeadlessRuntime {
                 .expect("install_window_registries seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
         install_core_window_openers(
             &mut renderer,
             queue_window_opener(&self.pending_window_queue),
@@ -1304,7 +1334,8 @@ impl HeadlessRuntime {
         if let Some((x, y)) = event_position(&event) {
             // The last mounted popup is the topmost one.
             for popup in self.popup_windows.iter_mut().rev() {
-                let frame = crate::platform::validated_window_frame(popup.window.frame.snapshot());
+                let frame =
+                    crate::platform::validated_window_frame(popup.window.frame().snapshot());
                 let (fx, fy) = (frame.x(), frame.y());
                 if x >= fx && x < fx + frame.width() && y >= fy && y < fy + frame.height() {
                     popup
@@ -1504,7 +1535,7 @@ impl HeadlessRuntime {
                 x_fraction,
                 y_fraction,
             )?;
-            let frame = crate::platform::validated_window_frame(popup.window.frame.snapshot());
+            let frame = crate::platform::validated_window_frame(popup.window.frame().snapshot());
             return Ok(kurbo::Point::new(
                 point.x + f64::from(frame.x()),
                 point.y + f64::from(frame.y()),
@@ -1722,7 +1753,7 @@ impl HeadlessRuntime {
     pub(crate) fn popup_frames(&self) -> Vec<waterui_core::layout::Rect> {
         self.popup_windows
             .iter()
-            .map(|popup| crate::platform::validated_window_frame(popup.window.frame.snapshot()))
+            .map(|popup| crate::platform::validated_window_frame(popup.window.frame().snapshot()))
             .collect()
     }
 
@@ -1800,6 +1831,11 @@ impl HeadlessRuntime {
         reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
     )]
     /// Pumps one frame with the frame instant pinned to `at`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `capture_snapshot` is `true` and asynchronous GPU filter
+    /// compilation does not finish within the capture timeout.
     pub fn pump_at(&mut self, capture_snapshot: bool, at: Instant) -> HeadlessPumpResult {
         let frame_started_at = Instant::now();
         self.runtime.renderer.set_frame_instant(at);
@@ -1829,10 +1865,10 @@ impl HeadlessRuntime {
         // — leaves the merged tree. Flag the main window so the update
         // re-emits without it.
         if self.popup_windows.iter().any(|popup| {
-            popup.window.state.snapshot() == waterui_backend_core::window::WindowState::Closed
+            popup.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed
         }) {
             self.popup_windows.retain(|popup| {
-                popup.window.state.snapshot() != waterui_backend_core::window::WindowState::Closed
+                popup.window.state().snapshot() != waterui_backend_core::window::WindowState::Closed
             });
             self.runtime.request_refresh();
             self.runtime.request_redraw();
@@ -1842,12 +1878,42 @@ impl HeadlessRuntime {
             || self.runtime.mode.is_pending()
             || self.runtime.platform.take_redraw_request();
         let mut render_result = should_render.then(|| {
-            render_window_with_capture(
+            let _ = self.runtime.platform.take_redraw_request();
+            let mut result = render_window_with_capture(
                 &mut self.runtime,
                 &self.env,
                 FrameReader::headless(capture_snapshot),
                 &mut || self.local_executor.drain(),
-            )
+            );
+            #[cfg(hydrolysis_cherenkov)]
+            if capture_snapshot && result.failed.is_none() && !self.runtime.platform.device_lost() {
+                let mut any_rebuilt = result.rebuilt;
+                let mut accumulated_work = result.profile.counters().frame_work();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while self.runtime.renderer.pending_filter_count() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "headless snapshot timed out waiting for {} pending filter(s)",
+                        self.runtime.renderer.pending_filter_count(),
+                    );
+                    let _ = self.runtime.platform.wait_for_redraw(remaining);
+                    result = render_window_with_capture(
+                        &mut self.runtime,
+                        &self.env,
+                        FrameReader::headless(true),
+                        &mut || self.local_executor.drain(),
+                    );
+                    any_rebuilt |= result.rebuilt;
+                    accumulated_work.accumulate(result.profile.counters().frame_work());
+                    if result.failed.is_some() || self.runtime.platform.device_lost() {
+                        break;
+                    }
+                }
+                result.rebuilt = any_rebuilt;
+                *result.profile.counters_mut().frame_work_mut() = accumulated_work;
+            }
+            result
         });
         // The popup renders below can rebuild too; `rebuilt` reports the OR
         // of every pass this pump ran, not only the main window's render.
@@ -1882,12 +1948,37 @@ impl HeadlessRuntime {
             if !(composite || popup.mode.is_pending() || redraw_requested) {
                 continue;
             }
-            let popup_result = render_window_with_capture(
+            let mut popup_result = render_window_with_capture(
                 popup,
                 &self.env,
                 FrameReader::headless(composite),
                 &mut || self.local_executor.drain(),
             );
+            #[cfg(hydrolysis_cherenkov)]
+            if composite && popup_result.failed.is_none() && !popup.platform.device_lost() {
+                let mut any_rebuilt = popup_result.rebuilt;
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while popup.renderer.pending_filter_count() > 0 {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    assert!(
+                        !remaining.is_zero(),
+                        "headless popup snapshot timed out waiting for {} pending filter(s)",
+                        popup.renderer.pending_filter_count(),
+                    );
+                    let _ = popup.platform.wait_for_redraw(remaining);
+                    popup_result = render_window_with_capture(
+                        popup,
+                        &self.env,
+                        FrameReader::headless(true),
+                        &mut || self.local_executor.drain(),
+                    );
+                    any_rebuilt |= popup_result.rebuilt;
+                    if popup_result.failed.is_some() || popup.platform.device_lost() {
+                        break;
+                    }
+                }
+                popup_result.rebuilt = any_rebuilt;
+            }
             rebuilt |= popup_result.rebuilt;
             if failure.is_none() {
                 failure = popup_result.failed;
@@ -1897,7 +1988,7 @@ impl HeadlessRuntime {
             if let Some(popup_snapshot) = popup_result.snapshot {
                 popup_snapshots.push((
                     popup_index,
-                    crate::platform::validated_window_frame(popup.window.frame.snapshot()),
+                    crate::platform::validated_window_frame(popup.window.frame().snapshot()),
                     popup_snapshot,
                 ));
             } else if composite && popup_lost {
@@ -2391,7 +2482,7 @@ mod generation_tests {
     #[test]
     fn device_replacement_rebuilds_scene_resources_once() {
         let draws = Rc::new(Cell::new(0_u32));
-        let trigger = Binding::new(0_u32);
+        let trigger = Binding::u32(0);
         let gpu_a = OffscreenGpuContext::for_tests();
         let mut runtime = HeadlessRuntime::new_for_tests_on_context(
             gpu_a,

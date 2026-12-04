@@ -8,7 +8,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::RefCell;
 use core::fmt;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[cfg(feature = "text")]
 use nami::SignalExt as _;
@@ -23,6 +23,7 @@ use waterui_text::styled::StyledStr;
 
 use crate::animation::engine_animation;
 use crate::canvas::Canvas;
+use crate::canvas::accessibility::CanvasAccessibilityElement;
 use crate::canvas::cx::{Cx, Node, Part, Recording, Shared, Stale};
 use crate::canvas::drawing::{Drawing, WeakDrawing};
 use crate::canvas::geometry::lower_rect;
@@ -35,7 +36,7 @@ use crate::canvas::text::TextPlacement;
 use crate::draw::{
     self, Draw as _, FontId, ImageId, Instant, Recorder, ResourceError, ShapeData, kurbo,
 };
-use crate::host::{NextFrame, SceneFrame, SceneInvalidator, SceneUpdate};
+use crate::host::{NextFrame, RedrawHandle, SceneFrame, SceneUpdate};
 #[cfg(feature = "text")]
 use crate::scene::resources::RegisteredText;
 use crate::scene::resources::{HeldResources, RecordingResources, SceneResources};
@@ -502,6 +503,7 @@ fn replay(recording: &Recording, recorder: &mut Recorder, cx: &mut Replay<'_, '_
                     session.record(part, recorder);
                 });
             }
+            Node::Accessibility(_) => {}
         }
     }
 }
@@ -585,14 +587,19 @@ impl CanvasScene {
         }
     }
 
-    /// Follows the box, and the frame clock while something observes it.
+    /// Follows the box, scale factor, and frame clock while something observes it.
     fn follow(&mut self, frame: SceneFrame) {
-        let mounted = *self.mounted.get_or_insert(frame.time);
+        let time = frame.time();
+        let mounted = *self.mounted.get_or_insert(time);
         self.shared
-            .advance_clocks(frame.time.saturating_duration_since(mounted));
-        let size = Size::new(frame.width, frame.height);
+            .advance_clocks(time.saturating_duration_since(mounted));
+        let size = frame.size();
         if self.shared.size.snapshot() != size {
             self.shared.size.set(&Context::from(size));
+        }
+        let scale_factor = frame.scale_factor();
+        if self.shared.scale_factor.snapshot().to_bits() != scale_factor.to_bits() {
+            self.shared.scale_factor.set(&Context::from(scale_factor));
         }
     }
 
@@ -685,7 +692,7 @@ impl CanvasScene {
         self.shared.frame_request()
     }
 
-    pub(crate) fn set_invalidator(&self, invalidator: Option<SceneInvalidator>) {
+    pub(crate) fn set_invalidator(&self, invalidator: Option<RedrawHandle>) {
         self.shared.set_invalidator(invalidator);
     }
 
@@ -699,6 +706,30 @@ impl CanvasScene {
 
     pub(crate) const fn value(&self) -> &Computed<Option<Str>> {
         &self.value
+    }
+
+    pub(crate) fn set_size(&self, size: Size) {
+        if self.shared.size.snapshot() != size {
+            self.shared.size.set(&Context::from(size));
+        }
+    }
+
+    pub(crate) fn accessibility_revision(&self) -> Computed<u64> {
+        Computed::new(self.shared.accessibility_revision.clone())
+    }
+
+    pub(crate) fn accessibility_children(&self) -> Vec<CanvasAccessibilityElement> {
+        if !self.shared.has_accessibility() {
+            return Vec::new();
+        }
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        self.root.recording.borrow().collect_accessibility(
+            kurbo::Affine::IDENTITY,
+            &mut seen,
+            &mut out,
+        );
+        out
     }
 
     #[cfg(feature = "input")]

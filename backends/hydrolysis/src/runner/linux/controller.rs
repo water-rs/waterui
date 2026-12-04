@@ -12,7 +12,7 @@ use std::time::Duration;
 use hydrolysis_style::theme::TitlebarButtons;
 use nami::Signal as _;
 use polling::{Event, Events, Poller};
-use waterui_backend_core::app::{App, AppMenuBar, AppParts, TerminationHost, Windows};
+use waterui_backend_core::app::{App, AppMenuBar, TerminationHost, Windows};
 use waterui_backend_core::task::{RefreshRate, RuntimeProbe, monitored_local_executor_with_probes};
 use waterui_backend_core::window::{Activation, Monitor, MonitorSelector, WindowState};
 use waterui_core::Environment;
@@ -265,7 +265,7 @@ impl DesktopHost for LinuxHost<'_> {
     ) -> Option<(Self::WindowId, Self::PlatformWindow)> {
         let id = self.state.next_window_id;
         self.state.next_window_id += 1;
-        let frame = validated_window_frame(window.frame.snapshot());
+        let frame = validated_window_frame(window.frame().snapshot());
         let logical = (frame.width(), frame.height());
         let scale = self.state.display.scale_factor();
         let shared = WindowShared::new(id, self.state.frame_queue.clone(), logical, scale);
@@ -275,8 +275,8 @@ impl DesktopHost for LinuxHost<'_> {
             window.display_title().snapshot().as_str().to_owned(),
             TitlebarButtons {
                 minimize: true,
-                maximize: window.resizable,
-                close: window.closable,
+                maximize: window.is_resizable(),
+                close: window.is_closable(),
             },
         );
         let kind =
@@ -733,7 +733,7 @@ impl FrameHost for LinuxFrameHost<'_> {
     }
 
     fn should_close(&self) -> bool {
-        self.runtime.window.state.snapshot() == WindowState::Closed
+        self.runtime.window.state().snapshot() == WindowState::Closed
     }
 
     fn presentation_attached(&self) -> bool {
@@ -832,9 +832,9 @@ pub fn run<W: Windows, M: AppMenuBar>(
 ) {
     crate::runner::init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = crate::runner::init_main_thread_executors();
+    let (_main_thread_context, inspector) = crate::runner::init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    crate::runner::init_global_executor();
+    let _main_thread_context = crate::runner::init_global_executor();
     #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector
         .as_ref()
@@ -866,18 +866,13 @@ pub fn run<W: Windows, M: AppMenuBar>(
         #[cfg(hydrolysis_inspector)]
         inspector,
     );
-    let app = app(prepared.env);
-    let AppParts {
-        windows,
-        #[cfg(feature = "menu")]
-        menu_bar,
-        #[cfg(not(feature = "menu"))]
-            menu_bar: _,
-        env,
-        last_window,
-        termination,
-        phase,
-    } = app.into_parts();
+    let (windows, mut parts) = app(prepared.env).into_parts().take_windows();
+    let env = parts.take_env();
+    let last_window = parts.last_window();
+    let termination = parts.take_termination();
+    let phase = parts.take_phase();
+    #[cfg(feature = "menu")]
+    let menu_bar = parts.into_menu_bar();
     let windows = RootWindows::collect(windows, &env);
 
     let queues = Rc::new(RefCell::new(ControlQueues::default()));

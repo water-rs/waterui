@@ -398,7 +398,7 @@ impl PlatformWindow for UiKitHostWindow {
     }
 
     fn apply_properties<C, T>(&mut self, window: &WindowParts<C, T>) {
-        if window.state.snapshot() == WindowState::Closed {
+        if window.state().snapshot() == WindowState::Closed {
             return;
         }
         let title = window.display_title().snapshot();
@@ -415,7 +415,7 @@ impl PlatformWindow for UiKitHostWindow {
         if self.scale == 0.0 {
             return;
         }
-        let current = validated_window_frame(window.frame.snapshot());
+        let current = validated_window_frame(window.frame().snapshot());
         let target = waterui_core::layout::Rect::new(
             waterui_core::layout::Point::new(0.0, 0.0),
             waterui_core::layout::Size::new(
@@ -424,7 +424,7 @@ impl PlatformWindow for UiKitHostWindow {
             ),
         );
         if current != target {
-            window.frame.set(target);
+            window.frame().set(target);
         }
     }
 

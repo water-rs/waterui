@@ -39,11 +39,11 @@ pub(super) struct PlanOptions {
     pub fold: bool,
 }
 
-/// This encode's uniform buffers, already selected for its frame sequence.
+/// This encode's selected uniform buffer indices for its frame sequence.
 #[derive(Clone, Copy)]
-struct PassUniforms<'a> {
-    params: Option<&'a wgpu::Buffer>,
-    output_scale: Option<&'a wgpu::Buffer>,
+struct PassUniformIndices {
+    params: Option<usize>,
+    output_scale: Option<usize>,
 }
 
 impl PlanOptions {
@@ -77,6 +77,19 @@ impl PlanOptions {
     }
 }
 
+/// A cached pass bind group keyed by every per-frame resource it binds.
+#[derive(Debug)]
+struct CachedBindGroup {
+    input: wgpu::TextureView,
+    params: Option<wgpu::Buffer>,
+    output_scale: Option<wgpu::Buffer>,
+    shape: Option<wgpu::TextureView>,
+    pass_aux: Vec<wgpu::TextureView>,
+    group: wgpu::BindGroup,
+    /// The frame sequence that last bound it.
+    last_used: u64,
+}
+
 /// One pass's pipeline and uniform block.
 #[derive(Debug)]
 pub(super) struct GpuPass {
@@ -86,8 +99,12 @@ pub(super) struct GpuPass {
     /// The segment's uniform buffers, one per distinct block an encode of
     /// the current frame bound (see [`UniformBuffers`]).
     pub(super) params: UniformBuffers,
+    /// Scratch buffer for packing uniform words without per-pass heap allocation.
+    param_words: Vec<u32>,
     output_scale: Option<UniformBuffers>,
     uses_space: bool,
+    /// Bind groups of recent encodes, keyed by every varying resource bound.
+    bind_groups: Vec<CachedBindGroup>,
 }
 
 /// An auxiliary image's binding: CPU data uploaded at its native
@@ -343,6 +360,9 @@ impl Gpu {
     /// recreated without its source.
     pub(super) fn trim(&mut self) {
         self.intermediates.clear();
+        for pass in &mut self.passes {
+            pass.bind_groups.clear();
+        }
     }
 
     /// The stage ranges each pass's segment covers — for tests asserting a
@@ -412,32 +432,20 @@ impl Gpu {
             views: slots,
             shape: field,
             ..
-        } = &self.intermediates[intermediates_index];
-        if let (Some(builder), Some(field)) = (&self.shape, field) {
-            builder.encode(input.device(), encoder, &input_view, field);
+        } = &mut self.intermediates[intermediates_index];
+        if let (Some(builder), Some(field)) = (&self.shape, field.as_mut()) {
+            builder.encode(input.device(), encoder, &input_view, field, sequence);
         }
         let sdf = field.as_ref().map(FieldTargets::field);
         let slot_of = &self.slot_of;
         let last = self.passes.len() - 1;
         for (index, pass) in self.passes.iter_mut().enumerate() {
             let output_scale = pass.output_scale.as_mut().map(|buffers| {
-                buffers.select(
-                    input.device(),
-                    input.queue(),
-                    scale_words(size, output.size()),
-                    sequence,
-                )
+                let words = scale_words(size, output.size());
+                buffers.select(input.device(), input.queue(), &words, sequence)
             });
-            let params = pass
-                .params_index(input.device(), input.queue(), values, size, sequence)
-                .map(|index| pass.params.buffer(index));
+            let params = pass.params_index(input.device(), input.queue(), values, size, sequence);
 
-            let output_scale = output_scale.map(|index| {
-                pass.output_scale
-                    .as_ref()
-                    .expect("a resized pass owns scale buffers")
-                    .buffer(index)
-            });
             let bind_group = pass.bind_group(
                 index,
                 input.device(),
@@ -445,11 +453,12 @@ impl Gpu {
                 &self.shared,
                 slots,
                 slot_of,
-                PassUniforms {
+                PassUniformIndices {
                     params,
                     output_scale,
                 },
                 sdf,
+                sequence,
             );
 
             let target = if index == last {
@@ -457,7 +466,12 @@ impl Gpu {
             } else {
                 &slots[slot_of[index]]
             };
-            draw(encoder, &pass.pipeline, &bind_group, target);
+            draw(
+                encoder,
+                &pass.pipeline,
+                &pass.bind_groups[bind_group].group,
+                target,
+            );
         }
         Ok(())
     }
@@ -495,8 +509,8 @@ pub(super) fn draw(
     clippy::cast_precision_loss,
     reason = "GPU texture dimensions fit f32 exactly"
 )]
-fn scale_words(input: (u32, u32), output: (u32, u32)) -> Vec<u32> {
-    alloc::vec![
+fn scale_words(input: (u32, u32), output: (u32, u32)) -> [u32; 2] {
+    [
         (input.0 as f32 / output.0 as f32).to_bits(),
         (input.1 as f32 / output.1 as f32).to_bits(),
     ]
@@ -538,93 +552,143 @@ impl GpuPass {
             })?;
 
         let uses_space = plan.segment.args().contains(&SegmentArg::WorkingSpace);
+        let param_word_count = plan.segment.uniform().size() as usize / 4;
         Ok(Self {
             plan,
             pipeline: shared.pipeline,
             layout: shared.layout,
             params: UniformBuffers::new("filtrate pass parameters"),
+            param_words: alloc::vec![0u32; param_word_count],
             output_scale: resizes_output.then(|| UniformBuffers::new("filtrate output scale")),
             uses_space,
+            bind_groups: Vec::new(),
         })
     }
 
     /// Binds the pass's inputs for one frame. `input` is the view of the
-    /// chain's input, `params` the uniform buffer [`Self::params_index`]
-    /// selected for this encode, and `sdf` this frame's shape field,
-    /// present whenever a pass reads it.
+    /// chain's input, `uniforms` the indices [`Self::params_index`] and
+    /// `output_scale` selected for this encode, and `sdf` this frame's shape
+    /// field, present whenever a pass reads it.
+    ///
+    /// A bind group bound in this or the previous frame with the same varying
+    /// resources is reused; older entries are dropped so retired textures are
+    /// not kept alive.
     #[expect(
         clippy::too_many_arguments,
         reason = "each argument is a distinct per-frame binding source of the pass"
     )]
     fn bind_group(
-        &self,
+        &mut self,
         index: usize,
         device: &wgpu::Device,
         input: &wgpu::TextureView,
         shared: &Shared,
         slots: &[wgpu::TextureView],
         slot_of: &[usize],
-        uniforms: PassUniforms<'_>,
+        uniforms: PassUniformIndices,
         sdf: Option<&wgpu::TextureView>,
-    ) -> wgpu::BindGroup {
-        let mut entries = alloc::vec![wgpu::BindGroupEntry {
-            binding: binding::INPUT,
-            resource: wgpu::BindingResource::TextureView(input_view(index, input, slots, slot_of)),
-        }];
-        if let Some(buffer) = uniforms.output_scale {
-            entries.push(wgpu::BindGroupEntry {
-                binding: entry::scale_binding(&self.plan),
-                resource: buffer.as_entire_binding(),
+        sequence: u64,
+    ) -> usize {
+        self.bind_groups
+            .retain(|cached| cached.last_used.saturating_add(1) >= sequence);
+        let bound_input = input_view(index, input, slots, slot_of);
+        let params_buf = uniforms.params.map(|i| self.params.buffer(i));
+        let scale_buf = uniforms.output_scale.map(|i| {
+            self.output_scale
+                .as_ref()
+                .expect("a resized pass owns scale buffers")
+                .buffer(i)
+        });
+        let shape_view = self.plan.shape.map(|shape| match shape {
+            ShapeInput::Mask => input,
+            ShapeInput::Sdf => sdf.expect("setup builds the shape field whenever a pass reads it"),
+            other => unreachable!("unsupported ShapeInput variant: {other:?}"),
+        });
+
+        if let Some(cached_index) = self.bind_groups.iter().position(|cached| {
+            cached.input == *bound_input
+                && cached.params.as_ref() == params_buf
+                && cached.output_scale.as_ref() == scale_buf
+                && cached.shape.as_ref() == shape_view
+                && cached
+                    .pass_aux
+                    .iter()
+                    .eq(self.plan.aux.iter().filter_map(|aux| match *aux {
+                        PassAux::PassInput(pass) => Some(input_view(pass, input, slots, slot_of)),
+                        PassAux::Image(_) | PassAux::Texture(_) => None,
+                    }))
+        }) {
+            self.bind_groups[cached_index].last_used = sequence;
+            cached_index
+        } else {
+            let mut entries = alloc::vec![wgpu::BindGroupEntry {
+                binding: binding::INPUT,
+                resource: wgpu::BindingResource::TextureView(bound_input),
+            }];
+            if let Some(buffer) = scale_buf {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: entry::scale_binding(&self.plan),
+                    resource: buffer.as_entire_binding(),
+                });
+            }
+            if let Some(filter) = self.plan.sampler {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: binding::SAMPLER,
+                    resource: wgpu::BindingResource::Sampler(match filter {
+                        SamplerFilter::Point => &shared.point_sampler,
+                        SamplerFilter::Filtered => &shared.filtering_sampler,
+                    }),
+                });
+            }
+            if let Some(buffer) = params_buf {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: binding::PARAMS,
+                    resource: buffer.as_entire_binding(),
+                });
+            }
+            if self.uses_space {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: binding::SPACE,
+                    resource: shared.space.as_entire_binding(),
+                });
+            }
+            if let Some(view) = shape_view {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: binding::SHAPE,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
+            }
+            let mut pass_aux = Vec::new();
+            for (n, aux) in (0u32..).zip(&self.plan.aux) {
+                let view = match *aux {
+                    PassAux::Image(image) | PassAux::Texture(image) => shared.images[image].view(),
+                    PassAux::PassInput(pass) => {
+                        let view = input_view(pass, input, slots, slot_of);
+                        pass_aux.push(view.clone());
+                        view
+                    }
+                };
+                entries.push(wgpu::BindGroupEntry {
+                    binding: binding::AUX + n,
+                    resource: wgpu::BindingResource::TextureView(view),
+                });
+            }
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("filtrate pass bindings"),
+                layout: &self.layout,
+                entries: &entries,
             });
-        }
-        if let Some(filter) = self.plan.sampler {
-            entries.push(wgpu::BindGroupEntry {
-                binding: binding::SAMPLER,
-                resource: wgpu::BindingResource::Sampler(match filter {
-                    SamplerFilter::Point => &shared.point_sampler,
-                    SamplerFilter::Filtered => &shared.filtering_sampler,
-                }),
+            self.bind_groups.push(CachedBindGroup {
+                input: bound_input.clone(),
+                params: params_buf.cloned(),
+                output_scale: scale_buf.cloned(),
+                shape: shape_view.cloned(),
+                pass_aux,
+                group,
+                last_used: sequence,
             });
+            self.bind_groups.len() - 1
         }
-        if let Some(buffer) = uniforms.params {
-            entries.push(wgpu::BindGroupEntry {
-                binding: binding::PARAMS,
-                resource: buffer.as_entire_binding(),
-            });
-        }
-        if self.uses_space {
-            entries.push(wgpu::BindGroupEntry {
-                binding: binding::SPACE,
-                resource: shared.space.as_entire_binding(),
-            });
-        }
-        if let Some(shape) = self.plan.shape {
-            let view = match shape {
-                ShapeInput::Mask => input,
-                ShapeInput::Sdf => {
-                    sdf.expect("setup builds the shape field whenever a pass reads it")
-                }
-            };
-            entries.push(wgpu::BindGroupEntry {
-                binding: binding::SHAPE,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-        }
-        for (n, aux) in (0u32..).zip(&self.plan.aux) {
-            let view = match *aux {
-                PassAux::Image(image) | PassAux::Texture(image) => shared.images[image].view(),
-                PassAux::PassInput(pass) => input_view(pass, input, slots, slot_of),
-            };
-            entries.push(wgpu::BindGroupEntry {
-                binding: binding::AUX + n,
-                resource: wgpu::BindingResource::TextureView(view),
-            });
-        }
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("filtrate pass bindings"),
-            layout: &self.layout,
-            entries: &entries,
-        })
     }
 
     /// The uniform buffer holding this encode's `values` and `size` — the
@@ -642,22 +706,25 @@ impl GpuPass {
         size: (u32, u32),
         sequence: u64,
     ) -> Option<usize> {
-        if self.plan.segment.uniform().size() == 0 {
+        if self.param_words.is_empty() {
             return None;
         }
-        let mut words = alloc::vec![0u32; self.plan.segment.uniform().size() as usize / 4];
+        self.param_words.fill(0);
         if let Some(offset) = self.plan.segment.uniform().input_size() {
             let first = offset as usize / 4;
-            words[first] = (size.0 as f32).to_bits();
-            words[first + 1] = (size.1 as f32).to_bits();
+            self.param_words[first] = (size.0 as f32).to_bits();
+            self.param_words[first + 1] = (size.1 as f32).to_bits();
         }
         for slot in &self.plan.uniforms {
             let first = slot.offset as usize / 4;
             for component in 0..slot.components {
-                words[first + component] = values[slot.param + component].to_bits();
+                self.param_words[first + component] = values[slot.param + component].to_bits();
             }
         }
-        Some(self.params.select(device, queue, words, sequence))
+        Some(
+            self.params
+                .select(device, queue, &self.param_words, sequence),
+        )
     }
 }
 
@@ -1020,6 +1087,12 @@ impl ImageVisitor for Uploader<'_, '_> {
             AuxFormat::Rgba8 => wgpu::TextureFormat::Rgba8Unorm,
             AuxFormat::Rgba16Float => wgpu::TextureFormat::Rgba16Float,
             AuxFormat::Rgba32Float => wgpu::TextureFormat::Rgba32Float,
+            other => {
+                self.fail(format!(
+                    "aux image {index} uses unsupported format `{other:?}`"
+                ));
+                return;
+            }
         };
         let texel_size = u32::try_from(data.format.texel_size()).expect("a texel size fits in u32");
         let size = wgpu::Extent3d {

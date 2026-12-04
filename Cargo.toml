@@ -155,7 +155,7 @@ scaffold-packages = [
 # matching, and cargo reports the split as hundreds of type errors that
 # never name a version. The `water` CLI fails on that divergence before it
 # reaches the compiler.
-reexported-dependencies = { anyhow = "waterui::Error", bytemuck = "waterui::graphics::gpu::bytemuck", cherenkov = "waterui::graphics::backend::cherenkov", cherenkov-cpu = "waterui::graphics::backend::cherenkov_cpu", cherenkov-gpu = "waterui::graphics::backend::cherenkov_gpu", cherenkov-record = "waterui::graphics::backend::draw", color = "waterui::graphics::Color", executor-core = "waterui::task", filtrate = "waterui::graphics::backend::filtrate", filtrate-core = "waterui::media::Filter", keyboard-types = "waterui::graphics::input", nami = "waterui::reactive", nami-core = "waterui::reactive", native-executor = "waterui::task", suiteki = "waterui::Str", tracing = "waterui::log", url = "waterui::media::Url", waterkit-haptic = "waterui::haptic", waterkit-hotkey = "waterui::hotkey", wgpu = "waterui::graphics::gpu::wgpu" }
+reexported-dependencies = { anyhow = "waterui::Error", bytemuck = "waterui::graphics::gpu::bytemuck", color = "waterui::graphics::Color", executor-core = "waterui::task", filtrate-core = "waterui::media::Filter", jiff = "waterui::form::picker::date", keyboard-types = "waterui::graphics::input", nami = "waterui::reactive", nami-core = "waterui::reactive", native-executor = "waterui::task", suiteki = "waterui::Str", tracing = "waterui::log", url = "waterui::media::Url", waterkit-haptic = "waterui::haptic", waterkit-hotkey = "waterui::hotkey", waterui-math = "waterui::math", wgpu = "waterui::graphics::gpu::wgpu" }
 
 # Nothing in this workspace links the GTK or WinUI backends: the `water`
 # CLI reads these pins to scaffold a launcher crate. Each pins the
@@ -166,7 +166,7 @@ reexported-dependencies = { anyhow = "waterui::Error", bytemuck = "waterui::grap
 # on nami 0.12 (water-rs/gtk-backend#144 and water-rs/waterui-winui#84).
 # Drop the `git`/`rev` half once each backend releases a migrated version.
 [package.metadata.waterui.scaffold-pins]
-hydrolysis-glass = { version = "0.1.0", git = "https://github.com/water-rs/hydrolysis-glass", rev = "f28bd3326210c1f988a7d0e83d92f30886c9fa11" }
+hydrolysis-glass = { version = "0.1.0", git = "https://github.com/water-rs/hydrolysis-glass", rev = "5b0f26fe578a8065118efa658e94251f2de0aec8" }
 waterui-gtk = { version = "0.2.1", git = "https://github.com/water-rs/gtk-backend", rev = "0173db0e8e066305ff49bc4e12197c1056321831" }
 waterui-winui = { version = "0.1.0", git = "https://github.com/water-rs/winui-backend", rev = "4c8c82bb133940d1d2671c1d29c5b448ad035255" }
 
@@ -249,17 +249,17 @@ schemars = { version = "1.2", features = ["derive"] }
 smallvec = "1.16"
 # `default-features = false` keeps `waterui-core --no-default-features` free of
 # `nami/timer` (`async-io`, `polling`, `rustix`); `derive` is a `no_std` proc-macro.
-nami = { version = "0.13", default-features = false, features = ["derive"] }
-nami-core = "0.5"
+nami = { version = "0.14", default-features = false, features = ["derive"] }
+nami-core = "0.6"
 # The 2D engine WaterUI's self-drawn content records and renders through
 # (water-rs/hydrolysis#205, water-rs/waterui#1449): recording, resource
 # registration, the layer tree and GPU content. The whole `cherenkov` family
 # lives in this repository under `graphics/` and publishes from here on its
 # own line under `cherenkov-*` tags.
-cherenkov = { version = "0.0.0", path = "graphics/cherenkov" }
-cherenkov-cpu = { version = "0.0.0", path = "graphics/cherenkov/cpu" }
-cherenkov-gpu = { version = "0.0.0", path = "graphics/cherenkov/gpu" }
-cherenkov-record = { version = "0.0.0", path = "graphics/cherenkov/record" }
+cherenkov = { version = "0.1.0", path = "graphics/cherenkov" }
+cherenkov-cpu = { version = "0.1.0", path = "graphics/cherenkov/cpu" }
+cherenkov-gpu = { version = "0.1.0", path = "graphics/cherenkov/gpu" }
+cherenkov-record = { version = "0.1.0", path = "graphics/cherenkov/record" }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 thiserror = "2.0.21"
@@ -269,7 +269,7 @@ waterui-core = { version = "0.5.1", path = "core" }
 waterui-capture = { version = "0.5.1", path = "components/foundation/capture", default-features = false }
 waterui-resources = { version = "0.5.1", path = "utils/resources" }
 # Renamed and extracted to water-rs/suiteki.
-suiteki = { version = "0.1", features = ["nami"] }
+suiteki = { version = "0.1", default-features = false, features = ["nami"] }
 waterui-url = { version = "0.5.1", path = "utils/url" }
 waterui-signal = { version = "0.5.1", path = "utils/signal" }
 waterui-watcher-set = { version = "0.5.1", path = "utils/watcher-set" }
@@ -381,17 +381,17 @@ erased-serde = { version = "0.4.10", default-features = false, features = ["allo
 # here: a workspace dependency cannot be target-specific, so each crate that
 # creates a GPU instance enables its target's one native backend (`dx12` on
 # Windows, `metal` on Apple, `vulkan` on Linux and Android) in a target table.
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu"] }
+wgpu = { version = "30.0.2", default-features = false, features = ["std", "parking_lot", "wgsl", "webgpu"] }
 parley = { version = "0.12", default-features = false }
 kurbo = "0.13"
 skrifa = "0.48.0"
 toml = "1.1.8"
-wgpu-hal = { version = "30.0.1", default-features = false, features = ["metal"] }
+wgpu-hal = { version = "30.0.2", default-features = false, features = ["metal"] }
 zenwave = { version = "0.12.0", default-features = false, features = ["hyper-backend"] }
 pastey = "0.2.3"
 tracing-panic = "0.1.3"
 pollster = "1.0"
-jiff = { version = "0.2", features = ["serde"] }
+jiff = { version = "1.0", features = ["serde"] }
 async-channel = "2.5"
 rustc-hash = "2.1.3"
 jni = "0.22"
@@ -407,6 +407,7 @@ dirs = "7"
 pulldown-cmark = "0.13"
 tree-sitter = "0.27"
 tree-sitter-md = "0.5.4"
+tokio = { version = "1.54.1", default-features = false }
 
 
 [dependencies]
@@ -514,8 +515,15 @@ remote = ["waterui-internal/remote"]
 # enables Hydrolysis's `video-gpu` feature from it. Deliberately not implied by
 # `video`: a platform that bridges a native player must not link it.
 video-gpu = ["video", "gpu", "waterui-internal/video-gpu"]
+# Live camera preview (`CameraPreview`, `camera_preview`, `CameraSession`).
+# Opt-in so apps without camera capture carry none of `waterkit-camera`.
+camera = ["gpu", "waterui-internal/camera"]
 webview = ["waterui-internal/webview"]
 map = ["waterui-internal/map"]
+# WaterUI's own GPU vector map as Hydrolysis's map realization; the CLI
+# enables Hydrolysis's `map-gpu` feature from it. Deliberately not implied by
+# `map`: Apple bridges MapKit and does not link `waterui-map-gpu`.
+map-gpu = ["map", "waterui-internal/map-gpu"]
 # The `WidgetKit` authoring surface (`waterui::widgets`, `#[waterui::widget]`).
 widgets = ["waterui-internal/widgets"]
 # TypeScript views: the embedded JavaScript engine, the signal bridge, the
@@ -527,11 +535,15 @@ ts = ["waterui-internal/ts"]
 ts-ota = ["ts", "waterui-internal/ts-ota"]
 navigation-restoration = ["waterui-internal/navigation-restoration"]
 flow-markdown = ["waterui-internal/flow-markdown"]
-# Mathematical formulas in Markdown. Deliberately outside `all`: it brings a
-# layout engine, an OpenType `MATH` table reader, a LaTeX parser and MathCAT's
-# speech rules — about 2.7 MiB — and a bundled math font for the asset pipeline,
-# and `all` is what every full-feature CI leg builds on every platform.
-markdown-math = ["flow-markdown", "waterui-internal/markdown-math"]
+# Standalone mathematical formula rendering (`waterui::math`). Deliberately
+# outside `all`: it brings a layout engine, an OpenType `MATH` table reader, a
+# LaTeX parser and MathCAT's speech rules — about 2.7 MiB — and a bundled math
+# font for the asset pipeline, and `all` is what every full-feature CI leg
+# builds on every platform.
+math = ["waterui-internal/math"]
+# Mathematical formulas in Markdown. Implies `math` and stays outside `all` for
+# the same reason.
+markdown-math = ["flow-markdown", "math", "waterui-internal/markdown-math"]
 # Haptic and sensory feedback (`waterui::haptic`, `Feedback`, `Haptic`, `Intensity`,
 # `ViewExt::sensory_feedback`). Opt-in so applications without haptics pay none of it.
 haptics = ["waterui-internal/haptics"]
@@ -548,6 +560,11 @@ canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
+# Built-in Tokio runtime support: installs a Tokio runtime as the global
+# executor and enters its context on each backend's main thread. Opt-in so
+# applications without Tokio pay none of its dependency graph; unsupported
+# on `wasm32`.
+tokio = ["waterui-internal/tokio"]
 # Every feature the framework offers an application. `ts` is absent: the
 # TypeScript runtime will link a JavaScript engine and a bundle loader, so an
 # application that mounts TypeScript view modules opts in explicitly rather than
@@ -592,6 +609,7 @@ all = [
     "image",
     "webview",
     "map",
+    "map-gpu",
     "flow-markdown",
     "video-gpu",
     "navigation-restoration",
@@ -671,14 +689,9 @@ lto = "thin"
 # xcb 1.7.0 still builds with vulnerable quick-xml 0.30. Upstream has migrated
 # to quick-xml 0.41, but has not released that change yet.
 [patch.crates-io]
-# `SignalExt` derived signals capture only their source (water-rs/nami#77),
-# which generic containers and modifiers need; unreleased.
-nami = { git = "https://github.com/water-rs/nami", branch = "main" }
-nami-core = { git = "https://github.com/water-rs/nami", branch = "main" }
-nami-derive = { git = "https://github.com/water-rs/nami", branch = "main" }
 # The macro contract snapshots name a dependency's source as a registry path;
-# this normalizes a git checkout of the same package, such as the nami patch
-# above, to that form (dtolnay/trybuild has no such normalization).
+# this normalizes a git checkout of the same package, such as the git patches
+# in this table, to that form (dtolnay/trybuild has no such normalization).
 trybuild = { git = "https://github.com/lexoliu/trybuild", branch = "normalize-git-checkouts" }
 shaderloom = { git = "https://github.com/water-rs/shaderloom", branch = "main" }
 # Extracted crates on crates.io (waterui-chart #188, …) depend on the
@@ -773,28 +786,9 @@ vello_common = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.
 vello_gpu_shaders = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 glifo = { git = "https://github.com/lexoliu/vello", branch = "waterui/v0.11" }
 
-# wgpu 30.0.1's Metal backend reads the address of the kCGColorSpace* globals
-# instead of their value and crashes in CGColorSpaceCreateWithName whenever a
-# surface negotiates Extended Display P3 or BT.2100 (gfx-rs/wgpu#10175, fixed on
-# trunk, not yet released for v30). Mirrored from cherenkov's own workspace
-# patch (water-rs/cherenkov#229): `[patch]` in a dependency's manifest does not
-# apply downstream, so without these entries this graph resolves the crashing
-# crates.io build while cherenkov resolves the fork. The branch also moves
-# wgpu-hal to glow 0.18, as trunk has. Drop them once a wgpu-hal release ships
-# the color-space fix, passthrough threadgroup-memory metadata and glow 0.18.
-naga = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-naga-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core-deps-apple = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core-deps-emscripten = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-core-deps-windows-linux-android = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-hal = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-naga-bridge = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-wgpu-types = { git = "https://github.com/water-rs/wgpu", branch = "fix/metal-shared-memory-v30" }
-# wgpu-external-frame hands wgpu-hal's GLES textures to its own glow context, so
-# it must link the glow 0.18 the branch above carries; its crates.io 0.4.0 links
-# 0.17 (water-rs/wgpu-external-frame#43). Drop it with the wgpu entries.
+# wgpu-external-frame's crates.io 0.4.0 predates opt-in `gles` (#46), per-target
+# backend features (#48), and crates.io wgpu 30.0.2 alignment (#54). Drop once a
+# release carries them.
 wgpu-external-frame = { git = "https://github.com/water-rs/wgpu-external-frame", branch = "main" }
 
 # Split component repositories, the waterkit family and suiteki follow their
@@ -828,7 +822,7 @@ waterkit-video-player = { git = "https://github.com/water-rs/waterkit", branch =
 waterkit-video-streaming = { git = "https://github.com/water-rs/waterkit", branch = "main" }
 waterui-math = { git = "https://github.com/water-rs/math", branch = "main" }
 # suiteki 0.1.1 on crates.io implements nami-core 0.3's `Signal`; suiteki's
-# `dev` implements 0.5's (water-rs/suiteki#29). Drop once a release carries
+# `main` implements 0.6's (water-rs/suiteki#35). Drop once a release carries
 # it.
 suiteki = { git = "https://github.com/water-rs/suiteki", branch = "main" }
 # `homedir` (via axoupdater) pins `windows` 0.61 — inside gpu-allocator's

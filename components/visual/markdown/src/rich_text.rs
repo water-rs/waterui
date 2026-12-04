@@ -1,26 +1,29 @@
 use std::{mem, num::NonZeroUsize, ops::Range};
 
 use executor_core::spawn_local;
+use nami::Binding;
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag};
 use suiteki::Str;
-use waterui_accessibility::AccessibilityRole;
 #[cfg(feature = "media")]
 use waterui_accessibility::{AccessibilityHidden, AccessibilityLabel};
+use waterui_accessibility::{AccessibilityRole, AccessibilityState, AccessibilityStateSignal};
 use waterui_color::Color;
 use waterui_controls::{
     button::{ButtonStyle, button},
     divider::Divider,
+    toggle::Toggle,
 };
 use waterui_core::{
-    Environment, Metadata, OneOf2, OneOf3, OneOf8, View, backend::ChildSlot, contract_violation,
-    view::ViewSequence,
+    Environment, Metadata, OneOf2, OneOf4, OneOf8, View, backend::ChildSlot, contract_violation,
+    env::Installed, plugin::Plugin, view::ViewSequence,
 };
+use waterui_interaction::interaction::{Disabled, Hittable};
 use waterui_layout::{
     Layout, LayoutError, PlacementInput, Point, ProposalSize, Rect, Size, StretchAxis, SubView,
     SubviewPlacement, UnitPoint, ViewDimensions,
     container::FixedContainer,
     frame::Frame,
-    stack::{HStack, HorizontalAlignment, VStack, hstack},
+    stack::{HStack, HorizontalAlignment, VStack, VerticalAlignment, hstack},
 };
 #[cfg(feature = "media")]
 use waterui_media::{Url, photo::photo as media_photo};
@@ -182,6 +185,13 @@ pub enum RichTextElement {
         /// Inline elements comprising the heading.
         elements: Vec<Self>,
     },
+    /// A Markdown task list item (`- [x] ...` / `- [ ] ...`).
+    TaskItem {
+        /// Whether the task item is checked.
+        checked: bool,
+        /// Content blocks comprising the task item.
+        content: Vec<Self>,
+    },
 }
 
 /// Column alignment metadata for Markdown tables.
@@ -256,17 +266,62 @@ impl View for RichTextElement {
 
 fn render_tail(element: RichTextElement) -> impl View {
     match element {
-        RichTextElement::Group { elements, inline } => OneOf3::A(if inline {
+        RichTextElement::Group { elements, inline } => OneOf4::A(if inline {
             // Inline content already contains explicit whitespace in the source text.
             // Use zero stack spacing to avoid double-spacing between adjacent spans.
             OneOf2::A(elements.into_iter().collect::<HStack<_>>().spacing(0.0))
         } else {
             OneOf2::B(VStack::from_iter(elements))
         }),
-        RichTextElement::Divider => OneOf3::B(Divider),
-        RichTextElement::Heading { level, elements } => OneOf3::C(render_heading(level, elements)),
+        RichTextElement::Divider => OneOf4::B(Divider),
+        RichTextElement::Heading { level, elements } => OneOf4::C(render_heading(level, elements)),
+        RichTextElement::TaskItem { checked, content } => {
+            OneOf4::D(render_task_item(checked, content))
+        }
         _ => unreachable!("handled by RichTextElement::body"),
     }
+}
+
+struct DisabledScope;
+
+impl Plugin for DisabledScope {
+    fn install(self, env: &mut Environment) {
+        Disabled::install(env, true);
+    }
+}
+
+/// Gap between a task list checkbox and its content, matching the
+/// checkbox-to-label spacing used by `Toggle`.
+const TASK_LIST_SPACING: f32 = 8.0;
+
+fn render_task_item(checked: bool, content: Vec<RichTextElement>) -> impl View {
+    let label = task_item_label(&content);
+    let checkbox = Toggle::new(label, &Binding::container(checked))
+        .checkbox()
+        .hide_label();
+    let checkbox = Metadata::new(
+        checkbox,
+        AccessibilityStateSignal::new(AccessibilityState::new().disabled(true)),
+    );
+    let checkbox = Metadata::new(checkbox, Hittable::new(false));
+    let checkbox = Installed::new(checkbox, DisabledScope);
+    hstack((
+        checkbox,
+        VStack::from_iter(content).alignment(HorizontalAlignment::Leading),
+    ))
+    .alignment(VerticalAlignment::Top)
+    .spacing(TASK_LIST_SPACING)
+}
+
+/// Extracts the task item's own plain text for assistive technology, excluding
+/// nested lists so a parent checkbox is named only for its own item.
+fn task_item_label(content: &[RichTextElement]) -> Str {
+    let label: String = content
+        .iter()
+        .filter(|element| !matches!(element, RichTextElement::List { .. }))
+        .map(element_to_plain_text)
+        .collect();
+    Str::from(label.trim().to_string())
 }
 
 fn render_heading(level: u8, mut elements: Vec<RichTextElement>) -> impl View {
@@ -352,12 +407,16 @@ fn render_list(items: &[RichTextElement], ordered: bool, start: usize) -> impl V
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let marker = if ordered {
-                format!("{}. ", start + i)
+            if matches!(item, RichTextElement::TaskItem { .. }) {
+                OneOf2::A(item.clone())
             } else {
-                "• ".to_string()
-            };
-            hstack((text(marker), item.clone()))
+                let marker = if ordered {
+                    format!("{}. ", start + i)
+                } else {
+                    "• ".to_string()
+                };
+                OneOf2::B(hstack((text(marker), item.clone())))
+            }
         })
         .collect::<VStack<_>>()
         .alignment(HorizontalAlignment::Leading)
@@ -665,7 +724,11 @@ fn element_to_text(element: &RichTextElement) -> Text {
     match element {
         RichTextElement::Text(styled) => Text::from(styled.clone()),
         RichTextElement::Link { label, .. } => Text::from(label.clone()),
-        RichTextElement::Group { elements, .. } | RichTextElement::Heading { elements, .. } => {
+        RichTextElement::Group { elements, .. }
+        | RichTextElement::Heading { elements, .. }
+        | RichTextElement::TaskItem {
+            content: elements, ..
+        } => {
             // Concatenate all text from group elements
             let combined: String = elements.iter().map(element_to_plain_text).collect();
             Text::from(combined)
@@ -679,9 +742,11 @@ fn element_to_plain_text(element: &RichTextElement) -> String {
     match element {
         RichTextElement::Text(styled) => styled.to_plain().to_string(),
         RichTextElement::Link { label, .. } => label.to_plain().to_string(),
-        RichTextElement::Group { elements, .. } | RichTextElement::Heading { elements, .. } => {
-            elements.iter().map(element_to_plain_text).collect()
-        }
+        RichTextElement::Group { elements, .. }
+        | RichTextElement::Heading { elements, .. }
+        | RichTextElement::TaskItem {
+            content: elements, ..
+        } => elements.iter().map(element_to_plain_text).collect(),
         _ => String::new(),
     }
 }
@@ -726,6 +791,7 @@ fn parse_markdown(markdown: &str) -> Vec<RichTextElement> {
                 Tag::Item => stack.push(Container::ListItem {
                     blocks: Vec::new(),
                     inline: InlineGroup::default(),
+                    task: None,
                 }),
                 Tag::CodeBlock(kind) => {
                     flush_list_item_inline(&mut stack);
@@ -845,13 +911,20 @@ fn parse_markdown(markdown: &str) -> Vec<RichTextElement> {
                     if let Some(Container::ListItem {
                         mut blocks,
                         mut inline,
+                        task,
                     }) = stack.pop()
                     {
                         if let Some(segments) = inline.take() {
                             blocks.push(collapse_inline(segments));
                         }
 
-                        let element = collapse_block(blocks);
+                        let element = match task {
+                            Some(checked) => RichTextElement::TaskItem {
+                                checked,
+                                content: blocks,
+                            },
+                            None => collapse_block(blocks),
+                        };
                         if let Some(Container::List { items, .. }) = stack.last_mut() {
                             items.push(element);
                         }
@@ -1039,8 +1112,14 @@ fn parse_markdown(markdown: &str) -> Vec<RichTextElement> {
             }
 
             Event::TaskListMarker(checked) => {
-                if let Some(mut sink) = current_inline_sink(&mut stack) {
-                    sink.push_text(if checked { "[x] " } else { "[ ] " });
+                if !set_current_list_item_task(&mut stack, checked) {
+                    push_inline_element(
+                        &mut stack,
+                        RichTextElement::TaskItem {
+                            checked,
+                            content: Vec::new(),
+                        },
+                    );
                 }
             }
             Event::Rule => {
@@ -1161,11 +1240,25 @@ fn push_inline_element(stack: &mut [Container], element: RichTextElement) {
 }
 
 fn flush_list_item_inline(stack: &mut [Container]) {
-    if let Some(Container::ListItem { inline, blocks }) = stack.last_mut()
+    if let Some(Container::ListItem { inline, blocks, .. }) = stack.last_mut()
         && let Some(segments) = inline.take()
     {
         blocks.push(collapse_inline(segments));
     }
+}
+
+fn set_current_list_item_task(stack: &mut [Container], checked: bool) -> bool {
+    for container in stack.iter_mut().rev() {
+        match container {
+            Container::ListItem { task, .. } => {
+                *task = Some(checked);
+                return true;
+            }
+            Container::Paragraph(_) => {}
+            _ => break,
+        }
+    }
+    false
 }
 
 enum InlineSinkMut<'a> {
@@ -1279,6 +1372,7 @@ enum Container {
     ListItem {
         blocks: Vec<RichTextElement>,
         inline: InlineGroup,
+        task: Option<bool>,
     },
     InlineImage {
         url: Str,
@@ -1901,5 +1995,72 @@ fn main() {
             waterui_core::backend::peel_native::<Divider>(divider, &Environment::new()).is_some(),
             "RichTextElement::Divider must lower to semantic Divider"
         );
+    }
+
+    #[test]
+    fn parses_task_list_items_without_text_brackets() {
+        let markdown = "- [x] Done\n- [X] Also done\n- [ ] Pending\n";
+        let rich = RichText::from_markdown(markdown);
+        let [
+            RichTextElement::List {
+                items,
+                ordered: false,
+                start: 1,
+            },
+        ] = rich.elements()
+        else {
+            panic!("expected unordered list, got {:?}", rich.elements());
+        };
+        assert_eq!(items.len(), 3);
+
+        let parsed: Vec<(bool, String)> = items
+            .iter()
+            .map(|item| match item {
+                RichTextElement::TaskItem { checked, content } => {
+                    (*checked, plain_text_of(content))
+                }
+                other => panic!("expected TaskItem, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            parsed,
+            vec![
+                (true, "Done".to_string()),
+                (true, "Also done".to_string()),
+                (false, "Pending".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_loose_mixed_and_nested_task_lists() {
+        let markdown = "- [x] Parent\n\n  - [ ] Child\n\n- Regular item\n";
+        let rich = RichText::from_markdown(markdown);
+        let [RichTextElement::List { items, .. }] = rich.elements() else {
+            panic!("expected list, got {:?}", rich.elements());
+        };
+        assert_eq!(items.len(), 2);
+
+        let RichTextElement::TaskItem {
+            checked: true,
+            content,
+        } = &items[0]
+        else {
+            panic!("expected checked TaskItem, got {:?}", items[0]);
+        };
+        assert_eq!(task_item_label(content).as_str(), "Parent");
+        assert_eq!(content.len(), 2);
+        assert!(matches!(
+            &content[1],
+            RichTextElement::List {
+                items,
+                ordered: false,
+                ..
+            } if matches!(
+                items.as_slice(),
+                [RichTextElement::TaskItem { checked: false, .. }]
+            )
+        ));
+        assert_eq!(element_to_plain_text(&items[1]), "Regular item");
     }
 }

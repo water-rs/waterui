@@ -20,13 +20,6 @@ use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Duration;
 use std::{cell::RefCell, rc::Rc};
-#[cfg(all(
-    not(target_arch = "wasm32"),
-    not(hydrolysis_desktop_host),
-    not(hydrolysis_uikit),
-    not(target_os = "android")
-))]
-use waterui_backend_core::app::AppParts;
 #[cfg(hydrolysis_run)]
 use waterui_backend_core::app::{App, AppMenuBar};
 use waterui_backend_core::app::{WindowSink, Windows};
@@ -123,7 +116,16 @@ mod semantic;
 mod termination;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
-#[cfg(all(target_arch = "wasm32", feature = "web"))]
+/// The web DOM accessibility mirror and its retained AccessKit tree state —
+/// compiled on `wasm32` with `web` for the browser bridge and on host for its
+/// unit tests; dead elsewhere.
+#[cfg(all(
+    feature = "accessibility",
+    any(
+        all(target_arch = "wasm32", feature = "web"),
+        all(test, not(target_arch = "wasm32"))
+    )
+))]
 mod web_accessibility;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 mod web_runner;
@@ -290,20 +292,20 @@ fn subscribe_window_declaration_signals<E: crate::text::TextEngine, C, T>(
     core: &SemanticCore<E>,
 ) -> Vec<Retain> {
     let mut watches = vec![
-        core.refresh_watch(&window.title),
-        core.refresh_watch(&window.frame),
-        core.refresh_watch(&window.state),
-        core.refresh_watch(&window.style),
+        core.refresh_watch(window.title()),
+        core.refresh_watch(window.frame()),
+        core.refresh_watch(window.state()),
+        core.refresh_watch(window.style()),
         core.refresh_watch(&window.resolved_background(env)),
         core.refresh_watch(&waterui_controls::theme::current_color_scheme(env)),
-        core.refresh_watch(&window.level),
-        core.refresh_watch(&window.attention),
-        core.refresh_watch(&window.icon),
+        core.refresh_watch(window.level()),
+        core.refresh_watch(window.attention()),
+        core.refresh_watch(window.icon()),
     ];
     for signal in [
-        &window.resize_increments,
-        &window.min_size,
-        &window.max_size,
+        window.resize_increments(),
+        window.min_size(),
+        window.max_size(),
     ]
     .into_iter()
     .flatten()
@@ -313,19 +315,25 @@ fn subscribe_window_declaration_signals<E: crate::text::TextEngine, C, T>(
     watches
 }
 
-/// The global executor every runner installs before anything can spawn.
-fn init_global_executor() {
-    let _ = executor_core::try_init_global_executor(native_executor::NativeExecutor::new());
+/// The global executor and main-thread context every runner installs before
+/// anything can spawn.
+fn init_global_executor() -> waterui_backend_core::task::MainThreadContextGuard {
+    waterui_backend_core::task::init_main_thread_runtime()
 }
 
-/// Installs the global executor and prepares inspection.
+/// Installs the global executor, enters the main-thread runtime context, and
+/// prepares inspection.
 ///
 /// Only compiled when `hydrolysis/inspector` is enabled off wasm32; otherwise
 /// runners call [`init_global_executor`] alone.
 #[cfg(hydrolysis_inspector)]
-fn init_main_thread_executors() -> Option<waterui_backend_core::inspector::InspectorRuntime> {
-    init_global_executor();
-    waterui_backend_core::inspector::maybe_init_from_env("hydrolysis")
+fn init_main_thread_executors() -> (
+    waterui_backend_core::task::MainThreadContextGuard,
+    Option<waterui_backend_core::inspector::InspectorRuntime>,
+) {
+    let main_thread_context = init_global_executor();
+    let inspector = waterui_backend_core::inspector::maybe_init_from_env("hydrolysis");
+    (main_thread_context, inspector)
 }
 
 /// Physical pixels per logical pixel for offscreen rendering, from
@@ -512,9 +520,9 @@ pub fn run<W: Windows, M: AppMenuBar>(
 ) {
     init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = init_main_thread_executors();
+    let (_main_thread_context, inspector) = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
     #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector
         .as_ref()
@@ -566,17 +574,8 @@ pub fn run<W: Windows, M: AppMenuBar>(
     // ends it and the last-window policy has nothing to decide. Its lifetime
     // is the pump's, not the app's, so the termination machine is never
     // started.
-    let AppParts {
-        windows,
-        #[cfg(feature = "menu")]
-        menu_bar,
-        #[cfg(not(feature = "menu"))]
-            menu_bar: _,
-        mut env,
-        last_window: _,
-        termination: _,
-        phase: _,
-    } = app(env).into_parts();
+    let (windows, mut parts) = app(env).into_parts().take_windows();
+    let mut env = parts.take_env();
     install_application_resources(&mut env);
     let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
     let render_diagnostics_config = RenderDiagnosticsConfig::from_env();
@@ -584,7 +583,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
     // headless host renders no chrome, so there is no surface to draw.
     #[cfg(feature = "menu")]
     if M::HAS_DECLARED
-        && let Some(menu_bar) = menu_bar.declared()
+        && let Some(menu_bar) = parts.menu_bar().declared()
     {
         menu_bar::register_menu_bar::<crate::text::ParleyEngine>(menu_bar, &env);
     }
@@ -605,10 +604,10 @@ pub fn run<W: Windows, M: AppMenuBar>(
     window::RootWindows::connect_channels(channels, &opener);
     let mut pending_windows = VecDeque::from(initial);
     while let Some(window) = pending_windows.pop_front() {
-        if window.state.snapshot() == WindowState::Closed {
+        if window.state().snapshot() == WindowState::Closed {
             continue;
         }
-        let frame = crate::platform::validated_window_frame(window.frame.snapshot());
+        let frame = crate::platform::validated_window_frame(window.frame().snapshot());
         let width = crate::num_cast::f32_as_u32(frame.width().max(1.0));
         let height = crate::num_cast::f32_as_u32(frame.height().max(1.0));
         let mut platform = OffscreenWindow::new(HeadlessSurface::on_painter_with_format(
@@ -626,7 +625,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
         #[cfg(waterui_feature = "capture")]
         renderer.set_offscreen_painter(&painter, FontFamilyResolution::Lenient);
         renderer.set_window_id(identities.mint_window_id());
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
         install_core_window_openers(&mut renderer, Rc::clone(&opener));
         let mut runtime =
             RuntimeWindow::new_painted(window, platform, renderer, render_diagnostics_config, &env);
@@ -670,7 +669,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
         console_error_panic_hook::hook(info);
         crate::platform::report_fatal_error(&info.to_string());
     }));
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
     web_runner::run(app, &env, style);
 }
 

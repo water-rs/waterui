@@ -566,7 +566,7 @@ fn scroll_controller_applies_requests_inside_navigation_content() {
 /// still re-lay the text out.
 #[test]
 fn scroll_child_measure_memo_cannot_hide_a_layout_dependency() {
-    let value = Binding::new(String::from("9"));
+    let value = Binding::container(String::from("9"));
     let mut app = mount_rendered(
         Environment::new(),
         {
@@ -1045,7 +1045,7 @@ fn scroll_view_scrolls_to_virtualized_vstack_item_by_identity() {
     use waterui_layout::scroll::ScrollController;
     use waterui_layout::stack::VStack;
 
-    let mut messages = StateList::<ChatMessage>::new();
+    let mut messages = BindingList::<ChatMessage>::new();
     let _ = messages.replace(
         (0..40_u64)
             .map(|i| ChatMessage {

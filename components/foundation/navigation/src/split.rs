@@ -551,7 +551,7 @@ impl<Sidebar, Placeholder, Content, Detail>
     /// Sets reactive native column visibility.
     pub fn column_visibility(
         mut self,
-        visibility: impl IntoSignal<NavigationSplitColumnVisibility> + 'static,
+        visibility: impl IntoSignal<NavigationSplitColumnVisibility>,
     ) -> Self {
         self.column_visibility = visibility.into_signal().computed();
         self
@@ -653,8 +653,8 @@ mod tests {
 
     #[test]
     fn into_layout_preserves_concrete_column_view_types() {
-        let primary = Binding::new(Some(1_i32));
-        let secondary = Binding::new(Some(2_i32));
+        let primary = Binding::container(Some(1_i32));
+        let secondary = Binding::container(Some(2_i32));
         let split = NavigationSplitView::three_column(
             &primary,
             &secondary,

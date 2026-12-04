@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Callgrind Ir gate on the gated perf scenes, in two legs.
 
-The `gpu` leg counts the GPU engine's `lower`, `encode` and `run_transaction`,
-each scene sampling the roots it runs in steady state (SCENES). The `cpu` leg
+The `gpu` leg counts the GPU engine's `lower`, `commit`, `encode` and
+`run_transaction`, each scene sampling the roots it runs in steady state
+(SCENES). The `cpu` leg
 counts the CPU backend's whole frame: the render thread's message handling and
 every raster job its worker pools run (CPU_SCENES, phase `frame`).
 
@@ -22,8 +23,8 @@ sample 2 is the gate's "second steady frame" and sample 3 its stability check.
 GPU geometry batches join before the lowering root returns. Their worker-root
 costs are added over the same dump span, with RAYON_NUM_THREADS=1 to include
 all batch work and allocation beneath that root in deterministic order.
-Lowering excludes the same synchronization share as the CPU leg, on both
-baseline and candidate, and retains it separately in the raw sample.
+Lowering and atlas commit exclude the same synchronization share as the CPU leg,
+on both baseline and candidate, and retain it separately in the raw sample.
 Only the first span may hold no complete call — the call in flight when
 instrumentation switched on — so any later skip is an error, never a silent
 shift of which frame is sampled.
@@ -112,7 +113,7 @@ XDG_RUNTIME_DIR and RUST_LOG, and it builds and enables
 VK_LAYER_CHERENKOV_no_raster (ir_no_raster.c), a global instance layer that
 no-ops the GPU-work vkCmd* entry points under Callgrind: lavapipe
 rasterization dominates the profile wall time but every vkCmd* call sits
-outside the measured lower/encode roots, so skipping it cannot change the
+outside the measured lower/commit/encode roots, so skipping it cannot change the
 counted Ir. NODEVICE_SELECT disables the MESA device_select layer, whose
 teardown crashes when another instance layer sits in front of it.
 """
@@ -124,16 +125,18 @@ import argparse, collections, concurrent.futures, ctypes, fnmatch, hashlib, json
 # `Engine::prepare`; whether the compiler keeps the setup instantiation as its
 # own symbol depends on inlining (opt-level "z" folds it into `prepare`, 3
 # does not), so the root is the instantiation whose closure is `encode`'s.
-ROOTS = {'lower': ('13lower_content', ('cherenkov_gpu',)), 'encode': ('6Engine6encode', ('cherenkov_ad',)),
+ROOTS = {'lower': ('13lower_content', ('cherenkov_gpu',)),
+         'commit': ('14commit_rasters', ('cherenkov_gpu',)),
+         'encode': ('6Engine6encode', ('cherenkov_ad',)),
          'run_transaction': ('15run_transaction', ('cherenkov_record', '6Engine6encode'))}
-# The roots each perf scene runs in steady state. `encode` runs once per frame
-# in every scene. A motion or live scene records its content on the first
+# The roots each perf scene runs in steady state. `lower`, `commit` and
+# `encode` run once per frame in every scene. A motion or live scene records its content on the first
 # frame only and later frames open no transaction (the bench's Cherenkov
 # adapter), so `run_transaction` is not one of its roots. Every root is a
 # dump trigger in every profile: a declared root that stops running, or an
 # undeclared one that starts, fails the profile.
-EVERY_FRAME = ('lower', 'encode', 'run_transaction')
-RECORDED_ONCE = ('lower', 'encode')
+EVERY_FRAME = ('lower', 'commit', 'encode', 'run_transaction')
+RECORDED_ONCE = ('lower', 'commit', 'encode')
 SCENES = {'map': EVERY_FRAME, 'chart': EVERY_FRAME, 'text-page': EVERY_FRAME, 'ui-list': EVERY_FRAME,
           'effects': EVERY_FRAME, 'road-network': RECORDED_ONCE, 'brick-grid': RECORDED_ONCE,
           'sparse-bbox': RECORDED_ONCE}
@@ -184,6 +187,13 @@ ALLOCATOR = ([(f'*___rust_{name}', kind) for name, kind in
              + [('*___rust_no_alloc_shim_is_unstable*', None)]
              + [(name, 'allocs') for name in ('malloc', 'calloc', 'posix_memalign', 'aligned_alloc', 'memalign', 'valloc', 'pvalloc')]
              + [('realloc', 'reallocs'), ('free', 'deallocs')])
+# `gpu_allocator::FreeListAllocator` stores chunks in hashbrown maps keyed by
+# `DefaultHashBuilder` (foldhash's random per-process seed). Unrelated binary
+# layout changes shift which frame hits `growth_left == 0` and runs a
+# tombstone-clearing `reserve_rehash` (`malloc` + `memset` + `free`), so
+# Callgrind separates `RawTable::reserve_rehash` by caller chain and the gate
+# subtracts only `gpu_allocator`'s instantiations, keeping engine/wgpu rehashes gated.
+HASHBROWN_REHASH = '*9hashbrown3raw*14reserve_rehash*'
 MEMORY = [pattern for name in ('memcpy', 'memmove', 'mempcpy', 'memset', 'memcmp', 'bcmp')
           for pattern in (name, f'{name}_*', f'__{name}', f'__{name}_*')]
 # The CPU leg's cross-thread synchronization, by module path: rayon handing a
@@ -277,6 +287,8 @@ def subtracted(function, sync=()):
     for pattern, kind in ALLOCATOR:
         if fnmatch.fnmatchcase(function, pattern):
             return 'alloc', kind
+    if fnmatch.fnmatchcase(function, HASHBROWN_REHASH) and '13gpu_allocator' in function:
+        return 'alloc', None
     if any(fnmatch.fnmatchcase(function, pattern) for pattern in MEMORY):
         return 'mem', None
     if any(fnmatch.fnmatchcase(function, pattern) for pattern in sync):
@@ -344,7 +356,8 @@ def function_options(roots, sync=(), before=(), marker=None):
     """The Callgrind options that key every subtracted function by its caller
     chain and cut a dump at every return of a root (`roots`), at every entry of
     a root (`before`) and at every return of `marker`; each names one function."""
-    named = [(f'--separate-callers{CALLERS}', pattern) for pattern in [p for p, _ in ALLOCATOR] + MEMORY + list(sync)]
+    named = [(f'--separate-callers{CALLERS}', pattern)
+             for pattern in [p for p, _ in ALLOCATOR] + [HASHBROWN_REHASH] + MEMORY + list(sync)]
     named += [('--dump-after', symbol) for symbol in roots]
     named += [('--dump-before', symbol) for symbol in before]
     if marker is not None:
@@ -743,8 +756,13 @@ def one_symbol(symbols, suffix, parts, tag, what):
         # path, ahead of the `NC`-delimited instantiation suffix
         # (`…Shared<Gpu>E15run_transactionNC<closure>`), or ahead of its
         # generic arguments (`…13apply_messageNtCs…_13cherenkov_cpu6RasterE…`):
-        # match the name there instead.
-        hits = list(dict.fromkeys(s for s in symbols if suffix in s.split('NC', 1)[0] and all(part in s for part in parts)))
+        # match the name there instead, stripping crate disambiguators (`Cs…_`)
+        # so a crate hash containing `NC` never truncates the path early.
+        def head(symbol):
+            cleaned = re.sub(r'((?:^_R|N[A-Za-z]|I)C)s[0-9A-Za-z]+_(?=[1-9])', r'\1_', symbol)
+            return cleaned.split('NC', 1)[0]
+
+        hits = list(dict.fromkeys(s for s in symbols if suffix in head(s) and all(part in s for part in parts)))
     if len(hits) != 1:
         raise RuntimeError(f'{tag}: expected one {what} symbol, found {hits}. '
                            'Build with CARGO_PROFILE_RELEASE_DEBUG=1 and CARGO_PROFILE_RELEASE_STRIP=false.')
@@ -892,7 +910,7 @@ def profile(binary, tag, scene, repo, out, pause_at, warmup, icd=None, phases=No
         samples = call_samples(out, prefix.name, symbol, after[phase],
                                count=1 if fresh else 3, allow_inflight=not fresh,
                                workers=workers if phase == 'lower' else (),
-                               sync=SYNC if phase == 'lower' else ())
+                               sync=SYNC if phase in ('lower', 'commit') else ())
         if fresh:
             assert len(samples) == 1, (tag, scene, phase, len(samples))
             result[phase] = {'root': symbol, 'first': samples[0]}

@@ -7,7 +7,7 @@ use cookie::Cookie;
 #[cfg(not(target_arch = "wasm32"))]
 use suiteki::Str;
 #[cfg(not(target_arch = "wasm32"))]
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 #[cfg(not(target_arch = "wasm32"))]
 use waterui_core::{Computed, Signal};
 use waterui_core::{contract_violation, impl_debug};
@@ -382,7 +382,7 @@ webview_handle! {
         ///
         /// Takes anything that becomes a `Computed`, so a plain `bool` reads as
         /// naturally here as a binding does.
-        pub fn set_redirects_enabled(&self, enabled: impl IntoComputed<bool>) {
+        pub fn set_redirects_enabled(&self, enabled: impl IntoSignal<bool>) {
             self.inner.handle.set_redirects_enabled(enabled.into_computed());
         }
 

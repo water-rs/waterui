@@ -5,26 +5,25 @@ from `use waterui::prelude::*;` unless an explicit import is shown.
 
 **Feature gates.** `waterui`'s default features are `gpu`, `assets`, `dialog`, `snackbar`,
 `highlight`, `locale-datetime` and `locale-list`. Everything else is opt-in, chiefly `image`,
-`video`, `video-gpu`, `webview`, `flow-markdown` (also gates `RichText` and
-`include_markdown!`), `markdown-math`, `navigation-restoration`, `haptics`, `inspector`, `remote`, `ts`,
+`video`, `video-gpu`, `map`, `map-gpu`, `webview`, `flow-markdown` (also gates `RichText` and
+`include_markdown!`), `math`, `markdown-math`, `navigation-restoration`, `haptics`, `inspector`, `remote`, `ts`,
 `widgets`, and the component features `canvas`, `chart`, `barcode` and `particle`. `all`
-turns on the full set except `ts`, `markdown-math` and `widgets`. A missing module here is
+turns on the full set except `ts`, `math`, `markdown-math` and `widgets`. A missing module here is
 usually a missing feature in `Cargo.toml`, not a wrong path:
 
 ```toml
 waterui = { version = "…", features = ["webview"] }
 ```
 
-**Component crates.** Charts, barcodes and particles are independent crates that the
-facade re-exports behind features — `waterui::chart::LineChart`,
-`waterui::barcode::Barcode`, `waterui::particle::ParticleSystem`, and `waterui::canvas` for
-the drawing API. A direct dependency on the crate (`waterui-chart`) names the same types.
-Maps are not a facade feature: `waterui_map::Map` needs `waterui-map` in `Cargo.toml`, like
-the icon packs. "Could not find `chart` in `waterui`" therefore means the feature is off:
+**Component crates.** Charts, barcodes, particles, math formulas, and maps are re-exported behind
+facade features — `waterui::chart::LineChart`, `waterui::barcode::Barcode`,
+`waterui::particle::ParticleSystem`, `waterui::math::view::Math`, `waterui::map::Map`, and
+`waterui::canvas` for the drawing API. A direct dependency on the crate (`waterui-chart`,
+`waterui-math`, `waterui-map`) names the same types. "Could not find `chart` in `waterui`"
+therefore means the feature is off:
 
 ```toml
-waterui = { version = "…", features = ["chart", "barcode", "particle", "canvas"] }
-waterui-map = "…"
+waterui = { version = "…", features = ["chart", "barcode", "particle", "canvas", "math", "map"] }
 ```
 
 One more manifest fact worth knowing: `default-features = false` is a real pattern for
@@ -60,7 +59,9 @@ Two entry points per component, deliberately:
   component can render — arbitrary label views, raw configuration.
 - **`lowercase(...)`** is the ergonomic constructor. It takes narrower, friendlier input
   (`impl IntoLabel`, `impl IntoText`) so string literals flow into the localized text
-  pipeline and pick up correct default accessibility semantics.
+  pipeline, arbitrary reactive signals (`map`, `zip`, `select`, `s!(..)`, `Binding`,
+  `Computed`) work directly without `.computed()`, and controls pick up correct default
+  accessibility semantics.
 
 The types behind the everyday lowercase constructors: `button` → `Button`, `toggle` →
 `Toggle`, `slider` → `Slider`, `stepper` → `Stepper`, `field` → **`TextField`** (not
@@ -87,13 +88,16 @@ Common modifiers on stacks:
 .spacing(8.0)
 .leading()   // or .alignment(Leading); hstack aligns vertically: .top() / .centered() / .bottom()
 .padding()  /  .padding_with(16.0)  /  .padding_with(EdgeInsets::vertical(10.0).with_horizontal(16.0))
+.padding_on(EdgeSet::TOP, 8.0)  /  .padding_on(EdgeSet::LEADING | EdgeSet::TOP, 12.0)
 ```
 
-`.padding()` is 14 pt on every edge. `.padding_with` takes `impl IntoComputed<EdgeInsets>`: a
+`.padding()` is 14 pt on every edge. `.padding_with` takes `impl IntoSignal<EdgeInsets>`: a
 bare number (every edge), a `[top, leading, bottom, trailing]` array, an `EdgeInsets` (using
 `EdgeInsets::vertical(v)` / `EdgeInsets::horizontal(h)` and `.with_horizontal(h)` /
 `.with_vertical(v)` / `.with_top(..)` for named axes), or a signal of one.
-`.padding_horizontal(x)` / `.padding_vertical(x)` pad one axis. Bare `(v, h)` pairs do not
+`.padding_horizontal(x)` / `.padding_vertical(x)` pad one axis, and `.padding_on(edges, x)`
+pads any `EdgeSet` combination (`TOP`, `LEADING`, `BOTTOM`, `TRAILING`, `HORIZONTAL`,
+`VERTICAL`, combined with `|`) with a signal-valued amount. Bare `(v, h)` pairs do not
 convert to `EdgeInsets` — always name both axes. The array order is `[top, leading, bottom,
 trailing]` (SwiftUI's order, not CSS).
 
@@ -151,7 +155,7 @@ Two more sizing modifiers:
 To read back a view's committed placed size (for adaptive layouts driven by available width rather than window or platform checks), attach `.report_size(&Binding<Size>)`. The binding is written after layout commits only when the size changes and never feeds back into layout proposals:
 
 ```rust
-let size = binding(Size::zero());
+let size = Binding::container(Size::zero());
 let adaptive = when(size.map(|s| s.width > 600.0), two_column)
     .otherwise(one_column)
     .max_width(f32::INFINITY)
@@ -296,11 +300,41 @@ let feed = scroll(VStack::for_each(records, row_view)).scroll_controller(&by_id)
 by_id.animate_to(50_000, Animation::default());  // scroll a ScrollView to an item by identity
 
 let offset = ScrollController::<Point>::new(Point::zero());
-let reported = Binding::new(Point::zero());
+let reported = Binding::container(Point::zero());
 let view = scroll(content).scroll_controller(&offset).report_offset(&reported);
 let lifted = reported.map(|o| o.y > 0.0);        // e.g. lift a top bar once content passes under it
 offset.scroll_to(Point::new(0.0, 2_400.0));
 offset.animate_to(Point::new(0.0, 2_400.0), Animation::ease_in_out(Duration::from_millis(400)));
+```
+
+### Paging (`Pager`)
+
+`Pager` is a horizontal paging container with platform snapping physics and an
+accessible page indicator shown by default (opt out with `.hide_page_indicator()`).
+Pages are addressed by identity — `.tag(...)` on a fixed tuple/list of pages, or
+`Identifiable` item ids via `Pager::for_each`:
+
+```rust
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Step {
+    Welcome,
+    Sync,
+    Done,
+}
+
+let step = binding(Step::Welcome);
+let onboarding = Pager::new(
+    &step,
+    (
+        text("Welcome").tag(Step::Welcome),
+        text("Sync").tag(Step::Sync),
+        text("Done").tag(Step::Done),
+    ),
+);
+
+let selected_card = binding(1_u64);
+let carousel = Pager::for_each(&selected_card, records, |r| text(r.title))
+    .hide_page_indicator();
 ```
 
 ## Controls
@@ -346,7 +380,7 @@ hstack((
 
 toggle("Wi-Fi", &enabled)                   // &Binding<bool>
 Toggle::new("Wi-Fi", &enabled).style(ToggleStyle::Switch)     // Automatic | Switch | Checkbox; .switch() / .checkbox()
-toggle("Select all", &all).checkbox().mixed(some_selected)    // impl IntoComputed<bool>; dash indicator + mixed a11y, tap sets true
+toggle("Select all", &all).checkbox().mixed(some_selected)    // impl IntoSignal<bool>; dash indicator + mixed a11y, tap sets true
 slider("Volume", &level).range(0.0..=1.0)   // &Binding<T: SliderValue> (f32, f64, ints); range/step accept signals
 slider("Volume", &level).size(ControlSize::Large)      // sliders default ExtraSmall
     .value_formatter(|v| Str::from(format!("{v:.0}"))) // shown above the thumb while dragging
@@ -380,7 +414,7 @@ TextField::new("Note", &note).selection_menu((
         selection.replace(&marked);
     }),
 ))
-progress(fraction)                          // impl IntoComputed<f64>
+progress(fraction)                          // impl IntoSignal<f64>
 progress(fraction).label("Downloading")     // its label is a modifier — the one exception
 progress(fraction).style(ProgressStyle::Circular)  // or Linear / Loading (shorthands: .circular(), .linear())
 loading()                                   // indeterminate progress
@@ -395,14 +429,14 @@ pointing-hand cursor on pointer platforms. `.size(ControlSize)` is available on
 `DatePicker`; omitting it inherits the nearest ambient `.control_size(ControlSize)`
 from the surrounding subtree (`ControlSize` is a `Plugin` with concrete variants
 `ExtraSmall`..=`ExtraLarge`) before falling back to each control's default (`ExtraSmall`
-for `Slider`, `Small` for the other seven). `TextField::line_limit(impl IntoComputed<Option<NonZeroUsize>>)` caps the
+for `Slider`, `Small` for the other seven). `TextField::line_limit(impl IntoSignal<Option<NonZeroUsize>>)` caps the
 lines (pass `None` for unlimited multi-line input, or a signal to toggle it); `TextField::new(label, &value)` accepts both `&Binding<Str>` and `&Binding<StyledStr>` via `TextFieldValue`. `Switch` and `checkbox` map to different accessibility roles (`SWITCH` vs `CHECKBOX`), which matters to
 tests. `ToggleStyle::Automatic` reads the ambient `ToggleStyle` installed in the environment
 (`.with(ToggleStyle::...)`) first, then the backend's platform default (`Switch` on
 Hydrolysis and iOS, `Checkbox` on macOS AppKit). On Hydrolysis, `Role::toggle(ToggleStyle::Automatic)`
 maps to `Role::SWITCH`. A switch with a visible label fills the
 width it is offered (label leading, switch trailing); a checkbox and a toggle with a
-hidden label are content-sized. Chaining `.mixed(signal)` (`impl IntoComputed<bool>`) on a
+hidden label are content-sized. Chaining `.mixed(signal)` (`impl IntoSignal<bool>`) on a
 checkbox renders the indeterminate dash and reports `CheckedState::Mixed` while the signal
 is `true`, and activating it resolves the binding to `true`.
 
@@ -638,27 +672,30 @@ Both carry the full font API:
 ```
 
 `.bold(..)`, `.monospaced(..)`, `.italic(..)`, `.underline(..)`, and `.strikethrough(..)` all take `impl IntoSignal<bool>` — a `bool` literal or a reactive signal of one.
-`.line_limit(impl IntoComputed<Option<NonZeroUsize>>)` truncates past that many lines (pass `None` or a signal to expand/collapse). `.text_align(HorizontalAlignment::Center)`
+`.line_limit(impl IntoSignal<Option<NonZeroUsize>>)` truncates past that many lines (pass `None` or a signal to expand/collapse). `.text_align(HorizontalAlignment::Center)`
 sets the paragraph alignment of multiline text (a signal works too) and
 `.background_color(color)` paints behind the text run.
 
 Static text is non-selectable by default so it stays transparent to surrounding button,
 row, and gesture hit-testing. Opt in per leaf with `text(..).selectable(impl IntoSignal<bool>)`
-or across a subtree with `view.text_selectable(impl IntoComputed<bool>)` (which installs
+or across a subtree with `view.text_selectable(impl IntoSignal<bool>)` (which installs
 the `TextSelectable` environment plugin). An explicit leaf `.selectable(..)` overrides an
 enclosing `.text_selectable(..)` scope, and reactive `Binding<bool>` / `Computed<bool>`
 signals toggle read-only selection and copy in place.
 
 `StyledStr` (`waterui::text::StyledStr`; what `TextField::new` and `text(..)` also accept) takes
 `.strikethrough(bool)` beside `.underline(bool)`, and `.on_tap(payload, handler)` makes the
-whole string a tappable span: the handler receives the payload (`impl IntoComputed<E>`,
+whole string a tappable span: the handler receives the payload (`impl IntoSignal<E>`,
 read at tap time, so a `Binding` reports its latest value); a second `.on_tap` replaces the
 first: `text(StyledStr::plain("Terms").on_tap("terms", |page: &'static str| open(page)))`.
 
 `.font(..)` takes a slot struct from the prelude's `font` module — `font::Title`,
 `Headline`, `Subheadline` (note the spelling; the method is `.subheadline()`), `Body`,
-`Caption`, `Footnote` — the form to use when the style is chosen dynamically. On `Text`,
-`.font_size(..)` sets the font size and is reactive (`impl IntoSignal<f64>`), leaving the
+`Caption`, `Footnote` — or any `Font` / reactive font signal (`impl IntoSignal<Font>`).
+On a container (`ViewExt::font`, installing `DefaultFont`), `.font(..)` sets the default
+font for unstyled `Text` in that subtree while leaving explicitly styled text (`.body()`,
+`.title()`, `.caption()`, …) untouched: `vstack((text("a"), text("b"))).font(font::Caption)`.
+On `Text`, `.font_size(..)` sets the font size and is reactive (`impl IntoSignal<f64>`), leaving the
 two-argument frame `.size(w, h)` available directly on `Text`.
 
 A `font::Font` built from a slot carries the same overrides, and every one of them —
@@ -667,7 +704,7 @@ A `font::Font` built from a slot carries the same overrides, and every one of th
 setting is a signal, never a `watch(..)`:
 
 ```rust
-let family: Binding<Option<Str>> = Binding::new(None); // e.g. a user setting
+let family: Binding<Option<Str>> = Binding::container(None); // e.g. a user setting
 text("~/src").font(font::Font::from(font::Body).family(family.clone()))
 ```
 
@@ -678,7 +715,7 @@ resolves to. Changing the signal re-resolves the font in place; the text is not 
 Code blocks (feature `highlight`, on by default) are a syntax-highlighted block with a
 header naming the language and a copy button. `code(language, content)` and `Code::new`
 accept any `impl Into<CodeLanguage>` — a typed `Language` or any string token such as
-`"rust"` or `"mermaid"` — and any `impl IntoComputed<Str>` for `content` (static text or a
+`"rust"` or `"mermaid"` — and any `impl IntoSignal<Str>` for `content` (static text or a
 reactive `Binding<Str>` / `Computed<Str>` that re-highlights in place without `watch`).
 Unrecognized language tokens render as `Language::Plaintext` without panicking, keep the
 original token as `CodeConfig::info`, and display it in the header. `Code` owns the copy;
@@ -709,7 +746,7 @@ RichText::from_markdown(runtime_str)        // runtime markdown -> RichText
 
 `FlowMarkdown` (feature `flow-markdown`) renders *streaming* markdown with per-element
 animation — built for LLM output. `flow_markdown(source)` takes
-`impl IntoComputed<Str>`, so pass the `Binding<Str>` itself and keep appending to it;
+`impl IntoSignal<Str>`, so pass the `Binding<Str>` itself and keep appending to it;
 `.configuration(..)` also takes a signal, so animation settings retune live:
 
 ```rust
@@ -751,17 +788,22 @@ scroll(VStack::for_each(records.clone(), |r| text(r.title)))
 scroll_horizontal(HStack::for_each(records.clone(), record_card)) // record_card: fn(Record) -> impl View
 
 List::for_each(records.clone(), |r| text(r.title))
-    .editing(is_editing.clone())          // impl IntoComputed<bool>
+    .editing(is_editing.clone())          // impl IntoSignal<bool>
     .on_delete(|ListDelete(id): ListDelete<u64>, mut s: AppState| {
-        if let Some(i) = s.rows.snapshot().iter().position(|r| r.id == id) {
+        if let Some(i) = s.rows.position(&id) {
             let _ = s.rows.remove(i);
         }
     })
     .on_move(|ListMove(m): ListMove<u64>, mut s: AppState| {
-        let moved = s.rows.remove(m.from());
-        s.rows.insert(m.to(), moved);
+        s.rows.move_item(m.from(), m.to());
     })
     .scroll_controller(&controller)
+
+// Per-element two-way bindings: mutating fields updates only that row without rebuilding it.
+List::for_each(todos.bindings(), |todo: Binding<Todo>| {
+    let t = todo.project();
+    toggle(text!("{title}", title = t.title), &t.done)
+})
 ```
 
 `VStack::for_each` and `HStack::for_each` automatically virtualize along their stack axis
@@ -832,7 +874,7 @@ resolves to `ListStyle::Sidebar` inside a `NavigationSplitView`'s sidebar column
 list itself and holds the app's own values — `.selection(&Binding<Option<T>>)` or
 `.multi_selection(&Binding<BTreeSet<T>>)` on both `List` and `ListBuilder`, `T: Ord + Clone`.
 A `ForEach` row — every row of `List::for_each`, or a `ForEach` inside `List::content` —
-is selected by its collection id: `Identifiable::Id` for a `StateList`/`Vec`/`SignalCollection`,
+is selected by its collection id: `Identifiable::Id` for a `BindingList`/`Vec`/`SignalCollection`,
 the index for an array or static slice. A static row of `List::content` is selected by the
 value it is tagged with, like SwiftUI's `.tag(_:)` — `(|| text("Inbox")).tag(Mailbox::Inbox)`
 or `row("Archive", "12").tag(Mailbox::Archive)` — and an untagged static row is not
@@ -860,26 +902,36 @@ When the row set is *derived* — filtered or sorted from other state — do not
 `#[form]` on a struct derives `Default`, `Clone`, `Debug`, `FormBuilder`, and `Project` —
 so the struct gains a generated form UI, per-field bindings, and an inference-free
 constructor. Field types with a built-in control are `Str` and `String` (text field),
-`bool` (toggle), `i32` (stepper), `f32` / `f64` (slider), and `Color` (color picker); other
-widths have no `FormBuilder` and need a conversion or a hand-written impl:
+`Secure` (secure field), `bool` (toggle), `i32` (stepper), `f32` / `f64` (slider),
+`Color` (color picker), and `jiff::civil::{Date, Time, DateTime}` (date picker); other
+widths have no `FormBuilder` and need a conversion or a hand-written impl. Rust doc
+comments (`///`) are never turned into placeholders; configure individual fields with
+`#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`:
 
 ```rust
 #[form]
 struct Settings {
-    /// Doc comments become field labels. Text fields bind `Str` or `String`.
+    #[form(label = "Display Name", prompt = "Enter your name")]
     display_name: Str,
+    #[form(secure, prompt = "API token")]
+    api_token: Str,
+    #[form(range = 0.0..=1.0, step = 0.05)]
     volume: f64,
     notifications: bool,
+    #[form(skip)]
+    revision: u64,
 }
 
 let settings = Settings::binding();              // Binding<Settings>, no annotation needed
-form(&settings)                                  // whole generated form
+form(&settings)                                  // whole generated form (Form<Settings>, also Validatable)
 field("Name", &settings.project().display_name)  // or drive one field yourself
 ```
 
-Validation wraps a validatable control (`TextField`, `Stepper`, `Slider`): the binding
-accepts only values the validator passes, and the failure reason shows under the control.
-`Required` and a `Range` are validators; combine with `.and(..)` / `.or(..)`. A text field is backed by styled text, so lift a plain-text
+Validation wraps any validatable control (`TextField`, `SecureField`, `Stepper`, `Slider`,
+`DatePicker`) or a whole derived `Form<T>` (`form(&binding)`): invalid values mark the
+control or form via `AccessibilityState::invalid` and render the failure reason below it.
+`Required`, `Range<T>`, and closures `Fn(T) -> Result<(), E>` are validators; combine with
+`.and(..)` / `.or(..)`. A text field is backed by styled text, so lift a plain-text
 validator with `Plain(..)`. `SecureField` (`secure(label, &Binding<Secure>)`) edits a
 password without exposing it in `Debug`; it defaults to `ContentType::Password` and shares
 `.prompt(..)`, `.content_type(..)` (e.g. `ContentType::NewPassword`), `.submit_label(..)`,
@@ -930,7 +982,7 @@ DatePicker::new("Due", &dt).components(DateTimePickerComponents::DateHourMinuteA
 
 Calendar::new("Trip Date", &date)                        // month owned by config; `.visible_month(&shown)` optional
     .range(start..=end)
-    .decorated(marked_days.clone())                    // impl IntoComputed<BTreeSet<Date>> — passive dots
+    .decorated(marked_days.clone())                    // impl IntoSignal<BTreeSet<Date>> — passive dots
 
 MultiDatePicker::new("Available", &date_set)             // Binding<BTreeSet<Date>>; `.visible_month(&shown)` optional
 
@@ -1030,7 +1082,7 @@ in when the picture is the subject, such as a full-width profile header. `.focus
 ```rust
 use waterui::accessibility::{AccessibilityAnnouncer, AccessibilityRole, AccessibilityState, LiveRegion};
 
-.a11y_label("Delete message")          // override the derived label
+.a11y_label("Delete message")          // override the derived label (IntoText: localized & signal-aware)
 .a11y_hint("Opens the thread")         // supplemental outcome hint (IntoText)
 .a11y_id("inbox.row.3")                // stable automation id — reaches XCUITest and Android
 .a11y_role(AccessibilityRole::Button)  // also Status, Alert for live regions
@@ -1128,4 +1180,20 @@ button("Filters")
         .label("Filter options")
         .on_dismiss(|| {}),
     )
+```
+
+### `ResizableSplit`
+
+`ResizableSplit` divides space across two or more panes separated by draggable dividers whose normalized positions (`0.0..=1.0`) live in a two-way `Binding`. Use `ResizableSplit::horizontal(&fraction, (a, b))` or `ResizableSplit::vertical(&fraction, (a, b))` for two panes, or `ResizableSplit::panes(orientation, &positions, (a, b, c))` for three or more. Wrap panes in `SplitPane::new(view).min_size(pts)` for per-pane minimum extents, and choose divider appearance with `.divider_style(SplitDividerStyle::Thin | Thick)` (an attribute, never a separate component). Realized natively with `NSSplitView` on macOS, draggable `UIView` split handles on iOS, and cursor-afforded draggable splitters with AccessKit `Splitter` nodes on Hydrolysis.
+
+```rust
+let split = binding(0.35_f32);
+ResizableSplit::horizontal(
+    &split,
+    (
+        SplitPane::new(text("Sidebar")).min_size(160.0),
+        SplitPane::new(text("Editor")).min_size(240.0),
+    ),
+)
+.divider_style(SplitDividerStyle::Thin)
 ```

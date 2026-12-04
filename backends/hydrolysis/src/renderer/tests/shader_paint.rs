@@ -61,8 +61,8 @@ fn render_view_pixels(painter: OffscreenPainter, view: impl Fn() -> AnyView + 's
 fn assert_shader_paint_and_flowing_gradient_render_and_react(
     open_painter: fn() -> OffscreenPainter,
 ) {
-    let param0 = Binding::<f32>::new(0.1_f32);
-    let continuous = Binding::new(false);
+    let param0 = Binding::f32(0.1_f32);
+    let continuous = Binding::container(false);
     let painter = open_painter();
     let param0_for_view = param0.clone();
     let continuous_for_view = continuous.clone();
@@ -274,7 +274,7 @@ fn parameterized_gpu_view_wakes_idle_hydrolysis_host_and_updates_pixels() {
         }
     }
 
-    let color = Binding::new(ClearColor {
+    let color = Binding::container(ClearColor {
         red: 0.9,
         blue: 0.05,
     });
@@ -328,4 +328,115 @@ fn parameterized_gpu_view_wakes_idle_hydrolysis_host_and_updates_pixels() {
         runtime.is_settled(),
         "parameterized GpuView must return to idle after rendering updated params"
     );
+}
+
+fn assert_reduce_motion_and_flowing_palette(open_painter: fn() -> OffscreenPainter) {
+    use waterui_graphics::color::Color;
+    use waterui_structural_transition::ReduceMotion;
+
+    let mut env = pumped_test_environment();
+    env.insert(ReduceMotion::new(true));
+
+    // Under ReduceMotion(true), FlowingGradient renders a static frame and stays idle.
+    let mut flowing_runtime = HeadlessRuntime::new_for_tests_on_context(
+        open_painter(),
+        env.clone(),
+        AnyViewBuilder::<AnyView>::new(|| {
+            AnyView::new(
+                FlowingGradient::new()
+                    .palette([
+                        Color::srgb(240, 32, 32),
+                        Color::srgb(245, 72, 48),
+                        Color::srgb(250, 120, 64),
+                        Color::srgb(255, 220, 180),
+                    ])
+                    .size(48.0, 32.0),
+            )
+        }),
+        48,
+        32,
+        MinimalTestTheme::default(),
+    );
+    let t0 = Instant::now();
+    let frame0 = capture_at(&mut flowing_runtime, t0);
+    assert!(
+        flowing_runtime.is_settled(),
+        "FlowingGradient must settle on a static frame under ReduceMotion(true)"
+    );
+    let center = (16 * 48 + 24) * 4;
+    assert!(
+        frame0[center] > frame0[center + 2].saturating_add(40),
+        "custom warm FlowingGradient palette must drive red above blue: rgba={:?}",
+        &frame0[center..center + 4]
+    );
+    let frame1 = capture_at(&mut flowing_runtime, t0 + Duration::from_millis(900));
+    assert_eq!(
+        frame0, frame1,
+        "FlowingGradient must stay frozen across pumped frames under ReduceMotion(true)"
+    );
+
+    // Explicitly setting speed(0.0) also holds FlowingGradient static even with ReduceMotion off.
+    let mut still_runtime = HeadlessRuntime::new_for_tests_on_context(
+        open_painter(),
+        pumped_test_environment(),
+        AnyViewBuilder::<AnyView>::new(|| {
+            AnyView::new(FlowingGradient::new().speed(0.0).size(48.0, 32.0))
+        }),
+        48,
+        32,
+        MinimalTestTheme::default(),
+    );
+    let still0 = capture_at(&mut still_runtime, t0);
+    assert!(
+        still_runtime.is_settled(),
+        "FlowingGradient::speed(0.0) must settle on a static frame"
+    );
+    let still1 = capture_at(&mut still_runtime, t0 + Duration::from_millis(900));
+    assert_eq!(
+        still0, still1,
+        "FlowingGradient::speed(0.0) must keep identical pixels over time"
+    );
+
+    // Continuous ShaderPaintView also holds still on a static frame under ReduceMotion(true).
+    let mut shader_runtime = HeadlessRuntime::new_for_tests_on_context(
+        open_painter(),
+        env,
+        AnyViewBuilder::<AnyView>::new(|| {
+            AnyView::new(
+                ShaderPaintView::new(TIME_SHADER)
+                    .expect("TIME_SHADER is valid WGSL")
+                    .continuous(true)
+                    .size(48.0, 32.0),
+            )
+        }),
+        48,
+        32,
+        MinimalTestTheme::default(),
+    );
+    let shader0 = capture_at(&mut shader_runtime, t0);
+    assert!(
+        shader_runtime.is_settled(),
+        "continuous ShaderPaintView must settle under ReduceMotion(true)"
+    );
+    let shader1 = capture_at(&mut shader_runtime, t0 + Duration::from_millis(900));
+    assert_eq!(
+        shader0, shader1,
+        "continuous ShaderPaintView must hold still under ReduceMotion(true)"
+    );
+}
+
+#[cfg(hydrolysis_gpu_painter)]
+#[test]
+fn reduce_motion_and_flowing_palette_on_gpu_painter() {
+    assert_reduce_motion_and_flowing_palette(|| {
+        OffscreenPainter::select_with(false).expect("GPU painter opens on test hardware")
+    });
+}
+
+#[cfg(hydrolysis_cpu_painter)]
+#[test]
+fn reduce_motion_and_flowing_palette_on_cpu_painter() {
+    assert_reduce_motion_and_flowing_palette(|| {
+        OffscreenPainter::open_cpu().expect("CPU painter opens")
+    });
 }

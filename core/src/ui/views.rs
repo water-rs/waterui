@@ -13,7 +13,7 @@ use core::any::type_name;
 use core::fmt;
 use core::marker::PhantomData;
 use core::ops::{Bound, Range, RangeBounds};
-use nami::collection::{Collection, CollectionChange, clamp_range, resolve_range};
+use nami::collection::{Collection, CollectionChange, CollectionExt, clamp_range, resolve_range};
 use nami::watcher::{BoxWatcherGuard, Context, WatcherGuard};
 use nami::{Computed, Signal};
 
@@ -65,7 +65,7 @@ pub trait ViewSnapshot {
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not a WaterUI view collection",
     label = "expected a collection of views",
-    note = "`Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `VStack::for_each` / `List::for_each` — over any `nami` collection: a `StateList` of `Identifiable` items, or an array or static slice, whose rows are identified by index."
+    note = "`Views` is implemented by `ForEach`, `Constant`, `Vec` and arrays of views, and `AnyViews`. To turn a data collection into views use `ForEach::new(data, f)` — exposed as `VStack::for_each` / `List::for_each` — over any `nami` collection: a `BindingList` of `Identifiable` items, or an array or static slice, whose rows are identified by index."
 )]
 pub trait Views {
     /// The type of unique identifier for items in the collection; `Ord` is
@@ -690,7 +690,7 @@ where
 /// transforming data models into view representations.
 ///
 /// Rows take their identity from the source collection's [`Collection::Id`]:
-/// a `StateList` of [`Identifiable`](crate::id::Identifiable) items identifies a
+/// a `BindingList` of [`Identifiable`](crate::id::Identifiable) items identifies a
 /// row by its item's id, and an array or static slice such as `[&str; N]`
 /// identifies a row by its index.
 #[derive(Debug)]
@@ -746,32 +746,6 @@ where
     /// A tuple containing the original data collection and the shared generator
     pub fn into_inner(self) -> (C, Rc<F>) {
         (self.data, self.generator)
-    }
-}
-
-/// The length of a collection as a signal: notifies only when a change
-/// inserts or removes items.
-#[derive(Clone)]
-struct CollectionLenSignal<C>(C);
-
-impl<C> Signal for CollectionLenSignal<C>
-where
-    C: Collection + Clone,
-{
-    type Output = usize;
-    type Guard = C::Guard;
-
-    fn snapshot(&self) -> Self::Output {
-        self.0.count()
-    }
-
-    fn watch(&self, watcher: impl Fn(Context<Self::Output>) + 'static) -> Self::Guard {
-        self.0.watch(.., move |ctx, change| {
-            if change.insertions().next().is_none() && change.removals().next().is_none() {
-                return;
-            }
-            watcher(ctx.map(<[C::Item]>::len));
-        })
     }
 }
 
@@ -929,7 +903,7 @@ where
     type Snapshot = ForEachSnapshot<C, F, V>;
 
     fn len(&self) -> Computed<usize> {
-        Computed::new(CollectionLenSignal(self.data.clone()))
+        Computed::new(self.data.len_signal())
     }
 
     fn snapshot(&self) -> Self::Snapshot {
@@ -1386,7 +1360,7 @@ mod tests {
     use crate::id::Identifiable;
     use alloc::{rc::Rc, vec, vec::Vec};
     use core::cell::{Cell, RefCell};
-    use nami::{Binding, Signal, SignalExt, binding, collection::StateList};
+    use nami::{Binding, Signal, SignalExt, binding, collection::BindingList};
 
     #[derive(Clone, Debug)]
     struct TestItem {
@@ -1401,8 +1375,8 @@ mod tests {
         }
     }
 
-    fn items(ids: &[i32]) -> StateList<TestItem> {
-        StateList::from(
+    fn items(ids: &[i32]) -> BindingList<TestItem> {
+        BindingList::from(
             ids.iter()
                 .map(|id| TestItem { id: *id })
                 .collect::<Vec<_>>(),
@@ -1451,12 +1425,12 @@ mod tests {
 
     /// A collection that reports three rows but an id for only the first two.
     #[derive(Clone)]
-    struct MissingId(StateList<TestItem>);
+    struct MissingId(BindingList<TestItem>);
 
     impl Collection for MissingId {
         type Item = TestItem;
         type Id = i32;
-        type Guard = <StateList<TestItem> as Collection>::Guard;
+        type Guard = <BindingList<TestItem> as Collection>::Guard;
 
         fn get_item(&self, index: usize) -> Option<Self::Item> {
             self.0.get_item(index)
@@ -1640,7 +1614,7 @@ mod tests {
     #[test]
     fn snapshot_row_data_stays_live_through_its_signals() {
         let value = binding(10i32);
-        let list = StateList::from(vec![SignalItem {
+        let list = BindingList::from(vec![SignalItem {
             id: 1,
             value: value.clone(),
         }]);
@@ -1784,5 +1758,68 @@ mod tests {
         let snapshot = borrowed.as_ref().expect("the push delivered a snapshot");
         let range = snapshot.range();
         assert_eq!(ids_in(&**snapshot, range), vec![1, 2]);
+    }
+
+    #[test]
+    fn for_each_over_element_bindings_mutates_in_place_without_structural_notify() {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        struct TodoItem {
+            id: i32,
+            done: bool,
+        }
+
+        impl Identifiable for TodoItem {
+            type Id = i32;
+            fn id(&self) -> Self::Id {
+                self.id
+            }
+        }
+
+        let mut todos = BindingList::from(vec![
+            TodoItem { id: 1, done: false },
+            TodoItem { id: 2, done: false },
+            TodoItem { id: 3, done: false },
+        ]);
+        let captured: Rc<RefCell<Vec<nami::Binding<TodoItem>>>> = Rc::new(RefCell::new(Vec::new()));
+        let views = ForEach::new(todos.bindings(), {
+            let captured = captured.clone();
+            move |todo: nami::Binding<TodoItem>| {
+                captured.borrow_mut().push(todo);
+            }
+        });
+
+        let structural_events = Rc::new(core::cell::Cell::new(0usize));
+        let _guard = Views::watch(&views, .., {
+            let structural_events = structural_events.clone();
+            move |_ctx, _change| {
+                structural_events.set(structural_events.get() + 1);
+            }
+        });
+
+        let len_sig = Views::len(&views);
+        assert_eq!(len_sig.snapshot(), 3);
+
+        let snapshot = views.snapshot();
+        assert_eq!(ids_in(&snapshot, 0..3), vec![1, 2, 3]);
+        for index in 0..3 {
+            snapshot.get_view(index).expect("row exists");
+        }
+        assert_eq!(captured.borrow().len(), 3);
+
+        // Mutating an element through its per-row Binding writes back to the
+        // BindingList without emitting a structural notification on ForEach.
+        captured.borrow()[1].set(TodoItem { id: 2, done: true });
+        assert_eq!(structural_events.get(), 0);
+        assert!(todos.get(1).expect("row 1 exists").done);
+
+        // Structural moves and removals still flow through ForEach::watch and len().
+        todos.move_item(0, 2);
+        assert_eq!(structural_events.get(), 1);
+        assert_eq!(len_sig.snapshot(), 3);
+
+        let removed_index = todos.position(&2).expect("id 2 still present");
+        let _ = todos.remove(removed_index);
+        assert_eq!(structural_events.get(), 2);
+        assert_eq!(len_sig.snapshot(), 2);
     }
 }

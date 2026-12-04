@@ -76,7 +76,21 @@ impl GpuContentLeaf {
         self.hooks.ime_caret()
     }
 
-    /// Runs the per-frame UI hook, if any.
+    /// Reports whether the host can currently present this leaf.
+    ///
+    /// While hidden, [`frame`](Self::frame) does not invoke the leaf's
+    /// `on_frame` hook.
+    pub fn set_visible(&self, visible: bool) {
+        self.hooks.set_visible(visible);
+    }
+
+    /// Whether the host last reported this leaf visible.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.hooks.is_visible()
+    }
+
+    /// Runs the per-frame UI hook, if any, while the leaf is visible.
     pub fn frame(&self) {
         self.hooks.frame();
     }

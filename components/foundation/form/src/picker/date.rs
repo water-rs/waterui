@@ -4,7 +4,7 @@ use alloc::string::{String, ToString};
 use core::{marker::PhantomData, ops::RangeInclusive};
 
 pub use jiff::civil::{Date, DateTime, Time};
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::watcher::BoxWatcherGuard;
 use nami::{Binding, Computed, Signal, SignalExt};
 use waterui_controls::label::{ControlLabel, Label, LabelKind};
@@ -366,6 +366,14 @@ impl<L, T> DatePicker<L, T> {
         &mut self.label
     }
 
+    /// The canonical [`DateTime`] binding this picker reads and writes.
+    ///
+    /// Exposed so [`crate::valid::ValidatableView`] can validate the picker's
+    /// value.
+    pub const fn value_binding(&mut self) -> &mut Binding<DateTime> {
+        &mut self.value
+    }
+
     /// Sets how large the date picker is drawn. When omitted, the picker
     /// inherits the nearest ambient [`ControlSize`] or defaults to
     /// [`ControlSize::Small`].
@@ -383,7 +391,7 @@ impl<L, T: DatePickable> DatePicker<L, T> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<T>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<T>) -> Self {
         Self {
             label: label.into_label(),
             value: T::into_datetime_binding(value),
@@ -400,7 +408,7 @@ impl<L, T: DatePickable> DatePicker<L, T> {
     ///
     /// A reversed range panics in debug builds and logs and clamps in release
     /// builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<T>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<T>>) -> Self {
         let mapped = range
             .into_computed()
             .map(|range| sanitize_range(T::into_picker_range(range)))
@@ -596,7 +604,7 @@ mod tests {
 
     #[test]
     fn time_binding_preserves_time_value() {
-        let source = Binding::new(Time::new(8, 30, 0, 0).unwrap());
+        let source = Binding::container(Time::new(8, 30, 0, 0).unwrap());
         let mapped = map_time_binding(&source);
 
         mapped.set(anchor_time(Time::new(18, 45, 12, 0).unwrap()));
@@ -643,13 +651,13 @@ mod tests {
 
     #[test]
     fn date_picker_config_defaults_and_builders_match_bound_type() {
-        let date = Binding::new(Date::constant(2025, 6, 15));
+        let date = Binding::container(Date::constant(2025, 6, 15));
         let date_cfg = DatePicker::new("Date", &date)
             .range(Date::constant(2025, 1, 1)..=Date::constant(2025, 12, 31))
             .config();
         assert_eq!(date_cfg.ty(), DatePickerType::Date);
 
-        let time = Binding::new(Time::constant(8, 30, 0, 0));
+        let time = Binding::container(Time::constant(8, 30, 0, 0));
         assert_eq!(
             DatePicker::new("Time", &time).config().ty(),
             DatePickerType::HourAndMinute
@@ -668,7 +676,7 @@ mod tests {
             DatePickerType::HourMinuteAndSecond
         );
 
-        let dt = Binding::new(Date::constant(2025, 6, 15).at(8, 30, 0, 0));
+        let dt = Binding::container(Date::constant(2025, 6, 15).at(8, 30, 0, 0));
         assert_eq!(
             DatePicker::new("DT", &dt).seconds().config().ty(),
             DatePickerType::DateHourMinuteAndSecond
@@ -689,8 +697,8 @@ mod tests {
 
     #[test]
     fn reactive_range_reclamps_bound_date_in_place() {
-        let start = Binding::new(Date::constant(2025, 6, 10));
-        let end = Binding::new(Date::constant(2025, 6, 12));
+        let start = Binding::container(Date::constant(2025, 6, 10));
+        let end = Binding::container(Date::constant(2025, 6, 12));
         let far_future = Date::constant(2025, 12, 31);
         let cfg = DatePicker::new("End", &end)
             .range(start.map(move |s| s..=far_future))
@@ -709,7 +717,7 @@ mod tests {
         should_panic(expected = "a date picker range must have start <= end")
     )]
     fn reversed_date_picker_range_clamps_in_release() {
-        let date = Binding::new(Date::constant(2025, 6, 15));
+        let date = Binding::container(Date::constant(2025, 6, 15));
         let cfg = DatePicker::new("Due", &date)
             .range(Date::constant(2025, 6, 20)..=Date::constant(2025, 6, 10))
             .config();
@@ -724,7 +732,7 @@ mod tests {
     fn date_picker_control_size_inherits_from_environment_and_explicit_size_wins() {
         use waterui_core::plugin::Plugin as _;
 
-        let date = Binding::new(Date::constant(2025, 6, 15));
+        let date = Binding::container(Date::constant(2025, 6, 15));
         let base_env = Environment::new();
         let mut ambient_env = Environment::new();
         ControlSize::ExtraSmall.install(&mut ambient_env);

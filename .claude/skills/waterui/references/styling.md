@@ -92,7 +92,7 @@ takes a **signal**, which is how a runtime dark-mode toggle works with no rebuil
 use waterui::text::font::{FontWeight, ResolvedFont};
 
 pub fn app(mut env: Environment) -> App<impl Windows> {
-    let dark = Binding::new(true);
+    let dark = Binding::bool(true);
     env.install(
         Theme::new()
             .color_scheme(dark.select(ColorScheme::Dark, ColorScheme::Light))
@@ -184,7 +184,7 @@ the rule-1 bug in a hat.
 `color.with_headroom(1.5)` marks a color as extended-range (up to 2.5× SDR white), and
 the *view* must additionally opt in: `.dynamic_range(DynamicRange::High)` (`DynamicRange` is
 in the prelude; `DynamicRange::Standard` pins a subtree to SDR). `.dynamic_range(..)` accepts
-`impl IntoComputed<DynamicRange>`, so the choice can be either a constant or a reactive signal.
+`impl IntoSignal<DynamicRange>`, so the choice can be either a constant or a reactive signal.
 
 ## Backgrounds, materials, gradients
 
@@ -390,13 +390,17 @@ mdi::check_circle()
 mdi::delete().icon_size(20.0)
 mdi::flag().foreground(Accent)                      // theme color
 lucide::star().foreground(Color::srgb_hex("#F59E0B"))
+lucide::arrow_left().auto_mirror(false)             // directional icons mirror in RTL by default
 ```
 
 Every pack function returns `waterui_icon::Icon` from a `snake_case` name
 (`account-circle` → `account_circle()`, `fa::solid::house()`); whether it draws from
 an SVG path or a webfont glyph is controlled by the pack's feature rather than a
 separate type. Colour uses `.foreground(..)`, size flows from the shared `IconSize`
-channel (`.icon_size(..)`, defaulting to `24.0` points). Font Awesome's default
+channel (`.icon_size(..)`, defaulting to `24.0` points). Directional pack icons
+mirror horizontally under `LayoutDirection::RightToLeft` by default without altering
+accessibility semantics; call `.auto_mirror(..)` with a `bool` or reactive boolean
+signal to override. Font Awesome's default
 `webfont` mode draws from bundled Font Awesome fonts (`fa-solid-900.ttf`,
 `fa-regular-400.ttf`, `fa-brands-400.ttf`); its `svg` feature needs no font.
 

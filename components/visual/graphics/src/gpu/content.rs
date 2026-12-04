@@ -12,7 +12,7 @@ use arc_swap::ArcSwapOption;
 use nami::watcher::BoxWatcherGuard;
 use nami::{Computed, Signal};
 use waterui_core::layout::{ProposalSize, Size, ViewDimensions};
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{Environment, Native, Str, View};
 
 use super::leaf::GpuContentLeaf;
@@ -374,7 +374,7 @@ impl<T: GpuContent> GpuView<T> {
     /// The accessible name the content offers. An app's own `.a11y_label(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_label(mut self, label: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_label(mut self, label: impl IntoSignal<Option<Str>>) -> Self {
         self.label = label.into_computed();
         self
     }
@@ -382,7 +382,7 @@ impl<T: GpuContent> GpuView<T> {
     /// The accessible value the content offers. An app's own `.a11y_value(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_value(mut self, value: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_value(mut self, value: impl IntoSignal<Option<Str>>) -> Self {
         self.value = value.into_computed();
         self
     }
@@ -424,7 +424,7 @@ where
     #[must_use]
     pub fn params(
         mut self,
-        params: impl IntoComputed<T::Params>,
+        params: impl IntoSignal<T::Params>,
     ) -> GpuView<impl GpuContent<Params = ()>> {
         let params = params.into_computed();
         let mailbox = Arc::new(ParamMailbox::new(params.snapshot()));

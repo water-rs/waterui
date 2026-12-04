@@ -23,7 +23,9 @@ impl View for MarkerIcon {
     fn body(self, _env: &Environment) -> impl View {}
 }
 
-fn tab<I: IntoLabel>(label: I) -> Tab<impl ViewBuilder<Output = NavigationView<Text>>, I::Kind>
+fn tab<M, I: IntoLabel<M>>(
+    label: I,
+) -> Tab<impl ViewBuilder<Output = NavigationView<Text>>, I::Kind>
 where
     I::Kind: Clone,
 {
@@ -51,7 +53,7 @@ fn erasing_tab_identity_keeps_the_typed_icon() {
     use waterui::AnyView;
     use waterui::navigation::Tabs;
 
-    let selection = Binding::new(0usize);
+    let selection = Binding::container(0usize);
     let tabs = Tabs::new(&selection, vec![tab(label("Home").icon(MarkerIcon))]);
 
     // The icon has to survive the projection into the `Id`-keyed container the

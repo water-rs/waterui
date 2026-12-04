@@ -1,7 +1,6 @@
 //! Backdrop groups on the CPU backend: captures scheduled into bands.
 
 #![cfg(not(target_arch = "wasm32"))]
-use std::ops::Range;
 use std::sync::mpsc;
 
 use cherenkov::kurbo::{Circle, Ellipse, Rect, RoundedRect};
@@ -12,9 +11,6 @@ use cherenkov::{
 use cherenkov_cpu::{BandPixels, Bands, Raster, RasterConfig};
 use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::{assert_close, assert_images_match};
-
-#[path = "support/visual.rs"]
-mod visual;
 
 fn engine() -> Engine<Raster> {
     Engine::<Raster>::new(RasterConfig::default()).expect("engine")
@@ -80,16 +76,8 @@ fn reduced_capture_repaints_members_when_only_sampling_apron_changes() {
         });
         engine.render(FrameTime::now()).unwrap();
         let expected = reference.readback().unwrap();
-        let actual = F32Image {
-            width: size.0,
-            height: size.1,
-            pixels: actual.pixels,
-        };
-        let expected = F32Image {
-            width: size.0,
-            height: size.1,
-            pixels: expected.pixels,
-        };
+        let actual = F32Image::from(actual);
+        let expected = F32Image::from(expected);
         actual
             .write_png(
                 &std::env::temp_dir().join(format!("cherenkov-cpu-capture-damage-{step}.png")),
@@ -101,19 +89,6 @@ fn reduced_capture_repaints_members_when_only_sampling_apron_changes() {
 
 fn pixel(readback: &cherenkov::Readback, x: usize, y: usize) -> [f32; 4] {
     readback.pixels[y * readback.width as usize + x]
-}
-
-/// The `x` by `y` window of `readback` as an image.
-fn crop(readback: &cherenkov::Readback, x: Range<usize>, y: Range<usize>) -> F32Image {
-    let width = readback.width as usize;
-    F32Image {
-        width: u32::try_from(x.len()).expect("window width fits u32"),
-        height: u32::try_from(y.len()).expect("window height fits u32"),
-        pixels: y
-            .flat_map(|row| x.clone().map(move |col| (col, row)))
-            .map(|(col, row)| readback.pixels[row * width + col])
-            .collect(),
-    }
 }
 
 fn assert_pixel(actual: [f32; 4], expected: [f32; 4], tolerance: f32) {
@@ -738,8 +713,8 @@ fn nested_blurred_groups_have_no_band_seams() {
             let moved = nested_blur(shift, scale);
             let shift = usize::from(shift);
             assert_images_match(
-                &crop(&base, 0..32, 24..120),
-                &crop(&moved, 0..32, 24 + shift..120 + shift),
+                &base.crop(0..32, 24..120),
+                &moved.crop(0..32, 24 + shift..120 + shift),
             );
         }
     }
@@ -1408,10 +1383,7 @@ fn deep_level_member(with_plain: bool) -> cherenkov::Readback {
 fn deep_level_reads_are_independent_of_the_other_members() {
     let alone = deep_level_member(false);
     let shared = deep_level_member(true);
-    assert_images_match(
-        &crop(&alone, 600..840, 8..56),
-        &crop(&shared, 600..840, 8..56),
-    );
+    assert_images_match(&alone.crop(600..840, 8..56), &shared.crop(600..840, 8..56));
 }
 
 /// Two groups anchored at the same layer each capture the anchor's canvas
@@ -1677,7 +1649,7 @@ fn union_bridge(a_opacity: f32, b_opacity: f32, swap: bool) -> cherenkov::Readba
 fn union_members_composite_identically_in_any_order() {
     let ab = union_bridge(0.5, 0.5, false);
     let ba = union_bridge(0.5, 0.5, true);
-    assert_images_match(&visual::image(&ab), &visual::image(&ba));
+    assert_images_match(&F32Image::from(ab), &F32Image::from(ba));
 }
 
 #[test]
@@ -2971,14 +2943,6 @@ fn faded_glass(surface: &cherenkov::Surface<Raster>, fade: Option<f32>) -> Faded
     }
 }
 
-fn image(readback: cherenkov::Readback) -> F32Image {
-    F32Image {
-        width: readback.width,
-        height: readback.height,
-        pixels: readback.pixels,
-    }
-}
-
 /// A layer at opacity 0 draws nothing beneath it, its member's capture
 /// included, and shows again when its opacity rises — on a surface whose
 /// later frames repaint only what changed.
@@ -2995,14 +2959,14 @@ fn a_layer_at_opacity_zero_skips_its_content_and_its_captures() {
         });
         engine.render(FrameTime::now()).expect("render");
         let draws = engine.stats().draws;
-        let actual = image(surface.readback().expect("readback"));
+        let actual = F32Image::from(surface.readback().expect("readback"));
         // The reference renders on an engine of its own, so its stats
         // count its frame alone; at opacity 0 it has no faded layer.
         let reference_engine = self::engine();
         let reference = reference_engine.surface(target(), || {}).expect("surface");
         let _reference = faded_glass(&reference, (opacity > 0.0).then_some(opacity));
         reference_engine.render(FrameTime::now()).expect("render");
-        let expected = image(reference.readback().expect("readback"));
+        let expected = F32Image::from(reference.readback().expect("readback"));
         assert_images_match(&expected, &actual);
         if opacity == 0.0 {
             assert_eq!(
@@ -3050,7 +3014,7 @@ fn a_hidden_capture_point_still_captures_for_a_shown_member() {
             .expect("surface");
         let _scene = build(&surface, hidden);
         engine.render(FrameTime::now()).expect("render");
-        image(surface.readback().expect("readback"))
+        F32Image::from(surface.readback().expect("readback"))
     };
     let shown = render(false);
     // The shown member samples the blurred backdrop: the red and blue

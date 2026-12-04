@@ -553,3 +553,152 @@ fn animated_mesh_gradient_flows_with_the_canvas_clock() {
         .save_png(output("animated_mesh_late.png"))
         .expect("the late snapshot is writable");
 }
+
+#[test]
+fn canvas_child_accessibility_elements_expose_bounds_and_activate_offscreen() {
+    use waterui::accessibility::{AccessibilityRole, AccessibilityState};
+    use waterui::graphics::canvas::AccessibilityElement;
+
+    let active = waterui::Binding::u64(0);
+    let mut app = ui()
+        .viewport(200, 100)
+        .theme(Material3::defaults())
+        .mount_offscreen({
+            let active = active.clone();
+            move || {
+                let active = active.clone();
+                Canvas::new(move |cx| {
+                    let size = cx.size();
+                    cx.fill(size.map(Rect::from_size), rgb(0.1, 0.1, 0.12));
+                    let left_bounds = size.map(|s| {
+                        Rect::new(
+                            Point::new(10.0, 10.0),
+                            Size::new(s.width * 0.4, s.height - 20.0),
+                        )
+                    });
+                    let right_bounds = size.map(|s| {
+                        Rect::new(
+                            Point::new(s.width * 0.5, 10.0),
+                            Size::new(s.width * 0.4, s.height - 20.0),
+                        )
+                    });
+                    cx.fill(left_bounds.clone(), rgb(0.2, 0.6, 0.9));
+                    cx.fill(right_bounds.clone(), rgb(0.9, 0.4, 0.2));
+
+                    let active_left = active.clone();
+                    let active_right = active.clone();
+                    cx.accessibility(
+                        AccessibilityElement::new(1, left_bounds, AccessibilityRole::Button)
+                            .label("First bar")
+                            .value("40%")
+                            .state(active.map(|id| AccessibilityState::new().selected(id == 1)))
+                            .on_activate(move || active_left.set(1)),
+                    );
+                    cx.accessibility(
+                        AccessibilityElement::new(2, right_bounds, AccessibilityRole::Button)
+                            .label("Second bar")
+                            .value("60%")
+                            .state(active.map(|id| AccessibilityState::new().selected(id == 2)))
+                            .on_activate(move || active_right.set(2)),
+                    );
+                })
+                .offered_label(waterui::Str::from("Split chart"))
+            }
+        });
+
+    app.query()
+        .role(Role::GROUP)
+        .label("Split chart")
+        .assert_exists();
+    let first = app.query().role(Role::BUTTON).label("First bar").single();
+    let first_bounds = first.bounds();
+    assert!(
+        (first_bounds.x() - 10.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+    assert!(
+        (first_bounds.y() - 10.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+    assert!(
+        (first_bounds.width() - 80.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+    assert!(
+        (first_bounds.height() - 80.0).abs() < 1.0,
+        "got {first_bounds:?}"
+    );
+
+    let second = app.query().role(Role::BUTTON).label("Second bar").single();
+    let second_bounds = second.bounds();
+    assert!(
+        (second_bounds.x() - 100.0).abs() < 1.0,
+        "got {second_bounds:?}"
+    );
+    assert!(
+        (second_bounds.width() - 80.0).abs() < 1.0,
+        "got {second_bounds:?}"
+    );
+
+    app.query().role(Role::BUTTON).label("Second bar").tap();
+    assert_eq!(active.snapshot(), 2);
+    app.query()
+        .role(Role::BUTTON)
+        .label("Second bar")
+        .selected(true)
+        .assert_exists();
+}
+
+#[test]
+fn canvas_child_accessibility_interpolated_text_strips_bidi_isolates() {
+    use waterui::accessibility::AccessibilityRole;
+    use waterui::graphics::canvas::AccessibilityElement;
+
+    let label_name = "Jan";
+    let value_amount = 120;
+    let mut app = ui()
+        .viewport(200, 100)
+        .theme(Material3::defaults())
+        .mount_offscreen(move || {
+            Canvas::new(move |cx| {
+                let bounds = Rect::new(Point::new(10.0, 10.0), Size::new(80.0, 80.0));
+                cx.accessibility(
+                    AccessibilityElement::new(1, bounds, AccessibilityRole::Button)
+                        .label(waterui::text!("{label_name}"))
+                        .value(waterui::text!("${value_amount}")),
+                );
+            })
+            .offered_label(waterui::Str::from("Bar chart"))
+        });
+
+    app.query()
+        .role(Role::BUTTON)
+        .label("Jan")
+        .value("$120")
+        .assert_exists();
+}
+
+#[test]
+fn canvas_observes_host_scale_factor() {
+    let seen = binding(0.0_f32);
+    let seen_cb = seen.clone();
+    let mut app = ui()
+        .viewport(100, 100)
+        .scale_factor(2.0)
+        .theme(Material3::defaults())
+        .mount_offscreen(move || {
+            let seen_cb = seen_cb.clone();
+            Canvas::new(move |cx| {
+                let scale = cx.scale_factor();
+                cx.keep(scale.watch(move |change| seen_cb.set(*change.value())));
+                cx.fill(cx.size().map(Rect::from_size), rgb(0.2, 0.4, 0.8));
+            })
+        });
+
+    let _snapshot = app.snapshot();
+    assert!(
+        (seen.snapshot() - 2.0).abs() < f32::EPSILON,
+        "expected Canvas Cx::scale_factor() to observe host scale_factor 2.0, got {}",
+        seen.snapshot()
+    );
+}

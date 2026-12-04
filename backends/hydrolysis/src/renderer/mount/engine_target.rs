@@ -67,12 +67,12 @@ impl<B: cherenkov::Backend, E: crate::text::TextEngine> TextBackend for EngineTe
         };
         let mut faces = self.faces.borrow_mut();
         let text = self.service.cherenkov_text(&layout, &mut |face| {
-            let key = (face.data.id(), face.index);
+            let key = (face.blob_id, face.index);
             if let Some(font) = faces.get(&key) {
                 return Ok(font.clone());
             }
             let font = self.engine.font(cherenkov::FontSource {
-                data: Arc::from(face.data.data()),
+                data: Arc::from(face.data),
                 index: face.index,
             })?;
             faces.insert(key, font.clone());

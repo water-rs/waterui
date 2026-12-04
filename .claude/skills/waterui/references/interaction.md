@@ -125,7 +125,7 @@ view.gesture(
 `.then` returns the erased `Gesture` type. Siblings with the same shape:
 `simultaneously_with`, `exclusively_before`.
 
-Note in passing: `Binding::new("Waiting…")` infers `Binding<&'static str>`, which is
+Note in passing: `Binding::container("Waiting…")` infers `Binding<&'static str>`, which is
 a perfectly good status-string binding — `text!("{status}")` accepts it directly.
 
 ## Which view receives a press
@@ -142,20 +142,22 @@ subtree its disabled look and accessibility state.
 
 ## Hover
 
-`.on_hover_enter(handler)` / `.on_hover_exit(handler)` fire where a pointer exists —
-macOS, iPadOS with a trackpad, Android with a pointer. On a phone they simply never fire,
-so hover may *enhance* an interaction but must never be the only way to reach it.
+`.on_hover(handler)` fires with `true` on hover enter and `false` on hover exit where a
+pointer exists — macOS, iPadOS with a trackpad, Android with a pointer. Use
+`.on_hover_enter`, `.on_hover_exit`, or `.on_hover_move(|event: HoverEvent, ...| ...)`
+when enter, exit, or pointer movement need separate handlers. On a phone hover events
+simply never fire, so hover may *enhance* an interaction but must never be the only way to
+reach it.
 
 ```rust
 card()
-    .on_hover_enter(|State(hovered): State<Binding<bool>>| hovered.set(true))
-    .on_hover_exit(|State(hovered): State<Binding<bool>>| hovered.set(false))
+    .on_hover(|hovered: bool, State(is_hovered): State<Binding<bool>>| is_hovered.set(hovered))
     .state(&is_hovered)
 ```
 
 ## Pointer cursor
 
-`.cursor(style)` takes `impl IntoComputed<CursorStyle>` — a plain style or a signal of
+`.cursor(style)` takes `impl IntoSignal<CursorStyle>` — a plain style or a signal of
 one. The style applies within the view's bounds and reverts automatically on exit.
 
 ```rust
@@ -278,7 +280,7 @@ on the signal:
 ```rust
 let scale = is_hovered
     .select(1.05, 1.0)
-    .with(Animation::spring(400.0, 15.0));
+    .with(Animation::snappy());
 
 zstack((
     Blue.with_opacity(0.2).opacity(is_hovered.select(0.0, 1.0)),
@@ -324,7 +326,7 @@ like `:focus-visible`: keyboard focus, never a click), `PRESSED`, `DRAGGED`,
 
 ## Selected controls
 
-`.selected(..)` takes `impl IntoComputed<bool>` and marks the interactive control
+`.selected(..)` takes `impl IntoSignal<bool>` and marks the interactive control
 it modifies as selected: the control gains `InteractionState::SELECTED` (so its
 style's selected values apply) and assistive technology announces it as selected.
 It applies to the control it modifies — unlike `.disabled(..)` it is *not*

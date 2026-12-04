@@ -15,10 +15,7 @@ use crate::sheet::{Sheet, SheetView};
 #[cfg(feature = "snackbar")]
 use crate::snackbar::SnackbarHost;
 use core::future::Future;
-use nami::{
-    Binding, Computed, Signal, SignalExt as _,
-    signal::{IntoComputed, IntoSignal},
-};
+use nami::{Binding, Computed, Signal, SignalExt as _, signal::IntoSignal};
 use waterui_animation::Angle;
 pub use waterui_core::view::*;
 use waterui_core::{
@@ -45,8 +42,8 @@ use suiteki::Str;
 #[cfg(feature = "capture")]
 use waterui_capture::{CaptureHandle, CaptureScope};
 use waterui_layout::{
-    AspectRatio, ContentMode, HorizontalAlignmentGuide, IgnoreSafeArea, LayoutPriority, Overlay,
-    ReportSize, VerticalAlignmentGuide,
+    AspectRatio, ContentMode, EdgeSet, HorizontalAlignmentGuide, IgnoreSafeArea, LayoutPriority,
+    Overlay, ReportSize, VerticalAlignmentGuide,
     frame::Frame,
     padding::{EdgeInsets, Padding},
     stack::Alignment,
@@ -93,7 +90,10 @@ use waterui_interaction::event::{
 use waterui_interaction::interaction::{Disabled, InteractionReport, InteractionState, Selected};
 use waterui_interaction::key::{KeyHandling, KeyPress, OnKeyPress};
 use waterui_structural_transition::{Transition, Transitioned};
-use waterui_text::{IntoText, TextSelectable};
+use waterui_text::{
+    IntoText, TextSelectable,
+    font::{DefaultFont, Font},
+};
 
 pub use waterui_layout::padding::DEFAULT_PADDING;
 
@@ -119,7 +119,7 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn dynamic_range(
         self,
-        range: impl IntoComputed<DynamicRange>,
+        range: impl IntoSignal<DynamicRange>,
     ) -> Metadata<DynamicRangeMetadata, Self> {
         Metadata::new(self, DynamicRangeMetadata::new(range))
     }
@@ -157,7 +157,7 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `ratio` - Width divided by height. Must be positive and finite.
-    fn aspect_ratio(self, ratio: impl IntoSignalF32 + 'static) -> AspectRatio<Self> {
+    fn aspect_ratio(self, ratio: impl IntoSignalF32) -> AspectRatio<Self> {
         AspectRatio::new(self, ratio, ContentMode::Fit)
     }
 
@@ -183,7 +183,7 @@ pub trait ViewExt: View + Sized {
     /// ```rust
     /// use waterui::prelude::*;
     ///
-    /// let size = binding(Size::zero());
+    /// let size = Binding::container(Size::zero());
     /// let adaptive = when(size.map(|s| s.width > 600.0), || text("Wide"))
     ///     .otherwise(|| text("Narrow"))
     ///     .max_width(f32::INFINITY)
@@ -198,10 +198,7 @@ pub trait ViewExt: View + Sized {
     /// Multiple active votes combine field-wise by maximum (`combine`), so an app
     /// vote can raise the window's refresh rate without lowering running animations
     /// below their classified floor, and requests no frames on its own.
-    fn frame_rate(
-        self,
-        rate: impl IntoComputed<Option<FrameRate>>,
-    ) -> Metadata<FrameRateVote, Self> {
+    fn frame_rate(self, rate: impl IntoSignal<Option<FrameRate>>) -> Metadata<FrameRateVote, Self> {
         Metadata::new(self, FrameRateVote::new(rate))
     }
 
@@ -209,7 +206,7 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `visible` - A reactive boolean indicating whether the view should be visible
-    fn visible(self, visible: impl IntoComputed<bool>) -> impl View {
+    fn visible(self, visible: impl IntoSignal<bool>) -> impl View {
         let visible = visible.into_computed();
         // A visible scope says nothing about hiding: like the opacity it
         // multiplies, `.visible(true)` never reveals what an enclosing
@@ -326,8 +323,8 @@ pub trait ViewExt: View + Sized {
     /// ```
     /// use waterui::prelude::*;
     ///
-    /// let selection = Binding::new(0_i32);
-    /// let last_seen = Binding::new(0_i32);
+    /// let selection = Binding::i32(0);
+    /// let last_seen = Binding::i32(0);
     ///
     /// let view = text!("{selection}")
     ///     .on_change(&selection, |value: i32, State(last_seen): State<Binding<i32>>| {
@@ -359,6 +356,23 @@ pub trait ViewExt: View + Sized {
         Fut: Future<Output = ()> + 'static,
     {
         Metadata::new(self, TaskHook::new(task))
+    }
+
+    /// Attaches a keyed asynchronous task that restarts whenever `key` changes.
+    ///
+    /// When the view appears, `task` runs with `key`'s current value and any
+    /// extracted parameters (such as `State<T>`). Each distinct change to `key`
+    /// drops (cancels) the currently running future before starting the next
+    /// one. Leaving the view hierarchy cancels the active future and stops
+    /// watching `key`.
+    fn task_for<C, H, Args, Fut>(self, key: &C, task: H) -> Metadata<TaskHook, Self>
+    where
+        C: Signal,
+        C::Output: PartialEq + Clone,
+        H: EventHandler<C::Output, Args, Fut>,
+        Fut: Future<Output = ()> + 'static,
+    {
+        Metadata::new(self, TaskHook::for_signal(key, task))
     }
 
     /// Sets the background of this view.
@@ -431,8 +445,35 @@ pub trait ViewExt: View + Sized {
     ///     text!("World"),
     /// )).foreground(Color::red());
     /// ```
-    fn foreground(self, color: impl IntoSignal<Color> + 'static) -> impl View {
+    fn foreground(self, color: impl IntoSignal<Color>) -> impl View {
         self.install(theme::ForegroundOverride::new(color))
+    }
+
+    /// Sets the default font for unstyled text in this view's subtree.
+    ///
+    /// Installs a [`DefaultFont`] plugin into the subtree's environment without
+    /// erasing the view type. Descendant [`Text`](waterui_text::Text) views
+    /// whose font names no explicit slot inherit this default (including
+    /// relative modifiers such as `.bold(true)`), while text styled with an
+    /// explicit slot (`.body()`, `.title()`, `.caption()`, `.font(..)`) is
+    /// unaffected. Nested `.font(..)` scopes replace outer scopes for their
+    /// descendants, and a reactive font signal updates unstyled text in place.
+    ///
+    /// # Example
+    ///
+    /// ```rust
+    /// use waterui::prelude::*;
+    /// use waterui::text::font;
+    ///
+    /// vstack((
+    ///     text("First"),
+    ///     text("Second"),
+    ///     text("Explicit body").body(),
+    /// ))
+    /// .font(font::Caption);
+    /// ```
+    fn font(self, font: impl IntoSignal<Font>) -> Installed<Self, DefaultFont> {
+        Installed::new(self, DefaultFont::new(font))
     }
 
     /// Renders this view and its subtree in the theme's muted foreground —
@@ -473,7 +514,7 @@ pub trait ViewExt: View + Sized {
     ///     button("Save").action(|| {}),
     /// ));
     /// ```
-    fn tint(self, color: impl IntoSignal<Color> + 'static) -> impl View {
+    fn tint(self, color: impl IntoSignal<Color>) -> impl View {
         self.with(theme::Tint::new(color))
     }
 
@@ -607,6 +648,24 @@ pub trait ViewExt: View + Sized {
         Metadata::new(self, OnEvent::new(event, handler))
     }
 
+    /// Adds a handler that triggers when the cursor enters or exits this view's
+    /// bounds, delivering `true` on enter and `false` on exit as the handler's
+    /// first argument.
+    ///
+    /// Prefer this over paired [`on_hover_enter`](Self::on_hover_enter) /
+    /// [`on_hover_exit`](Self::on_hover_exit) calls when mirroring hover state
+    /// into a `Binding<bool>` or reacting to hover transitions.
+    ///
+    /// Only affects platforms with cursor support (macOS, iPadOS with trackpad,
+    /// Android API 24+).
+    fn on_hover<H, Args>(self, handler: H) -> Metadata<OnEvent, Metadata<OnEvent, Self>>
+    where
+        H: EventHandler<bool, Args>,
+    {
+        let (on_enter, on_exit) = OnEvent::hover(handler);
+        Metadata::new(Metadata::new(self, on_enter), on_exit)
+    }
+
     /// Adds a handler that triggers when the cursor enters this view's bounds.
     ///
     /// This event can fire multiple times as the cursor moves in and out of the view.
@@ -717,7 +776,7 @@ pub trait ViewExt: View + Sized {
     /// * `style` - The cursor style to display (can be reactive)
     fn cursor(
         self,
-        style: impl IntoComputed<crate::cursor::CursorStyle>,
+        style: impl IntoSignal<crate::cursor::CursorStyle>,
     ) -> Metadata<crate::cursor::Cursor, Self> {
         Metadata::new(self, crate::cursor::Cursor::new(style))
     }
@@ -741,74 +800,62 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `value` - The badge indicator to display (`u32`, [`BadgeValue`](crate::component::badge::BadgeValue), or reactive signal; `0` hides)
-    fn badge(self, value: impl IntoComputed<BadgeValue>) -> Badge<Self> {
+    fn badge(self, value: impl IntoSignal<BadgeValue>) -> Badge<Self> {
         Badge::new(value, self)
     }
 
     /// Fixes this view's width to the provided value or signal.
-    fn width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).width(width)
     }
 
     /// Fixes this view's height to the provided value or signal.
-    fn height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).height(height)
     }
 
     /// Sets the width this view asks for when its parent proposes nothing.
-    fn ideal_width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn ideal_width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).ideal_width(width)
     }
 
     /// Sets the height this view asks for when its parent proposes nothing.
-    fn ideal_height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn ideal_height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).ideal_height(height)
     }
 
     /// Applies a minimum width constraint.
-    fn min_width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn min_width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).min_width(width)
     }
 
     /// Applies a maximum width constraint.
-    fn max_width(self, width: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn max_width(self, width: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).max_width(width)
     }
 
     /// Applies a minimum height constraint.
-    fn min_height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn min_height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).min_height(height)
     }
 
     /// Applies a maximum height constraint.
-    fn max_height(self, height: impl IntoSignalF32 + 'static) -> Frame<Self> {
+    fn max_height(self, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).max_height(height)
     }
 
     /// Fixes both width and height simultaneously.
-    fn size(
-        self,
-        width: impl IntoSignalF32 + 'static,
-        height: impl IntoSignalF32 + 'static,
-    ) -> Frame<Self> {
+    fn size(self, width: impl IntoSignalF32, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).width(width).height(height)
     }
 
     /// Applies minimum constraints on both axes.
-    fn min_size(
-        self,
-        width: impl IntoSignalF32 + 'static,
-        height: impl IntoSignalF32 + 'static,
-    ) -> Frame<Self> {
+    fn min_size(self, width: impl IntoSignalF32, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).min_width(width).min_height(height)
     }
 
     /// Applies maximum constraints on both axes.
-    fn max_size(
-        self,
-        width: impl IntoSignalF32 + 'static,
-        height: impl IntoSignalF32 + 'static,
-    ) -> Frame<Self> {
+    fn max_size(self, width: impl IntoSignalF32, height: impl IntoSignalF32) -> Frame<Self> {
         Frame::new(self).max_width(width).max_height(height)
     }
 
@@ -857,7 +904,7 @@ pub trait ViewExt: View + Sized {
     ///
     /// # Arguments
     /// * `edge` - The edge insets to apply as padding
-    fn padding_with(self, edge: impl IntoComputed<EdgeInsets>) -> Padding<Self> {
+    fn padding_with(self, edge: impl IntoSignal<EdgeInsets>) -> Padding<Self> {
         Padding::new(edge, self)
     }
 
@@ -869,6 +916,23 @@ pub trait ViewExt: View + Sized {
     /// Adds padding on the top and bottom edges only.
     fn padding_vertical(self, value: impl IntoSignalF32) -> Padding<Self> {
         Padding::new(value.into_signal_f32().map(EdgeInsets::vertical), self)
+    }
+
+    /// Adds `value` points of padding on every edge in `edges` (zero elsewhere).
+    ///
+    /// Combine edges with `|` (for example, `EdgeSet::LEADING | EdgeSet::TOP`).
+    fn padding_on(self, edges: EdgeSet, value: impl IntoSignalF32) -> Padding<Self> {
+        Padding::new(
+            value.into_signal_f32().map(move |v| {
+                EdgeInsets::new(
+                    if edges.top { v } else { 0.0 },
+                    if edges.leading { v } else { 0.0 },
+                    if edges.bottom { v } else { 0.0 },
+                    if edges.trailing { v } else { 0.0 },
+                )
+            }),
+            self,
+        )
     }
 
     /// Adds default padding to this view.
@@ -980,7 +1044,7 @@ pub trait ViewExt: View + Sized {
     /// Overrides whether this view is hidden from assistive technologies.
     ///
     /// Accepts a constant `bool` or any reactive boolean signal.
-    fn a11y_hidden(self, hidden: impl IntoComputed<bool>) -> Metadata<AccessibilityHidden, Self> {
+    fn a11y_hidden(self, hidden: impl IntoSignal<bool>) -> Metadata<AccessibilityHidden, Self> {
         Metadata::new(self, accessibility::AccessibilityHidden::new(hidden))
     }
 
@@ -1010,7 +1074,7 @@ pub trait ViewExt: View + Sized {
     /// Applies static or reactive accessibility state metadata.
     fn a11y_state(
         self,
-        state: impl IntoComputed<accessibility::AccessibilityState>,
+        state: impl IntoSignal<accessibility::AccessibilityState>,
     ) -> Metadata<accessibility::AccessibilityStateSignal, Self> {
         Metadata::new(self, accessibility::AccessibilityStateSignal::new(state))
     }
@@ -1023,7 +1087,7 @@ pub trait ViewExt: View + Sized {
     /// assistive technologies announce the update without moving focus.
     fn a11y_live(
         self,
-        region: impl IntoComputed<accessibility::LiveRegion>,
+        region: impl IntoSignal<accessibility::LiveRegion>,
     ) -> Metadata<accessibility::AccessibilityLiveRegion, Self> {
         Metadata::new(self, accessibility::AccessibilityLiveRegion::new(region))
     }
@@ -1171,7 +1235,7 @@ pub trait ViewExt: View + Sized {
     /// ```rust
     /// use waterui::prelude::*;
     ///
-    /// let saved_count = Binding::new(0_i32);
+    /// let saved_count = Binding::i32(0);
     /// text!("Saved").sensory_feedback(Feedback::Success, &saved_count);
     /// ```
     #[cfg(feature = "haptics")]
@@ -1221,7 +1285,7 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn border(
         self,
-        color: impl IntoSignal<Color> + 'static,
+        color: impl IntoSignal<Color>,
         width: impl IntoSignalF32,
     ) -> Metadata<Border, Self> {
         Metadata::new(self, Border::new(color, width))
@@ -1267,7 +1331,7 @@ pub trait ViewExt: View + Sized {
     fn border_shape(
         self,
         shape: impl Shape,
-        color: impl IntoSignal<Color> + 'static,
+        color: impl IntoSignal<Color>,
         width: impl IntoSignalF32,
     ) -> Metadata<Border, Self> {
         Metadata::new(self, Border::new(color, width).shape(shape))
@@ -1379,7 +1443,7 @@ pub trait ViewExt: View + Sized {
     /// let angle = binding::<Angle>(Angle::ZERO).animated();
     /// let spinning = text!("Hello").rotation(angle);
     /// ```
-    fn rotation(self, angle: impl IntoComputed<Angle>) -> Metadata<Rotation, Self> {
+    fn rotation(self, angle: impl IntoSignal<Angle>) -> Metadata<Rotation, Self> {
         Metadata::new(self, Rotation::new(angle))
     }
 
@@ -1400,7 +1464,7 @@ pub trait ViewExt: View + Sized {
     /// ```
     fn rotation_from(
         self,
-        angle: impl IntoComputed<Angle>,
+        angle: impl IntoSignal<Angle>,
         anchor: Anchor,
     ) -> Metadata<Rotation, Self> {
         Metadata::new(self, Rotation::from_anchor(angle, anchor))
@@ -1682,10 +1746,7 @@ pub trait ViewExt: View + Sized {
     /// row. Rows are deletable by default when the enclosing list provides
     /// `on_delete`.
     #[cfg(feature = "list")]
-    fn list_row_deletable(
-        self,
-        deletable: impl IntoComputed<bool>,
-    ) -> With<Self, ListRowDeletable> {
+    fn list_row_deletable(self, deletable: impl IntoSignal<bool>) -> With<Self, ListRowDeletable> {
         self.with(ListRowDeletable(deletable.into_computed()))
     }
 
@@ -1853,7 +1914,7 @@ pub trait ViewExt: View + Sized {
     /// button("Click me").action(|| {})
     ///     .hittable(can_interact);
     /// ```
-    fn hittable(self, enabled: impl IntoComputed<bool>) -> Metadata<Hittable, Self> {
+    fn hittable(self, enabled: impl IntoSignal<bool>) -> Metadata<Hittable, Self> {
         Metadata::new(self, Hittable::new(enabled))
     }
 
@@ -1866,10 +1927,7 @@ pub trait ViewExt: View + Sized {
     /// overrides this scope, and a nested `.text_selectable(...)` replaces the
     /// outer scope for its descendants. Default when no scope or leaf override
     /// is present is `false`.
-    fn text_selectable(
-        self,
-        selectable: impl IntoComputed<bool>,
-    ) -> Installed<Self, TextSelectable> {
+    fn text_selectable(self, selectable: impl IntoSignal<bool>) -> Installed<Self, TextSelectable> {
         Installed::new(self, TextSelectable::new(selectable))
     }
 
@@ -1903,7 +1961,7 @@ pub trait ViewExt: View + Sized {
     ///     button("Submit").action(|| {}),
     /// )).disabled(is_submitting);
     /// ```
-    fn disabled(self, is_disabled: impl IntoComputed<bool>) -> impl View {
+    fn disabled(self, is_disabled: impl IntoSignal<bool>) -> impl View {
         let is_disabled = is_disabled.into_computed();
 
         // Disabled scopes OR-combine (`Disabled::install`), so an enabled
@@ -1948,7 +2006,7 @@ pub trait ViewExt: View + Sized {
     /// controls nested inside that control.
     ///
     /// [`InteractionState::SELECTED`]: waterui_interaction::interaction::InteractionState::SELECTED
-    fn selected(self, is_selected: impl IntoComputed<bool>) -> Metadata<Selected, Self> {
+    fn selected(self, is_selected: impl IntoSignal<bool>) -> Metadata<Selected, Self> {
         Metadata::new(self, Selected(is_selected.into_computed()))
     }
 
@@ -2034,7 +2092,7 @@ mod tests {
     #[test]
     fn interaction_state_does_not_borrow_the_binding() {
         fn reported(content: AnyView) -> impl View {
-            let state = Binding::new(InteractionState::empty());
+            let state = Binding::container(InteractionState::empty());
             content.interaction_state(&state)
         }
 
@@ -2049,7 +2107,7 @@ mod tests {
         use crate::haptic::Feedback;
 
         fn triggered(content: AnyView) -> impl View {
-            let count = Binding::new(0_i32);
+            let count = Binding::i32(0);
             content.sensory_feedback(Feedback::Success, &count)
         }
 
@@ -2062,7 +2120,7 @@ mod tests {
         use waterui_core::{Environment, metadata::Metadata};
         use waterui_locale::{TranslationCatalog, locales};
 
-        let locale = Binding::new(locales::EN);
+        let locale = Binding::container(locales::EN);
         let mut env = Environment::new();
         env.insert(locale.clone());
         env.insert(
@@ -2096,7 +2154,7 @@ mod tests {
         use waterui_core::{Environment, Metadata};
         use waterui_locale::{TranslationCatalog, locales};
 
-        let locale = Binding::new(locales::EN);
+        let locale = Binding::container(locales::EN);
         let mut env = Environment::new();
         env.insert(locale.clone());
         env.insert(
@@ -2114,7 +2172,7 @@ mod tests {
         locale.set(locales::FR);
         assert_eq!(hint_signal.snapshot().as_str(), "Ouvre la discussion");
 
-        let ran = Binding::new(0_i32);
+        let ran = Binding::i32(0);
         let ran_action = ran.clone();
         let Metadata { value: actions, .. } =
             ().a11y_action("Archive", move || ran_action.set(ran_action.snapshot() + 1));
@@ -2128,7 +2186,7 @@ mod tests {
             .expect("custom action runs");
         assert_eq!(ran.snapshot(), 1);
 
-        let rating = Binding::new(3_i32);
+        let rating = Binding::i32(3);
         let inc_rating = rating.clone();
         let dec_rating = rating.clone();
         let Metadata {
@@ -2190,7 +2248,7 @@ mod tests {
             AnyView::new(()).dynamic_range(DynamicRange::Standard);
         assert_eq!(constant.value.range().snapshot(), DynamicRange::Standard);
 
-        let range = Binding::new(DynamicRange::Standard);
+        let range = Binding::container(DynamicRange::Standard);
         let reactive: Metadata<DynamicRangeMetadata, AnyView> =
             AnyView::new(()).dynamic_range(range.clone());
         assert_eq!(reactive.value.range().snapshot(), DynamicRange::Standard);
@@ -2207,7 +2265,7 @@ mod tests {
 
         use crate::style::Anchor;
 
-        let angle = Binding::new(Angle::ZERO);
+        let angle = Binding::container(Angle::ZERO);
         let tilted = AnyView::new(()).rotation_from(Angle::degrees(45.0), Anchor::TOP_LEFT);
         assert!((tilted.value.angle().snapshot().to_degrees() - 45.0).abs() < 1e-5);
         assert_eq!(tilted.value.anchor(), Anchor::TOP_LEFT);
@@ -2278,9 +2336,9 @@ mod tests {
             }
         }
 
-        let expanded = Binding::new(false);
+        let expanded = Binding::bool(false);
         let animated_height = expanded.select(240.0_f32, 0.0_f32).animated();
-        let width_signal = Binding::new(120.0_f32);
+        let width_signal = Binding::f32(120.0);
 
         let _ = AnyView::new(()).width(width_signal.clone());
         let _ = AnyView::new(()).height(animated_height.clone());
@@ -2319,8 +2377,8 @@ mod tests {
         assert!(invalidations.get() > 0);
         assert!((layout.size_that_fits(proposal, &[]).height - 240.0).abs() < f32::EPSILON);
 
-        let ideal_w = Binding::new(90.0_f32);
-        let ideal_h = Binding::new(45.0_f32);
+        let ideal_w = Binding::f32(90.0);
+        let ideal_h = Binding::f32(45.0);
         let ideal_view = AnyView::new(())
             .ideal_width(ideal_w.clone())
             .ideal_height(ideal_h.clone())
@@ -2384,7 +2442,7 @@ mod tests {
         } = ().a11y_live(LiveRegion::Polite);
         assert_eq!(static_live.region().snapshot(), LiveRegion::Polite);
 
-        let region = Binding::new(LiveRegion::Off);
+        let region = Binding::container(LiveRegion::Off);
         let Metadata {
             value: reactive_live,
             ..
@@ -2405,7 +2463,7 @@ mod tests {
         let _ = scoped;
 
         let mut env = Environment::new();
-        let flag = Binding::new(true);
+        let flag = Binding::bool(true);
         TextSelectable::new(flag.clone()).install(&mut env);
 
         let inherited = text("copyable").resolve(&env);
@@ -2424,5 +2482,100 @@ mod tests {
         TextSelectable::new(false).install(&mut inner);
         assert!(text("outer").resolve(&outer).selectable().snapshot());
         assert!(!text("inner").resolve(&inner).selectable().snapshot());
+    }
+
+    #[test]
+    fn subtree_font_sets_default_for_unstyled_text_and_preserves_explicit_fonts() {
+        use nami::{Computed, Signal as _};
+        use waterui_core::{Environment, env::Installed, plugin::Plugin as _};
+        use waterui_layout::stack::{VStack, vstack};
+        use waterui_text::{
+            font::{Body, Caption, DefaultFont, Font, FontSlot, ResolvedFont, Title},
+            text,
+        };
+
+        // Concrete return type preserves static dispatch without `AnyView` erasure.
+        let scoped: Installed<VStack<_>, DefaultFont> =
+            vstack((text("a"), text("b").body())).font(Caption);
+        let _ = scoped;
+
+        let mut env = Environment::new()
+            .store::<Body, Computed<ResolvedFont>>(Computed::constant(Body::DEFAULT))
+            .store::<Title, Computed<ResolvedFont>>(Computed::constant(Title::DEFAULT))
+            .store::<Caption, Computed<ResolvedFont>>(Computed::constant(Caption::DEFAULT));
+        let active = Binding::container(Font::from(Caption));
+        DefaultFont::new(active.clone()).install(&mut env);
+
+        let unstyled = text("a").resolve(&env);
+        let unstyled_bold = text("b").bold(true).resolve(&env);
+        let explicit_body = text("c").body().resolve(&env);
+        let explicit_title = text("d").title().resolve(&env);
+
+        assert!(
+            (unstyled.font().snapshot().resolve(&env).snapshot().size() - Caption::DEFAULT.size())
+                .abs()
+                < f32::EPSILON
+        );
+        let bold_resolved = unstyled_bold.font().snapshot().resolve(&env).snapshot();
+        assert!((bold_resolved.size() - Caption::DEFAULT.size()).abs() < f32::EPSILON);
+        assert!(bold_resolved.bold());
+        assert!(
+            (explicit_body
+                .font()
+                .snapshot()
+                .resolve(&env)
+                .snapshot()
+                .size()
+                - Body::DEFAULT.size())
+            .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (explicit_title
+                .font()
+                .snapshot()
+                .resolve(&env)
+                .snapshot()
+                .size()
+                - Title::DEFAULT.size())
+            .abs()
+                < f32::EPSILON
+        );
+
+        active.set(Font::from(Title));
+        assert!(
+            (unstyled.font().snapshot().resolve(&env).snapshot().size() - Title::DEFAULT.size())
+                .abs()
+                < f32::EPSILON
+        );
+        assert!(
+            (explicit_body
+                .font()
+                .snapshot()
+                .resolve(&env)
+                .snapshot()
+                .size()
+                - Body::DEFAULT.size())
+            .abs()
+                < f32::EPSILON
+        );
+    }
+
+    #[test]
+    fn padding_on_maps_selected_edges_and_tracks_signal() {
+        use nami::{Binding, Signal as _};
+        use waterui_layout::{EdgeSet, padding::EdgeInsets};
+
+        let amount = Binding::f32(8.0);
+        let (edges, ()) =
+            ().padding_on(EdgeSet::LEADING | EdgeSet::TOP, amount.clone())
+                .into_inner();
+        assert_eq!(edges.snapshot(), EdgeInsets::new(8.0, 8.0, 0.0, 0.0));
+
+        amount.set(12.0);
+        assert_eq!(edges.snapshot(), EdgeInsets::new(12.0, 12.0, 0.0, 0.0));
+
+        let (trailing, ()) = ().padding_on(EdgeSet::TRAILING, 6.0).into_inner();
+        assert_eq!(trailing.snapshot(), EdgeInsets::new(0.0, 0.0, 0.0, 6.0));
     }
 }

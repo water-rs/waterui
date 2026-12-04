@@ -31,7 +31,7 @@ extern crate alloc;
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use nami::watcher::{BoxWatcherGuard, Context, WatcherGuard};
-use nami::{Binding, Signal, impl_constant, signal::IntoComputed};
+use nami::{Binding, Signal, impl_constant, signal::IntoSignal};
 use suiteki::Str;
 use waterui_core::id::{Id, Mapping};
 use waterui_core::{
@@ -637,7 +637,7 @@ impl private::SealedRegion<private::ConstantLocation> for Location {}
 impl IntoMapRegion<private::ConstantLocation> for Location {
     fn into_map_camera(self) -> (Binding<Region>, Option<Computed<Region>>) {
         let region_signal = Computed::constant(Region::from_coordinate(Coordinate::from(self)));
-        let camera = Binding::new(region_signal.snapshot());
+        let camera = Binding::container(region_signal.snapshot());
         (camera, Some(region_signal))
     }
 }
@@ -656,7 +656,7 @@ where
 {
     fn into_map_camera(self) -> (Binding<Region>, Option<Computed<Region>>) {
         let region_signal = self.map(MapCenter::into_region).computed();
-        let camera = Binding::new(region_signal.snapshot());
+        let camera = Binding::container(region_signal.snapshot());
         (camera, Some(region_signal))
     }
 }
@@ -687,7 +687,7 @@ impl Map<NoAnnotations> {
     /// Sets the annotations (pins) to display on the map.
     pub fn annotations<T: Ord + Clone + 'static>(
         self,
-        annotations: impl IntoComputed<Vec<Annotation<T>>>,
+        annotations: impl IntoSignal<Vec<Annotation<T>>>,
     ) -> Map<T> {
         Map {
             camera: self.camera,
@@ -724,7 +724,7 @@ impl Map<NoAnnotations> {
 
 impl<T: Ord + Clone + 'static> Map<T> {
     /// Sets the annotations (pins) to display on the map.
-    pub fn annotations(mut self, annotations: impl IntoComputed<Vec<Annotation<T>>>) -> Self {
+    pub fn annotations(mut self, annotations: impl IntoSignal<Vec<Annotation<T>>>) -> Self {
         self.annotations = Some(annotations.into_computed());
         self
     }
@@ -750,7 +750,7 @@ impl<T: 'static> Map<T> {
     }
 
     /// Displays reactive `WaterKit` location values and their horizontal accuracy.
-    pub fn user_location(mut self, location: impl IntoComputed<Location>) -> Self {
+    pub fn user_location(mut self, location: impl IntoSignal<Location>) -> Self {
         self.user_location = Some(location.into_computed().map(Some).computed());
         self.user_location_visibility = MapVisibility::Visible;
         self
@@ -761,14 +761,14 @@ impl<T: 'static> Map<T> {
     /// This is useful while an asynchronous location permission/request flow is
     /// pending: `None` draws no location marker and the first `Some` value
     /// updates the existing map without replacing its view identity.
-    pub fn optional_user_location(mut self, location: impl IntoComputed<Option<Location>>) -> Self {
+    pub fn optional_user_location(mut self, location: impl IntoSignal<Option<Location>>) -> Self {
         self.user_location = Some(location.into_computed());
         self.user_location_visibility = MapVisibility::Visible;
         self
     }
 
     /// Binds the map center to reactive `Location` updates and enables user-location display.
-    pub fn follows_location(mut self, location: impl IntoComputed<Location>) -> Self {
+    pub fn follows_location(mut self, location: impl IntoSignal<Location>) -> Self {
         let location_signal = location.into_computed();
         let region_signal = location_signal
             .map(|location| Region::from_coordinate(Coordinate::from(location)))
@@ -955,7 +955,7 @@ mod tests {
         assert_eq!(config.camera().snapshot(), Region::from_coordinate(sf));
         assert!(follows.is_some());
 
-        let coord_binding = Binding::new(sf);
+        let coord_binding = Binding::container(sf);
         let (_, coord_follows) = Map::new(coord_binding.clone()).into_config(&env);
         let coord_follows = coord_follows.expect("coordinate binding produces region signal");
         assert_eq!(coord_follows.snapshot(), Region::from_coordinate(sf));
@@ -966,7 +966,7 @@ mod tests {
         assert_eq!(loc_config.camera().snapshot(), Region::from_coordinate(sf));
         assert!(loc_follows.is_some());
 
-        let loc_binding = Binding::new(sf_loc);
+        let loc_binding = Binding::container(sf_loc);
         let (_, loc_follows) = map(loc_binding.clone()).into_config(&env);
         let loc_follows = loc_follows.expect("location binding produces region signal");
         assert_eq!(loc_follows.snapshot(), Region::from_coordinate(sf));
@@ -976,8 +976,8 @@ mod tests {
 
     #[test]
     fn a_map_reports_status_into_the_caller_owned_binding() {
-        let status = Binding::new(MapStatus::Loading);
-        let camera = Binding::new(Region::from_coordinate(
+        let status = Binding::container(MapStatus::Loading);
+        let camera = Binding::container(Region::from_coordinate(
             Coordinate::from_degrees(37.7749, -122.4194).expect("valid coordinate"),
         ));
         let env = Environment::new();
@@ -995,7 +995,7 @@ mod tests {
 
     #[test]
     fn a_map_without_an_observer_allocates_no_status_sink() {
-        let camera = Binding::new(Region::default());
+        let camera = Binding::container(Region::default());
         let env = Environment::new();
         let (config, _) = Map::new(&camera).into_config(&env);
 
@@ -1006,7 +1006,7 @@ mod tests {
     fn camera_binding_is_two_way() {
         let sf = Coordinate::from_degrees(37.7749, -122.4194).expect("valid sf");
         let nyc = Coordinate::from_degrees(40.7128, -74.0060).expect("valid nyc");
-        let camera = Binding::new(Region::from_coordinate(sf));
+        let camera = Binding::container(Region::from_coordinate(sf));
         let env = Environment::new();
         let (config, _) = Map::new(&camera).into_config(&env);
 
@@ -1029,8 +1029,8 @@ mod tests {
 
         let sf = Coordinate::from_degrees(37.7955, -122.3937).expect("valid ferry");
         let bridge = Coordinate::from_degrees(37.8199, -122.4783).expect("valid bridge");
-        let camera = Binding::new(Region::from_coordinate(sf));
-        let selected = Binding::new(None::<Pin>);
+        let camera = Binding::container(Region::from_coordinate(sf));
+        let selected = Binding::container(None::<Pin>);
         let pins = vec![
             Annotation::new(Pin::Ferry, sf, "Ferry Building"),
             Annotation::new(Pin::Bridge, bridge, "Golden Gate Bridge"),
@@ -1066,12 +1066,12 @@ mod tests {
     fn annotation_title_and_subtitle_resolve_through_translation_catalog() {
         let tokyo = Coordinate::from_degrees(35.6812, 139.7671).expect("valid tokyo");
         let shinjuku = Coordinate::from_degrees(35.6895, 139.6917).expect("valid shinjuku");
-        let camera = Binding::new(Region::from_coordinate(tokyo));
-        let pins = Binding::new(vec![
+        let camera = Binding::container(Region::from_coordinate(tokyo));
+        let pins = Binding::container(vec![
             Annotation::new(1_u32, tokyo, "Central Station").subtitle("Transit Hub"),
         ]);
 
-        let locale = Binding::new(locales::EN);
+        let locale = Binding::container(locales::EN);
         let mut env = Environment::new();
         env.insert(locale.clone());
         env.insert(

@@ -182,7 +182,7 @@ impl UiKitApplication {
         install_window_registries::<ParleyEngine>(&mut services);
         #[cfg(feature = "menu")]
         services.insert(HydrolysisTextContextMenuMode::Overlay);
-        let reduce_motion_binding = Binding::new(system_reduce_motion());
+        let reduce_motion_binding = Binding::container(system_reduce_motion());
         services.insert(ReduceMotion::new(reduce_motion_binding.clone()));
         let reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
             if reduce_motion_binding.snapshot() != reduced {
@@ -344,9 +344,9 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let mtm = MainThreadMarker::new().expect("hydrolysis::run is called on the main thread");
     std::panic::set_hook(Box::new(tracing_panic::panic_hook));
     #[cfg(hydrolysis_inspector)]
-    let inspector = init_main_thread_executors();
+    let (_main_thread_context, inspector) = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
     #[cfg(hydrolysis_inspector)]
     init_tracing(
         inspector
@@ -395,15 +395,19 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
         executor,
         launch: RefCell::new(Some(Launch {
             app: Box::new(move |env| {
-                let parts = app(env).into_parts();
+                let (windows, mut parts) = app(env).into_parts().take_windows();
+                let env = parts.take_env();
+                let phase = parts.take_phase();
+                #[cfg(feature = "menu")]
+                let menu_bar = M::HAS_DECLARED
+                    .then(|| parts.menu_bar().declared().cloned())
+                    .flatten();
                 LaunchParts {
-                    windows: RootWindows::collect(parts.windows, &parts.env),
+                    windows: RootWindows::collect(windows, &env),
                     #[cfg(feature = "menu")]
-                    menu_bar: M::HAS_DECLARED
-                        .then(|| parts.menu_bar.declared().cloned())
-                        .flatten(),
-                    env: parts.env,
-                    phase: parts.phase,
+                    menu_bar,
+                    env,
+                    phase,
                 }
             }),
             env,

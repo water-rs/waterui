@@ -8,7 +8,7 @@ use waterui_core::handler::{
 };
 use waterui_core::{
     Binding, Computed, Dynamic, Environment, Metadata, OneOf2, Signal, SignalExt, View,
-    reactive::signal::IntoComputed,
+    reactive::signal::IntoSignal,
 };
 use waterui_image::ContentMode;
 use waterui_interaction::gesture::{GestureObserver, LongPressGesture};
@@ -102,11 +102,11 @@ impl LivePhotoSource {
 impl LivePhoto {
     /// Creates a new `LivePhoto` instance.
     #[must_use]
-    pub fn new(source: impl IntoComputed<LivePhotoSource>) -> Self {
+    pub fn new(source: impl IntoSignal<LivePhotoSource>) -> Self {
         Self {
             source: source.into_computed(),
             activation_duration: Duration::from_millis(250),
-            is_playing: Binding::new(false),
+            is_playing: Binding::bool(false),
             resizable: false,
             content_mode: None,
             decorative: false,

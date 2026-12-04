@@ -860,6 +860,9 @@ native_backend! {
         #[cfg(waterui_feature = "video")]
         /// A video player.
         video_player: waterui_video::video::NativeVideoPlayerConfig,
+        #[cfg(waterui_feature = "camera")]
+        /// A live camera preview surface.
+        camera_preview: waterui_media::camera::CameraPreviewConfig,
         #[cfg(waterui_feature = "webview")]
         /// A web view.
         web_view: waterui_webview::WebViewOpen,
@@ -919,6 +922,10 @@ native_backend! {
         menu<C>: waterui_controls::menu::ResolvedMenu<C>,
         /// A scroll view.
         scroll<C>: waterui_layout::scroll::ScrollView<C>,
+        /// A horizontal paging container with snapping and an optional page indicator.
+        pager<C>: waterui_layout::pager::PagerConfig<C>,
+        /// A resizable split container with draggable dividers.
+        resizable_split<C>: waterui_layout::resizable_split::ResizableSplitConfig<C>,
         /// A container with a fixed child list and a layout.
         fixed_container<C>: waterui_layout::container::FixedContainer<alloc::vec::Vec<C>>,
         /// A view whose content a handler replaces.
@@ -1247,6 +1254,24 @@ mod tests {
         fn children(self) -> Vec<C> {
             let (_, content, _, _) = self.into_inner().into_parts();
             alloc::vec![content]
+        }
+    }
+
+    impl<C: 'static> Parent<C> for waterui_layout::pager::PagerConfig<C> {
+        fn children(self) -> Vec<C> {
+            let (_, pages, _) = self.into_parts();
+            let snapshot = pages.snapshot();
+            snapshot
+                .range()
+                .filter_map(|index| snapshot.get_view(index))
+                .collect()
+        }
+    }
+
+    impl<C> Parent<C> for waterui_layout::resizable_split::ResizableSplitConfig<C> {
+        fn children(self) -> Vec<C> {
+            let (_, _, _, panes) = self.into_parts();
+            panes.into_iter().map(|pane| pane.content).collect()
         }
     }
 
@@ -1945,7 +1970,7 @@ mod tests {
             use nami::Binding;
             use waterui_controls::slider::slider;
 
-            let value = Binding::new(0.5_f64);
+            let value = Binding::f64(0.5);
             let slider_view = || {
                 slider(Label::new("Volume", Spacer::flexible), &value)
                     .min_value_label(Label::new("Min", Spacer::flexible))
@@ -1972,7 +1997,7 @@ mod tests {
         use nami::Binding;
         use waterui_navigation::{NavigationSplitView, NavigationView};
 
-        let selection = Binding::new(Some(1_i32));
+        let selection = Binding::container(Some(1_i32));
         let authored = || {
             NavigationSplitView::new(&selection, Spacer::flexible(), |_id: i32| {
                 NavigationView::new("Detail", Spacer::flexible())
@@ -2222,7 +2247,7 @@ mod tests {
             }
         }
 
-        let on = Binding::new(false);
+        let on = Binding::bool(false);
         let seen = Rc::new(RefCell::new(0));
         let toggle_tree = Hooks::new(
             Hooks::new(

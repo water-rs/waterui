@@ -242,6 +242,10 @@ pub struct FrameStats {
     /// Layer filters applied this frame: one per filter each rendered
     /// surface ran over its filtered subtree.
     pub filters_applied: u32,
+    /// Filters whose asynchronous setup had not finished when this frame
+    /// encoded: the frame presented without their output, and their setup
+    /// completion wakes the surface for a redraw.
+    pub filters_pending: u32,
 }
 
 /// Decoded pixels of a surface readback: premultiplied linear Display P3,

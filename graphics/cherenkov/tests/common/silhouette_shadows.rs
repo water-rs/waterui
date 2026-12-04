@@ -28,7 +28,7 @@ pub fn retained_and_padded<B: Backend>(config: B::Config) {
         .surface(Offscreen::new((128, 128), OffscreenFormat::LinearF16), || {}))
         .expect("reference");
     let color = WorkingColor::new([0.2, 0.5, 1.0, 0.75]);
-    let shadow = nami::Binding::new(Shadow::new(3.0, color));
+    let shadow = nami::Binding::container(Shadow::new(3.0, color));
     actual.update(|tx| {
         tx[actual.root()].content(actual.record(|r| {
             r.fill(Rect::new(60.0, 60.0, 64.0, 64.0), WorkingColor::WHITE);
@@ -43,7 +43,8 @@ pub fn retained_and_padded<B: Backend>(config: B::Config) {
         shadow.set(spec);
         wait!(engine.render(FrameTime::now())).expect("live shadow");
         assert_eq!(engine.stats().commands_lowered, 1);
-        let pixels = wait!(actual.readback()).expect("pixels").pixels;
+        let readback = wait!(actual.readback()).expect("pixels");
+        let pixels = &readback.pixels;
         assert!(pixels[24 * 64 + 8][3] > 0.25, "shadow interior must remain visible");
         reference.update(|tx| {
             tx[reference.root()].content(reference.record(|r| {
@@ -56,23 +57,8 @@ pub fn retained_and_padded<B: Backend>(config: B::Config) {
             }));
         });
         wait!(engine.render(FrameTime::now())).expect("padded reference");
-        let expected = wait!(reference.readback()).expect("reference pixels").pixels;
-        let window = F32Image {
-            width: 64,
-            height: 64,
-            pixels: (0..64)
-                .flat_map(|y| (0..64).map(move |x| (x, y)))
-                .map(|(x, y)| expected[(y + 32) * 128 + x + 32])
-                .collect(),
-        };
-        assert_images_match(
-            &window,
-            &F32Image {
-                width: 64,
-                height: 64,
-                pixels: pixels.clone(),
-            },
-        );
+        let expected = wait!(reference.readback()).expect("reference pixels");
+        assert_images_match(&expected.crop(32..96, 32..96), &F32Image::from(&readback));
         for y in 0..64 {
             for x in 49..60 {
                 // The clip applies after the blur.

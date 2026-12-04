@@ -283,7 +283,7 @@ impl<C: ViewSequence> HStack<(C,)> {
     /// numeric literal or `f32` signal accepted by [`HStack::spacing`].
     pub fn new(
         alignment: impl Into<VerticalAlignment>,
-        spacing: impl IntoSignalF32 + 'static,
+        spacing: impl IntoSignalF32,
         contents: C,
     ) -> Self {
         Self {
@@ -320,7 +320,7 @@ impl<C> HStack<C> {
     /// Accepts any numeric literal or signal of f32. Signal changes invalidate
     /// only this stack's native layout.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl IntoSignalF32 + 'static) -> Self {
+    pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
         self.layout.spacing = spacing.into_signal_f32().computed();
         self
     }
@@ -756,7 +756,7 @@ mod tests {
         use crate::FirstBaseline;
         use nami::Binding;
 
-        let spacing = Binding::new(4.0_f32);
+        let spacing = Binding::f32(4.0);
         let stack = HStack::new(FirstBaseline, spacing.clone(), ((), ()));
         assert_eq!(stack.layout.alignment, VerticalAlignment::FirstBaseline);
         assert_eq!(stack.layout.spacing.snapshot(), 4.0);

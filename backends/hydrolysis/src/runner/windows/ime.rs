@@ -1169,7 +1169,7 @@ mod tests {
     }
 
     fn focus_field(initial: &str) -> (HeadlessRuntime, Binding<Str>) {
-        let value = Binding::new(Str::from(initial.to_owned()));
+        let value = Binding::container(Str::from(initial.to_owned()));
         let view = AnyView::new(field("Name", &value).width(300.0).height(60.0));
         let mut runtime = runtime_with(view);
         let start = Instant::now();

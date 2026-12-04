@@ -93,6 +93,18 @@ pub trait Validator<T>: Clone + 'static {
     }
 }
 
+impl<T, E, F> Validator<T> for F
+where
+    E: Error,
+    F: Fn(T) -> Result<(), E> + Clone + 'static,
+{
+    type Err = E;
+
+    fn validate(&self, value: T) -> Result<(), Self::Err> {
+        self(value)
+    }
+}
+
 /// A view that combines a view with a validator.
 /// This struct holds a view and a validator, allowing the view's value
 /// to be validated
@@ -236,6 +248,15 @@ impl Validator<String> for Regex {
     }
 }
 
+#[cfg(all(feature = "regex-validation", feature = "secure-field"))]
+impl Validator<crate::secure::Secure> for Regex {
+    type Err = NotMatch;
+
+    fn validate(&self, value: crate::secure::Secure) -> Result<(), Self::Err> {
+        self.is_match(value.expose()).then_some(()).ok_or(NotMatch)
+    }
+}
+
 /// A validator that combines two validators with logical AND.
 /// Short-circuits on the first failure.
 #[derive(Debug, Clone)]
@@ -364,6 +385,17 @@ macro_rules! impl_required_for_text {
 
 impl_required_for_text!(&str, Str, String);
 
+#[cfg(feature = "secure-field")]
+impl Validator<crate::secure::Secure> for Required {
+    type Err = RequiredError;
+
+    fn validate(&self, value: crate::secure::Secure) -> Result<(), Self::Err> {
+        (!value.expose().trim().is_empty())
+            .then_some(())
+            .ok_or(RequiredError)
+    }
+}
+
 /// Lifts a validator over plain text onto styled text.
 ///
 /// Text inputs are backed by [`StyledStr`], but validators are naturally written
@@ -410,6 +442,32 @@ impl<L: LabelKind, Min: View, Max: View, T: 'static> Validatable
     for waterui_controls::Slider<L, Min, Max, T>
 {
     type Value = f64;
+
+    fn validable(&mut self) -> &mut Binding<Self::Value> {
+        self.value_binding()
+    }
+}
+
+#[cfg(feature = "secure-field")]
+impl<L: LabelKind> Validatable for crate::secure::SecureField<L> {
+    type Value = crate::secure::Secure;
+
+    fn validable(&mut self) -> &mut Binding<Self::Value> {
+        self.value_binding()
+    }
+}
+
+#[cfg(feature = "date-picker")]
+impl<L: LabelKind, T: 'static> Validatable for crate::picker::DatePicker<L, T> {
+    type Value = crate::picker::date::DateTime;
+
+    fn validable(&mut self) -> &mut Binding<Self::Value> {
+        self.value_binding()
+    }
+}
+
+impl<T: crate::FormBuilder> Validatable for crate::Form<T> {
+    type Value = T;
 
     fn validable(&mut self) -> &mut Binding<Self::Value> {
         self.value_binding()
@@ -474,7 +532,7 @@ mod tests {
         // a `View` is what pins the surface as usable.
         fn assert_view<V: View>(_: &V) {}
 
-        let value = Binding::new(Str::from(""));
+        let value = Binding::container(Str::from(""));
         let view = ValidatableView::new(TextField::new("Value", &value), Plain(Required));
         assert_view(&view);
     }

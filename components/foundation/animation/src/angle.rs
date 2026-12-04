@@ -293,7 +293,7 @@ mod tests {
 
     use super::Angle;
     use crate::easing::Interpolatable;
-    use nami::signal::IntoComputed;
+    use nami::signal::IntoSignal;
 
     #[test]
     fn unit_constructors_and_constants() {
@@ -325,15 +325,15 @@ mod tests {
     }
 
     #[test]
-    fn signal_and_into_computed() {
-        fn accept(angle: impl IntoComputed<Angle>) -> Computed<Angle> {
+    fn signal_and_into_signal() {
+        fn accept(angle: impl IntoSignal<Angle>) -> Computed<Angle> {
             angle.into_computed()
         }
 
         let constant_computed = accept(Angle::degrees(45.0));
         assert!((constant_computed.snapshot().to_degrees() - 45.0).abs() < 1e-5);
 
-        let binding = Binding::new(Angle::ZERO);
+        let binding = Binding::container(Angle::ZERO);
         let reactive_computed = accept(binding.clone());
         assert!((reactive_computed.snapshot().to_radians()).abs() < f32::EPSILON);
         binding.set(Angle::QUARTER);

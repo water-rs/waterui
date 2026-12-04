@@ -1,36 +1,112 @@
-use alloc::rc::Rc;
+use alloc::sync::Arc;
+use core::fmt;
 
-use nami::Signal;
 use nami::watcher::BoxWatcherGuard;
-use waterui_core::contract_violation;
+use nami::{Computed, Signal};
 use waterui_core::layout::{ProposalSize, Size, StretchAxis};
+use waterui_core::{Environment, contract_violation};
+use waterui_structural_transition::ReduceMotion;
 
 use crate::draw::Instant;
 
-/// Callback used by a mounted scene leaf to request another host pass.
-pub type SceneInvalidator = Rc<dyn Fn()>;
+/// Wakes the host for another frame from anywhere: a decoder thread, a
+/// browser's compositor callback, a network task, or a mounted scene leaf.
+///
+/// The backend supplies it to mounted views and GPU content; requesting a
+/// redraw while a frame is already scheduled is a no-op. It wakes the same view
+/// instance only: a view that a parent rebuild tears down retires its handle,
+/// and a later request through that handle redraws nothing.
+#[derive(Clone)]
+pub struct RedrawHandle(Arc<dyn Fn() + Send + Sync>);
+
+impl fmt::Debug for RedrawHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("RedrawHandle")
+    }
+}
+
+impl RedrawHandle {
+    /// A handle that runs `wake` on every request.
+    pub fn new(wake: impl Fn() + Send + Sync + 'static) -> Self {
+        Self(Arc::new(wake))
+    }
+
+    /// Asks the host for another frame.
+    pub fn request_redraw(&self) {
+        (self.0)();
+    }
+}
 
 /// Asks for a frame whenever `signal` changes, for as long as the returned
 /// guard lives.
-pub fn invalidate_on_change<S: Signal>(
-    invalidator: &SceneInvalidator,
-    signal: &S,
-) -> BoxWatcherGuard {
-    let invalidator = Rc::clone(invalidator);
-    Box::new(signal.watch(move |_| invalidator()))
+pub fn invalidate_on_change<S: Signal>(redraw: &RedrawHandle, signal: &S) -> BoxWatcherGuard {
+    let redraw = redraw.clone();
+    Box::new(signal.watch(move |_| redraw.request_redraw()))
+}
+
+/// Reads [`ReduceMotion`] from `env` as a reactive signal, defaulting to
+/// `false` when the host has not installed it.
+pub fn reduce_motion(env: &Environment) -> Computed<bool> {
+    env.get::<ReduceMotion>()
+        .map(ReduceMotion::signal)
+        .cloned()
+        .unwrap_or_else(|| Computed::constant(false))
 }
 
 /// The frame a host presents a mounted scene leaf in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SceneFrame {
+    width: f32,
+    height: f32,
+    scale_factor: f32,
+    time: Instant,
+}
+
+impl SceneFrame {
+    /// Creates a frame descriptor for a box of `width` by `height` logical
+    /// points on a surface at `scale_factor` physical pixels per logical point,
+    /// presented at `time`.
+    #[must_use]
+    pub const fn new(width: f32, height: f32, scale_factor: f32, time: Instant) -> Self {
+        Self {
+            width,
+            height,
+            scale_factor,
+            time,
+        }
+    }
+
     /// The width of the box the leaf draws into, in logical points.
-    pub width: f32,
-    /// The height of that box, in logical points.
-    pub height: f32,
+    #[must_use]
+    pub const fn width(&self) -> f32 {
+        self.width
+    }
+
+    /// The height of the box the leaf draws into, in logical points.
+    #[must_use]
+    pub const fn height(&self) -> f32 {
+        self.height
+    }
+
+    /// The size of the box the leaf draws into, in logical points.
+    #[must_use]
+    pub const fn size(&self) -> Size {
+        Size::new(self.width, self.height)
+    }
+
+    /// The physical pixel scale factor of the target surface.
+    #[must_use]
+    pub const fn scale_factor(&self) -> f32 {
+        self.scale_factor
+    }
+
     /// The instant of the presented frame, on the host's frame clock — the
     /// clock every animation of the host samples, which a test harness
     /// advances by pumped frames.
-    pub time: Instant,
+    #[must_use]
+    pub const fn time(&self) -> Instant {
+        self.time
+    }
 }
 
 /// Which frames a mounted scene leaf needs after the one it was just presented in.

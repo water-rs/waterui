@@ -38,9 +38,10 @@ waterui-widgets = { workspace = true, optional = true }
 # through `waterui_locale::LocalizedArgument`, so a WaterUI application that
 # formats a number into a string already depends on it.
 waterui-locale = { workspace = true, features = ["number"] }
-# `dir_static!` expansion lands inside the `assets` feature's generated
-# code, so the record helpers it names ride that feature's gate.
-waterui-meta = { workspace = true, optional = true }
+# `dir_static!` and preview record codecs are referenced by `#[preview]` and
+# asset macro expansions, so `waterui-meta` (zero-dependency `no_std`) is always
+# available regardless of feature selection.
+waterui-meta.workspace = true
 tracing.workspace = true
 waterui-macros.workspace = true
 waterui-graphics = { workspace = true, default-features = false, features = ["text"] }
@@ -54,11 +55,11 @@ waterui-svg = { workspace = true, optional = true }
 waterui-chart = { workspace = true, optional = true }
 waterui-barcode = { workspace = true, optional = true }
 waterui-particle = { workspace = true, optional = true }
+waterui-math = { workspace = true, optional = true }
 waterui-markdown = { workspace = true, optional = true }
 waterui-assets = { workspace = true, optional = true }
 waterui-assets-macros = { workspace = true, optional = true }
 waterui-ts = { workspace = true, optional = true }
-pastey.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 # The inspector endpoint is a TCP server that also launches the inspector
@@ -165,7 +166,7 @@ cpu = ["effects", "waterui-graphics/cpu", "waterui-core/cpu"]
 # behind `waterui-assets`' `media` feature) and video-kind assets into
 # `waterui::video` (`VideoAsset`, behind `waterui-assets`' `video` feature);
 # each is enabled only when both sides are present.
-assets = ["dep:waterui-assets", "dep:waterui-assets-macros", "dep:waterui-meta", "waterui-core/assets"]
+assets = ["dep:waterui-assets", "dep:waterui-assets-macros", "waterui-core/assets"]
 image = ["dep:waterui-media", "waterui-assets?/media", "waterui-controls/image", "waterui-graphics/image-decode", "waterui-markdown?/media", "waterui-ts?/image", "waterui-backend-core/image", "waterui-core/image"]
 video = ["dep:waterui-video", "waterui-media?/video", "waterui-assets?/video", "waterui-core/video", "waterui-backend-core/video"]
 # Remote fetching (`Url::fetch`, `Data::from_remote`, remote `Photo` sources)
@@ -184,9 +185,16 @@ remote = [
 # and the web the `<video>` element, so an application there would otherwise
 # link and pay for a player it never runs.
 video-gpu = ["video", "gpu", "waterui-core/video-gpu"]
+# Live camera preview (`waterui::component::CameraPreview`, `camera_preview`).
+# Opt-in so applications without camera capture carry none of `waterkit-camera`.
+camera = ["gpu", "dep:waterui-media", "waterui-media/camera", "waterui-core/camera", "waterui-backend-core/camera"]
 webview = ["dep:waterui-webview", "waterui-core/webview", "waterui-backend-core/webview"]
 # Maps (`waterui::map`).
 map = ["dep:waterui-map", "waterui-core/map", "waterui-backend-core/map"]
+# Selects `WaterUI`'s own GPU vector map as Hydrolysis's map realization: the
+# `water` CLI reads it and enables `hydrolysis/map-gpu`. Not implied by `map`:
+# Apple bridges MapKit and never links `waterui-map-gpu`.
+map-gpu = ["map", "waterui-core/map-gpu"]
 # The `#[waterui::widget]` authoring surface and its `WidgetKit` snapshot
 # schema (`waterui::widgets`). Off by default: an application that declares
 # no widgets pays for none of the schema or its FFI glue — and the `water`
@@ -217,18 +225,20 @@ flow-markdown = [
     "dep:waterui-markdown",
     # A fenced code block in a `RichText` renders through the `Code` widget.
     "highlight",
+    # A Markdown task list item renders through a disabled checkbox `Toggle`.
+    "toggle",
     "waterui-core/flow-markdown",
 ]
+# Standalone mathematical formula rendering (`waterui::math`), backed by
+# `waterui-math`. Off by default and outside `all` — it brings a layout engine,
+# an OpenType `MATH` table reader, a LaTeX parser and MathCAT's speech rules
+# (about 2.7 MiB of release artifact), and declares a bundled math font for the
+# asset pipeline.
+math = ["dep:waterui-math", "waterui-core/math"]
 # Mathematical formulas in Markdown: `$…$` and `$$…$$` are parsed and typeset
-# through `waterui-math`. Off by default, and deliberately so — it brings a
-# layout engine, an OpenType `MATH` table reader, a LaTeX parser and MathCAT's
-# speech rules (about 2.7 MiB of release artifact), and the component declares a
-# math font for the asset pipeline to bundle. An application that shows no
-# formulas should pay none of that.
-#
-# With this off the Markdown parser is built without `ENABLE_MATH`, so a dollar
-# sign in prose stays a dollar sign, exactly as it does today.
-markdown-math = ["flow-markdown", "waterui-markdown?/math", "waterui-core/markdown-math"]
+# through `waterui-math`. With this off the Markdown parser is built without
+# `ENABLE_MATH`, so a dollar sign in prose stays a dollar sign.
+markdown-math = ["flow-markdown", "math", "waterui-markdown?/math", "waterui-core/markdown-math"]
 # Haptic and sensory feedback (`waterui::haptic`, `Feedback`, `Haptic`, `Intensity`,
 # `ViewExt::sensory_feedback`). Opt-in so applications without haptics pay none of it.
 haptics = ["waterui-interaction/haptics", "waterui-core/haptics"]
@@ -246,6 +256,7 @@ canvas = ["waterui-core/canvas", "waterui-graphics/input"]
 chart = ["dep:waterui-chart", "waterui-core/chart"]
 barcode = ["dep:waterui-barcode", "waterui-core/barcode"]
 particle = ["dep:waterui-particle", "waterui-core/particle"]
+tokio = ["waterui-backend-core/tokio"]
 # Build strategy: erase views at generic dispatch boundaries.
 erased-dispatch = ["waterui-core/erased-dispatch", "waterui-layout/erased-dispatch"]
 # `ts` is deliberately absent: the TypeScript runtime will link a JavaScript
@@ -291,6 +302,7 @@ all = [
     "image",
     "webview",
     "map",
+    "map-gpu",
     "flow-markdown",
     "video-gpu",
     "navigation-restoration",

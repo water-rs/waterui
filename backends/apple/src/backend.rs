@@ -195,6 +195,34 @@ impl NativeBackend for AppleBackend {
         )
     }
 
+    fn pager<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::pager::PagerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("pager");
+        crate::components::pager::realize_pager(native.map_slots(C::into_child), &self.entry(env))
+    }
+
+    fn resizable_split<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::resizable_split::ResizableSplitConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("resizable_split");
+        let ctx = self.entry(env);
+        crate::components::resizable_split::realize_resizable_split(
+            native,
+            |content, child_env| {
+                let child_env = crate::components::accessibility_metadata::child_env(child_env);
+                content.realize(self, &child_env, ())
+            },
+            &ctx,
+        )
+    }
+
     fn dynamic<C: ChildView<Self>>(
         &mut self,
         native: waterui_core::Dynamic<C>,
@@ -649,6 +677,17 @@ impl NativeBackend for AppleBackend {
     ) -> NativeLeaf {
         mark_reached!("external_frame");
         crate::components::gpu_surface::realize_external_frame_view(native, &self.entry(env))
+    }
+
+    #[cfg(waterui_feature = "camera")]
+    fn camera_preview(
+        &mut self,
+        native: waterui_backend_core::media::camera::CameraPreviewConfig,
+        env: &Environment,
+        (): (),
+    ) -> NativeLeaf {
+        mark_reached!("camera_preview");
+        crate::components::camera_preview::realize_camera_preview(native, &self.entry(env))
     }
 
     #[cfg(waterui_feature = "video")]

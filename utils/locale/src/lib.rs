@@ -170,7 +170,7 @@ mod tests {
 
     #[test]
     fn locale_binding_prefers_an_explicit_binding_over_a_static_locale() {
-        let binding = nami::Binding::new(locales::ZH_CN);
+        let binding = nami::Binding::container(locales::ZH_CN);
         let mut env = Environment::new();
         env.insert(locales::EN_GB);
         env.insert(binding.clone());
@@ -468,7 +468,7 @@ mod tests {
         assert!(formatted_dt.contains("9:30"));
 
         let zoned = dt
-            .to_zoned(TimeZone::UTC)
+            .to_zoned_datetime(TimeZone::UTC)
             .expect("UTC conversion must succeed");
         let formatted_zoned = zoned
             .formatted((DateStyle::Long, TimeStyle::Long))

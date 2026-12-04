@@ -22,7 +22,7 @@ use waterui_core::layout::{
     ViewDimensions,
 };
 use waterui_core::metadata::MetadataKey;
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::reactive::watcher::Context as WatcherContext;
 use waterui_core::view::hook::{HookList, HookableView};
 use waterui_core::{
@@ -96,7 +96,7 @@ impl Default for ReduceMotion {
 impl ReduceMotion {
     /// Creates a reduce-motion setting from a constant or reactive boolean signal.
     #[must_use]
-    pub fn new(reduced: impl IntoComputed<bool>) -> Self {
+    pub fn new(reduced: impl IntoSignal<bool>) -> Self {
         Self(reduced.into_computed())
     }
 
@@ -785,7 +785,7 @@ impl TransitionSpec {
         } else {
             self.transition.clone()
         };
-        let progress = Binding::<f32>::new(match phase {
+        let progress = Binding::f32(match phase {
             TransitionPhase::Insertion => 1.0,
             TransitionPhase::Removal => 0.0,
         });
@@ -1140,7 +1140,7 @@ mod tests {
     fn reduce_motion_follows_reactive_signal_updates() {
         use core::cell::Cell;
 
-        let setting = Binding::new(false);
+        let setting = Binding::bool(false);
         let flag = ReduceMotion::new(setting.clone());
         let mut env = Environment::new();
         env.insert(flag.clone());

@@ -6,7 +6,7 @@ The interactive controls every WaterUI app is built from: buttons, toggles, slid
 
 `waterui-controls` supplies WaterUI's foundational control set. Each control is bound
 to reactive state — a `Binding<T>` the control reads and writes, or an
-`impl IntoComputed<T>` for the values that only flow inward — so a control and the
+`impl IntoSignal<T>` for the values that only flow inward — so a control and the
 state behind it never drift apart and never need a manual refresh.
 
 Two rules shape the whole API surface. **Every control takes a semantic label at
@@ -48,11 +48,11 @@ There are no Cargo features; the whole control set is always available.
 use waterui::prelude::*;
 
 fn settings_form() -> impl View {
-    let name = Binding::new(Str::from(""));
-    let quantity = Binding::new(1);
-    let notify = Binding::new(true);
-    let volume = Binding::new(0.5);
-    let saved = Binding::new(false);
+    let name = Binding::container(Str::from(""));
+    let quantity = Binding::i32(1);
+    let notify = Binding::bool(true);
+    let volume = Binding::f64(0.5);
+    let saved = Binding::bool(false);
 
     vstack((
         field("Name", &name),
@@ -246,7 +246,7 @@ fn quantity(value: &Binding<i32>) -> impl View {
 ```
 
 `range` accepts any `RangeBounds<i32>`, and `step` accepts any
-`impl IntoComputed<i32>`, so the step size can itself follow app state. The
+`impl IntoSignal<i32>`, so the step size can itself follow app state. The
 formatter styles the inline value only — the semantic label is untouched.
 
 ### Text fields
@@ -359,8 +359,9 @@ fn note(value: &Binding<Str>) -> impl View {
 - `label(impl IntoText)` — ergonomic constructor for a text label.
 - `Label::new(semantic_text, content_builder)` — arbitrary visual content with
   separate spoken text.
-- `IntoLabel` — implemented for `&'static str`, `String`, `Str`, `Text`,
-  `StyledStr`, `Binding<T>`, `Computed<T>`, and `Label`.
+- `IntoLabel` — implemented for `Label<K>` and any `IntoText` value (`&'static str`,
+  `String`, `Str`, `Text`, `StyledStr`, and arbitrary `Signal`s such as `Binding`,
+  `Computed`, `map`, `zip`, `select`, and `s!(..)`).
 - `LabelDisplayMode`, `IconPosition` — presentation attributes; `LabelDisplayMode`
   is also a `Plugin`, installable on a subtree.
 

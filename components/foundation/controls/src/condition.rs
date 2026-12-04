@@ -9,14 +9,14 @@
 //! use waterui::prelude::*;
 //! use waterui::widget::condition::when;
 //!
-//! let is_visible = Binding::new(true);
+//! let is_visible = Binding::bool(true);
 //!
 //! // Simple if-else
 //! when(is_visible.clone(), || "Visible")
 //!     .otherwise(|| "Hidden");
 //!
 //! // Multiple conditions (if-elif-else)
-//! let state = Binding::new(0_i32);
+//! let state = Binding::i32(0);
 //! when(state.equal_to(0), || "Loading...")
 //!     .or(state.equal_to(1), || "Ready")
 //!     .or(state.equal_to(2), || "Error")
@@ -26,7 +26,7 @@
 use alloc::rc::Rc;
 use core::any::Any;
 
-use nami::{Computed, SignalExt, signal::IntoComputed};
+use nami::{Computed, SignalExt, signal::IntoSignal};
 use waterui_core::{Dynamic, Environment, OneOf2, View, handler::ViewBuilder};
 
 /// A component that conditionally renders a view based on a reactive boolean condition.
@@ -67,7 +67,7 @@ pub struct When<Condition, Then> {
 
 impl<Condition, Then> When<Condition, Then>
 where
-    Condition: IntoComputed<bool>,
+    Condition: IntoSignal<bool>,
 {
     /// Creates a new `When` component with the given condition and view builder.
     ///
@@ -144,7 +144,7 @@ where
 /// ```
 pub const fn when<Condition, Then>(condition: Condition, then: Then) -> When<Condition, Then>
 where
-    Condition: IntoComputed<bool>,
+    Condition: IntoSignal<bool>,
     Then: ViewBuilder,
 {
     When::new(condition, then)
@@ -152,7 +152,7 @@ where
 
 impl<Condition, Then> View for When<Condition, Then>
 where
-    Condition: IntoComputed<bool> + Clone,
+    Condition: IntoSignal<bool> + Clone,
     Then: ViewBuilder,
 {
     fn body(self, _env: &Environment) -> impl View {
@@ -162,7 +162,7 @@ where
 
 impl<Condition, Then> When<Condition, Then>
 where
-    Condition: IntoComputed<bool>,
+    Condition: IntoSignal<bool>,
     Then: ViewBuilder,
 {
     /// Adds another conditional branch.
@@ -180,7 +180,7 @@ where
     /// ```
     pub const fn or<C, V>(self, condition: C, then: V) -> WhenChain<Self, C, V>
     where
-        C: IntoComputed<bool>,
+        C: IntoSignal<bool>,
         V: ViewBuilder,
     {
         WhenChain {
@@ -198,7 +198,7 @@ where
     /// use waterui::prelude::*;
     /// use waterui::widget::condition::when;
     ///
-    /// let is_visible = Binding::new(true);
+    /// let is_visible = Binding::bool(true);
     /// when(is_visible, || "Visible").otherwise(|| "Hidden");
     /// ```
     pub const fn otherwise<V>(self, otherwise: V) -> WhenComplete<Self, V>
@@ -229,7 +229,7 @@ impl<Prev, Condition, Then> core::fmt::Debug for WhenChain<Prev, Condition, Then
 
 impl<Prev, Condition, Then> WhenChain<Prev, Condition, Then>
 where
-    Condition: IntoComputed<bool>,
+    Condition: IntoSignal<bool>,
     Then: ViewBuilder,
 {
     /// Adds another conditional branch.
@@ -248,7 +248,7 @@ where
     /// ```
     pub const fn or<C, V>(self, condition: C, then: V) -> WhenChain<Self, C, V>
     where
-        C: IntoComputed<bool>,
+        C: IntoSignal<bool>,
         V: ViewBuilder,
     {
         WhenChain {
@@ -320,7 +320,7 @@ fn static_bool<C: 'static>(condition: &C) -> Option<bool> {
 
 impl<C, T> EvalChain for When<C, T>
 where
-    C: IntoComputed<bool> + Clone,
+    C: IntoSignal<bool> + Clone,
     T: ViewBuilder,
 {
     type Output = T::Output;
@@ -350,7 +350,7 @@ where
 impl<Prev, C, T> EvalChain for WhenChain<Prev, C, T>
 where
     Prev: EvalChain + BranchCount,
-    C: IntoComputed<bool> + Clone,
+    C: IntoSignal<bool> + Clone,
     T: ViewBuilder,
 {
     type Output = OneOf2<Prev::Output, T::Output>;

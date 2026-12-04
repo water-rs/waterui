@@ -53,6 +53,15 @@ pub fn components_block_02() {
     let _ = { stack.padding_with(16.0) };
     let stack = vstack((text("a"), text("b")));
     let _ = { stack.padding_with(EdgeInsets::vertical(10.0).with_horizontal(16.0)) };
+    let stack = vstack((text("a"), text("b")));
+    let _ = { stack.padding_on(waterui::layout::EdgeSet::TOP, 8.0) };
+    let stack = vstack((text("a"), text("b")));
+    let _ = {
+        stack.padding_on(
+            waterui::layout::EdgeSet::LEADING | waterui::layout::EdgeSet::TOP,
+            12.0,
+        )
+    };
 }
 
 // ---------------------------------------------------------------------------
@@ -144,7 +153,7 @@ pub fn components_block_05() {
     };
 
     // Prose: every sizing shortcut on a view takes signals, and `.alignment(...)` takes tokens.
-    let height_signal = Binding::new(80.0_f32);
+    let height_signal = Binding::f32(80.0);
     let _ = Divider.height(height_signal.clone());
     let _ = Divider.width(120.0).max_height(height_signal);
     let _ = Divider.alignment(TopLeading);
@@ -179,7 +188,7 @@ pub fn components_block_06() {
     fn one_column() -> impl View {
         vstack((text("Top"), text("Bottom")))
     }
-    let size = binding(Size::zero());
+    let size = Binding::container(Size::zero());
     let adaptive = when(size.map(|s| s.width > 600.0), two_column)
         .otherwise(one_column)
         .max_width(f32::INFINITY)
@@ -367,7 +376,7 @@ pub fn components_block_12() {
     by_id.animate_to(50_000, Animation::default());
 
     let offset = ScrollController::<Point>::new(Point::zero());
-    let reported = Binding::new(Point::zero());
+    let reported = Binding::container(Point::zero());
     let view = scroll(content)
         .scroll_controller(&offset)
         .report_offset(&reported);
@@ -379,6 +388,37 @@ pub fn components_block_12() {
     );
 
     let _ = (list, feed, view, at_end, lifted);
+}
+
+// ---------------------------------------------------------------------------
+// components.md § "### Paging (`Pager`)"
+// ---------------------------------------------------------------------------
+pub fn components_pager_block() {
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        Welcome,
+        Sync,
+        Done,
+    }
+
+    let records = BindingList::from(vec![Record {
+        id: 1,
+        title: Str::from("One"),
+    }]);
+
+    let step = binding(Step::Welcome);
+    let _onboarding = Pager::new(
+        &step,
+        (
+            text("Welcome").tag(Step::Welcome),
+            text("Sync").tag(Step::Sync),
+            text("Done").tag(Step::Done),
+        ),
+    );
+
+    let selected_card = binding(1_u64);
+    let _carousel =
+        Pager::for_each(&selected_card, records, |r| text(r.title)).hide_page_indicator();
 }
 
 // ---------------------------------------------------------------------------
@@ -394,7 +434,7 @@ pub fn components_block_13() {
             Divider,
         ))
     }
-    let level = Binding::new(1.0_f64);
+    let level = Binding::f64(1.0);
 
     let _ = {
         // exists on every labeled control
@@ -416,18 +456,18 @@ pub fn components_block_13() {
 // ---------------------------------------------------------------------------
 pub fn components_block_14() {
     fn handler() {}
-    let value = Binding::new(0_i32);
-    let edit_label = Binding::new(Str::from("Edit"));
-    let enabled = Binding::new(true);
-    let level = Binding::new(0.5_f64);
-    let count = Binding::new(1_i32);
-    let address = Binding::new(Str::from(""));
-    let query = Binding::new(Str::from(""));
-    let name = Binding::new(Str::from(""));
-    let notes = Binding::new(Str::from(""));
-    let code = Binding::new(Str::from(""));
-    let note = Binding::new(Str::from(""));
-    let saving = Binding::new(false);
+    let value = Binding::i32(0);
+    let edit_label = Binding::container(Str::from("Edit"));
+    let enabled = Binding::bool(true);
+    let level = Binding::f64(0.5);
+    let count = Binding::i32(1);
+    let address = Binding::container(Str::from(""));
+    let query = Binding::container(Str::from(""));
+    let name = Binding::container(Str::from(""));
+    let notes = Binding::container(Str::from(""));
+    let code = Binding::container(Str::from(""));
+    let note = Binding::container(Str::from(""));
+    let saving = Binding::bool(false);
     let fraction = 0.5_f64;
 
     let _ = {
@@ -468,9 +508,9 @@ pub fn components_block_14() {
         Toggle::new("Wi-Fi", &enabled).style(ToggleStyle::Switch)
     };
     let _ = {
-        let all = Binding::new(false);
-        let some_selected = Binding::new(true);
-        // impl IntoComputed<bool>; dash indicator + mixed a11y, tap sets true
+        let all = Binding::bool(false);
+        let some_selected = Binding::bool(true);
+        // impl IntoSignal<bool>; dash indicator + mixed a11y, tap sets true
         toggle("Select all", &all).checkbox().mixed(some_selected)
     };
     let _ = {
@@ -524,7 +564,7 @@ pub fn components_block_14() {
             .keyboard(KeyboardType::Number)
             .content_type(ContentType::OneTimeCode)
     };
-    let price = Binding::new(Str::from(""));
+    let price = Binding::container(Str::from(""));
     let _ = {
         field("Name", &name)
             .autocapitalization(Capitalization::Words)
@@ -541,7 +581,7 @@ pub fn components_block_14() {
         }),))
     };
     let _ = {
-        progress(fraction) // impl IntoComputed<f64>
+        progress(fraction) // impl IntoSignal<f64>
     };
     let _ = {
         progress(fraction).label("Downloading") // its label is a modifier — the one exception
@@ -581,12 +621,12 @@ pub fn components_button_style_shorthands() {
     let _ = LabelDisplayMode::IconOnly;
     let _ = LabelDisplayMode::Hidden;
 
-    let enabled = Binding::new(true);
+    let enabled = Binding::bool(true);
     let _ = Toggle::new("a", &enabled).switch();
     let _ = Toggle::new("a", &enabled).checkbox();
 
-    let text_value = Binding::new(Str::from(""));
-    let styled_value = Binding::new(StyledStr::default());
+    let text_value = Binding::container(Str::from(""));
+    let styled_value = Binding::container(StyledStr::default());
     let _ = TextField::new("a", &text_value).line_limit(NonZeroUsize::new(3));
     let _ = TextField::new("a", &text_value).line_limit(None::<NonZeroUsize>);
     let _ = TextField::new("a", &styled_value);
@@ -596,7 +636,7 @@ pub fn components_button_style_shorthands() {
 // components.md § "### Custom button and toggle styles"
 // ---------------------------------------------------------------------------
 pub fn components_custom_control_styles() {
-    let enabled = Binding::new(true);
+    let enabled = Binding::bool(true);
 
     use waterui::gesture::TapGesture;
     use waterui::theme::color::{Accent, Error, SurfaceVariant};
@@ -686,8 +726,8 @@ pub fn components_block_15() {
         text("row")
     }
     let message = Str::from("body");
-    let sender = Binding::new(Str::from("Ada"));
-    let subject = Binding::new(Str::from("Hello"));
+    let sender = Binding::container(Str::from("Ada"));
+    let subject = Binding::container(Str::from("Hello"));
 
     use waterui::component::label::label; // also in the prelude
     use waterui_icons_material_icon as mdi; // icons come from an icon-set crate (styling.md)
@@ -720,7 +760,7 @@ pub fn components_block_15() {
 // ---------------------------------------------------------------------------
 pub fn components_block_16() -> impl View {
     fn nested_handler() {}
-    let selected = Binding::new(String::new());
+    let selected = Binding::container(String::new());
 
     Menu::new(
         "Choose an Option",
@@ -741,9 +781,9 @@ pub fn components_block_16() -> impl View {
 pub fn components_block_17() {
     fn copy_handler() {}
     fn delete_handler() {}
-    let clipboard = Binding::new(Str::from(""));
-    let nothing_selected = Binding::new(true);
-    let checked = Binding::new(false);
+    let clipboard = Binding::container(Str::from(""));
+    let nothing_selected = Binding::bool(true);
+    let checked = Binding::bool(false);
 
     let _ = {
         "Copy"
@@ -809,7 +849,7 @@ pub fn components_block_18(env: Environment) -> App<impl Windows, impl AppMenuBa
 pub fn components_block_19() -> impl View {
     fn copy_handler() {}
     fn paste_handler() {}
-    let clipboard = Binding::new(Str::from(""));
+    let clipboard = Binding::container(Str::from(""));
 
     text("Long press me").padding().context_menu((
         "Copy".action(copy_handler).state(&clipboard),
@@ -836,8 +876,8 @@ pub fn components_block_20() -> impl View {
 // Listing: three text constructors.
 // ---------------------------------------------------------------------------
 pub fn components_block_21() {
-    let value = Binding::new(1_i32);
-    let count = Binding::new(2_i32);
+    let value = Binding::i32(1);
+    let count = Binding::i32(2);
 
     let _ = { text("Static string") };
     let _ = { text!("Reactive {value}") };
@@ -871,16 +911,17 @@ pub fn components_block_22() {
     let _ = { text("t").strikethrough(true) };
     let _ = { text("t").color(color) };
 
-    // The other font slots named in the prose.
+    // The other font slots and subtree `ViewExt::font` named in the prose.
     let _ = text("t").font(font::Title);
     let _ = text("t").font(font::Headline);
     let _ = text("t").font(font::Subheadline);
     let _ = text("t").font(font::Body);
     let _ = text("t").font(font::Footnote);
+    let _ = vstack((text("a"), text("b"))).font(font::Caption);
 
-    // `.line_limit(impl IntoComputed<Option<NonZeroUsize>>)` named in the prose.
+    // `.line_limit(impl IntoSignal<Option<NonZeroUsize>>)` named in the prose.
     use core::num::NonZeroUsize;
-    let expanded = Binding::new(false);
+    let expanded = Binding::bool(false);
     let _ = text("t").line_limit(NonZeroUsize::new(2));
     let _ = text("t").line_limit(expanded.select(None, NonZeroUsize::new(2)));
 
@@ -890,7 +931,7 @@ pub fn components_block_22() {
     let _ = text("t").background_color(Color::srgb_hex("#3B82F6"));
 
     // Prose (not counted): `Text::selectable`, `ViewExt::text_selectable`, and `TextSelectable`.
-    let selectable = Binding::new(true);
+    let selectable = Binding::bool(true);
     let _ = text("err_42").selectable(true);
     let _ = text("err_42").selectable(selectable.clone());
     let _ = vstack((text("err_42"), text("skip").selectable(false))).text_selectable(true);
@@ -908,7 +949,7 @@ pub fn components_block_22() {
 // components.md § "## Text" — rust block 23/39
 // ---------------------------------------------------------------------------
 pub fn components_block_23() -> impl View {
-    let family: Binding<Option<Str>> = Binding::new(None); // e.g. a user setting
+    let family: Binding<Option<Str>> = Binding::container(None); // e.g. a user setting
     text("~/src").font(font::Font::from(font::Body).family(family.clone()))
 }
 
@@ -918,8 +959,8 @@ pub fn components_block_23() -> impl View {
 // data; `copied` for the caller's own state.
 // ---------------------------------------------------------------------------
 pub fn components_block_24(token: &'static str, fence_text: &'static str) {
-    let copied = Binding::new(false);
-    let source = Binding::new(Str::from("fn main() {}"));
+    let copied = Binding::bool(false);
+    let source = Binding::container(Str::from("fn main() {}"));
 
     use waterui::prelude::highlight::Language;
     use waterui::widget::{Code, code};
@@ -972,7 +1013,7 @@ pub fn components_block_25() {
 pub fn components_block_26() -> impl View {
     use core::time::Duration;
 
-    let markdown = Binding::new(Str::from("# Streaming"));
+    let markdown = Binding::container(Str::from("# Streaming"));
 
     use waterui::prelude::flow_markdown::FlowMarkdownConfig;
 
@@ -1032,7 +1073,7 @@ pub mod components_block_27 {
     #[state]
     #[derive(Clone)]
     pub struct AppState {
-        pub rows: StateList<Record>,
+        pub rows: BindingList<Record>,
     }
 
     use waterui::component::list::{ListDelete, ListMove}; // NOT in the prelude
@@ -1046,13 +1087,22 @@ pub mod components_block_27 {
         title: Str,
     }
 
+    #[derive(Clone, Identifiable, Project)]
+    pub struct Todo {
+        #[id]
+        id: u64,
+        title: Str,
+        done: bool,
+    }
+
     fn record_card(r: Record) -> Text {
         text(r.title)
     }
 
     pub fn body() {
-        let records = StateList::<Record>::new();
-        let is_editing = Binding::new(false);
+        let records = BindingList::<Record>::new();
+        let todos = BindingList::<Todo>::new();
+        let is_editing = Binding::bool(false);
         let controller = ScrollController::<u64>::new(0);
 
         // `ForEach` is a `Views` collection, not a `View`: a container consumes it.
@@ -1064,18 +1114,22 @@ pub mod components_block_27 {
 
         let _ = {
             List::for_each(records.clone(), |r| text(r.title))
-                .editing(is_editing.clone()) // impl IntoComputed<bool>
+                .editing(is_editing.clone()) // impl IntoSignal<bool>
                 .on_delete(|ListDelete(id): ListDelete<u64>, mut s: AppState| {
-                    if let Some(i) = s.rows.snapshot().iter().position(|r| r.id == id) {
+                    if let Some(i) = s.rows.position(&id) {
                         let _ = s.rows.remove(i);
                     }
                 })
                 .on_move(|ListMove(m): ListMove<u64>, mut s: AppState| {
-                    let moved = s.rows.remove(m.from());
-                    s.rows.insert(m.to(), moved);
+                    s.rows.move_item(m.from(), m.to());
                 })
                 .scroll_controller(&controller)
         };
+
+        let _ = List::for_each(todos.bindings(), |todo: Binding<Todo>| {
+            let t = todo.project();
+            toggle(text!("{title}", title = t.title), &t.done)
+        });
 
         // Prose: spaced / eager stacks and `List::new` over pre-built rows.
         let _ = scroll(VStack::for_each(records.clone(), record_card).spacing(8.0));
@@ -1091,7 +1145,7 @@ pub mod components_block_27 {
 pub fn components_block_28() {
     use core::time::Duration;
 
-    let rows = StateList::<Record>::new();
+    let rows = BindingList::<Record>::new();
 
     use waterui::PropertyTransition; // NOT in the prelude
     use waterui::layout::stack::VStack;
@@ -1130,7 +1184,7 @@ pub fn components_block_29() -> impl View {
 // the `Row` modifiers. Not counted as a rust block. Glue: `today` stands for
 // the prose's reactive collection.
 // ---------------------------------------------------------------------------
-pub fn components_reactive_section_prose(today: StateList<Record>) -> impl View {
+pub fn components_reactive_section_prose(today: BindingList<Record>) -> impl View {
     use waterui::component::list::row;
     use waterui::views::ForEach;
 
@@ -1149,7 +1203,7 @@ pub fn components_reactive_section_prose(today: StateList<Record>) -> impl View 
 // components.md § "## Lists and collections" (prose): the list row modifiers
 // and `list_min_row_height`. Not counted as a rust block.
 // ---------------------------------------------------------------------------
-pub fn components_list_item_prose(records: StateList<Record>) {
+pub fn components_list_item_prose(records: BindingList<Record>) {
     use waterui::component::list::row;
     use waterui::layout::padding::EdgeInsets;
     use waterui::views::ForEach;
@@ -1160,10 +1214,10 @@ pub fn components_list_item_prose(records: StateList<Record>) {
         Archive,
     }
 
-    let signal = Binding::new(true);
-    let selection = Binding::new(None::<Mailbox>);
-    let multi = Binding::new(alloc::collections::BTreeSet::<Mailbox>::new());
-    let record_selection = Binding::new(None::<u64>);
+    let signal = Binding::bool(true);
+    let selection = Binding::container(None::<Mailbox>);
+    let multi = Binding::container(alloc::collections::BTreeSet::<Mailbox>::new());
+    let record_selection = Binding::container(None::<u64>);
 
     let _ = text("a").list_row_deletable(signal.clone());
     let _ = text("a").list_row_insets(EdgeInsets::all(4.0));
@@ -1186,7 +1240,7 @@ pub fn components_list_item_prose(records: StateList<Record>) {
         row("Storage", "3 GB"), // untagged: not selectable
     ))
     .multi_selection(&multi);
-    let records_open = Binding::new(true);
+    let records_open = Binding::bool(true);
     let _ = List::content(
         Section::new("Records")
             .expanded(&records_open)
@@ -1206,10 +1260,15 @@ pub mod components_block_30 {
 
     #[form]
     struct Settings {
-        /// Doc comments become field labels. Text fields bind `Str` or `String`.
+        #[form(label = "Display Name", prompt = "Enter your name")]
         display_name: Str,
+        #[form(secure, prompt = "API token")]
+        api_token: Str,
+        #[form(range = 0.0..=1.0, step = 0.05)]
         volume: f64,
         notifications: bool,
+        #[form(skip)]
+        revision: u64,
     }
 
     pub fn body() {
@@ -1228,7 +1287,7 @@ pub mod components_block_30 {
 // components.md § "## Forms and pickers" — rust block 31/39
 // ---------------------------------------------------------------------------
 pub fn components_block_31() -> impl View {
-    let name = Binding::new(Str::from(""));
+    let name = Binding::container(Str::from(""));
 
     use waterui::form::valid::{Plain, Required, ValidatableView};
 
@@ -1243,7 +1302,7 @@ pub fn components_form_validation_prose() {
     use waterui::form::secure::{ContentType, Secure, SubmitLabel};
     use waterui::form::valid::{Required, Validator};
 
-    let password = Binding::new(Secure::default());
+    let password = Binding::container(Secure::default());
     let _ = secure("Password", &password)
         .prompt("At least 12 characters")
         .content_type(ContentType::NewPassword)
@@ -1347,7 +1406,7 @@ pub fn components_block_33() {
     let _ = {
         Calendar::new("Trip Date", &date) // month owned by config; `.visible_month(&shown)` optional
             .range(start..=end)
-            .decorated(marked_days.clone()) // impl IntoComputed<BTreeSet<Date>> — passive dots
+            .decorated(marked_days.clone()) // impl IntoSignal<BTreeSet<Date>> — passive dots
     };
 
     let _ = {
@@ -1418,7 +1477,7 @@ pub fn components_block_34() {
 pub fn components_snackbar_prose() {
     use waterui::snackbar::{Snackbar, SnackbarDismissReason, SnackbarManager, SnackbarPosition};
 
-    let value = Binding::new(0_i32);
+    let value = Binding::i32(0);
 
     let _ = SnackbarPosition::TopCenter;
     let _ = SnackbarPosition::BottomLeading;
@@ -1500,7 +1559,7 @@ pub fn components_block_36() {
 pub fn components_overlay_extras_prose() {
     use waterui::widget::Disclosure;
 
-    let open = Binding::new(false);
+    let open = Binding::bool(false);
 
     let _ = card(text("c")).style(CardStyle::Outlined);
     let _ = card(text("c")).style(CardStyle::Elevated);
@@ -1540,8 +1599,8 @@ pub fn components_block_37(photo_url: waterui::Url) {
     enum Field {
         Email,
     }
-    let email = Binding::new(Str::from(""));
-    let focus = Binding::new(None::<Field>);
+    let email = Binding::container(Str::from(""));
+    let focus = Binding::container(None::<Field>);
 
     let _ = {
         text("Inbox").badge(3_u32) // 0 hides; BadgeValue::{Hidden, Dot, Count(u32), Text(Text)}; badge::Badge::new(v, view).color(..)
@@ -1593,12 +1652,12 @@ pub fn components_table_prose() {
         Name,
     }
 
-    let people = StateList::from(vec![Person {
+    let people = BindingList::from(vec![Person {
         id: 1,
         name: "Ada".into(),
     }]);
-    let sel = Binding::new(Some(1_u64));
-    let order = Binding::new(Some(TableSort::new(Sort::Name, SortDirection::Ascending)));
+    let sel = Binding::container(Some(1_u64));
+    let order = Binding::container(Some(TableSort::new(Sort::Name, SortDirection::Ascending)));
 
     let _ = Table::new(
         people.clone(),
@@ -1618,7 +1677,7 @@ pub fn components_table_prose() {
 // Method-fragment listing applied to fresh receivers.
 // ---------------------------------------------------------------------------
 pub fn components_block_38() {
-    let active = Binding::new(true);
+    let active = Binding::bool(true);
     let archive = || {};
     let increment = || {};
     let decrement = || {};
@@ -1732,4 +1791,19 @@ pub fn components_block_40() {
             .label("Filter options")
             .on_dismiss(|| {}),
         );
+}
+
+// ---------------------------------------------------------------------------
+// Block — `ResizableSplit` draggable split container
+// ---------------------------------------------------------------------------
+pub fn components_resizable_split_block() {
+    let split = binding(0.35_f32);
+    let _ = ResizableSplit::horizontal(
+        &split,
+        (
+            SplitPane::new(text("Sidebar")).min_size(160.0),
+            SplitPane::new(text("Editor")).min_size(240.0),
+        ),
+    )
+    .divider_style(SplitDividerStyle::Thin);
 }

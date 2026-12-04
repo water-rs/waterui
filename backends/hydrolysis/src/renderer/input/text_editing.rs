@@ -1209,7 +1209,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         };
         self.text_editing.text_caret_fade_started_at = Some(now);
         self.text_editing.text_caret_next_frame_at = Some(
-            now.checked_add(motion.frame_interval)
+            now.checked_add(motion.frame_interval())
                 .expect("hydrolysis text caret frame timestamp overflow"),
         );
     }
@@ -1330,7 +1330,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         }
         while now >= next {
             next = next
-                .checked_add(motion.frame_interval)
+                .checked_add(motion.frame_interval())
                 .expect("hydrolysis text caret frame timestamp overflow");
         }
         self.text_editing.text_caret_next_frame_at = Some(next);
@@ -1344,7 +1344,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         let motion = self.text_caret_motion();
         let started = self.text_editing.text_caret_fade_started_at.unwrap_or(now);
         let elapsed = now.saturating_duration_since(started);
-        let cycle_secs = motion.fade_cycle_duration.as_secs_f32();
+        let cycle_secs = motion.fade_cycle_duration().as_secs_f32();
         if cycle_secs <= 0.0 {
             contract_violation!(
                 "hydrolysis text caret fade cycle duration must be > 0; the caret does not blink"
@@ -1353,7 +1353,7 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         }
         let phase = (elapsed.as_secs_f32() / cycle_secs).fract();
         let wave = f32::midpoint((core::f32::consts::TAU * phase).cos(), 1.0);
-        (1.0 - motion.min_opacity).mul_add(wave, motion.min_opacity)
+        (1.0 - motion.min_opacity()).mul_add(wave, motion.min_opacity())
     }
 
     /// Move focus to this frame's text input at `focused`, or clear it with
@@ -2381,7 +2381,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
             });
         }
         let menu_group = PopupMenuStateGroup::new();
-        let dismiss_state = nami::Binding::new(WindowState::Normal);
+        let dismiss_state = nami::Binding::container(WindowState::Normal);
         menu_group.push(dismiss_state.clone());
         self.text_editing.active_text_context_menu = Some(ActiveTextContextMenu::Overlay {
             target: target_key,
@@ -2789,7 +2789,7 @@ mod tests {
 
     fn text_field_model(value: &str, line_limit: Option<usize>) -> TextInputModel {
         TextInputModel::TextField {
-            value: Binding::new(StyledStr::plain(value.to_owned())),
+            value: Binding::container(StyledStr::plain(value.to_owned())),
             line_limit,
             on_submit: None,
             selection_menu: empty_selection_menu(),
@@ -2801,7 +2801,7 @@ mod tests {
         let mut secure = FormSecure::default();
         secure.set(value.to_owned());
         TextInputModel::SecureField {
-            value: Binding::new(secure),
+            value: Binding::container(secure),
             on_submit: None,
             input: TextInputOptions::password_default(),
         }

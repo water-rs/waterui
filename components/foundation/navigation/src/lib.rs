@@ -30,10 +30,10 @@ use core::{
     marker::PhantomData,
 };
 
-use nami::{Binding, Computed, Signal as _, SignalExt as _, signal::IntoComputed, zip::zip};
+use nami::{Binding, Computed, Signal as _, SignalExt as _, zip::zip};
 #[cfg(feature = "serde")]
 use serde::{Serialize, de::DeserializeOwned};
-use waterui_controls::{Button, ButtonStyle, IconSlot, IntoLabel, LabelKind, button};
+use waterui_controls::{Button, ButtonStyle, IconSlot, IntoLabel, Label, LabelKind, button};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::handler::{BoxedAction, Handler, ReportExtraction, boxed_action};
 use waterui_core::metadata::MetadataKey;
@@ -1196,7 +1196,7 @@ impl<C, Kind> NavigationToolbarItem<C, Kind> {
     ///
     /// Chaining `.disabled(...)` combines with any previous disabled signal on
     /// this item by logical OR.
-    pub fn disabled(mut self, disabled: impl IntoComputed<bool>) -> Self {
+    pub fn disabled(mut self, disabled: impl IntoSignal<bool>) -> Self {
         let disabled = disabled.into_computed();
         self.disabled = Some(match self.disabled {
             Some(existing) => zip(existing, disabled)
@@ -1213,7 +1213,7 @@ impl<C, Kind> NavigationToolbarItem<C, Kind> {
     /// Hidden items are excluded from bar layout, interaction, and
     /// accessibility. Chaining `.visible(...)` combines with any previous
     /// visibility signal on this item by logical AND.
-    pub fn visible(mut self, visible: impl IntoComputed<bool>) -> Self {
+    pub fn visible(mut self, visible: impl IntoSignal<bool>) -> Self {
         let visible = visible.into_computed();
         self.visible = Some(match self.visible {
             Some(existing) => zip(existing, visible)
@@ -1249,7 +1249,7 @@ impl NavigationToolbarItem<(), CustomToolbarItem> {
     /// The label's name and icon stay typed until the backend lowers the
     /// destination into its child slot, so every backend can draw the item
     /// the way its own chrome does without `AnyView` erasure.
-    pub fn action<I: IntoLabel, Args: 'static>(
+    pub fn action<M, I: IntoLabel<M>, Args: 'static>(
         placement: NavigationToolbarPlacement,
         label: I,
         handler: impl Handler<Args>,
@@ -1860,21 +1860,21 @@ impl BarColor {
 #[must_use]
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct NavigationLink<Label, Content> {
-    /// The label view displayed for this link
-    label: Label,
-    /// A function that creates the destination view when the link is activated
+pub struct NavigationLink<L, Content> {
+    /// The label displayed for this link.
+    label: Label<L>,
+    /// A function that creates the destination view when the link is activated.
     content: Content,
 }
 
-impl<Label, Content> NavigationLink<Label, Content> {
-    /// The label view displayed for this link
+impl<L, Content> NavigationLink<L, Content> {
+    /// The label displayed for this link.
     #[must_use]
-    pub const fn label(&self) -> &Label {
+    pub const fn label(&self) -> &Label<L> {
         &self.label
     }
 
-    /// A function that creates the destination view when the link is activated
+    /// A function that creates the destination view when the link is activated.
     #[must_use]
     pub const fn content(&self) -> &Content {
         &self.content
@@ -1885,17 +1885,17 @@ impl<Label, Content> NavigationLink<Label, Content> {
 #[must_use]
 #[derive(Debug)]
 #[non_exhaustive]
-pub struct NavigationValueLink<Label, T> {
-    /// The label view displayed for this link.
-    label: Label,
+pub struct NavigationValueLink<L, T> {
+    /// The label displayed for this link.
+    label: Label<L>,
     /// The route value pushed when the link is activated.
     value: T,
 }
 
-impl<Label, T> NavigationValueLink<Label, T> {
-    /// The label view displayed for this link.
+impl<L, T> NavigationValueLink<L, T> {
+    /// The label displayed for this link.
     #[must_use]
-    pub const fn label(&self) -> &Label {
+    pub const fn label(&self) -> &Label<L> {
         &self.label
     }
 
@@ -1906,9 +1906,9 @@ impl<Label, T> NavigationValueLink<Label, T> {
     }
 }
 
-impl<Label, Content, V, Tb> NavigationLink<Label, Content>
+impl<L, Content, V, Tb> NavigationLink<L, Content>
 where
-    Label: IntoLabel + 'static,
+    L: LabelKind,
     Content: ViewBuilder<Output = NavigationView<V, Tb>>,
     V: View,
     Tb: NavigationToolbarItems,
@@ -1917,21 +1917,26 @@ where
     ///
     /// # Arguments
     ///
-    /// * `label` - The label view to display for the link
+    /// * `label` - The label to display for the link
     /// * `content` - A function that creates the destination view
-    pub const fn new(label: Label, content: Content) -> Self {
-        Self { label, content }
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, content: Content) -> Self {
+        Self {
+            label: label.into_label(),
+            content,
+        }
     }
 }
 
 impl NavigationLink<(), ()> {
     /// Creates a typed value link for a path-backed navigation stack.
-    pub const fn value<Label, T>(label: Label, value: T) -> NavigationValueLink<Label, T>
+    pub fn value<M, I: IntoLabel<M>, T>(label: I, value: T) -> NavigationValueLink<I::Kind, T>
     where
-        Label: View,
         T: 'static + Clone,
     {
-        NavigationValueLink { label, value }
+        NavigationValueLink {
+            label: label.into_label(),
+            value,
+        }
     }
 }
 
@@ -2418,9 +2423,9 @@ where
     }
 }
 
-impl<Label, Content, V, Tb> View for NavigationLink<Label, Content>
+impl<L, Content, V, Tb> View for NavigationLink<L, Content>
 where
-    Label: IntoLabel + 'static,
+    L: LabelKind,
     Content: ViewBuilder<Output = NavigationView<V, Tb>>,
     V: View,
     Tb: NavigationToolbarItems,
@@ -2438,15 +2443,15 @@ where
     }
 }
 
-impl<Label, Content, V, Tb> NavigationLink<Label, Content>
+impl<L, Content, V, Tb> NavigationLink<L, Content>
 where
-    Label: IntoLabel + 'static,
+    L: LabelKind,
     Content: ViewBuilder<Output = NavigationView<V, Tb>>,
     V: View,
     Tb: NavigationToolbarItems,
 {
     /// The link as a button pushing its destination built in the slot `S`.
-    fn link<S: ChildSlot>(self, env: &Environment) -> impl View + use<Label, Content, V, Tb, S> {
+    fn link<S: ChildSlot>(self, env: &Environment) -> impl View + use<L, Content, V, Tb, S> {
         debug_assert!(
             env.get::<State<NavigationController>>().is_some(),
             "NavigationLink used outside of a navigation context"
@@ -2472,9 +2477,9 @@ where
     }
 }
 
-impl<Label, T> View for NavigationValueLink<Label, T>
+impl<L, T> View for NavigationValueLink<L, T>
 where
-    Label: IntoLabel + 'static,
+    L: LabelKind,
     T: 'static + Clone + PartialEq,
 {
     fn body(self, env: &waterui_core::Environment) -> impl View {
@@ -2646,7 +2651,7 @@ impl<C, T> NavigationView<C, T> {
     }
 
     /// Controls native navigation bar visibility (`true` means visible).
-    pub fn navigation_bar_visibility(mut self, visible: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn navigation_bar_visibility(mut self, visible: impl IntoSignal<bool>) -> Self {
         self.bar.hidden = visible.into_signal().map(|visible| !visible).computed();
         self
     }
@@ -2719,13 +2724,13 @@ impl<C, T> NavigationView<C, T> {
     ///
     /// Without this modifier, each backend uses the surrounding `Surface`
     /// theme token and its native material treatment.
-    pub fn navigation_bar_color(mut self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn navigation_bar_color(mut self, color: impl IntoSignal<Color>) -> Self {
         self.bar.color = Some(BarColor::Unresolved(color.into_signal().computed()));
         self
     }
 
     /// Controls whether user and system initiated pop may begin.
-    pub fn navigation_pop_enabled(mut self, enabled: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn navigation_pop_enabled(mut self, enabled: impl IntoSignal<bool>) -> Self {
         self.state.pop_enabled = enabled.into_signal().computed();
         self
     }
@@ -3299,7 +3304,10 @@ mod tests {
             .expect("pushed navigation view should be recorded");
         let metadata = nav_view
             .content
-            .downcast::<Metadata<Environment, NavigationValueLink<&'static str, TestRoute>>>()
+            .downcast::<Metadata<
+                Environment,
+                NavigationValueLink<waterui_controls::TitleLabel, TestRoute>,
+            >>()
             .expect("pushed content should carry retained navigation environment");
 
         assert!(metadata.value.get::<BaseMarker>().is_some());

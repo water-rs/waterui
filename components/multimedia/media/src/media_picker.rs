@@ -15,8 +15,8 @@ use std::path::Path;
 
 use futures::stream::{self, StreamExt};
 use waterkit_dialog::{DialogError, LoadedMedia, MediaType, PhotoPicker as KitPhotoPicker};
-use waterui_controls::{IntoLabel, button};
-use waterui_core::reactive::{impl_constant, signal::IntoComputed};
+use waterui_controls::{IntoLabel, Label, LabelKind, button};
+use waterui_core::reactive::{impl_constant, signal::IntoSignal};
 use waterui_core::{Binding, Computed, Environment, Signal, Str, View, contract_violation};
 
 use crate::Media;
@@ -86,39 +86,33 @@ pub struct MultipleSelection {
 /// [`Media`] selection directly, and reports progress or errors through an
 /// optional [`PickerStatus`] binding.
 #[derive(Debug)]
-pub struct MediaPicker<Label, Mode = SingleSelection> {
+pub struct MediaPicker<L, Mode = SingleSelection> {
     mode: Mode,
     filter: Computed<MediaFilter>,
     status: Option<Binding<PickerStatus>>,
-    label: Label,
+    label: Label<L>,
 }
 
-impl<Label> MediaPicker<Label, SingleSelection>
-where
-    Label: IntoLabel + 'static,
-{
+impl<L> MediaPicker<L, SingleSelection> {
     /// Creates a single-selection `MediaPicker` with the given label and
     /// [`Media`] binding.
     ///
     /// Pre-populating `selection` seeds the initial selection; cancelling or
     /// failing a later pick leaves the existing selection intact.
     #[must_use]
-    pub fn new(label: Label, selection: &Binding<Option<Media>>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, selection: &Binding<Option<Media>>) -> Self {
         Self {
             mode: SingleSelection {
                 selection: selection.clone(),
             },
             filter: MediaFilter::Image.into_computed(),
             status: None,
-            label,
+            label: label.into_label(),
         }
     }
 }
 
-impl<Label> MediaPicker<Label, MultipleSelection>
-where
-    Label: IntoLabel + 'static,
-{
+impl<L> MediaPicker<L, MultipleSelection> {
     /// Creates a multi-selection `MediaPicker` with the given label and
     /// `Vec<Media>` binding.
     ///
@@ -126,7 +120,10 @@ where
     /// allows, and [`.status(&status)`](Self::status) to observe loading and
     /// failure states.
     #[must_use]
-    pub fn multiple(label: Label, selection: &Binding<Vec<Media>>) -> Self {
+    pub fn multiple<M, I: IntoLabel<M, Kind = L>>(
+        label: I,
+        selection: &Binding<Vec<Media>>,
+    ) -> Self {
         Self {
             mode: MultipleSelection {
                 selection: selection.clone(),
@@ -134,7 +131,7 @@ where
             },
             filter: MediaFilter::Image.into_computed(),
             status: None,
-            label,
+            label: label.into_label(),
         }
     }
 
@@ -157,13 +154,10 @@ where
     }
 }
 
-impl<Label, Mode> MediaPicker<Label, Mode>
-where
-    Label: IntoLabel + 'static,
-{
+impl<L, Mode> MediaPicker<L, Mode> {
     /// Sets the media filter for this picker.
     #[must_use]
-    pub fn filter(mut self, filter: impl IntoComputed<MediaFilter>) -> Self {
+    pub fn filter(mut self, filter: impl IntoSignal<MediaFilter>) -> Self {
         self.filter = filter.into_computed();
         self
     }
@@ -178,15 +172,15 @@ where
 
     /// Replaces the label shown on the picker button.
     #[must_use]
-    pub fn label<NewLabel: IntoLabel + 'static>(
+    pub fn label<M, NewLabel: IntoLabel<M>>(
         self,
         label: NewLabel,
-    ) -> MediaPicker<NewLabel, Mode> {
+    ) -> MediaPicker<NewLabel::Kind, Mode> {
         MediaPicker {
             mode: self.mode,
             filter: self.filter,
             status: self.status,
-            label,
+            label: label.into_label(),
         }
     }
 }
@@ -244,9 +238,9 @@ impl SelectionMode for MultipleSelection {
     }
 }
 
-impl<Label, Mode> View for MediaPicker<Label, Mode>
+impl<L, Mode> View for MediaPicker<L, Mode>
 where
-    Label: IntoLabel + 'static,
+    L: LabelKind,
     Mode: SelectionMode,
 {
     fn body(self, _env: &Environment) -> impl View {
@@ -438,8 +432,8 @@ mod tests {
     #[test]
     fn seeded_single_selection_survives_cancel_and_failure() {
         let seeded = Media::Image(Url::from_file_path_str("/tmp/avatar.png"));
-        let selection = Binding::new(Some(seeded.clone()));
-        let status = Binding::new(PickerStatus::Idle);
+        let selection = Binding::container(Some(seeded.clone()));
+        let status = Binding::container(PickerStatus::Idle);
         let _picker = MediaPicker::new("Avatar", &selection).status(&status);
 
         // Cancel preserves the seeded selection and returns to Idle.
@@ -467,8 +461,8 @@ mod tests {
 
     #[test]
     fn multiple_selection_populates_vec_and_respects_limit() {
-        let photos = Binding::new(Vec::<Media>::new());
-        let status = Binding::new(PickerStatus::Idle);
+        let photos = Binding::container(Vec::<Media>::new());
+        let status = Binding::container(PickerStatus::Idle);
         let picker = MediaPicker::multiple("Photos", &photos)
             .limit(10)
             .status(&status);
@@ -495,8 +489,8 @@ mod tests {
     #[test]
     fn multiple_selection_reports_failure_status() {
         let existing = vec![Media::Image(Url::from_file_path_str("/tmp/seed.png"))];
-        let photos = Binding::new(existing.clone());
-        let status = Binding::new(PickerStatus::Idle);
+        let photos = Binding::container(existing.clone());
+        let status = Binding::container(PickerStatus::Idle);
 
         block_on(execute_multiple_pick(&photos, Some(&status), || async {
             Err(DialogError::Unsupported(

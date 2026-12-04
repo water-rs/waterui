@@ -12,10 +12,6 @@ use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 use nami::Binding;
 
-#[path = "support/visual.rs"]
-mod visual;
-use visual::crop;
-
 split_fn! {
 fn engine_and_font() -> (Engine<Gpu>, cherenkov::Font) {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default())).expect("GPU engine");
@@ -55,7 +51,7 @@ fn surface_with(
     let surface = wait!(engine
         .surface(Offscreen::new((96, 72), OffscreenFormat::LinearF16), || {}))
         .expect("surface");
-    let value = Binding::new(run);
+    let value = Binding::container(run);
     let content = surface.record(|c| {
         c.glyphs(value.clone(), WorkingColor::WHITE);
     });
@@ -68,8 +64,7 @@ fn surface_with(
 
 split_fn! {
 fn pixels(surface: &cherenkov::Surface<Gpu>) -> F32Image {
-    let readback = wait!(surface.readback()).expect("pixels");
-    crop(&readback, 0..readback.width as usize, 0..readback.height as usize)
+    F32Image::from(wait!(surface.readback()).expect("pixels"))
 }
 }
 

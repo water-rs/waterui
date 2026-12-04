@@ -186,8 +186,8 @@ pub fn navigation_extractor_spellings_prose() {
         text("row")
     }
     let message = Str::from("body");
-    let sender = Binding::new(Str::from("Ada"));
-    let subject = Binding::new(Str::from("Hi"));
+    let sender = Binding::container(Str::from("Ada"));
+    let subject = Binding::container(Str::from("Hi"));
 
     let _ = |State(navigator): State<Navigator<MailRoute>>| navigator.push(MailRoute::Compose);
     let _ = NavigationLink::value(
@@ -276,7 +276,7 @@ pub fn navigation_block_06() -> impl View {
     }
     let mail = Mail;
     let id = 7_u64;
-    let subject = Binding::new(Str::from("Re: hello"));
+    let subject = Binding::container(Str::from("Re: hello"));
 
     message_body(mail.clone(), id)
         .navigation_title(text!("{subject}"))
@@ -291,11 +291,11 @@ pub fn navigation_block_06() -> impl View {
 // ---------------------------------------------------------------------------
 pub fn navigation_block_07() -> NavigationView<impl View> {
     fn message_list_page(mail: Mail) -> NavigationView<impl View> {
-        let query = Binding::new(Str::from(""));
-        let can_leave = Binding::new(true);
-        let unread = Binding::new(2_i32);
+        let query = Binding::container(Str::from(""));
+        let can_leave = Binding::bool(true);
+        let unread = Binding::i32(2);
 
-        let searching = Binding::new(false);
+        let searching = Binding::bool(false);
 
         message_list(mail)
             .navigation_title("Inbox") // or .navigation_title(text!("{subject}"))
@@ -332,7 +332,7 @@ pub fn navigation_view_new_prose() {
 // destination's chrome. Not counted as a rust block.
 // ---------------------------------------------------------------------------
 pub fn navigation_bar_chrome_prose() -> NavigationView<impl View> {
-    let visible = Binding::new(true);
+    let visible = Binding::bool(true);
 
     message_list(Mail)
         .navigation_title("Inbox")
@@ -354,7 +354,7 @@ pub fn navigation_block_08() -> NavigationView<impl View, impl NavigationToolbar
     };
 
     fn toggle_editing() {}
-    let edit_title = Binding::new(Str::from("Edit"));
+    let edit_title = Binding::container(Str::from("Edit"));
 
     message_list(Mail)
         .navigation_title("Inbox")
@@ -382,8 +382,8 @@ pub fn navigation_block_08() -> NavigationView<impl View, impl NavigationToolbar
 pub fn navigation_block_toolbar_item_state() {
     use waterui::navigation::{NavigationToolbarItem, NavigationToolbarPlacement};
 
-    let draft_empty = Binding::new(true);
-    let is_editing = Binding::new(true);
+    let draft_empty = Binding::bool(true);
+    let is_editing = Binding::bool(true);
 
     let _ = NavigationToolbarItem::action(
         NavigationToolbarPlacement::Confirmation,
@@ -545,7 +545,7 @@ pub fn navigation_block_12(env: Environment) -> App<impl Windows> {
     fn window_toolbar(_status: &Binding<Str>) -> impl View + use<> {
         hstack((button("Refresh").action(|| {}), Divider))
     }
-    let status = Binding::new(Str::from("ready"));
+    let status = Binding::container(Str::from("ready"));
 
     use waterui::window::{Window, WindowStyle};
 
@@ -563,7 +563,7 @@ pub fn navigation_block_12(env: Environment) -> App<impl Windows> {
 // with a colour and a material, `.background(..)` with a Color or a Material,
 // the three `WindowBackground` variants, `.icon(..)` with a `WindowIcon` or a
 // `Binding<Option<WindowIcon>>`, `set_icon(..)`, `.resizable(bool)`,
-// `.min_size(..)` / `.max_size(..)` (one `impl IntoComputed<Size>` each),
+// `.min_size(..)` / `.max_size(..)` (one `impl IntoSignal<Size>` each),
 // `.level(..)` / `.resize_increments(..)`, `.title(..)`, `.placement(..)`,
 // `.activation(..)`, `.app_id(..)` / `.instance_name(..)`, `.closable(..)`,
 // `.default_size(..)`, `.frame(..)`, `.attention(..)`, the `WindowState`
@@ -767,6 +767,48 @@ pub fn navigation_block_16(env: Environment) -> App<impl Windows, impl AppMenuBa
 }
 
 // ---------------------------------------------------------------------------
+// navigation.md § "## Resident apps and windows on demand" — quit confirmation
+// ---------------------------------------------------------------------------
+pub fn navigation_block_quit_confirm(env: Environment) -> App<impl Windows> {
+    fn editor_content() -> impl View {
+        text("editor")
+    }
+
+    use waterui::app::{App, Quit, QuitReply, Windows};
+    use waterui::dialog::{Dialog, DialogAction};
+
+    fn app(env: Environment) -> App<impl Windows> {
+        let unsaved = binding(true);
+        let confirm_quit = binding(false);
+        let dialog_presented = confirm_quit.clone();
+
+        App::new(env)
+            .on_quit_request(move || {
+                let ask = unsaved.snapshot();
+                confirm_quit.set(ask);
+                async move {
+                    if ask {
+                        QuitReply::Cancel
+                    } else {
+                        QuitReply::Quit
+                    }
+                }
+            })
+            .window(Window::new("Editor", move || {
+                editor_content().dialog(
+                    Dialog::new(&dialog_presented, "Unsaved changes")
+                        .action(DialogAction::cancel("Cancel", || {}))
+                        .action(DialogAction::destructive("Quit Anyway", |q: Quit| {
+                            q.terminate();
+                        })),
+                )
+            }))
+    }
+
+    app(env)
+}
+
+// ---------------------------------------------------------------------------
 // navigation.md § "## Resident apps and windows on demand" — rust block 17/17
 // ---------------------------------------------------------------------------
 pub fn navigation_block_17(env: Environment) -> App<impl Windows> {
@@ -793,7 +835,7 @@ pub fn navigation_block_17(env: Environment) -> App<impl Windows> {
             })
             .window(Window::new("Editor", || {
                 use_env(|State(phase): State<Computed<AppPhase>>| {
-                    text(phase.map(|p| format!("{p:?}")).computed())
+                    text(phase.map(|p| format!("{p:?}")))
                 })
             }))
     }

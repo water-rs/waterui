@@ -39,13 +39,15 @@ Automatically implements the `FormBuilder` trait for structs, generating form UI
 
 **Type-to-Component Mapping:**
 
-| Rust Type                    | UI Component  | Description                              |
-| ---------------------------- | ------------- | ---------------------------------------- |
-| `String`, `Str`              | `TextField`   | Text input with optional placeholder     |
-| `bool`                       | `Toggle`      | Boolean switch/checkbox                  |
-| `i8`..`isize`, `u8`..`usize` | `Stepper`     | Numeric stepper with increment/decrement |
-| `f32`, `f64`                 | `Slider`      | Slider (0.0-1.0 range)                   |
-| `Color`                      | `ColorPicker` | Color selection widget                   |
+| Rust Type                  | UI Component  | Description                              |
+| -------------------------- | ------------- | ---------------------------------------- |
+| `String`, `Str`            | `TextField`   | Text input (optional `#[form(prompt)]`)  |
+| `Secure`                   | `SecureField` | Masked password input                    |
+| `bool`                     | `Toggle`      | Boolean switch/checkbox                  |
+| `i32`                      | `Stepper`     | Numeric stepper with increment/decrement |
+| `f32`, `f64`               | `Slider`      | Slider (0.0-1.0 range by default)        |
+| `Color`                    | `ColorPicker` | Color selection widget                   |
+| `Date`, `Time`, `DateTime` | `DatePicker`  | Civil date/time picker (`jiff::civil`)   |
 
 **Example from `examples/form/src/lib.rs`:**
 
@@ -55,15 +57,12 @@ use waterui::reactive::binding;
 
 #[form]
 struct RegistrationForm {
-    /// Full name of the user
+    #[form(prompt = "Full name of the user")]
     full_name: String,
-    /// Email address for account
+    #[form(prompt = "Email address for account")]
     email: String,
-    /// Age in years
     age: i32,
-    /// Whether to receive marketing emails
     newsletter: bool,
-    /// Preferred volume level (0.0 - 1.0)
     volume: f64,
 }
 
@@ -84,9 +83,9 @@ fn registration_view() -> impl View {
 **How it works:**
 
 - Converts `snake_case` field names to "Title Case" labels (e.g., `full_name` → "Full Name")
-- Uses doc comments as placeholder text for text fields
+- Ignores Rust `///` doc comments; customize fields explicitly with `#[form(label = "...", prompt = "...", secure, range = a..=b, step = s, skip)]`
 - Automatically calls `Project::project()` on the binding to access individual fields
-- Returns a `VStack` containing all generated form controls
+- Returns a `VStack` containing all non-skipped form controls
 
 #### `#[form]`
 
@@ -145,13 +144,13 @@ fn sidebar() -> impl View {
 
 **How it works:**
 
-1. Generates a C-exported symbol that returns the view:
+1. Generates a module-unique C-exported entry symbol (`waterui_preview_<module_path>::<fn_name>`) and a `.wmeta` metadata record (`waterui_meta_preview_<module_path>::<fn_name>`) under `cfg(debug_assertions)`:
    ```text
-   #[unsafe(no_mangle)]
-   pub unsafe extern "C" fn waterui_preview_my_crate_sidebar() -> *mut WuiAnyView
+   #[unsafe(export_name = "waterui_preview_my_crate::sidebar")]
+   pub unsafe extern "C" fn __waterui_preview_entry() -> *mut ()
    ```
-2. The CLI builds the project as a dylib and loads this symbol
-3. The preview app renders the view using native rendering pipeline
+2. Optional frame dimensions (`#[preview(width = 320, height = 240)]`) are stored in the `.wmeta` record alongside `(symbol, name, module_path, file, line)`
+3. The CLI enumerates `.wmeta` records from compiled artifacts and links the preview binary against the selected entry symbol
 
 **Usage:**
 

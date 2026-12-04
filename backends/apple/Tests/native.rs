@@ -463,12 +463,15 @@ fn trials() -> Vec<Trial> {
     tests.extend(dismiss::trials());
     tests.extend(owner_lifetimes::trials());
     tests.extend(scroll::trials());
+    tests.extend(pager::trials());
+    tests.extend(resizable_split::trials());
     tests.extend(report_size::trials());
     tests.extend(list_scroll::trials());
     tests.extend(apple_content::trials());
     tests.extend(disclosure::trials());
     #[cfg(feature = "avatar")]
     tests.extend(avatar::trials());
+    tests.extend(canvas_accessibility_children::trials());
     #[cfg(feature = "link")]
     tests.extend(link::trials());
     tests.extend(async_button_pending::trials());
@@ -1311,7 +1314,7 @@ mod resolve {
         assert!(!labels[2].is_selectable());
 
         // Reactive `Binding<bool>` toggles selectability dynamically.
-        let flag = Binding::new(false);
+        let flag = Binding::bool(false);
         let reactive_leaf = render(text("trace_id").selectable(flag.clone()));
         let reactive_view = cocoa_ui::view::retain_base(reactive_leaf.view());
         let reactive_label_view = text_leaf_label(&reactive_view);
@@ -1706,7 +1709,7 @@ mod resolve {
     pub fn mixed_checkbox_renders_mixed_and_activates_to_on() {
         use nami::{Binding, Signal as _, SignalExt as _};
 
-        let items = Binding::new([true, false, false]);
+        let items = Binding::container([true, false, false]);
         let all = Binding::mapping(
             &items,
             |list| list.iter().all(|&done| done),
@@ -2346,7 +2349,7 @@ mod tabs {
     /// A `Binding` inside the accessory updates the mounted text in place
     /// — the same `UITabAccessory` keeps serving the capsule.
     pub fn binding_updates_preserve_the_accessory_mount() {
-        let track = binding(String::from("first"));
+        let track = nami::Binding::container(String::from("first"));
         let (_pane, leaf) = tabs(text!("{track}"));
         let controller = tab_bar_controller(&leaf);
         let accessory = installed_accessory(&controller);
@@ -2395,7 +2398,7 @@ mod tabs {
     /// not by the leaf, so a retained handle stays valid but must report
     /// no accessory, and no later write may reach the old label.
     pub fn dropping_the_leaf_releases_accessory_watchers() {
-        let track = binding(String::from("first"));
+        let track = nami::Binding::container(String::from("first"));
         let (label, controller) = {
             let (_pane, leaf) = tabs(text!("{track}"));
             let controller = tab_bar_controller(&leaf);
@@ -6411,9 +6414,9 @@ mod capture_colour {
     /// `capture_view_rgba` — the `capture_rgba` path the issue's numbers
     /// came from — and must match under the oracle's same-pixels limits.
     pub fn a_capture_realized_identity_filter_preserves_colour() {
-        use waterui::graphics::backend::filtrate::filters::Brightness;
-        use waterui::graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
         use waterui::layout::{PinConstraints, PositionExt, absolute};
+        use waterui_graphics::backend::filtrate::filters::Brightness;
+        use waterui_graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
 
         let _mtm = mtm();
         let column_pin = |leading: f64| {
@@ -6682,8 +6685,8 @@ mod capture_order {
     /// outer capture composites the filter's output. The reference column
     /// is the same native column unfiltered.
     pub fn a_nested_filter_keeps_its_gpu_child_in_order() {
-        use waterui::graphics::backend::filtrate::filters::Brightness;
-        use waterui::graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
+        use waterui_graphics::backend::filtrate::filters::Brightness;
+        use waterui_graphics::backend::{AnyEffect, FilteredView, OutputSize, ParamGuards};
         let content = |child| layered(child).background(orange()).opacity(0.8);
         // The reference column is unfiltered: the identity chain
         // reproduces it (#3528), so only the GPU column runs the nested
@@ -9271,7 +9274,10 @@ mod owner_lifetimes {
     /// The hierarchy the repairs cover: `.size`/`padding` wrappers around
     /// `hstack`/`zstack` containers plus a lazy `ForEach` membership — one
     /// tree holding every repaired owner class.
-    fn hierarchy(track: &waterui::reactive::Binding<String>, items: &StateList<Row>) -> impl View {
+    fn hierarchy(
+        track: &waterui::reactive::Binding<String>,
+        items: &BindingList<Row>,
+    ) -> impl View {
         let track = track.clone();
         let items = items.clone();
         zstack((
@@ -9387,7 +9393,7 @@ mod owner_lifetimes {
         // afterwards names a real retainer, not a pooled autorelease.
         let mut env = resolve::env();
         let track = binding(String::from("first"));
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }]);
         // The theme `Foreground` slot backs every unstyled chunk — the
         // `label_leaf` default watcher this fix touches. Reinstall it
         // from a binding the test keeps, so a live update is reachable.
@@ -10334,7 +10340,7 @@ mod scroll {
             }
         }
 
-        let mut items = StateList::<Entry>::new();
+        let mut items = BindingList::<Entry>::new();
         let _ = items.replace(
             (0..60_u64)
                 .map(|index| Entry {
@@ -11056,7 +11062,7 @@ mod list_scroll {
             MAIN_QUEUE_DEADLINE, drain_main_queue, pump_main_until, render,
         };
 
-        let mut items = StateList::<Msg>::new();
+        let mut items = BindingList::<Msg>::new();
         let _ = items.replace(
             (0..80_u64)
                 .map(|index| Msg {
@@ -11500,7 +11506,7 @@ mod navigation {
     /// whose configuration carries no title, which the bar draws as an empty
     /// capsule. Plain text beside it stays a hosted view.
     fn a_text_toolbar_button_draws_its_title() {
-        let title = binding(Str::from("Edit"));
+        let title = nami::Binding::container(Str::from("Edit"));
         let leaf = resolve::render(NavigationStack::new(
             NavigationView::new("Inbox", text("root")).navigation_toolbar(
                 NavigationToolbar::default()
@@ -12459,7 +12465,7 @@ mod list_ax {
         use waterui::views::ForEach;
 
         let entry = |id, label, visible| FilteredListEntry { id, label, visible };
-        let backing = Binding::new(vec![
+        let backing = Binding::container(vec![
             entry(10, "Alpha", true),
             entry(15, "Hidden-1", false),
             entry(20, "Beta", true),
@@ -15050,7 +15056,7 @@ mod transition {
     use waterui::animation::Animation;
     use waterui::component::Dynamic;
     use waterui::component::label::label;
-    use waterui::prelude::{StateList, VStack, hstack, scroll, spacer, text, vstack};
+    use waterui::prelude::{BindingList, VStack, hstack, scroll, spacer, text, vstack};
     use waterui_apple::contract::Mounted;
     use waterui_apple::native_test_support::transition::ManualTransitionClock;
     use waterui_apple::native_test_support::{MAIN_QUEUE_DEADLINE, pump_main_until};
@@ -16678,7 +16684,7 @@ mod transition {
     /// re-measures live members but never the ghost.
     pub fn collection_ghost_keeps_its_last_placement() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             let height = match row.id % 3 {
                 0 => 20.0,
@@ -16753,7 +16759,7 @@ mod transition {
     /// ghost stays ahead of an insertion at the head, as in Hydrolysis.
     pub fn ghosts_rebase_across_later_edits() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         // Only row 2 claims a transition — an anchor that ghosts would
         // make "first" ambiguous.
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
@@ -16820,7 +16826,7 @@ mod transition {
     /// completes on its own clock.
     pub fn reinsertion_creates_a_fresh_instance_beside_the_ghost() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let flags: DiedFlags = Rc::new(RefCell::new(Vec::new()));
         let leaf = super::resolve::render(VStack::for_each(items.clone(), {
             let flags = Rc::clone(&flags);
@@ -16892,7 +16898,7 @@ mod transition {
     pub fn unplaced_lazy_row_releases_immediately() {
         let _mtm = mtm();
         let rows: Vec<Row> = (0..40).map(|id| Row { id }).collect();
-        let mut items = StateList::from(rows);
+        let mut items = BindingList::from(rows);
         let leaf = super::resolve::render(scroll(VStack::for_each(items.clone(), |row: Row| {
             Metadata::new(
                 hstack((text(format!("row {}", row.id)), spacer())).size(300.0, 30.0),
@@ -16933,7 +16939,7 @@ mod transition {
         /// How far pixel alignment may move one member against another.
         const PIXEL: f64 = 0.5;
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         // Only the middle row claims a transition.
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             let height = match row.id {
@@ -16983,7 +16989,7 @@ mod transition {
     /// order, as the fixed path's `reconcile_subviews` keeps it.
     pub fn an_insert_before_existing_members_paints_in_item_order() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(VStack::for_each(items.clone(), |row: Row| {
             hstack((text(format!("row {}", row.id)), spacer())).size(200.0, 20.0)
         }));
@@ -17206,7 +17212,7 @@ mod transition {
 
     /// A single-selection list whose every row claims the row transition
     /// — fixed-height rows, so the frozen height is a real contract.
-    fn row_list(items: &StateList<Row>) -> AnyView {
+    fn row_list(items: &BindingList<Row>) -> AnyView {
         use waterui::component::list::List;
         use waterui::reactive::binding;
         AnyView::new(
@@ -17224,7 +17230,7 @@ mod transition {
     /// row's last measurement, and completion deletes the row.
     pub fn list_ghost_row_keeps_its_frozen_height() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -17255,7 +17261,7 @@ mod transition {
     /// accessibility tree.
     pub fn list_ghost_row_is_not_selectable_or_accessible() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -17287,7 +17293,7 @@ mod transition {
     /// own transition ramps the host alpha from the absent sample.
     pub fn list_claimed_insertion_plays_without_row_animation() {
         let _mtm = mtm();
-        let mut items = StateList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
+        let mut items = BindingList::from(vec![Row { id: 1 }, Row { id: 2 }, Row { id: 3 }]);
         let leaf = super::resolve::render(row_list(&items));
         let _window = super::mount_and_order_front(leaf.view());
         autoreleasepool(|_| view::layout_immediately(leaf.view()));
@@ -18798,8 +18804,8 @@ mod border_modifier {
     }
 
     fn a_reactive_border_updates_layer_without_rebuilding() {
-        let width = Binding::new(2.0_f32);
-        let corner_radius = Binding::new(4.0_f32);
+        let width = Binding::f32(2.0);
+        let corner_radius = Binding::f32(4.0);
         let leaf = autoreleasepool(|_| {
             super::resolve::render(label("content").border_with(
                 Border::new(Color::red(), width.clone()).corner_radius(corner_radius.clone()),
@@ -18948,7 +18954,7 @@ mod shadow_modifier {
     }
 
     fn a_reactive_shadow_updates_layer_without_rebuilding() {
-        let phase = Binding::new(false);
+        let phase = Binding::bool(false);
         let radius = phase.map(|on| if on { 9.0_f32 } else { 2.0 });
         let offset_x = phase.map(|on| if on { 6.0_f32 } else { 1.0 });
         let color = phase.map(|on| Color::srgb(0, 0, 0).with_opacity(if on { 0.8 } else { 0.2 }));
@@ -19323,7 +19329,7 @@ mod row_major_table {
     use waterui::component::table::{SortDirection, Table, TableColumn, TableSort};
     use waterui::component::text;
     use waterui::id::Identifiable;
-    use waterui::reactive::collection::StateList;
+    use waterui::reactive::collection::BindingList;
     use waterui::reactive::{Binding, Signal as _};
     use waterui_core::layout::ProposalSize;
 
@@ -19366,15 +19372,15 @@ mod row_major_table {
     }
 
     fn selectable_sortable_table_with_non_text_cell() {
-        let people = StateList::from(vec![
+        let people = BindingList::from(vec![
             Person { id: 1, name: "Ada" },
             Person {
                 id: 2,
                 name: "Grace",
             },
         ]);
-        let selection = Binding::new(Some(1_u64));
-        let sort_order = Binding::new(Some(TableSort::ascending(PersonSort::Name)));
+        let selection = Binding::container(Some(1_u64));
+        let sort_order = Binding::container(Some(TableSort::ascending(PersonSort::Name)));
         let view = Table::new(
             people,
             (
@@ -20801,8 +20807,8 @@ mod a11y_actions_modifiers {
     }
 
     fn hint_and_busy_compose_reactively() {
-        let hint = Binding::new(Str::from_static("Opens the thread"));
-        let busy = Binding::new(false);
+        let hint = Binding::container(Str::from_static("Opens the thread"));
+        let busy = Binding::bool(false);
         let state = busy.map(|b| AccessibilityState::new().busy(b));
 
         // Hint inner, state outer.
@@ -20868,7 +20874,7 @@ mod a11y_actions_modifiers {
         let log = Rc::new(RefCell::new(Vec::<&'static str>::new()));
         let archive_log = Rc::clone(&log);
         let pin_log = Rc::clone(&log);
-        let pin_name = Binding::new(Str::from_static("Pin"));
+        let pin_name = Binding::container(Str::from_static("Pin"));
 
         let leaf = resolve::render(
             vstack((text("Thread"),))
@@ -20943,7 +20949,7 @@ mod a11y_actions_modifiers {
     }
 
     fn adjustable_advertises_and_dispatches_on_host_and_leaf() {
-        let container_rating = Binding::new(2_i32);
+        let container_rating = Binding::i32(2);
         let inc_c = container_rating.clone();
         let dec_c = container_rating.clone();
         let host_leaf = resolve::render(
@@ -20956,7 +20962,7 @@ mod a11y_actions_modifiers {
                 .a11y_role(AccessibilityRole::Group),
         );
 
-        let text_rating = Binding::new(4_i32);
+        let text_rating = Binding::i32(4);
         let inc_t = text_rating.clone();
         let dec_t = text_rating.clone();
         let text_leaf = resolve::render(
@@ -21374,9 +21380,9 @@ mod a11y_live_and_announcer {
             spoken_log.borrow_mut().push((String::from(msg), priority));
         });
 
-        let status = Binding::new(Str::from_static("Idle"));
-        let region = Binding::new(LiveRegion::Polite);
-        let label_text = Binding::new(Str::from_static("Initial"));
+        let status = Binding::container(Str::from_static("Idle"));
+        let region = Binding::container(LiveRegion::Polite);
+        let label_text = Binding::container(Str::from_static("Initial"));
 
         let _text_leaf =
             resolve::render_with(text(status.clone()).a11y_live(region.clone()), |env| {
@@ -21418,7 +21424,7 @@ mod a11y_live_and_announcer {
         let spoken = Rc::new(RefCell::new(Vec::<(String, LiveRegion)>::new()));
         let spoken_log = Rc::clone(&spoken);
         let mut env = Environment::new();
-        env.insert(Binding::new(locales::FR));
+        env.insert(Binding::container(locales::FR));
         env.insert(
             TranslationCatalog::new()
                 .add_toml(
@@ -21466,7 +21472,7 @@ mod a11y_live_and_announcer {
                 waterui::theme::install_color_signal::<Accent>(env, black.clone());
                 waterui::theme::install_color_signal::<Surface>(env, black.clone());
                 waterui::theme::install_color_signal::<Border>(env, black);
-                env.insert(Binding::new(locales::FR));
+                env.insert(Binding::container(locales::FR));
                 env.insert(
                     TranslationCatalog::new()
                         .add_toml(locales::FR, "\"waterui.snackbar.close\" = \"Fermer\"")
@@ -22174,7 +22180,7 @@ mod a11y_invalid {
     }
 
     fn validatable_field_exposes_invalid_error_and_omits_row_when_valid() {
-        let value = Binding::new(Str::from("a@b.c"));
+        let value = Binding::container(Str::from("a@b.c"));
         let leaf = resolve::render(ValidatableView::new(
             TextField::new("Email", &value),
             Plain(Required),
@@ -22326,11 +22332,11 @@ mod control_size {
 
     fn ambient_control_size_propagates_to_all_eight_controls() {
         let on = binding(false);
-        let slider_val = binding(0.5_f64);
+        let slider_val = nami::Binding::f64(0.5);
         let choice = binding(id(1));
-        let step = binding(1_i32);
-        let text_val = binding(Str::from_static("hello"));
-        let date = binding(Date::new(2025, 6, 15).expect("valid test date"));
+        let step = nami::Binding::i32(1);
+        let text_val = nami::Binding::container(Str::from_static("hello"));
+        let date = nami::Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
 
         // Small-default controls under ambient ExtraSmall map to AppKit Small.
         let btn_leaf = resolve::render(
@@ -22411,11 +22417,11 @@ mod control_size {
 
     fn explicit_size_overrides_ambient_control_size_on_all_eight_controls() {
         let on = binding(false);
-        let slider_val = binding(0.5_f64);
+        let slider_val = nami::Binding::f64(0.5);
         let choice = binding(id(1));
-        let step = binding(1_i32);
-        let text_val = binding(Str::from_static("hello"));
-        let date = binding(Date::new(2025, 6, 15).expect("valid test date"));
+        let step = nami::Binding::i32(1);
+        let text_val = nami::Binding::container(Str::from_static("hello"));
+        let date = nami::Binding::container(Date::new(2025, 6, 15).expect("valid test date"));
 
         // Explicit Large overrides ambient ExtraSmall on all Small-default controls.
         let btn_leaf = resolve::render(
@@ -22510,5 +22516,558 @@ mod control_size {
         );
         let sl = find_control::<NSSlider>(slider_leaf.view()).expect("Slider mounts NSSlider");
         assert_eq!(NSControl::controlSize(&sl), NSControlSize::Regular);
+    }
+}
+
+/// Native `Pager` trials covering identity-keyed selection, page snapping,
+/// dynamic insertions/removals, `.hide_page_indicator()`, and accessibility.
+mod pager {
+    use libtest_mimic::Trial;
+    use waterui::ViewExt as _;
+    use waterui::component::text;
+    use waterui::id::SelfId;
+    use waterui::layout::Pager;
+    use waterui::reactive::{binding, collection::BindingList};
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::PagerView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::PagerView;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Step {
+        Welcome,
+        Sync,
+        Done,
+    }
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test("pager::tagged_selection_snapping_and_accessibility", || {
+                assert_tagged_selection_snapping_and_accessibility();
+                Ok(())
+            }),
+            Trial::test("pager::for_each_insertions_and_removals", || {
+                assert_for_each_insertions_and_removals();
+                Ok(())
+            }),
+            Trial::test("pager::hide_page_indicator_hides_indicator", || {
+                assert_hide_page_indicator();
+                Ok(())
+            }),
+        ]
+    }
+
+    fn assert_tagged_selection_snapping_and_accessibility() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(Pager::new(
+            &selected,
+            (
+                text("Welcome").tag(Step::Welcome),
+                text("Sync").tag(Step::Sync),
+                text("Done").tag(Step::Done),
+            ),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders cocoa-ui PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 0);
+
+        // Programmatic binding update moves the native pager.
+        selected.set(Step::Done);
+        assert_eq!(pager.current_page(), 2);
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2::msg_send;
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize, NSString};
+
+            pager.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(300.0, 200.0)));
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+            let value: Option<cocoa_ui::Retained<NSString>> =
+                // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityValue`.
+                unsafe { msg_send![&*indicator, accessibilityValue] };
+            assert_eq!(
+                value.map(|s| s.to_string()),
+                Some(String::from("Page 3 of 3"))
+            );
+
+            // Accessibility decrement moves back to Sync and updates the binding.
+            // SAFETY: `CocoaUiPageIndicatorView` implements `accessibilityPerformDecrement`.
+            let decremented: bool =
+                unsafe { msg_send![&*indicator, accessibilityPerformDecrement] };
+            assert!(decremented);
+            assert_eq!(selected.snapshot(), Step::Sync);
+            assert_eq!(pager.current_page(), 1);
+
+            // Snapping from a scrolled offset past half a page advances to Done.
+            pager.snap_to_scroll_offset(560.0);
+            assert_eq!(selected.snapshot(), Step::Done);
+            assert_eq!(pager.current_page(), 2);
+        }
+
+        #[cfg(target_os = "ios")]
+        {
+            let indicator = pager.indicator_view();
+            assert!(!indicator.isHidden());
+        }
+    }
+
+    fn assert_for_each_insertions_and_removals() {
+        let selected = binding(2_i32);
+        let mut cards = BindingList::from(vec![
+            SelfId::new(1_i32),
+            SelfId::new(2_i32),
+            SelfId::new(3_i32),
+        ]);
+        let leaf = resolve::render(Pager::for_each(
+            &selected,
+            cards.clone(),
+            |card: SelfId<i32>| text(format!("Card {}", *card)),
+        ));
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager::for_each renders PagerView");
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(pager.current_page(), 1);
+
+        // Prepending shifts index 1 -> 2 while preserving card 2 identity.
+        cards.insert(0, SelfId::new(0_i32));
+        assert_eq!(pager.page_count(), 4);
+        assert_eq!(pager.current_page(), 2);
+        assert_eq!(selected.snapshot(), 2);
+
+        // Removing the selected card relocates to the surviving neighbor (card 3).
+        let _ = cards.remove(2);
+        assert_eq!(pager.page_count(), 3);
+        assert_eq!(selected.snapshot(), 3);
+        assert_eq!(pager.current_page(), 2);
+    }
+
+    fn assert_hide_page_indicator() {
+        let selected = binding(Step::Welcome);
+        let leaf = resolve::render(
+            Pager::new(
+                &selected,
+                (text("One").tag(Step::Welcome), text("Two").tag(Step::Sync)),
+            )
+            .hide_page_indicator(),
+        );
+        let pager = leaf
+            .view()
+            .downcast_ref::<PagerView>()
+            .expect("Pager renders PagerView");
+        assert!(pager.indicator_view().isHidden());
+    }
+}
+
+/// Native `ResizableSplit` trials covering orientation, divider styles,
+/// two-way fraction binding, and per-pane minimum size constraints.
+mod resizable_split {
+    use libtest_mimic::Trial;
+    use waterui::component::text;
+    use waterui::layout::{ResizableSplit, SplitDividerStyle, SplitOrientation, SplitPane};
+    use waterui::reactive::binding;
+    use waterui_core::Signal as _;
+
+    use super::resolve;
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::appkit::ResizableSplitView;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::uikit::ResizableSplitView;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![
+            Trial::test(
+                "resizable_split::horizontal_two_pane_sync_and_min_sizes",
+                || {
+                    assert_horizontal_two_pane();
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "resizable_split::vertical_three_pane_and_thick_divider",
+                || {
+                    assert_vertical_three_pane();
+                    Ok(())
+                },
+            ),
+        ]
+    }
+
+    fn assert_horizontal_two_pane() {
+        let split = binding(0.35_f32);
+        let leaf = resolve::render(
+            ResizableSplit::horizontal(
+                &split,
+                (
+                    SplitPane::new(text("Sidebar")).min_size(100.0),
+                    SplitPane::new(text("Editor")).min_size(120.0),
+                ),
+            )
+            .divider_style(SplitDividerStyle::Thin),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 2);
+        assert!(view.is_vertical_dividers());
+
+        #[cfg(target_os = "macos")]
+        {
+            use cocoa_ui::objc2_foundation::{NSPoint, NSRect, NSSize};
+            view.setFrame(NSRect::new(NSPoint::ZERO, NSSize::new(401.0, 240.0)));
+        }
+        #[cfg(target_os = "ios")]
+        {
+            use cocoa_ui::objc2_core_foundation::{CGPoint, CGRect, CGSize};
+            view.setFrame(CGRect::new(CGPoint::ZERO, CGSize::new(401.0, 240.0)));
+            view.layoutIfNeeded();
+        }
+
+        // Programmatic binding change updates the native split view.
+        split.set(0.6);
+        let fractions = view.fractions();
+        assert_eq!(fractions.len(), 1);
+        assert!(
+            (fractions[0] - 0.6).abs() < 0.03,
+            "expected ~0.6 after binding set, got {}",
+            fractions[0]
+        );
+
+        // Moving divider past the leading pane's 100pt minimum clamps to ~0.25.
+        view.set_divider_position(0, 20.0);
+        assert!(
+            split.snapshot() >= 0.24 && split.snapshot() <= 0.27,
+            "expected clamp at ~0.25, got {}",
+            split.snapshot()
+        );
+    }
+
+    fn assert_vertical_three_pane() {
+        let dividers = binding(vec![0.25_f32, 0.75_f32]);
+        let leaf = resolve::render(
+            ResizableSplit::panes(
+                SplitOrientation::Vertical,
+                &dividers,
+                (text("Top"), text("Middle"), text("Bottom")),
+            )
+            .divider_style(SplitDividerStyle::Thick),
+        );
+        let view = leaf
+            .view()
+            .downcast_ref::<ResizableSplitView>()
+            .expect("ResizableSplit::panes renders ResizableSplitView");
+        assert_eq!(view.pane_count(), 3);
+        assert!(!view.is_vertical_dividers());
+        assert!(
+            view.divider_thickness() > 1.0,
+            "thick divider should be wider than 1pt, got {}",
+            view.divider_thickness()
+        );
+    }
+}
+
+/// Child accessibility elements declared on [`Canvas`] project into `AppKit`
+/// `accessibilityChildren` / `UIKit` `accessibilityElements`, preserve element
+/// identity across updates, report logical bounds, invoke activation callbacks,
+/// and keep single-leaf behavior when no children are declared.
+mod canvas_accessibility_children {
+    use core::cell::Cell;
+    use std::rc::Rc;
+
+    use libtest_mimic::Trial;
+    use objc2_foundation::NSString;
+    use waterui::accessibility::{AccessibilityChildren, AccessibilityRole, AccessibilityState};
+    use waterui::reactive::{SignalExt as _, binding};
+    use waterui::{Str, ViewExt as _};
+    use waterui_core::layout::{Point, Rect, Size};
+    use waterui_graphics::canvas::{AccessibilityElement, Canvas};
+
+    #[cfg(target_os = "macos")]
+    use cocoa_ui::objc2_app_kit::NSAccessibility;
+    #[cfg(target_os = "ios")]
+    use cocoa_ui::objc2_ui_kit::NSObjectUIAccessibility as _;
+
+    #[cfg(target_os = "ios")]
+    use super::mtm;
+    use super::resolve;
+
+    pub fn trials() -> Vec<Trial> {
+        vec![Trial::test(
+            "canvas_accessibility_children::projects_updates_activates_and_preserves_leaf",
+            || {
+                assert_single_leaf_preserved();
+                assert_children_project_update_and_activate();
+                assert_excluded_descendants_hidden();
+                Ok(())
+            },
+        )]
+    }
+
+    fn assert_single_leaf_preserved() {
+        let single_leaf =
+            resolve::render(Canvas::new(|_cx| {}).offered_label(Str::from("Plain canvas")));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(single_leaf.view().isAccessibilityElement());
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityLabel()
+                    .map(|s| s.to_string()),
+                Some(String::from("Plain canvas"))
+            );
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(single_leaf.view().isAccessibilityElement(mtm));
+            assert_eq!(
+                single_leaf
+                    .view()
+                    .accessibilityLabel(mtm)
+                    .map(|s| s.to_string()),
+                Some(String::from("Plain canvas"))
+            );
+        }
+    }
+
+    fn assert_children_project_update_and_activate() {
+        let value = binding(Str::from("$120"));
+        let selected = binding(false);
+        let activated = Rc::new(Cell::new(0_usize));
+        let leaf = resolve::render({
+            let value = value.clone();
+            let selected = selected.clone();
+            let activated = Rc::clone(&activated);
+            Canvas::new(move |cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        101,
+                        Rect::new(Point::new(12.0, 20.0), Size::new(40.0, 60.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Jan")
+                    .value(value)
+                    .state(selected.map(|s| AccessibilityState::new().selected(s)))
+                    .on_activate(move || activated.set(activated.get() + 1)),
+                );
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        202,
+                        Rect::new(Point::new(60.0, 10.0), Size::new(40.0, 70.0)),
+                        AccessibilityRole::Text,
+                    )
+                    .label("Feb")
+                    .value("$180"),
+                );
+            })
+            .offered_label(Str::from("Revenue"))
+        });
+
+        #[cfg(target_os = "macos")]
+        assert_macos_children_projection(&leaf, &value, &selected, &activated);
+
+        #[cfg(target_os = "ios")]
+        assert_ios_children_projection(&leaf, &value, &selected, &activated);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn assert_macos_children_projection(
+        leaf: &waterui_apple::contract::NativeLeaf,
+        value: &waterui::Binding<Str>,
+        selected: &waterui::Binding<bool>,
+        activated: &Cell<usize>,
+    ) {
+        use cocoa_ui::objc2::msg_send;
+        use cocoa_ui::objc2::runtime::AnyObject;
+        use cocoa_ui::objc2_foundation::NSRect;
+
+        assert_eq!(
+            leaf.view()
+                .accessibilityRole()
+                .as_deref()
+                .map(NSString::to_string),
+            Some(String::from("AXGroup"))
+        );
+        assert_eq!(
+            leaf.view().accessibilityLabel().map(|s| s.to_string()),
+            Some(String::from("Revenue"))
+        );
+        let children = leaf
+            .view()
+            .accessibilityChildren()
+            .expect("canvas with children exposes accessibilityChildren");
+        assert_eq!(children.len(), 2);
+
+        let first = children.objectAtIndex(0);
+        let first_ptr: *const AnyObject = &raw const *first;
+        // SAFETY: child element implements standard `NSAccessibility` getters and `accessibilityPerformPress`.
+        let (first_label, first_value, first_frame, first_selected): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            NSRect,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*first, accessibilityLabel],
+                msg_send![&*first, accessibilityValue],
+                msg_send![&*first, accessibilityFrameInParentSpace],
+                msg_send![&*first, isAccessibilitySelected],
+            )
+        };
+        assert_eq!(
+            first_label.map(|s| s.to_string()),
+            Some(String::from("Jan"))
+        );
+        assert_eq!(
+            first_value.map(|s| s.to_string()),
+            Some(String::from("$120"))
+        );
+        assert!((first_frame.origin.x - 12.0).abs() < 1e-3);
+        assert!((first_frame.origin.y - 20.0).abs() < 1e-3);
+        assert!((first_frame.size.width - 40.0).abs() < 1e-3);
+        assert!((first_frame.size.height - 60.0).abs() < 1e-3);
+        assert!(!first_selected);
+
+        // SAFETY: `accessibilityPerformPress` is implemented on `CocoaUiAccessibleChildElement`.
+        let pressed: bool = unsafe { msg_send![&*first, accessibilityPerformPress] };
+        assert!(pressed);
+        assert_eq!(activated.get(), 1);
+
+        value.set(Str::from("$250"));
+        selected.set(true);
+        let updated_children = leaf
+            .view()
+            .accessibilityChildren()
+            .expect("children remain exposed after update");
+        let updated_first = updated_children.objectAtIndex(0);
+        let updated_ptr: *const AnyObject = &raw const *updated_first;
+        assert_eq!(
+            first_ptr, updated_ptr,
+            "child accessibility element identity must survive reactive updates"
+        );
+        // SAFETY: standard `NSAccessibility` getters on `CocoaUiAccessibleChildElement`.
+        let (updated_value, updated_selected): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*updated_first, accessibilityValue],
+                msg_send![&*updated_first, isAccessibilitySelected],
+            )
+        };
+        assert_eq!(
+            updated_value.map(|s| s.to_string()),
+            Some(String::from("$250"))
+        );
+        assert!(updated_selected);
+    }
+
+    #[cfg(target_os = "ios")]
+    fn assert_ios_children_projection(
+        leaf: &waterui_apple::contract::NativeLeaf,
+        value: &waterui::Binding<Str>,
+        selected: &waterui::Binding<bool>,
+        activated: &Cell<usize>,
+    ) {
+        use cocoa_ui::objc2::msg_send;
+        use cocoa_ui::objc2::runtime::AnyObject;
+
+        let mtm = mtm();
+        assert!(
+            !leaf.view().isAccessibilityElement(mtm),
+            "UIKit container with accessibilityElements must not be an accessibility element itself"
+        );
+        // SAFETY: `accessibilityElements` is a standard `UIAccessibilityContainer` selector on `UIView`.
+        let elements: Option<
+            cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
+        > = unsafe { msg_send![leaf.view(), accessibilityElements] };
+        let elements = elements.expect("canvas with children exposes accessibilityElements");
+        assert_eq!(elements.len(), 2);
+
+        let first = elements.objectAtIndex(0);
+        let first_ptr: *const AnyObject = &raw const *first;
+        // SAFETY: `UIAccessibilityElement` exposes `accessibilityLabel`, `accessibilityValue`, `accessibilityActivate`.
+        let (first_label, first_value, activated_ok): (
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            Option<cocoa_ui::objc2::rc::Retained<NSString>>,
+            bool,
+        ) = unsafe {
+            (
+                msg_send![&*first, accessibilityLabel],
+                msg_send![&*first, accessibilityValue],
+                msg_send![&*first, accessibilityActivate],
+            )
+        };
+        assert_eq!(
+            first_label.map(|s| s.to_string()),
+            Some(String::from("Jan"))
+        );
+        assert_eq!(
+            first_value.map(|s| s.to_string()),
+            Some(String::from("$120"))
+        );
+        assert!(activated_ok);
+        assert_eq!(activated.get(), 1);
+
+        value.set(Str::from("$250"));
+        selected.set(true);
+        // SAFETY: standard `UIAccessibilityContainer` selector.
+        let updated: Option<
+            cocoa_ui::objc2::rc::Retained<cocoa_ui::objc2_foundation::NSArray<AnyObject>>,
+        > = unsafe { msg_send![leaf.view(), accessibilityElements] };
+        let updated_first = updated.expect("elements after update").objectAtIndex(0);
+        let updated_ptr: *const AnyObject = &raw const *updated_first;
+        assert_eq!(first_ptr, updated_ptr);
+    }
+
+    fn assert_excluded_descendants_hidden() {
+        let excluded = resolve::render(
+            Canvas::new(|cx| {
+                cx.accessibility(
+                    AccessibilityElement::new(
+                        1,
+                        Rect::from_size(Size::new(20.0, 20.0)),
+                        AccessibilityRole::Button,
+                    )
+                    .label("Hidden"),
+                );
+            })
+            .offered_label(Str::from("Opaque"))
+            .a11y_children(AccessibilityChildren::ExcludeDescendants),
+        );
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(
+                excluded
+                    .view()
+                    .accessibilityChildren()
+                    .map_or(0, |items| items.len()),
+                0
+            );
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let mtm = mtm();
+            assert!(excluded.view().accessibilityElementsHidden(mtm));
+        }
     }
 }

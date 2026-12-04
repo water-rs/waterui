@@ -428,9 +428,9 @@ impl<I> Snackbar<I> {
     ///     });
     /// ```
     #[must_use]
-    pub fn action<Args>(
+    pub fn action<M, Args>(
         mut self,
-        label: impl IntoLabel,
+        label: impl IntoLabel<M>,
         handler: impl Handler<Args, ()> + 'static,
     ) -> Self {
         self.action = Some(SnackbarAction {
@@ -832,7 +832,7 @@ impl<I: 'static> core::fmt::Debug for SnackbarManager<I> {
 
 impl<I: SnackbarIconSlot> SnackbarManager<I> {
     fn create() -> (Self, Binding<Vec<ActiveSnackbar<I>>>) {
-        let active = Binding::new(Vec::new());
+        let active = Binding::container(Vec::new());
         let state = Rc::new(RefCell::new(SnackbarManagerState {
             active: active.clone(),
             next_id: 0,
@@ -892,7 +892,7 @@ impl<I: SnackbarIconSlot> SnackbarManager<I> {
         };
         let item = ActiveSnackbar {
             id,
-            dismissing: Binding::new(false),
+            dismissing: Binding::bool(false),
             dismiss_reason: Rc::new(Cell::new(None)),
             snackbar,
         };
@@ -1115,7 +1115,7 @@ mod tests {
     fn presentation(id: u64, snackbar: Snackbar) -> ActiveSnackbar {
         ActiveSnackbar {
             id,
-            dismissing: Binding::new(false),
+            dismissing: Binding::bool(false),
             dismiss_reason: Rc::new(Cell::new(None)),
             snackbar,
         }
@@ -1371,7 +1371,7 @@ mod tests {
         );
 
         let mut fr_env = Environment::new();
-        fr_env.insert(Binding::new(locales::FR));
+        fr_env.insert(Binding::container(locales::FR));
         fr_env.insert(
             TranslationCatalog::new()
                 .add_toml(locales::FR, "\"waterui.snackbar.close\" = \"Fermer\"")

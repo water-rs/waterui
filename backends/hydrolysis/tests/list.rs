@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use accesskit::Role;
 use nami::Signal as _;
-use nami::collection::StateList;
+use nami::collection::BindingList;
 use std::time::Duration;
 use support::{
     count_role_label, mount_rendered, mount_rendered_with, mount_semantic, node_bounds_with_role,
@@ -63,7 +63,7 @@ const fn usize_as_f64(v: usize) -> f64 {
 /// attached and an accessibility label to query it by.
 #[allow(clippy::needless_pass_by_value)]
 fn pending_scroll_list(
-    items: StateList<SelfId<usize>>,
+    items: BindingList<SelfId<usize>>,
     controller: ScrollController<usize>,
 ) -> impl View {
     List::for_each(items, |item| text(format!("row {}", *item)))
@@ -81,7 +81,7 @@ fn mount_list<V: View>(view: impl Fn() -> V + Clone + 'static) -> support::Rende
 
 /// Mounts [`pending_scroll_list`] over `items`, driven by `controller`.
 fn mount_messages(
-    items: &StateList<SelfId<usize>>,
+    items: &BindingList<SelfId<usize>>,
     controller: &ScrollController<usize>,
 ) -> support::RenderedApp {
     let items = items.clone();
@@ -108,7 +108,7 @@ fn scroll_y(tree: &accesskit::TreeUpdate) -> f64 {
 /// index as `scroll_y`.
 #[test]
 fn pending_scroll_target_above_row_count_waits_for_contents_semantic() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let controller = ScrollController::new(0);
     // The request lands while the contents are still empty: the dogfood's
     // cleared message list carried a pending target in exactly this shape.
@@ -138,7 +138,7 @@ fn pending_scroll_target_above_row_count_waits_for_contents_semantic() {
 /// shows which rows are realized.
 #[test]
 fn pending_scroll_target_above_row_count_waits_for_contents_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let controller = ScrollController::new(0);
     controller.scroll_to(SCROLL_TARGET);
     let mut app = mount_messages(&items, &controller);
@@ -168,7 +168,7 @@ fn pending_scroll_target_above_row_count_waits_for_contents_offscreen() {
 /// between the two requests' rest and landing points.
 #[test]
 fn animate_to_a_row_glides_and_lands_where_the_jump_would_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -212,7 +212,7 @@ fn querying_between_frames_of_animate_to_observes_every_frame_offscreen() {
     /// A linear run moves the same distance every frame, so a sample that
     /// moved further than that saw the clock advance behind its back.
     const DURATION: std::time::Duration = std::time::Duration::from_millis(320);
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -263,7 +263,7 @@ fn querying_between_frames_of_animate_to_observes_every_frame_offscreen() {
 /// its row (water-rs/waterui#1901).
 #[test]
 fn animate_to_survives_rows_inserted_during_the_flight_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..30).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -298,7 +298,7 @@ fn animate_to_survives_rows_inserted_during_the_flight_offscreen() {
 /// does not jump under the user's finger (water-rs/waterui#1901).
 #[test]
 fn animate_to_interrupted_then_rows_change_still_anchors_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -344,7 +344,7 @@ fn animate_to_interrupted_then_rows_change_still_anchors_offscreen() {
 /// (water-rs/waterui#1901).
 #[test]
 fn out_of_range_pending_scroll_still_anchors_membership_changes_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..30).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -373,7 +373,7 @@ fn out_of_range_pending_scroll_still_anchors_membership_changes_offscreen() {
 /// lands on the clamp, the row is already in view, and the request consumes.
 #[test]
 fn animate_to_a_row_in_the_last_screenful_lands_on_the_clamp_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..10).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -399,7 +399,7 @@ fn animate_to_a_row_in_the_last_screenful_lands_on_the_clamp_offscreen() {
 /// (the motion is over; settling the final position is a correction).
 #[test]
 fn animate_to_lands_then_corrects_as_rows_remeasure_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..20).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_list({
@@ -436,7 +436,7 @@ fn animate_to_lands_then_corrects_as_rows_remeasure_offscreen() {
 /// request lands in place there, in row units like any other request.
 #[test]
 fn animate_to_a_row_lands_in_place_semantic() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     controller.animate_to(SCROLL_TARGET, waterui::animation::Animation::default());
@@ -463,7 +463,7 @@ fn animate_to_a_row_lands_in_place_semantic() {
 /// the tap recognizer never activates.
 #[test]
 fn row_content_tap_survives_retained_swipe_order_offscreen() {
-    let highlight = Binding::new(false);
+    let highlight = Binding::bool(false);
     let taps = Rc::new(Cell::new(0));
     let mut app = mount_rendered(
         Environment::new(),
@@ -603,7 +603,7 @@ impl Identifiable for FilteredEntry {
 
 fn filtered_sectioned_list(
     backing: &Binding<Vec<FilteredEntry>>,
-    archive: &StateList<FilteredEntry>,
+    archive: &BindingList<FilteredEntry>,
 ) -> impl View + use<> {
     use nami::SignalExt as _;
     use nami::collection::SignalCollection;
@@ -656,14 +656,14 @@ fn sectioned_mixed_and_filtered_list_edits_by_identity_within_part_offscreen() {
     use accesskit::Role;
 
     let entry = |id, label, visible| FilteredEntry { id, label, visible };
-    let backing = Binding::new(vec![
+    let backing = Binding::container(vec![
         entry(10, "Alpha", true),
         entry(15, "Hidden-1", false),
         entry(20, "Beta", true),
         entry(25, "Hidden-2", false),
         entry(30, "Gamma", true),
     ]);
-    let archive = StateList::from(vec![entry(100, "Old-1", true), entry(200, "Old-2", true)]);
+    let archive = BindingList::from(vec![entry(100, "Old-1", true), entry(200, "Old-2", true)]);
 
     let mut app = mount_rendered(
         Environment::new(),
@@ -752,7 +752,7 @@ fn badge_list(items: nami::collection::SignalCollection<Binding<Vec<FieldRow>>>)
 /// can observe whether the retained subtree rebuilt.
 #[test]
 fn for_each_same_id_item_update_rematerializes_row_semantic() {
-    let items = Binding::new(vec![
+    let items = Binding::container(vec![
         FieldRow {
             id: 1,
             badge: "badge-a",
@@ -796,7 +796,7 @@ fn for_each_same_id_item_update_rematerializes_row_semantic() {
 /// survives the re-materialization.
 #[test]
 fn for_each_same_id_item_update_rematerializes_row_offscreen() {
-    let items = Binding::new(
+    let items = Binding::container(
         (0..10)
             .map(|id| FieldRow {
                 id,
@@ -845,7 +845,7 @@ fn for_each_same_id_item_update_rematerializes_row_offscreen() {
 /// through the insertion (water-rs/waterui#1901).
 #[test]
 fn a_fling_survives_rows_inserted_above_the_viewport_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -898,7 +898,7 @@ fn a_fling_survives_rows_inserted_above_the_viewport_offscreen() {
 /// (water-rs/waterui#1901).
 #[test]
 fn animate_to_running_reanchors_rows_inserted_above_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -945,7 +945,7 @@ fn animate_to_running_reanchors_rows_inserted_above_offscreen() {
 /// would remove the deleted height twice (water-rs/waterui#1901).
 #[test]
 fn rows_deleted_above_the_bottom_land_on_the_new_end_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -973,7 +973,7 @@ fn rows_deleted_above_the_bottom_land_on_the_new_end_offscreen() {
 /// deleted height plus one frame of the run (water-rs/waterui#1901).
 #[test]
 fn rows_deleted_above_a_run_past_the_new_end_translate_once_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -1025,7 +1025,7 @@ fn rows_deleted_above_a_run_past_the_new_end_translate_once_offscreen() {
 /// of passing vacuously.
 #[test]
 fn an_update_between_the_frames_passes_translates_once_offscreen() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..40).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let prepended = Rc::new(Cell::new(false));
@@ -1094,7 +1094,7 @@ fn an_update_between_the_frames_passes_translates_once_offscreen() {
 // first layout, applied requests — and never a pending request's target row.
 #[test]
 fn scroll_position_reports_actual_offset_not_pending_requests() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -1126,7 +1126,7 @@ fn scroll_position_reports_actual_offset_not_pending_requests() {
 // geometry and edge flags — the tail the controller was on moves away.
 #[test]
 fn scroll_position_updates_edge_flags_when_content_grows() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -1154,7 +1154,7 @@ fn scroll_position_updates_edge_flags_when_content_grows() {
 // the report write — the flush must not hold a borrow it would deadlock.
 #[test]
 fn scroll_position_watcher_may_mutate_the_list_collection() {
-    let mut items = StateList::<SelfId<usize>>::new();
+    let mut items = BindingList::<SelfId<usize>>::new();
     let _ = items.replace((0..GROWN_ROW_COUNT).map(SelfId::new).collect());
     let controller = ScrollController::new(0);
     let mut app = mount_messages(&items, &controller);
@@ -1208,7 +1208,7 @@ impl Identifiable for ThreadMessage {
 
 #[test]
 fn list_scroll_controller_addresses_custom_identity_across_mutations() {
-    let mut items = StateList::<ThreadMessage>::new();
+    let mut items = BindingList::<ThreadMessage>::new();
     let _ = items.replace(
         (0..30_u64)
             .map(|i| ThreadMessage {
@@ -1426,12 +1426,12 @@ fn list_item_derives_labels_from_keyed_row_and_card() {
 }
 
 fn verify_list_style(style: ListStyle) {
-    let items = StateList::from(vec![
+    let items = BindingList::from(vec![
         SelfId::new(1_usize),
         SelfId::new(2_usize),
         SelfId::new(3_usize),
     ]);
-    let selected = Binding::new(Option::<usize>::None);
+    let selected = Binding::container(Option::<usize>::None);
     let deleted = Rc::new(RefCell::new(Vec::<usize>::new()));
     let moved = Rc::new(RefCell::new(Vec::<(usize, usize)>::new()));
 
@@ -1576,7 +1576,7 @@ fn ambient_list_style_and_navigation_split_sidebar_automatic_resolution() {
     );
 
     // Inside `NavigationSplitView`'s sidebar, `ListStyle::Automatic` resolves to `ListStyle::Sidebar`.
-    let nav_sel = Binding::new(Some(1_i32));
+    let nav_sel = Binding::container(Some(1_i32));
     let mut split_rt = mount_rendered(
         Environment::new(),
         move || {
@@ -1620,9 +1620,9 @@ fn find_collapsible_header(
 
 #[test]
 fn collapsible_section_toggles_rows_a11y_and_preserves_selection() {
-    let first_open = Binding::new(true);
-    let second_open = Binding::new(false);
-    let selected = Binding::new(Some(1_i32));
+    let first_open = Binding::bool(true);
+    let second_open = Binding::bool(false);
+    let selected = Binding::container(Some(1_i32));
 
     let mut rt = mount_rendered(
         Environment::new(),
@@ -1722,7 +1722,7 @@ fn collapsible_section_toggles_rows_a11y_and_preserves_selection() {
 
 #[test]
 fn collapsible_section_semantic_runtime_hides_collapsed_rows() {
-    let sem_open = Binding::new(false);
+    let sem_open = Binding::bool(false);
     let mut sem = mount_semantic(
         Environment::new(),
         {
@@ -1817,7 +1817,7 @@ fn list_look_owns_style_metrics_and_container_parts() {
     use hydrolysis::theme::ListSeparatorMode;
 
     let recorded = Arc::new(Mutex::new(RecordedListParts::default()));
-    let selected = Binding::new(Some(1_i32));
+    let selected = Binding::container(Some(1_i32));
     let mut app = mount_rendered_with(
         Environment::new(),
         {
@@ -1856,7 +1856,7 @@ fn list_look_owns_style_metrics_and_container_parts() {
     assert!(((row_a.y1 - row_a.y0) - 44.0).abs() < 1.0);
     assert!(((row_b.y0 - row_a.y1) - 6.0).abs() < 1.0);
     let expected_section_gap =
-        6.0 + 20.0 + f64::from(plain_list_look().metrics().section_header_height);
+        6.0 + 20.0 + f64::from(plain_list_look().metrics().section_header_height());
     assert!(((row_c.y0 - row_b.y1) - expected_section_gap).abs() < 1.0);
 
     let guard = recorded.lock().unwrap();

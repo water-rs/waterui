@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov"
-version = "0.0.0"
+version = "0.1.0"
 description = "GPU 2D rendering engine for modern hardware"
 edition.workspace = true
 rust-version = "1.100"
@@ -13,18 +13,16 @@ categories = ["graphics", "rendering"]
 [features]
 workers = []
 testing = ["dep:cherenkov-oracle"]
+colr = ["cherenkov-record/colr"]
 
 [dependencies]
 arc-swap = "1"
 cherenkov-oracle = { path = "oracle", optional = true }
-cherenkov-record = { version = "0.0.0", path = "record", features = ["serde"] }
+cherenkov-record = { version = "0.1.0", path = "record", features = ["serde"] }
 web-time = "1"
 filtrate-core = { version = "0.2.0", path = "../filtrate/core" }
 kurbo = { version = "0.13.1", features = ["serde"] }
 libm = "0.2"
-# Text layout stays outside the engine; `TextLayout` lowers a shaped
-# layout. No system font backend: hosts bring their own font collection.
-parley = { version = "0.12.0", default-features = false, features = ["std"] }
 rustc-hash = "2"
 smallvec = { workspace = true, features = ["union"] }
 thiserror = "2"
@@ -49,7 +47,7 @@ wasm-bindgen-test = "0.3"
 
 [dev-dependencies]
 cherenkov-oracle = { path = "oracle" }
-nami = { version = "0.13", default-features = false, features = ["std", "kurbo"] }
+nami = { version = "0.14", default-features = false, features = ["std", "kurbo"] }
 
 [lints]
 workspace = true

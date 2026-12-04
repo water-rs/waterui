@@ -20,7 +20,7 @@ use nami::{Computed, Signal, SignalExt};
 use waterui_animation::Angle;
 use waterui_color::Color;
 use waterui_core::layout::{StretchAxis, UnitPoint};
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{Environment, View, contract_violation};
 use waterui_signal::flatten_signal;
 
@@ -45,7 +45,7 @@ nami::impl_constant!(GradientType);
 /// Built from explicit `(offset, Color)` stops (`Vec<(f32, Color)>`) or evenly
 /// spaced colour arrays (`[Color; N]`, or [`GradientStops::evenly_spaced`] for
 /// dynamic collections). Any [`Signal`] yielding one of those types satisfies
-/// [`IntoComputed<GradientStops>`].
+/// [`IntoSignal<GradientStops>`].
 #[derive(Debug, Clone, Default)]
 pub struct GradientStops(Vec<(f32, Color)>);
 
@@ -349,11 +349,7 @@ impl fmt::Debug for Gradient {
 impl Gradient {
     /// A gradient whose colours run along the line from `start` to `end`.
     #[must_use]
-    pub fn linear(
-        stops: impl IntoComputed<GradientStops>,
-        start: UnitPoint,
-        end: UnitPoint,
-    ) -> Self {
+    pub fn linear(stops: impl IntoSignal<GradientStops>, start: UnitPoint, end: UnitPoint) -> Self {
         Self {
             geometry: GradientGeometry::Linear {
                 start: point(start, "linear gradient start"),
@@ -376,7 +372,7 @@ impl Gradient {
     /// centre.
     #[must_use]
     pub fn radial(
-        stops: impl IntoComputed<GradientStops>,
+        stops: impl IntoSignal<GradientStops>,
         center: UnitPoint,
         start_radius: f32,
         end_radius: f32,
@@ -415,7 +411,7 @@ impl Gradient {
     /// full turn from the start angle (`Angle::ZERO` when it is not finite).
     #[must_use]
     pub fn angular(
-        stops: impl IntoComputed<GradientStops>,
+        stops: impl IntoSignal<GradientStops>,
         center: UnitPoint,
         start_angle: Angle,
         end_angle: Angle,
@@ -657,7 +653,7 @@ mod tests {
     fn theme_token_gradient_recolours_on_scheme_change() {
         use waterui::theme::color::{Accent, Surface};
 
-        let scheme = Binding::new(ColorScheme::Light);
+        let scheme = Binding::container(ColorScheme::Light);
         let mut env = Environment::new();
         waterui::theme::install_color_scheme(&mut env, scheme.computed());
         waterui::theme::install_color_signal::<Accent>(
@@ -719,7 +715,7 @@ mod tests {
         reason = "the test checks the exact animated stop offset"
     )]
     fn animated_stop_position_updates_in_place() {
-        let progress = Binding::new(0.25_f32);
+        let progress = Binding::container(0.25_f32);
         let rose = Color::srgb_hex("#FF4D80");
         let sky = Color::srgb_hex("#38BDF8");
         let stops_signal = progress.map(move |p| vec![(0.0, rose.clone()), (p, sky.clone())]);

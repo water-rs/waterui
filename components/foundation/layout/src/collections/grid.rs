@@ -530,7 +530,7 @@ impl<R: GridRows> Grid<R> {
     /// Accepts any numeric literal or signal of f32. Signal changes invalidate
     /// only this grid's native layout.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl IntoSignalF32 + 'static) -> Self {
+    pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
         self.layout.spacing = spacing
             .into_signal_f32()
             .map(|spacing| Size::new(spacing, spacing))

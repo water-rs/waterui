@@ -94,7 +94,7 @@ impl Border {
     /// * `color` - The color of the border
     /// * `width` - The width of the border in points
     #[must_use]
-    pub fn new(color: impl IntoSignal<Color> + 'static, width: impl IntoSignalF32) -> Self {
+    pub fn new(color: impl IntoSignal<Color>, width: impl IntoSignalF32) -> Self {
         Self {
             color: Color::from_signal(color),
             width: width.into_signal_f32().computed(),

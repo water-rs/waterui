@@ -12,7 +12,7 @@ use core::ops::RangeInclusive;
 
 use crate::label::{ControlLabel, IntoLabel, Label, LabelKind, impl_label_style_methods};
 use crate::size::ControlSize;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::watcher::BoxWatcherGuard;
 use nami::{Binding, Computed, Signal, SignalExt};
 use waterui_core::Str;
@@ -532,7 +532,7 @@ impl<L, T: SliderValue> Slider<L, (), (), T> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<T>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<T>) -> Self {
         Self {
             label: label.into_label(),
             min_value_label: (),
@@ -569,7 +569,7 @@ impl<L, Min, Max, T> Slider<L, Min, Max, T> {
     }
 
     /// Sets the label rendered next to the minimum end of the track.
-    pub fn min_value_label<NewMin: IntoLabel>(
+    pub fn min_value_label<M, NewMin: IntoLabel<M>>(
         self,
         label: NewMin,
     ) -> Slider<L, Label<NewMin::Kind>, Max, T> {
@@ -587,7 +587,7 @@ impl<L, Min, Max, T> Slider<L, Min, Max, T> {
     }
 
     /// Sets the label rendered next to the maximum end of the track.
-    pub fn max_value_label<NewMax: IntoLabel>(
+    pub fn max_value_label<M, NewMax: IntoLabel<M>>(
         self,
         label: NewMax,
     ) -> Slider<L, Min, Label<NewMax::Kind>, T> {
@@ -613,7 +613,7 @@ impl<L, Min, Max, T: SliderValue> Slider<L, Min, Max, T> {
     ///
     /// A `step` that is not positive and finite is reported: a debug build
     /// panics, a release build logs it and the slider keeps its current step.
-    pub fn step(mut self, step: impl IntoComputed<T>) -> Self {
+    pub fn step(mut self, step: impl IntoSignal<T>) -> Self {
         let step_signal = step.into_computed();
         let previous = self.step;
         let combined = step_signal
@@ -632,7 +632,7 @@ impl<L, Min, Max, T: SliderValue> Slider<L, Min, Max, T> {
     ///
     /// A reversed or non-finite range panics in debug builds and logs and
     /// clamps in release builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<T>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<T>>) -> Self {
         let mapped = range
             .into_computed()
             .map(|range| sanitize_range(T::to_f64(*range.start())..=T::to_f64(*range.end())))
@@ -699,7 +699,7 @@ impl_label_style_methods!(Slider<L, Min, Max, T>);
 
 /// Convenience constructor for a [`Slider`] with the given label and value
 /// binding, defaulting to the normalized range `0.0..=1.0`.
-pub fn slider<L: IntoLabel, T: SliderValue>(
+pub fn slider<M, L: IntoLabel<M>, T: SliderValue>(
     label: L,
     value: &Binding<T>,
 ) -> Slider<L::Kind, (), (), T> {
@@ -720,7 +720,7 @@ mod tests {
         should_panic(expected = "a slider step must be positive and finite")
     )]
     fn invalid_step_is_ignored() {
-        let value = Binding::new(0.0_f64);
+        let value = Binding::f64(0.0);
         let stepped = slider("Volume", &value).step(2.0).step(0.0);
 
         // Release outcome: the slider keeps the step it had.
@@ -733,7 +733,7 @@ mod tests {
         should_panic(expected = "a slider range must have finite bounds with start <= end")
     )]
     fn reversed_range_clamps_without_panicking_in_release() {
-        let value = Binding::new(5.0_f64);
+        let value = Binding::f64(5.0);
         let clamped = slider("Volume", &value).range(10.0..=2.0);
         assert_eq!(clamped.range.snapshot(), 10.0..=10.0);
         assert_eq!(snap(5.0, &(10.0..=2.0), None), 10.0);
@@ -753,9 +753,9 @@ mod tests {
         let mut env = Environment::new();
         env.insert(locales::EN);
 
-        let opacity = Binding::new(0.8_f32);
-        let max_opacity = Binding::new(1.0_f32);
-        let step = Binding::new(0.1_f32);
+        let opacity = Binding::f32(0.8);
+        let max_opacity = Binding::f32(1.0);
+        let step = Binding::f32(0.1);
         let cfg = slider("Opacity", &opacity)
             .range(max_opacity.map(|max| 0.0_f32..=max))
             .step(step.clone())
@@ -775,7 +775,7 @@ mod tests {
             Some(25.0)
         );
 
-        let rating = Binding::new(4_u32);
+        let rating = Binding::u32(4);
         let u32_cfg = slider("Rating", &rating)
             .range(1_u32..=5_u32)
             .step(1_u32)
@@ -789,7 +789,7 @@ mod tests {
         use crate::size::ControlSize;
         use waterui_core::plugin::Plugin as _;
 
-        let value = Binding::new(0.5_f64);
+        let value = Binding::f64(0.5);
         let base_env = Environment::new();
         let mut ambient_env = Environment::new();
         ControlSize::Small.install(&mut ambient_env);

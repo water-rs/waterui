@@ -10,7 +10,9 @@
 //! ```
 
 use divan::Bencher;
-use filtrate::filters::{BlendMode, BlendWithImage, Bloom, Blur, Brightness, Saturation};
+use filtrate::filters::{
+    BlendMode, BlendWithImage, Bloom, Blur, Brightness, GaussianBlur, Saturation,
+};
 use filtrate::{
     Effect, EffectContext, EffectInput, EffectOutput, Executor, FilterExt, FilterImage,
     PipelineCache,
@@ -153,6 +155,22 @@ fn colour_chain(b: Bencher, size: u32) {
 fn blur(b: Bencher, size: u32) {
     let gpu = GpuBench::new(size, size);
     let mut filter = Executor::new(Blur(4.0_f32));
+    gpu.setup_filter(&mut filter);
+    b.bench_local(|| gpu.render_filter(&mut filter));
+}
+
+#[divan::bench(args = [4.0, 8.0, 16.0])]
+fn box_blur_1024(b: Bencher, radius: f32) {
+    let gpu = GpuBench::new(1024, 1024);
+    let mut filter = Executor::new(Blur(radius));
+    gpu.setup_filter(&mut filter);
+    b.bench_local(|| gpu.render_filter(&mut filter));
+}
+
+#[divan::bench(args = [(256, 4.0), (1024, 4.0), (1024, 8.0), (1024, 16.0)])]
+fn gaussian_blur(b: Bencher, (size, sigma): (u32, f32)) {
+    let gpu = GpuBench::new(size, size);
+    let mut filter = Executor::new(GaussianBlur::new(sigma));
     gpu.setup_filter(&mut filter);
     b.bench_local(|| gpu.render_filter(&mut filter));
 }

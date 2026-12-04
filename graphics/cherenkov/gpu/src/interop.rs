@@ -969,25 +969,23 @@ impl ExternalFrame {
         self
     }
 
-    /// Runs `release` exactly once, when the engine will never read the
-    /// frame's planes again — the point a producer may reuse or hand back
-    /// the buffers behind them.
+    /// Runs `release` exactly once, when the engine and any system compositor
+    /// plane it handed the frame to will never read the frame's planes again —
+    /// the point a producer may safely reuse or hand back the buffers behind
+    /// them.
     ///
-    /// - `Yuv` and `Rgb` frames: when the last clone of the frame is
-    ///   dropped, wherever that happens — the render thread replacing or
-    ///   detaching the frame or tearing its surface or engine down, or the
-    ///   producer dropping a frame it never published. Every engine read of
-    ///   the planes has been submitted on the shared queue by then, so
-    ///   producer work submitted on the same queue afterwards — a copy into
-    ///   a pool texture, say — is ordered after those reads.
+    /// - Apple (`Yuv` and `Rgb` frames): once the frame is retired from every
+    ///   slot, the last Metal GPU submission sampling its planes has completed
+    ///   on the GPU (signalled through an `MTLSharedEvent` listener, with no
+    ///   caller poll), and — if promoted to an `AVSampleBufferDisplayLayer` —
+    ///   the display layer and compositor have released the sample buffer.
+    /// - Other non-`Native` `Yuv` and `Rgb` frames: when the last clone of the
+    ///   frame is dropped, wherever that happens — the render thread replacing
+    ///   or detaching the frame or tearing its surface or engine down, or the
+    ///   producer dropping a frame it never published.
     /// - `Native` frames: once the generation's release submission has
     ///   completed on the GPU and its Vulkan objects are destroyed, not when
     ///   the frame value is dropped.
-    ///
-    /// A system compositor plane that showed the frame (macOS, iOS) holds
-    /// its own reference to the buffer beyond this point; a producer
-    /// writing into a buffer the system may still display checks the
-    /// buffer's own in-use state.
     ///
     /// # Contract
     /// One frame has one release point: a second hook is a contract

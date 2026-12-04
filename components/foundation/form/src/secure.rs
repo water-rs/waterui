@@ -15,7 +15,7 @@ use waterui_controls::{IntoLabel, impl_label_style_methods};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::handler::{Handler, SharedAction};
 use waterui_core::layout::StretchAxis;
-use waterui_core::{AnyView, Environment, Native, NativeView, View};
+use waterui_core::{AnyView, Environment, Native, NativeView, Str, View};
 use waterui_text::{IntoText, TextConfig};
 use zeroize::Zeroize;
 
@@ -224,7 +224,7 @@ impl<L> SecureField<L> {
     /// # Returns
     ///
     /// A new `SecureField` instance configured with the provided label and value binding.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<Secure>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<Secure>) -> Self {
         Self {
             label: label.into_label(),
             value: value.clone(),
@@ -234,6 +234,14 @@ impl<L> SecureField<L> {
 
     pub(crate) const fn label_mut(&mut self) -> &mut Label<L> {
         &mut self.label
+    }
+
+    /// The binding this secure field reads and writes.
+    ///
+    /// Exposed so [`crate::valid::ValidatableView`] can observe the field's
+    /// value without wrapping the binding twice.
+    pub const fn value_binding(&mut self) -> &mut Binding<Secure> {
+        &mut self.value
     }
 
     /// Sets the placeholder prompt shown when the field is empty.
@@ -310,8 +318,41 @@ impl_label_style_methods!(SecureField<L>);
 
 /// Creates a new `SecureField` instance.
 /// See [`SecureField::new`] for more details.
-pub fn secure<L: IntoLabel>(label: L, value: &Binding<Secure>) -> SecureField<L::Kind> {
+pub fn secure<M, L: IntoLabel<M>>(label: L, value: &Binding<Secure>) -> SecureField<L::Kind> {
     SecureField::new(label, value)
+}
+
+/// Field value types that can bind to a [`SecureField`] via `#[form(secure)]`.
+pub trait SecureFormField: Sized + 'static {
+    /// Maps a binding of `Self` into a `Binding<Secure>` for [`SecureField`].
+    #[must_use]
+    fn into_secure_binding(binding: &Binding<Self>) -> Binding<Secure>;
+}
+
+impl SecureFormField for Secure {
+    fn into_secure_binding(binding: &Binding<Self>) -> Binding<Secure> {
+        binding.clone()
+    }
+}
+
+impl SecureFormField for Str {
+    fn into_secure_binding(binding: &Binding<Self>) -> Binding<Secure> {
+        Binding::mapping(
+            binding,
+            |value: Self| Secure::new(value.as_str().to_string()),
+            |binding, secret: Secure| {
+                binding.set(Self::from(secret.expose().to_string()));
+            },
+        )
+    }
+}
+
+impl SecureFormField for String {
+    fn into_secure_binding(binding: &Binding<Self>) -> Binding<Secure> {
+        Binding::mapping(binding, Secure::new, |binding, secret: Secure| {
+            binding.set(secret.expose().to_string());
+        })
+    }
 }
 
 #[cfg(test)]
@@ -323,7 +364,7 @@ mod tests {
 
     #[test]
     fn defaults_to_password_content_type_and_return_submit_label() {
-        let secret = Binding::new(Secure::default());
+        let secret = Binding::container(Secure::default());
         let config = secure("Password", &secret).into_config::<AnyView>(&Environment::new());
         assert_eq!(config.content_type(), Some(ContentType::Password));
         assert_eq!(config.submit_label(), SubmitLabel::Return);
@@ -333,8 +374,8 @@ mod tests {
 
     #[test]
     fn modifiers_configure_prompt_content_type_submit_label_and_on_submit() {
-        let secret = Binding::new(Secure::default());
-        let submitted = Binding::new(false);
+        let secret = Binding::container(Secure::default());
+        let submitted = Binding::bool(false);
         let env = Environment::new();
         let config = SecureField::new("Password", &secret)
             .prompt("At least 12 characters")

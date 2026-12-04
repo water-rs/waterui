@@ -32,7 +32,7 @@ impl<L> FilePicker<L> {
     /// Returns URLs that point to the original file locations unless
     /// [`Self::import`] is enabled.
     #[must_use]
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<Vec<Url>>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<Vec<Url>>) -> Self {
         Self {
             label: label.into_label(),
             value: value.clone(),
@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn new_defaults_to_open_and_import_enables_sandbox_copy() {
-        let files = Binding::new(Vec::<Url>::new());
+        let files = Binding::container(Vec::<Url>::new());
 
         let opened = FilePicker::new("Select Files", &files);
         assert!(!opened.import);

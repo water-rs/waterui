@@ -91,6 +91,7 @@ struct LayerProps {
     blend_space: Option<BlendSpace>,
     clip: Option<ShapeData>,
     filter: Option<FilterId>,
+    filter_space: cherenkov_record::FilterSpace,
     scroll: kurbo::Vec2,
     /// Live properties, written over `transform` and in place of `opacity`.
     live: ScopeLive,
@@ -160,6 +161,7 @@ impl LayerProps {
         blend_space: None,
         clip: None,
         filter: None,
+        filter_space: cherenkov_record::FilterSpace::Device,
         scroll: kurbo::Vec2::ZERO,
         live: ScopeLive::NONE,
         motion: FrameMotion::NONE,
@@ -296,6 +298,9 @@ fn write_props<T: LayerTarget<E>, E: crate::text::TextEngine>(
             None => edit.clear_filter(),
         };
     }
+    if written.filter_space != props.filter_space {
+        edit.filter_space(props.filter_space);
+    }
     if written.scroll != props.scroll {
         edit.scroll_offset(props.scroll);
     }
@@ -311,6 +316,8 @@ pub struct InnerStretchProbe {
     pub clip: Option<kurbo::Rect>,
     /// The filter the inner layer carries.
     pub filter: Option<FilterId>,
+    /// The coordinate frame the inner layer's filter runs in.
+    pub filter_space: cherenkov_record::FilterSpace,
     /// The registered stretch filter and its last written parameters.
     pub stretch: Option<(FilterId, [f32; 10])>,
 }
@@ -538,6 +545,7 @@ impl<E: crate::text::TextEngine> NodeLayers<E> {
         Some(InnerStretchProbe {
             clip: props.clip.as_ref().map(ShapeData::bounds),
             filter: props.filter,
+            filter_space: props.filter_space,
             stretch: self
                 .inner_stretch
                 .as_ref()
@@ -713,6 +721,7 @@ pub struct CommitCx<'m, 'tx, 's, T: LayerTarget<E>, E: crate::text::TextEngine> 
     pub host: &'m T::Host,
     shared: &'m Rc<RefCell<Shared<T>>>,
     mount: u64,
+    #[cfg_attr(not(hydrolysis_gpu), expect(dead_code))]
     window_transform: kurbo::Affine,
     display_scale: f64,
     /// The mount's backdrop-group table: material members join and leave
@@ -1250,18 +1259,6 @@ pub fn commit_cell<T: LayerTarget<E>, E: crate::text::TextEngine>(
             ..layers.frame_props.clone()
         };
         write_props(cx.tx, &layers.frame, &mut layers.frame_props, props);
-        // A stretch the inner layer shows follows the node's device
-        // transform, which can move without the node re-lowering.
-        if let (Some((inner, inner_props)), Some(stretch)) =
-            (layers.inner.as_mut(), layers.inner_stretch.as_mut())
-        {
-            let world = cx.window_transform * cell.placement().resolved_transform(false);
-            let props = LayerProps {
-                filter: stretch.follow(world),
-                ..inner_props.clone()
-            };
-            write_props(cx.tx, inner, inner_props, props);
-        }
         // No program staged: the last lowered request still governs the
         // frame's material membership — re-key it when the mount's terms
         // (display scale) changed without a re-flush.
@@ -1277,6 +1274,8 @@ pub fn commit_cell<T: LayerTarget<E>, E: crate::text::TextEngine>(
             .or(canvas);
         commit_chrome(cx, &mut layers, child_canvas);
         refresh_scope_content_effects(cx, &mut layers.scopes);
+        #[cfg(hydrolysis_gpu)]
+        tick_mounted_producer(cx, cell, &mut layers, &retained.lowered);
         for child in committed_cells(&layers) {
             commit_cell(cx, &child, child_canvas, true);
         }
@@ -1286,6 +1285,55 @@ pub fn commit_cell<T: LayerTarget<E>, E: crate::text::TextEngine>(
     lower_program(cx, cell, &mut layers, transform, &program, canvas);
     *retained.lowered.borrow_mut() = Some(program);
     *retained.layers.borrow_mut() = Some(layers);
+}
+
+/// Pumps a mounted GPU or external-frame view's per-frame UI hook when the
+/// window renders a frame without re-flushing this cell — for example, when the
+/// producer itself requested a redraw via `frame.request_redraw()` or
+/// `RedrawHandle::request_redraw()` (water-rs/waterui#5451).
+#[cfg(hydrolysis_gpu)]
+fn tick_mounted_producer<T: LayerTarget<E>, E: crate::text::TextEngine>(
+    cx: &mut CommitCx<'_, '_, '_, T, E>,
+    cell: &Rc<NodeCell<E>>,
+    layers: &mut NodeLayers<E>,
+    lowered: &RefCell<Option<Program<E>>>,
+) {
+    enum MountedProducer {
+        Gpu(Rc<RefCell<crate::gpu_view::GpuContentRuntime>>, kurbo::Rect),
+        External(
+            Rc<RefCell<crate::gpu_view::ExternalFrameRuntime>>,
+            kurbo::Rect,
+        ),
+    }
+    let producer = lowered
+        .borrow()
+        .as_ref()
+        .and_then(|program| match &program.producer {
+            Some(ProducerContent::Gpu {
+                runtime,
+                bounds,
+                visible: true,
+            }) if runtime.borrow().producer.is_some() || cfg!(hydrolysis_hwui_gpu) => {
+                Some(MountedProducer::Gpu(Rc::clone(runtime), *bounds))
+            }
+            Some(ProducerContent::External {
+                runtime,
+                bounds,
+                visible: true,
+            }) if runtime.borrow().receiver.is_some() || cfg!(hydrolysis_hwui_gpu) => {
+                Some(MountedProducer::External(Rc::clone(runtime), *bounds))
+            }
+            _ => None,
+        });
+    match producer {
+        Some(MountedProducer::Gpu(runtime, bounds)) => {
+            mount_gpu(cx, cell, layers, &runtime, bounds, true);
+        }
+        Some(MountedProducer::External(runtime, bounds)) => {
+            mount_external(cx, cell, layers, &runtime, bounds, true);
+        }
+        None => {}
+    }
 }
 
 /// The mounted child cells a node's `committed` lists reach — its own
@@ -1382,7 +1430,6 @@ fn lower_program<T: LayerTarget<E>, E: crate::text::TextEngine>(
     let mut scopes_new = Vec::new();
     lower_inner(
         cx,
-        cell,
         layers,
         inner.as_ref(),
         &mut scopes_old,
@@ -1478,7 +1525,6 @@ fn commit_material<T: LayerTarget<E>, E: crate::text::TextEngine>(
 /// stretch in the viewport's frame — or retires it when the node has none.
 fn lower_inner<T: LayerTarget<E>, E: crate::text::TextEngine>(
     cx: &mut CommitCx<'_, '_, '_, T, E>,
-    cell: &Rc<NodeCell<E>>,
     layers: &mut NodeLayers<E>,
     inner: Option<&InnerProgram<E>>,
     scopes_old: &mut Vec<ScopeLayer<E>>,
@@ -1494,18 +1540,14 @@ fn lower_inner<T: LayerTarget<E>, E: crate::text::TextEngine>(
                 viewport: inner.viewport,
                 direction,
             };
-            let world = cx.window_transform * cell.placement().resolved_transform(false);
             match &mut layers.inner_stretch {
-                Some(stretch) => stretch.show(shown, world),
+                Some(stretch) => stretch.show(shown),
                 None => {
-                    layers.inner_stretch = StretchFilter::new::<T, E>(cx.host, shown, world);
+                    layers.inner_stretch = StretchFilter::new::<T, E>(cx.host, shown);
                 }
             }
             layers.inner_stretch.as_ref().map(StretchFilter::id)
         } else {
-            if let Some(stretch) = &mut layers.inner_stretch {
-                stretch.rest();
-            }
             None
         };
         let (inner_layer, inner_props) = layers
@@ -1518,9 +1560,12 @@ fn lower_inner<T: LayerTarget<E>, E: crate::text::TextEngine>(
             inner_props,
             LayerProps {
                 // The stretch filter warps the content inside the clip; the
-                // viewport itself never moves.
+                // viewport itself never moves. Running it in `Local` space lets
+                // the engine compose display scale and ancestor transforms
+                // directly without per-commit frame resolution.
                 clip: Some(ShapeData::of(&inner.viewport)),
                 filter,
+                filter_space: cherenkov_record::FilterSpace::Local,
                 scroll: inner.offset,
                 ..LayerProps::DEFAULT
             },
@@ -1647,11 +1692,12 @@ fn mount_canvas<T: LayerTarget<E>, E: crate::text::TextEngine>(
         clippy::cast_possible_truncation,
         reason = "canvas sizes are logical points well inside f32"
     )]
-    let scene_frame = waterui_graphics::backend::SceneFrame {
-        width: source.bounds.width() as f32,
-        height: source.bounds.height() as f32,
-        time: source.time,
-    };
+    let scene_frame = waterui_graphics::backend::SceneFrame::new(
+        source.bounds.width() as f32,
+        source.bounds.height() as f32,
+        crate::num_cast::f64_as_f32(cx.display_scale),
+        source.time,
+    );
     let update = {
         let mut rt = source.runtime.borrow_mut();
         let CanvasRuntime { view, session, .. } = &mut *rt;
@@ -1694,11 +1740,12 @@ fn mount_shader_paint<T: LayerTarget<E>, E: crate::text::TextEngine>(
         clippy::cast_possible_truncation,
         reason = "shader paint sizes are logical points well inside f32"
     )]
-    let scene_frame = waterui_graphics::backend::SceneFrame {
-        width: source.bounds.width() as f32,
-        height: source.bounds.height() as f32,
-        time: source.time,
-    };
+    let scene_frame = waterui_graphics::backend::SceneFrame::new(
+        source.bounds.width() as f32,
+        source.bounds.height() as f32,
+        crate::num_cast::f64_as_f32(cx.display_scale),
+        source.time,
+    );
     let update = {
         let mut rt = source.runtime.borrow_mut();
         let ShaderPaintRuntime { scene, session, .. } = &mut *rt;

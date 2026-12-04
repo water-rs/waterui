@@ -55,8 +55,10 @@ pub mod image;
 pub mod input_view;
 mod list_table;
 mod menu;
+mod pager;
 mod panel;
 mod popup_button;
+mod resizable_split;
 mod search_field;
 mod segmented;
 pub mod sheet;
@@ -104,6 +106,7 @@ pub use label::Label;
 mod slider;
 pub use crate::menu::{Command, KeyModifiers, MenuTreeNode};
 pub use menu::{Menu, MenuAction, MenuButton, MenuItem, append_edit_menu};
+pub use pager::PagerView;
 pub use panel::{
     Panel, content_bounds, convert_to_screen, did_resize_notification,
     view_frame_did_change_notification, window_of,
@@ -122,6 +125,7 @@ pub use stepper::Stepper;
 pub use table::{TableSortIndicator, TableView};
 pub mod text_field;
 pub use popup_button::PopUpButton;
+pub use resizable_split::ResizableSplitView;
 pub use search_field::SearchField;
 pub use segmented::{Segment, SegmentedControl};
 pub use source_list::SourceList;

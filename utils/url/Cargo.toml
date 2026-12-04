@@ -24,7 +24,7 @@ tracing = { workspace = true, optional = true }
 futures-timer = { version = "3.0.4", optional = true }
 
 [features]
-std = []
+std = ["suiteki/std"]
 # Fetching remote (web) URLs — `Url::fetch`, `download_remote_bytes` — links the
 # `zenwave` HTTP client plus the fetch-cache dependencies. Off by default so an
 # application that never loads a remote URL carries no HTTP client.

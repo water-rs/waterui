@@ -30,7 +30,7 @@ use cherenkov_record::{
 };
 use kurbo::{Point, Rect, Size, Vec2};
 use nami::Signal;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::watcher::Context;
 use waterui_animation::animation::{Animation, ChangeAnimation};
 use waterui_controls::ControlSize;
@@ -360,7 +360,7 @@ impl<T: 'static, V: 'static> Driven<T, V> {
     /// or application override on the running indicator.
     #[must_use]
     pub fn repeating_following<O: Clone + 'static>(
-        signal: impl IntoComputed<O>,
+        signal: impl IntoSignal<O>,
         keyframes: impl Fn(&O, Rect) -> Keyframes<T> + 'static,
         repeat: Repeat,
     ) -> Self
@@ -405,7 +405,7 @@ impl<T: 'static, V: 'static> Driven<T, V> {
     /// the animation the change carries, or snaps it when it carries none.
     #[must_use]
     pub fn follow<O: Clone + 'static>(
-        signal: impl IntoComputed<O>,
+        signal: impl IntoSignal<O>,
         target: impl Fn(&O, &Inputs<'_, V>) -> T + 'static,
     ) -> Self {
         let source = signal.into_computed();

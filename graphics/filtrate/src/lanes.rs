@@ -257,6 +257,7 @@ impl LaneProgram {
                 None => None,
                 Some(ShapeInput::Mask) => chain_input.as_deref(),
                 Some(ShapeInput::Sdf) => field.as_deref(),
+                Some(other) => unreachable!("unsupported ShapeInput variant: {other:?}"),
             };
             let mut host = Images {
                 input: input.as_deref().map(|pixels| window.view(pixels)),

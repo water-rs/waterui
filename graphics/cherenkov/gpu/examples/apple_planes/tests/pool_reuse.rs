@@ -43,8 +43,7 @@ fn slots_drain_past_the_pool_depth() {
             produced += 1;
         }
         engine.render(FrameTime::now()).expect("rendered");
-        pool.rendered();
-        // One vsync's worth of time lets each tick's serial complete.
+        // One vsync's worth of time lets each tick's GPU work complete.
         std::thread::sleep(std::time::Duration::from_millis(16));
     }
     assert!(

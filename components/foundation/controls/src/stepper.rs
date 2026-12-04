@@ -11,7 +11,7 @@ use crate::label::{
 };
 use crate::size::ControlSize;
 use nami::watcher::BoxWatcherGuard;
-use nami::{Binding, Computed, Signal, SignalExt, signal::IntoComputed};
+use nami::{Binding, Computed, Signal, SignalExt, signal::IntoSignal};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::layout::StretchAxis;
 use waterui_core::{AnyView, Environment, Native, NativeView, View, contract_violation};
@@ -438,7 +438,7 @@ impl<L, T: StepperValue> Stepper<L, T> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, value: &Binding<T>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, value: &Binding<T>) -> Self {
         Self {
             value: T::into_i64_binding(value),
             step: Computed::constant(1),
@@ -456,7 +456,7 @@ impl<L, T: StepperValue> Stepper<L, T> {
     ///
     /// A non-positive step panics in debug builds and logs and keeps the
     /// current step in release builds.
-    pub fn step(mut self, step: impl IntoComputed<T>) -> Self {
+    pub fn step(mut self, step: impl IntoSignal<T>) -> Self {
         let previous = self.step;
         let combined = step
             .into_computed()
@@ -490,7 +490,7 @@ impl<L, T: StepperValue> Stepper<L, T> {
     ///
     /// A reversed range panics in debug builds and logs and clamps in release
     /// builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<T>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<T>>) -> Self {
         let mapped = range
             .into_computed()
             .map(|range| sanitize_range(T::to_i64(*range.start())..=T::to_i64(*range.end())))
@@ -558,7 +558,10 @@ impl_label_style_methods!(Stepper<L, T>);
 /// Creates a new Stepper with the given label and binding value.
 ///
 /// See [`Stepper`] for more details.
-pub fn stepper<L: IntoLabel, T: StepperValue>(label: L, value: &Binding<T>) -> Stepper<L::Kind, T> {
+pub fn stepper<M, L: IntoLabel<M>, T: StepperValue>(
+    label: L,
+    value: &Binding<T>,
+) -> Stepper<L::Kind, T> {
     Stepper::new(label, value)
 }
 
@@ -578,7 +581,7 @@ mod tests {
     /// a backend receives — an environment-wide hidden mode included.
     #[test]
     fn stretch_axis_follows_label_visibility() {
-        let quantity = Binding::new(0_i32);
+        let quantity = Binding::i32(0);
         let env = test_env();
         for (visible, expected) in [(true, StretchAxis::Horizontal), (false, StretchAxis::None)] {
             let make = || {
@@ -613,7 +616,7 @@ mod tests {
         should_panic(expected = "a stepper step must be positive")
     )]
     fn invalid_step_is_ignored_in_release() {
-        let count = Binding::new(0_i32);
+        let count = Binding::i32(0);
         let cfg = stepper("Count", &count).step(3).step(0).config();
         assert_eq!(cfg.step().snapshot(), 3);
     }
@@ -624,7 +627,7 @@ mod tests {
         should_panic(expected = "a stepper range must have start <= end")
     )]
     fn reversed_range_clamps_in_release() {
-        let count = Binding::new(5_i32);
+        let count = Binding::i32(5);
         let cfg = stepper("Count", &count)
             .range(RangeInclusive::new(10, 2))
             .config();
@@ -634,8 +637,8 @@ mod tests {
 
     #[test]
     fn generic_u32_stepper_reclamps_in_place_when_range_signal_changes() {
-        let count = Binding::new(8_u32);
-        let upper = Binding::new(10_u32);
+        let count = Binding::u32(8);
+        let upper = Binding::u32(10);
         let cfg = stepper("Items", &count)
             .range(upper.map(|max| 1_u32..=max))
             .step(2_u32)
@@ -674,7 +677,7 @@ mod tests {
         use crate::size::ControlSize;
         use waterui_core::plugin::Plugin as _;
 
-        let count = Binding::new(1_i32);
+        let count = Binding::i32(1);
         let base_env = test_env();
         let mut ambient_env = test_env();
         ControlSize::ExtraSmall.install(&mut ambient_env);

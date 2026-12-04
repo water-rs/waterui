@@ -54,6 +54,7 @@
 //! [`TextPlacement`], and the target lays it out with the text stack every
 //! other `Text` on the screen uses. The canvas never measures it.
 
+pub(crate) mod accessibility;
 mod cell;
 mod cx;
 mod drawing;
@@ -77,7 +78,7 @@ pub use waterui_animation::Angle;
 #[cfg(feature = "input")]
 use waterui_core::layout::Rect;
 use waterui_core::layout::Size;
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::{Environment, Str, View};
 use waterui_layout::Affine2;
 
@@ -87,6 +88,7 @@ use crate::input::SurfaceInputEvent;
 #[cfg(any(feature = "gpu", feature = "cpu"))]
 pub(crate) use scene::lower_drawing;
 
+pub use accessibility::{AccessibilityActionCallback, AccessibilityElement, IntoAccessibilityText};
 pub use cx::Cx;
 pub use drawing::{Drawing, DrawingCx};
 pub use geometry::{Circle, Ellipse, FillRule, Line, Path, PathBuilder, RoundedRect, Shape};
@@ -191,7 +193,7 @@ impl Canvas {
     ///
     /// Layout panics on a size that is not finite and positive on both axes.
     #[must_use]
-    pub fn intrinsic_size(mut self, size: impl IntoComputed<Option<Size>>) -> Self {
+    pub fn intrinsic_size(mut self, size: impl IntoSignal<Option<Size>>) -> Self {
         self.intrinsic = size.into_computed();
         self
     }
@@ -199,7 +201,7 @@ impl Canvas {
     /// The accessible name the drawing offers — an SVG's title, a chart's
     /// caption. An app's own `.a11y_label(…)` overrides it.
     #[must_use]
-    pub fn offered_label(mut self, label: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_label(mut self, label: impl IntoSignal<Option<Str>>) -> Self {
         self.label = label.into_computed();
         self
     }
@@ -207,7 +209,7 @@ impl Canvas {
     /// The accessible value the drawing offers — a formula's spoken
     /// mathematics. An app's own `.a11y_value(…)` overrides it.
     #[must_use]
-    pub fn offered_value(mut self, value: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_value(mut self, value: impl IntoSignal<Option<Str>>) -> Self {
         self.value = value.into_computed();
         self
     }

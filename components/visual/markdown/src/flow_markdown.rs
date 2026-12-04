@@ -9,8 +9,8 @@ use std::{
 use executor_core::spawn_local;
 use nami::{
     Computed, Signal,
-    collection::StateList,
-    signal::IntoComputed,
+    collection::BindingList,
+    signal::IntoSignal,
     watcher::{Context, Metadata as WatcherMetadata},
 };
 use native_executor::sleep;
@@ -37,14 +37,14 @@ pub struct FlowMarkdown {
 
 /// Convenience constructor for [`FlowMarkdown`].
 #[must_use]
-pub fn flow_markdown(source: impl IntoComputed<Str>) -> FlowMarkdown {
+pub fn flow_markdown(source: impl IntoSignal<Str>) -> FlowMarkdown {
     FlowMarkdown::new(source)
 }
 
 impl FlowMarkdown {
     /// Creates a new [`FlowMarkdown`] view.
     #[must_use]
-    pub fn new(source: impl IntoComputed<Str>) -> Self {
+    pub fn new(source: impl IntoSignal<Str>) -> Self {
         Self {
             source: source.into_computed(),
             config: Computed::constant(FlowMarkdownConfig::default()),
@@ -53,7 +53,7 @@ impl FlowMarkdown {
 
     /// Sets the dynamic configuration for this markdown view.
     #[must_use]
-    pub fn configuration(mut self, config: impl IntoComputed<FlowMarkdownConfig>) -> Self {
+    pub fn configuration(mut self, config: impl IntoSignal<FlowMarkdownConfig>) -> Self {
         self.config = config.into_computed();
         self
     }
@@ -134,7 +134,7 @@ impl FlowMarkdown {
 impl View for FlowMarkdown {
     fn body(self, _env: &waterui_core::Environment) -> impl View {
         let Self { source, config } = self;
-        let blocks = StateList::new();
+        let blocks = BindingList::new();
         let runtime = Rc::new(FlowMarkdownRuntime {
             state: Rc::new(RefCell::new(FlowMarkdownState::new(
                 config.snapshot(),
@@ -254,7 +254,7 @@ pub struct FlowMarkdownConfig {
 }
 
 // A configuration value is a signal that never changes, so a bare
-// `FlowMarkdownConfig` satisfies `IntoComputed<FlowMarkdownConfig>` and callers
+// `FlowMarkdownConfig` satisfies `IntoSignal<FlowMarkdownConfig>` and callers
 // of `FlowMarkdown::configuration` need no `Computed::constant` wrapper.
 nami::impl_constant!(FlowMarkdownConfig);
 
@@ -548,7 +548,7 @@ struct FlowMarkdownState {
     source: String,
     source_end_point: Point,
     blocks: Vec<FlowBlock>,
-    slots: StateList<FlowBlockSlot>,
+    slots: BindingList<FlowBlockSlot>,
     rendered_blocks: HashMap<u64, (usize, u64, usize)>,
     next_block_identity: u64,
     configuration_revision: u64,
@@ -566,7 +566,7 @@ struct TypewriterRun {
 }
 
 impl FlowMarkdownState {
-    fn new(config: FlowMarkdownConfig, slots: StateList<FlowBlockSlot>) -> Self {
+    fn new(config: FlowMarkdownConfig, slots: BindingList<FlowBlockSlot>) -> Self {
         Self {
             config,
             parser: init_markdown_parser(),
@@ -1343,6 +1343,10 @@ fn normalize_incomplete_link_element(element: RichTextElement) -> RichTextElemen
         RichTextElement::Quote { content } => RichTextElement::Quote {
             content: normalize_incomplete_link_elements(content),
         },
+        RichTextElement::TaskItem { checked, content } => RichTextElement::TaskItem {
+            checked,
+            content: normalize_incomplete_link_elements(content),
+        },
         RichTextElement::Table {
             headers,
             rows,
@@ -1526,7 +1530,10 @@ fn rich_text_contains_kind(element: &RichTextElement, kind: FlowElementKind) -> 
         | (RichTextElement::Heading { .. }, FlowElementKind::Heading)
         | (RichTextElement::Table { .. }, FlowElementKind::Table)
         | (RichTextElement::Code { .. }, FlowElementKind::CodeBlock)
-        | (RichTextElement::List { .. }, FlowElementKind::ListItem)
+        | (
+            RichTextElement::List { .. } | RichTextElement::TaskItem { .. },
+            FlowElementKind::ListItem,
+        )
         | (RichTextElement::Quote { .. }, FlowElementKind::Quote)
         | (RichTextElement::Link { .. }, FlowElementKind::Link)
         | (RichTextElement::Divider, FlowElementKind::Hr) => true,
@@ -1539,9 +1546,11 @@ fn rich_text_contains_kind(element: &RichTextElement, kind: FlowElementKind) -> 
         (RichTextElement::List { items, .. }, _) => items
             .iter()
             .any(|child| rich_text_contains_kind(child, kind)),
-        (RichTextElement::Quote { content }, _) => content
-            .iter()
-            .any(|child| rich_text_contains_kind(child, kind)),
+        (RichTextElement::Quote { content } | RichTextElement::TaskItem { content, .. }, _) => {
+            content
+                .iter()
+                .any(|child| rich_text_contains_kind(child, kind))
+        }
         (RichTextElement::Table { headers, rows, .. }, _) => {
             headers
                 .iter()
@@ -1608,7 +1617,9 @@ fn rich_text_element_text_len(element: &RichTextElement) -> usize {
         }
         RichTextElement::List { items, .. } => items.iter().map(rich_text_element_text_len).sum(),
         RichTextElement::Code { code, .. } => code.chars().count(),
-        RichTextElement::Quote { content } => content.iter().map(rich_text_element_text_len).sum(),
+        RichTextElement::Quote { content } | RichTextElement::TaskItem { content, .. } => {
+            content.iter().map(rich_text_element_text_len).sum()
+        }
         RichTextElement::Group { elements, .. } | RichTextElement::Heading { elements, .. } => {
             elements.iter().map(rich_text_element_text_len).sum()
         }
@@ -1693,6 +1704,21 @@ fn truncate_rich_text_element(
         }),
         RichTextElement::Quote { content } => truncate_rich_text_children(content, remaining)
             .map(|kept| RichTextElement::Quote { content: kept }),
+        RichTextElement::TaskItem { checked, content } => {
+            if content.is_empty() {
+                (*remaining > 0).then_some(RichTextElement::TaskItem {
+                    checked: *checked,
+                    content: Vec::new(),
+                })
+            } else {
+                truncate_rich_text_children(content, remaining).map(|kept| {
+                    RichTextElement::TaskItem {
+                        checked: *checked,
+                        content: kept,
+                    }
+                })
+            }
+        }
         // A formula reveals whole or not at all: there is no meaningful way to
         // show the first few characters of one, and typing out its LaTeX would
         // show the reader the source rather than the formula.
@@ -1893,7 +1919,7 @@ mod tests {
     fn a_nested_update_is_applied_after_the_in_flight_recompute_returns() {
         use nami::collection::Collection as _;
 
-        let slots = StateList::new();
+        let slots = BindingList::new();
         let runtime = Rc::new(FlowMarkdownRuntime {
             state: Rc::new(RefCell::new(FlowMarkdownState::new(
                 FlowMarkdownConfig::default(),
@@ -1994,7 +2020,7 @@ mod tests {
             typewriter_token_fade_in: Some(Animation::ease_in_out(Duration::from_millis(140))),
             ..FlowMarkdownConfig::default()
         };
-        let mut state = FlowMarkdownState::new(config, StateList::new());
+        let mut state = FlowMarkdownState::new(config, BindingList::new());
 
         state.recompute("# Title", WatcherMetadata::new());
 
@@ -2120,7 +2146,8 @@ mod tests {
         ];
 
         for markdown in DOCS {
-            let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), StateList::new());
+            let mut state =
+                FlowMarkdownState::new(FlowMarkdownConfig::default(), BindingList::new());
             let saw_typewriter = stream_with_constant_chars_per_second(&mut state, markdown, 16);
             assert!(
                 saw_typewriter,
@@ -2137,7 +2164,7 @@ mod tests {
 
     #[test]
     fn recompute_handles_streaming_append_sequence_with_tables_and_code() {
-        let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), StateList::new());
+        let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), BindingList::new());
         let mut markdown = String::new();
         let chunks = [
             "# Flow Markdown\n\nStreaming response starts here.\n\n",
@@ -2162,7 +2189,7 @@ mod tests {
 
     #[test]
     fn recompute_uses_full_parse_for_rewrites_then_recovers_incremental_appends() {
-        let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), StateList::new());
+        let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), BindingList::new());
 
         let first = state.recompute("# Title", WatcherMetadata::new());
         assert!(
@@ -2192,7 +2219,7 @@ mod tests {
 
     #[test]
     fn incremental_append_preserves_stable_block_identities() {
-        let slots = StateList::new();
+        let slots = BindingList::new();
         let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), slots.clone());
         state.recompute(
             "# Stable heading\n\n# Streaming body",
@@ -2233,7 +2260,7 @@ mod tests {
 
     #[test]
     fn appending_tail_paragraph_under_heading_adds_new_block_slot() {
-        let slots = StateList::new();
+        let slots = BindingList::new();
         let mut state = FlowMarkdownState::new(FlowMarkdownConfig::default(), slots.clone());
         state.recompute("# Section 0\n\nParagraph 0.\n\n", WatcherMetadata::new());
         let before: Vec<u64> = slots
@@ -2254,5 +2281,41 @@ mod tests {
             .collect();
         assert_eq!(after.len(), 3);
         assert_eq!(&after[..2], &before[..]);
+    }
+
+    #[test]
+    fn flow_markdown_truncates_task_items_preserving_checked_state() {
+        let rich = RichText::from_markdown("- [x] 完成任務・タスク・작업\n- [ ] Next\n");
+        let [list] = rich.elements() else {
+            panic!("expected list, got {:?}", rich.elements());
+        };
+        assert!(rich_text_contains_kind(list, FlowElementKind::ListItem));
+        assert_eq!(
+            rich_text_element_text_len(list),
+            "完成任務・タスク・작업".chars().count() + "Next".chars().count()
+        );
+
+        let mut budget = 4;
+        let truncated = truncate_rich_text_element(list, &mut budget)
+            .expect("task list with positive budget should remain visible");
+        assert_eq!(budget, 0);
+        let RichTextElement::List { items, .. } = truncated else {
+            panic!("expected List, got {truncated:?}");
+        };
+        assert_eq!(items.len(), 1);
+        let RichTextElement::TaskItem {
+            checked: true,
+            content,
+        } = &items[0]
+        else {
+            panic!("expected checked TaskItem, got {:?}", items[0]);
+        };
+        assert_eq!(
+            content
+                .iter()
+                .map(rich_text_element_text_len)
+                .sum::<usize>(),
+            4
+        );
     }
 }

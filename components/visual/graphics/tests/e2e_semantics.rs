@@ -3,10 +3,12 @@
 use waterui::Binding;
 use waterui::Str;
 use waterui::ViewExt as _;
-use waterui::accessibility::AccessibilityRole;
+use waterui::accessibility::{AccessibilityRole, AccessibilityState};
 use waterui::graphics::color::{Color, Working, WorkingColor};
-use waterui::layout::{Rect, Size, UnitPoint};
-use waterui_graphics::canvas::{Canvas, Drawing};
+use waterui::layout::{Point, Rect, Size, UnitPoint};
+use waterui::reactive::SignalExt as _;
+use waterui::text::Text;
+use waterui_graphics::canvas::{AccessibilityElement, Canvas, Drawing};
 use waterui_graphics::{
     AnimatedMeshGradient, AnimatedMeshGradientConfig, Gradient, MeshGradient, ShaderPaintView,
 };
@@ -24,7 +26,7 @@ fn linear_gradient_view() -> impl waterui::View {
 }
 
 fn mesh_gradient_view() -> impl waterui::View {
-    let colors = Binding::new(vec![
+    let colors = Binding::container(vec![
         Color::new(Working(WorkingColor::BLACK)),
         Color::new(Working(WorkingColor::WHITE)),
         Color::new(Working(WorkingColor::WHITE)),
@@ -126,4 +128,72 @@ fn the_application_label_wins_over_the_drawings_own(app: &mut SemanticApp) {
         !app.query().label("Warning sign").exists(),
         "the drawing's own name must not reach the tree once the application named it"
     );
+}
+
+#[test]
+fn canvas_child_accessibility_elements_are_queryable_and_activatable() {
+    use waterui::reactive::{Signal as _, binding};
+
+    let selected = binding(1_u64);
+    let mut app =
+        waterui_testing::ui().mount({
+            let selected = selected.clone();
+            move || {
+                let selected = selected.clone();
+                Canvas::new(move |cx| {
+                    for (id, label, value, x) in
+                        [(1_u64, "Jan", "$120", 0.0_f32), (2, "Feb", "$180", 40.0)]
+                    {
+                        let selected_for_state = selected.clone();
+                        let selected_for_action = selected.clone();
+                        cx.accessibility(
+                            AccessibilityElement::new(
+                                id,
+                                Rect::new(Point::new(x, 0.0), Size::new(32.0, 60.0)),
+                                AccessibilityRole::Button,
+                            )
+                            .label(Text::verbatim(label))
+                            .value(value)
+                            .state(selected_for_state.map(move |current| {
+                                AccessibilityState::new().selected(current == id)
+                            }))
+                            .on_activate(move || selected_for_action.set(id)),
+                        );
+                    }
+                })
+                .offered_label(Str::from("Monthly revenue"))
+                .offered_value(Str::from("2 bars"))
+            }
+        });
+
+    app.query()
+        .role(Role::GROUP)
+        .label("Monthly revenue")
+        .value("2 bars")
+        .assert_exists();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Jan")
+        .value("$120")
+        .selected(true)
+        .assert_exists();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Feb")
+        .value("$180")
+        .selected(false)
+        .assert_exists();
+
+    app.query().role(Role::BUTTON).label("Feb").tap();
+    assert_eq!(selected.snapshot(), 2);
+    app.query()
+        .role(Role::BUTTON)
+        .label("Feb")
+        .selected(true)
+        .assert_exists();
+    app.query()
+        .role(Role::BUTTON)
+        .label("Jan")
+        .selected(false)
+        .assert_exists();
 }

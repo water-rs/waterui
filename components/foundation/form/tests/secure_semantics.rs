@@ -10,9 +10,9 @@ use waterui_form::secure::{ContentType, Secure, SubmitLabel};
 use waterui_testing::{ContentType as SnapshotContentType, Role, SemanticApp};
 
 fn secure_view() -> impl View {
-    let password = Binding::new(Secure::default());
-    let new_password = Binding::new(Secure::default());
-    let submitted = Binding::new(false);
+    let password = Binding::container(Secure::default());
+    let new_password = Binding::container(Secure::default());
+    let submitted = Binding::bool(false);
 
     vstack((
         secure("Password", &password)

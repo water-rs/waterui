@@ -36,7 +36,7 @@ default-features = false
 
 [features]
 default = ["std"]
-std = ["anyhow/std", "thiserror/std", "nami/std"]
+std = ["anyhow/std", "thiserror/std", "nami/std", "suiteki/std"]
 nightly = []
 serde = ["suiteki/serde"]
 # Build strategy: erase views before entering generic framework and backend
@@ -82,13 +82,16 @@ image = []
 video = []
 remote = []
 video-gpu = []
+camera = []
 webview = []
 map = []
+map-gpu = []
 widgets = []
 ts = []
 ts-ota = []
 navigation-restoration = []
 flow-markdown = []
+math = []
 markdown-math = []
 haptics = []
 hotkey = []
@@ -136,6 +139,7 @@ all = [
     "image",
     "webview",
     "map",
+    "map-gpu",
     "flow-markdown",
     "video-gpu",
     "navigation-restoration",

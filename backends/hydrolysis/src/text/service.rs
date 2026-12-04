@@ -16,6 +16,8 @@ use waterui_core::layout::{Size as LayoutSize, VerticalAlignment, ViewDimensions
 
 use crate::renderer::{FrameWorkCounters, Recording};
 
+#[cfg(hydrolysis_cherenkov)]
+use super::engine::FontFaceRef;
 use super::engine::{TailMark, TextEngine, TextLayout};
 use super::input::{ResolvedTextLayoutInput, TextLayoutCacheKey};
 
@@ -199,9 +201,7 @@ impl<E: TextEngine> TextService<E> {
     pub(crate) fn cherenkov_text(
         &self,
         layout: &E::Layout,
-        font: &mut dyn FnMut(
-            &parley::FontData,
-        ) -> Result<cherenkov::Font, cherenkov::ResourceError>,
+        font: &mut dyn FnMut(FontFaceRef<'_>) -> Result<cherenkov::Font, cherenkov::ResourceError>,
     ) -> Result<cherenkov::TextLayout, cherenkov::ResourceError> {
         self.engine.cherenkov_text(layout, font)
     }

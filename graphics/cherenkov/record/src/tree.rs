@@ -28,7 +28,7 @@ use crate::ops::{
 };
 use crate::projective::{Projective, ProjectiveError};
 use crate::shape::ShapeData;
-use crate::style::{BlendMode, BlendSpace, FilterId};
+use crate::style::{BlendMode, BlendSpace, FilterId, FilterSpace};
 use crate::target::Target;
 use waterui_frame_rate::combine;
 
@@ -203,6 +203,8 @@ pub struct LayerNode {
     pub blend_space: Option<BlendSpace>,
     /// The filter applied to this layer's subtree.
     pub filter: Option<FilterId>,
+    /// The coordinate frame the layer's filter runs in.
+    pub filter_space: FilterSpace,
     /// The content effect shader applied to this layer's isolated subtree.
     pub content_effect: Option<ContentShaderEffect>,
     /// The backdrop group (and optional per-member effect) this layer
@@ -268,6 +270,7 @@ impl std::fmt::Debug for LayerNode {
             .field("blend", &self.blend)
             .field("blend_space", &self.blend_space)
             .field("filter", &self.filter)
+            .field("filter_space", &self.filter_space)
             .field("backdrop", &self.backdrop)
             .field("children", &self.children)
             .finish_non_exhaustive()
@@ -368,6 +371,7 @@ impl LayerNode {
             blend: BlendMode::default(),
             blend_space: None,
             filter: None,
+            filter_space: FilterSpace::Device,
             content_effect: None,
             backdrop: None,
             children: Vec::new(),
@@ -1057,6 +1061,7 @@ impl SurfaceTree {
             | LayerOp::ScrollOffset(id, _)
             | LayerOp::Clip(id, _)
             | LayerOp::Filter(id, _)
+            | LayerOp::FilterSpace(id, _)
             | LayerOp::ContentEffect(id, _)
             | LayerOp::Backdrop(id, _)
             | LayerOp::HostWindow(id, _)
@@ -1158,6 +1163,7 @@ impl SurfaceTree {
             LayerOp::Blend(id, blend) => self.set_blend(id, blend),
             LayerOp::BlendSpace(id, space) => self.node_mut(id).blend_space = space,
             LayerOp::Filter(id, filter) => self.node_mut(id).filter = filter,
+            LayerOp::FilterSpace(id, space) => self.node_mut(id).filter_space = space,
             LayerOp::ContentEffect(id, effect) => {
                 let node = self.node_mut(id);
                 retarget(

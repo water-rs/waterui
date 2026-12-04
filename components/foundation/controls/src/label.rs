@@ -40,9 +40,9 @@
 
 use alloc::rc::Rc;
 use core::fmt;
-use nami::{Binding, Computed, SignalExt, signal::IntoComputed};
+use nami::{Computed, SignalExt};
 use waterui_core::{
-    AnyView, Environment, Str, View,
+    AnyView, Environment, View,
     backend::{Backend, ChildSlot},
     contract_violation,
     handler::{AnyViewBuilder, ViewBuilder},
@@ -1306,49 +1306,18 @@ impl<K> Label<K> {
     }
 }
 
-/// Emits `label_style(LabelDisplayMode)` and `hide_label()` builders on a
-/// control struct whose [`Label`] is accessible via `label_mut()`.
-///
-/// Reused by every `WaterUI` control crate so the same `.label_style(...)` /
-/// `.hide_label()` surface appears on every control without forcing a trait
-/// into the user's import path.
-/// Marker for [`IntoAccessibilityLabel`] implementations backed by a [`Text`] value.
+#[doc(hidden)]
+pub use waterui_text::IntoText as __IntoText;
+
+/// Marker for [`IntoLabel`] implementations converted from any [`IntoText`] input.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-pub struct TextAccessibilityLabel;
+pub struct TextLabelMarker;
 
-/// Marker for [`IntoAccessibilityLabel`] implementations backed by a reactive [`waterui_core::Str`] signal.
+/// Marker for [`IntoLabel`] implemented directly on [`Label<K>`].
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
-pub struct ComputedAccessibilityLabel;
-
-/// Input accepted by control `.a11y_label(...)` modifiers.
-///
-/// Covers every reactive [`waterui_core::Str`] signal accepted by `ViewExt::a11y_label`
-/// (such as `&'static str`, `String`, `Str`, `Computed<Str>`, `Binding<Str>`,
-/// and mapped signals) as well as [`Text`] and [`StyledStr`].
-pub trait IntoAccessibilityLabel<Marker> {
-    /// Converts this value into semantic [`Text`] for assistive technology.
-    fn into_accessibility_text(self) -> Text;
-}
-
-impl IntoAccessibilityLabel<TextAccessibilityLabel> for Text {
-    fn into_accessibility_text(self) -> Text {
-        self
-    }
-}
-
-impl IntoAccessibilityLabel<TextAccessibilityLabel> for StyledStr {
-    fn into_accessibility_text(self) -> Text {
-        Text::computed(self)
-    }
-}
-
-impl<T: IntoComputed<Str>> IntoAccessibilityLabel<ComputedAccessibilityLabel> for T {
-    fn into_accessibility_text(self) -> Text {
-        Text::new(self.into_computed())
-    }
-}
+pub struct DirectLabelMarker;
 
 /// Generates `.label_style(...)`, `.hide_label()`, and `.a11y_label(...)`
 /// methods for controls that own a [`Label`](crate::label::Label).
@@ -1376,11 +1345,12 @@ macro_rules! impl_label_style_methods {
 
             /// Overrides the spoken accessibility text announced by assistive
             /// technology without changing the visual label.
+            ///
+            /// Accepts any [`IntoText`](waterui_text::IntoText) value so
+            /// `&'static str` literals resolve through `TranslationCatalog` and
+            /// arbitrary signals update reactively.
             #[must_use]
-            pub fn a11y_label<M>(
-                mut self,
-                label: impl $crate::label::IntoAccessibilityLabel<M>,
-            ) -> Self {
+            pub fn a11y_label(mut self, label: impl $crate::label::__IntoText) -> Self {
                 self.label_mut().set_accessibility_text(label);
                 self
             }
@@ -1408,11 +1378,12 @@ macro_rules! impl_label_style_methods {
 
             /// Overrides the spoken accessibility text announced by assistive
             /// technology without changing the visual label.
+            ///
+            /// Accepts any [`IntoText`](waterui_text::IntoText) value so
+            /// `&'static str` literals resolve through `TranslationCatalog` and
+            /// arbitrary signals update reactively.
             #[must_use]
-            pub fn a11y_label<M>(
-                mut self,
-                label: impl $crate::label::IntoAccessibilityLabel<M>,
-            ) -> Self {
+            pub fn a11y_label(mut self, label: impl $crate::label::__IntoText) -> Self {
                 self.label_mut().set_accessibility_text(label);
                 self
             }
@@ -1435,17 +1406,19 @@ pub struct Label<K> {
     accessibility_label: Option<Computed<StyledStr>>,
 }
 
-/// Converts semantic text inputs into a [`Label`].
+/// Converts semantic text inputs or an existing [`Label`] into a [`Label`].
 ///
-/// String, [`Text`], [`StyledStr`], [`Binding`], and [`Computed`] inputs use
-/// `WaterUI`'s i18n-aware semantic text pipeline. Use [`Label::new`] only when
-/// the visible label is an arbitrary view that differs from its spoken text.
+/// Any [`IntoText`] value (string literals, owned strings, [`Text`], [`StyledStr`],
+/// and arbitrary reactive signals such as `Binding`, `Computed`, `map`, `zip`,
+/// `select`, `s!(..)`) enters `WaterUI`'s i18n-aware semantic text pipeline. Use
+/// [`Label::new`] only when the visible label is an arbitrary view that differs
+/// from its spoken text.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be used as a control label",
     label = "expected a label",
-    note = "`IntoLabel` is implemented by `&'static str`, `String`, `Str`, `StyledStr`, `Text`, `Label`, and `Binding<T>` / `Computed<T>` whose `T` is `IntoText`. For a label rendered as an arbitrary view, use `Label::new(semantic_text, || view)`."
+    note = "`IntoLabel` is implemented by `Label<K>` and any `IntoText` value (`&'static str`, `String`, `Str`, `StyledStr`, `Text`, and any `Signal` whose output converts into `Text`). For a label rendered as an arbitrary view, use `Label::new(semantic_text, || view)`."
 )]
-pub trait IntoLabel {
+pub trait IntoLabel<M = TextLabelMarker> {
     /// Concrete label kind produced by this value.
     type Kind: LabelKind;
 
@@ -1453,7 +1426,7 @@ pub trait IntoLabel {
     fn into_label(self) -> Label<Self::Kind>;
 }
 
-impl<K: LabelKind> IntoLabel for Label<K> {
+impl<K: LabelKind> IntoLabel<DirectLabelMarker> for Label<K> {
     type Kind = K;
 
     fn into_label(self) -> Self {
@@ -1461,61 +1434,7 @@ impl<K: LabelKind> IntoLabel for Label<K> {
     }
 }
 
-impl IntoLabel for Text {
-    type Kind = TitleLabel;
-
-    fn into_label(self) -> Label<TitleLabel> {
-        Label::semantic(self)
-    }
-}
-
-impl IntoLabel for &'static str {
-    type Kind = TitleLabel;
-
-    fn into_label(self) -> Label<TitleLabel> {
-        Label::semantic(self)
-    }
-}
-
-impl IntoLabel for alloc::string::String {
-    type Kind = TitleLabel;
-
-    fn into_label(self) -> Label<TitleLabel> {
-        Label::semantic(self)
-    }
-}
-
-impl IntoLabel for waterui_core::Str {
-    type Kind = TitleLabel;
-
-    fn into_label(self) -> Label<TitleLabel> {
-        Label::semantic(self)
-    }
-}
-
-impl IntoLabel for StyledStr {
-    type Kind = TitleLabel;
-
-    fn into_label(self) -> Label<TitleLabel> {
-        Label::semantic(self)
-    }
-}
-
-impl<T> IntoLabel for Computed<T>
-where
-    T: IntoText + Clone + 'static,
-{
-    type Kind = TitleLabel;
-
-    fn into_label(self) -> Label<TitleLabel> {
-        Label::semantic(self)
-    }
-}
-
-impl<T> IntoLabel for Binding<T>
-where
-    T: IntoText + Clone + 'static,
-{
+impl<T: IntoText> IntoLabel<TextLabelMarker> for T {
     type Kind = TitleLabel;
 
     fn into_label(self) -> Label<TitleLabel> {
@@ -1542,12 +1461,12 @@ impl<B: ViewBuilder> Label<CustomLabel<Built<B>>> {
     /// # fn verification_badge() -> impl View {
     /// #     text("✓")
     /// # }
-    /// # fn build() -> impl IntoLabel {
+    /// # fn build() -> impl View {
     /// let verified = Label::new(
     ///     "Verified account",
     ///     || hstack((text("Account"), verification_badge())),
     /// );
-    /// # verified
+    /// # button(verified).action(|| {})
     /// # }
     /// ```
     #[must_use]
@@ -1620,15 +1539,15 @@ impl<K> Label<K> {
     }
 
     /// Overrides the spoken accessibility text without changing the visual text.
-    pub(crate) fn accessibility_text<M>(mut self, text: impl IntoAccessibilityLabel<M>) -> Self {
+    pub(crate) fn accessibility_text(mut self, text: impl IntoText) -> Self {
         self.set_accessibility_text(text);
         self
     }
 
     /// Overrides the spoken accessibility text in place without changing the visual text.
     #[doc(hidden)]
-    pub fn set_accessibility_text<M>(&mut self, text: impl IntoAccessibilityLabel<M>) {
-        self.accessibility_text = Some(text.into_accessibility_text());
+    pub fn set_accessibility_text(&mut self, text: impl IntoText) {
+        self.accessibility_text = Some(text.into_text());
         self.accessibility_label = None;
     }
 }
@@ -1728,7 +1647,7 @@ impl<K: LabelKind> Label<K> {
     /// a contract violation: a debug build panics, a release build logs it
     /// and ignores the call.
     #[must_use]
-    pub fn spacing(mut self, spacing: impl IntoSignalF32 + 'static) -> Self {
+    pub fn spacing(mut self, spacing: impl IntoSignalF32) -> Self {
         self.content
             .set_spacing(spacing.into_signal_f32().computed());
         self
@@ -1969,6 +1888,53 @@ mod tests {
     }
 
     #[test]
+    fn derived_signals_satisfy_into_label_and_localize_keys() {
+        use nami::{Binding, SignalExt};
+
+        let env = test_env();
+        let count = Binding::i32(2);
+        let mapped_label = count.map(|n| alloc::format!("Items: {n}")).into_label();
+        assert_eq!(semantic_plain(&mapped_label, &env), "Items: 2");
+        count.set(5);
+        assert_eq!(semantic_plain(&mapped_label, &env), "Items: 5");
+
+        let flag = Binding::bool(true);
+        let selected_label = flag.select("greeting", "farewell").into_label();
+        assert_eq!(semantic_plain(&selected_label, &env), "Hello");
+        flag.set(false);
+        assert_eq!(semantic_plain(&selected_label, &env), "Goodbye");
+    }
+
+    #[test]
+    fn a11y_label_localizes_static_str_and_accepts_derived_signals() {
+        use nami::{Binding, SignalExt};
+
+        let env = test_env();
+        let mut label = super::label("Visual");
+        label.set_accessibility_text("greeting");
+        let resolved = label.resolve(&env);
+        assert_eq!(
+            resolved.accessibility_label().snapshot().to_plain(),
+            "Hello",
+            "a11y_label(&'static str) must resolve through TranslationCatalog"
+        );
+
+        let flag = Binding::bool(true);
+        let mut dynamic_label = super::label("Visual");
+        dynamic_label.set_accessibility_text(flag.select("greeting", "farewell"));
+        let dynamic_resolved = dynamic_label.resolve(&env);
+        assert_eq!(
+            dynamic_resolved.accessibility_label().snapshot().to_plain(),
+            "Hello"
+        );
+        flag.set(false);
+        assert_eq!(
+            dynamic_resolved.accessibility_label().snapshot().to_plain(),
+            "Goodbye"
+        );
+    }
+
+    #[test]
     fn hide_label_keeps_semantic_text_for_accessibility() {
         let env = test_env();
         let label = super::label("greeting").hide_label();
@@ -2002,7 +1968,7 @@ mod tests {
         env.insert(locales::EN);
         env.insert(
             TranslationCatalog::new()
-                .add_toml(locales::EN, "greeting = \"Hello\"")
+                .add_toml(locales::EN, "greeting = \"Hello\"\nfarewell = \"Goodbye\"")
                 .expect("test catalog must parse"),
         );
         env

@@ -143,7 +143,7 @@ where
     /// [`NavigationStack`]: crate::NavigationStack
     /// [`NavigationSplitView`]: crate::NavigationSplitView
     /// [`NavigationView`]: crate::NavigationView
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, content: C) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, content: C) -> Self {
         Self {
             label: label.into_label(),
             content: Rc::new(content),
@@ -244,14 +244,14 @@ impl<C, L, Tag> Tab<C, L, Tag> {
 
     /// Sets a reactive badge value (`u32`, [`BadgeValue`], or signal; `0` hides).
     #[must_use]
-    pub fn badge(mut self, value: impl IntoSignal<BadgeValue> + 'static) -> Self {
+    pub fn badge(mut self, value: impl IntoSignal<BadgeValue>) -> Self {
         self.badge = Some(value.into_signal().computed());
         self
     }
 
     /// Controls whether this tab can be selected.
     #[must_use]
-    pub fn enabled(mut self, enabled: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn enabled(mut self, enabled: impl IntoSignal<bool>) -> Self {
         self.enabled = enabled.into_signal().computed();
         self
     }
@@ -894,7 +894,7 @@ impl<T: TabSet> Tabs<T, ()> {
     /// Creates a tab container driven by a caller-owned selection.
     ///
     /// `tabs` is a [`TabSet`]: a `Vec` for a fixed set, a tuple for tabs whose
-    /// roots differ, `ForEach` over a reactive [`nami::collection::StateList`] for a set that
+    /// roots differ, `ForEach` over a reactive [`nami::collection::BindingList`] for a set that
     /// changes at runtime. The set's id is the tab's identity — it is also
     /// the type `selection` binds.
     pub fn new(selection: &Binding<T::Id>, tabs: T) -> Self {
@@ -982,7 +982,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
     use nami::Signal as _;
-    use nami::collection::StateList;
+    use nami::collection::BindingList;
     use nami::id::SelfId;
     use waterui_core::Str;
 
@@ -993,11 +993,11 @@ mod tests {
 
     #[test]
     fn app_ids_erase_into_the_layout_collection() {
-        let selection = Binding::new(1i32);
+        let selection = Binding::container(1i32);
         let panes = [1, 2, 3].map(SelfId::new);
         let tabs = Tabs::new(
             &selection,
-            ForEach::new(StateList::from(panes.to_vec()), |pane: SelfId<i32>| {
+            ForEach::new(BindingList::from(panes.to_vec()), |pane: SelfId<i32>| {
                 tab(match *pane {
                     1 => "One",
                     2 => "Two",
@@ -1020,11 +1020,11 @@ mod tests {
 
     #[test]
     fn the_erased_selection_binding_maps_both_ways() {
-        let selection = Binding::new(1i32);
+        let selection = Binding::container(1i32);
         let panes = [1, 2].map(SelfId::new);
         let tabs = Tabs::new(
             &selection,
-            ForEach::new(StateList::from(panes.to_vec()), |pane: SelfId<i32>| {
+            ForEach::new(BindingList::from(panes.to_vec()), |pane: SelfId<i32>| {
                 tab(if *pane == 1 { "One" } else { "Two" })
             }),
         );
@@ -1041,7 +1041,7 @@ mod tests {
 
     #[test]
     fn a_fixed_vec_keys_tabs_by_index() {
-        let selection = Binding::new(0usize);
+        let selection = Binding::container(0usize);
         let tabs = Tabs::new(&selection, vec![tab("One"), tab("Two")]);
         let layout = tabs.into_layout::<AnyView>();
         let snapshot = layout.tabs.snapshot();
@@ -1052,7 +1052,7 @@ mod tests {
     /// Tabs whose roots differ form a tuple, keyed by position.
     #[test]
     fn a_tuple_keys_tabs_of_different_roots_by_index() {
-        let selection = Binding::new(1usize);
+        let selection = Binding::container(1usize);
         let tabs = Tabs::new(
             &selection,
             (
@@ -1072,7 +1072,7 @@ mod tests {
 
     #[test]
     fn an_empty_collection_is_a_valid_layout() {
-        let selection = Binding::new(0usize);
+        let selection = Binding::container(0usize);
         let tabs = Tabs::new(&selection, Vec::<Tab<fn() -> ()>>::new());
         let layout = tabs.into_layout::<AnyView>();
         assert_eq!(layout.tabs.snapshot().len(), 0);
@@ -1086,7 +1086,7 @@ mod tests {
             Settings,
         }
 
-        let pane = Binding::new(Pane::Inbox);
+        let pane = Binding::container(Pane::Inbox);
         let tabs = Tabs::new(
             &pane,
             vec![
@@ -1114,7 +1114,7 @@ mod tests {
             Nav,
         }
 
-        let pane = Binding::new(Pane::Nav);
+        let pane = Binding::container(Pane::Nav);
         let tabs = Tabs::new(
             &pane,
             (
@@ -1140,7 +1140,7 @@ mod tests {
             Second,
         }
 
-        let pane = Binding::new(Pane::Second);
+        let pane = Binding::container(Pane::Second);
         let array_layout = Tabs::new(
             &pane,
             [
@@ -1155,7 +1155,7 @@ mod tests {
             snapshot.get_id(1).expect("id")
         );
 
-        let list = StateList::from(vec![SelfId::new(Pane::First), SelfId::new(Pane::Second)]);
+        let list = BindingList::from(vec![SelfId::new(Pane::First), SelfId::new(Pane::Second)]);
         let foreach_layout = Tabs::new(
             &pane,
             ForEach::new(list, |entry: SelfId<Pane>| {

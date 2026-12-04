@@ -198,14 +198,12 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
             #shader_path
         ))
     };
-    let bindings = (0..total_params)
-        .map(|index| quote! { #core::ParamSource::Param(#index) })
-        .chain(
-            attrs
-                .constants
-                .iter()
-                .map(|value| quote! { #core::ParamSource::Constant(&[#value]) }),
-        );
+    let bindings = layout.build_param_source_tokens(&core).into_iter().chain(
+        attrs
+            .constants
+            .iter()
+            .map(|value| quote! { #core::ParamSource::Constant(&[#value]) }),
+    );
     let space = if attrs.srgb {
         quote! { #core::OperatingSpace::Srgb }
     } else {
@@ -659,8 +657,32 @@ struct FieldLayout {
 }
 
 enum FieldEntry {
-    Scalar { member: Member },
-    Array { member: Member, len: usize },
+    Scalar {
+        member: Member,
+    },
+    Array {
+        member: Member,
+        len: usize,
+        frame: bool,
+    },
+}
+
+fn parse_field_frame(field: &syn::Field) -> syn::Result<bool> {
+    let mut is_frame = false;
+    for attr in field.attrs.iter().filter(|a| a.path().is_ident("filter")) {
+        attr.parse_nested_meta(|meta| {
+            if meta.path.is_ident("frame") {
+                if is_frame {
+                    return Err(meta.error("duplicate `frame` marker"));
+                }
+                is_frame = true;
+                Ok(())
+            } else {
+                Err(meta.error("unknown field #[filter(...)] argument; expected `frame`"))
+            }
+        })?;
+    }
+    Ok(is_frame)
 }
 
 fn element_ident(ty: &Type, message: &str) -> syn::Result<Ident> {
@@ -695,6 +717,7 @@ fn analyze_fields(
     };
 
     for (field_idx, field) in fields.iter().enumerate() {
+        let is_frame = parse_field_frame(field)?;
         let member = field.ident.clone().map_or_else(
             || Member::Unnamed(syn::Index::from(field_idx)),
             Member::Named,
@@ -716,14 +739,27 @@ fn analyze_fields(
                         ));
                     }
                 };
+                if is_frame && len_value != 6 {
+                    return Err(syn::Error::new_spanned(
+                        field,
+                        "`#[filter(frame)]` requires a `[T; 6]` affine field",
+                    ));
+                }
                 record_element(&mut layout, &ident);
                 layout.fields.push(FieldEntry::Array {
                     member,
                     len: len_value,
+                    frame: is_frame,
                 });
                 layout.total_params += len_value;
             }
             other => {
+                if is_frame {
+                    return Err(syn::Error::new_spanned(
+                        field,
+                        "`#[filter(frame)]` requires a `[T; 6]` affine field",
+                    ));
+                }
                 let ident = element_ident(
                     other,
                     "Filter derive supports only fields of type `T` or `[T; N]`",
@@ -739,12 +775,45 @@ fn analyze_fields(
 }
 
 impl FieldLayout {
+    fn build_param_source_tokens(&self, core: &TokenStream2) -> Vec<TokenStream2> {
+        let mut current = 0usize;
+        let mut sources = Vec::with_capacity(self.total_params);
+        for entry in &self.fields {
+            match entry {
+                FieldEntry::Scalar { .. } => {
+                    sources.push(quote! { #core::ParamSource::Param(#current) });
+                    current += 1;
+                }
+                FieldEntry::Array { len, frame, .. } => {
+                    let base = current;
+                    current += *len;
+                    if *frame {
+                        for component in 0..6u8 {
+                            sources.push(quote! {
+                                #core::ParamSource::Frame {
+                                    base: #base,
+                                    component: #component,
+                                }
+                            });
+                        }
+                    } else {
+                        for offset in 0..*len {
+                            let index = base + offset;
+                            sources.push(quote! { #core::ParamSource::Param(#index) });
+                        }
+                    }
+                }
+            }
+        }
+        sources
+    }
+
     fn build_params_array_tokens(&self, core: &TokenStream2) -> TokenStream2 {
         let snapshots = self.fields.iter().flat_map(|entry| match entry {
             FieldEntry::Scalar { member } => {
                 vec![quote! { #core::FilterParam::snapshot(&self.#member) }]
             }
-            FieldEntry::Array { member, len } => (0..*len)
+            FieldEntry::Array { member, len, .. } => (0..*len)
                 .map(|i| {
                     let element = syn::Index::from(i);
                     quote! { #core::FilterParam::snapshot(&self.#member[#element]) }
@@ -762,7 +831,7 @@ impl FieldLayout {
                 current += 1;
                 quote! { visitor.visit(#param_idx, &self.#member); }
             }
-            FieldEntry::Array { member, len } => {
+            FieldEntry::Array { member, len, .. } => {
                 let base = current;
                 current += *len;
                 quote! {

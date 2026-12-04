@@ -145,7 +145,7 @@ impl<C: View> AspectRatio<C> {
     /// debug build panics when it is measured, a release build logs it and
     /// lays out with a ratio of 1.0.
     #[must_use]
-    pub fn new(content: C, ratio: impl IntoSignalF32 + 'static, mode: ContentMode) -> Self {
+    pub fn new(content: C, ratio: impl IntoSignalF32, mode: ContentMode) -> Self {
         Self {
             layout: AspectRatioLayout {
                 ratio: ratio.into_signal_f32().computed(),
@@ -170,7 +170,7 @@ impl<C: View> View for AspectRatio<C> {
 }
 
 /// Constrains `content` to `ratio`, shrinking to fit inside what is offered.
-pub fn aspect_ratio<C: View>(content: C, ratio: impl IntoSignalF32 + 'static) -> AspectRatio<C> {
+pub fn aspect_ratio<C: View>(content: C, ratio: impl IntoSignalF32) -> AspectRatio<C> {
     AspectRatio::new(content, ratio, ContentMode::Fit)
 }
 

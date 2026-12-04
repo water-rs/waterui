@@ -8,7 +8,7 @@ use nami::{Signal, SignalExt};
 use num_traits::ToPrimitive;
 
 /// Converts constants or reactive signals into an `f32` signal.
-pub trait IntoSignalF32 {
+pub trait IntoSignalF32: Sized + 'static {
     /// Concrete signal type after conversion.
     type Signal: Signal<Output = f32>;
     /// Converts the input into an `f32` signal.
@@ -54,3 +54,28 @@ macro_rules! impl_into_f32 {
 }
 
 impl_into_f32!(f32, f64, i8, i16, i32, i64, isize, u8, u16, u32, u64, usize);
+
+#[cfg(test)]
+mod tests {
+    use nami::{Computed, Signal, binding};
+
+    use super::IntoSignalF32;
+
+    #[test]
+    fn into_signal_f32_satisfies_static_without_extra_bound() {
+        fn build_static_closure(
+            input: impl IntoSignalF32,
+        ) -> impl FnOnce() -> Computed<f32> + 'static {
+            move || Computed::new(input.into_signal_f32())
+        }
+
+        let from_int = build_static_closure(2_i32)();
+        assert!((from_int.snapshot() - 2.0).abs() < f32::EPSILON);
+
+        let source = binding(3_u16);
+        let from_signal = build_static_closure(source.clone())();
+        assert!((from_signal.snapshot() - 3.0).abs() < f32::EPSILON);
+        source.set(4);
+        assert!((from_signal.snapshot() - 4.0).abs() < f32::EPSILON);
+    }
+}

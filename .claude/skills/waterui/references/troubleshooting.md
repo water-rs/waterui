@@ -98,7 +98,8 @@ Use `app.pump_for(duration)`.
 
 | Error | Cause | Fix |
 |---|---|---|
-| `mismatched types: expected Str, found &str` on `binding("..")` | `binding(v)` / `Binding::new(v)` take `T` directly for inference | pass an owned value: `binding(Str::from(".."))` or `Binding::new(String::from(".."))` |
+| `no function or associated item named 'new' found for struct 'Binding'` | `Binding::new` does not exist | `Binding::i32(v)` / `Binding::bool(v)` / `Binding::container(v)`; `Binding::default()` for `Binding<Option<T>>` |
+| "type annotations needed for `Binding<_>`" after `binding(v)` | `binding` takes `impl Into<T>`, so `T` is unconstrained | typed constructor, `let` annotation, turbofish `binding::<T>(v)`, or let a control / typed helper parameter pin it |
 | `cannot find function 'when' in this scope` | not in the prelude | `use waterui::widget::condition::when;` |
 | `cannot find macro 's'` (or a lint suggesting `s!`) | `s!` is nami's macro, not in the prelude | `use waterui::reactive::s;` |
 | `E0525` / `E0507` pointing at `when(..)`, `.or(..)` or `.otherwise(..)` | payloads are `Fn` builders that run each time their branch becomes active, so the closure may not move a captured value out | clone captured values inside the body and build the view there: `when(c, move \|\| text("Saved").opacity(fade.clone()))` |
@@ -179,9 +180,9 @@ and place children with `PositionExt` / `.pin(..)`.
 not from unit-space path commands, which scale with the aspect ratio. Test shape code
 against a deliberately non-square rectangle.
 
-**A map renders nothing on a self-drawn backend.** Hydrolysis draws a map only with
-`waterui-map-gpu`: the app must depend on it and install the `MapGpu` plugin into the
-environment in `app(env)`. See [media.md](media.md).
+**A map renders nothing on a self-drawn backend.** Hydrolysis draws a map only when
+`waterui/map-gpu` (or `waterui-map-gpu`) is enabled and the `MapGpu` tile-source plugin is
+installed into the environment in `app(env)`. See [media.md](media.md).
 
 ## Build and run problems
 

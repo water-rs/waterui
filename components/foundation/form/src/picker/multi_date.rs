@@ -5,7 +5,7 @@ use core::ops::RangeInclusive;
 
 use jiff::civil::Date;
 use nami::watcher::BoxWatcherGuard;
-use nami::{Binding, Computed, Signal, SignalExt, signal::IntoComputed};
+use nami::{Binding, Computed, Signal, SignalExt, signal::IntoSignal};
 use waterui_controls::label::{ControlLabel, Label, LabelKind};
 use waterui_controls::{IntoLabel, impl_label_style_methods};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
@@ -176,9 +176,9 @@ impl<L> MultiDatePicker<L> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, date: &Binding<BTreeSet<Date>>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, date: &Binding<BTreeSet<Date>>) -> Self {
         let initial_range = Date::MIN..=Date::MAX;
-        let visible_month = Binding::new(
+        let visible_month = Binding::container(
             initial_visible_month(date.snapshot().into_iter().next(), &initial_range).first_day(),
         );
         Self {
@@ -200,7 +200,7 @@ impl<L> MultiDatePicker<L> {
     ///
     /// A reversed range panics in debug builds and logs and clamps in release
     /// builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<Date>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<Date>>) -> Self {
         let mapped = range.into_computed().map(sanitize_date_range).computed();
         let initial = mapped.snapshot();
         clamp_dates_to_range(&self.value, &initial);
@@ -226,7 +226,7 @@ impl<L> MultiDatePicker<L> {
     }
 
     /// Marks calendar days with a passive decoration dot.
-    pub fn decorated(mut self, decorated: impl IntoComputed<BTreeSet<Date>>) -> Self {
+    pub fn decorated(mut self, decorated: impl IntoSignal<BTreeSet<Date>>) -> Self {
         self.decorated = decorated.into_computed();
         self
     }
@@ -311,7 +311,7 @@ mod tests {
     fn owned_visible_month_defaults_to_first_selected_and_supports_opt_in() {
         let mut selected = BTreeSet::new();
         selected.insert(Date::new(2025, 4, 20).unwrap());
-        let dates = Binding::new(selected);
+        let dates = Binding::container(selected);
 
         let default_cfg = MultiDatePicker::new("Available", &dates).config();
         assert_eq!(
@@ -319,7 +319,7 @@ mod tests {
             Date::new(2025, 4, 1).unwrap()
         );
 
-        let shown = Binding::new(Date::new(2025, 7, 1).unwrap());
+        let shown = Binding::container(Date::new(2025, 7, 1).unwrap());
         let opt_in_cfg = MultiDatePicker::new("Available", &dates)
             .visible_month(&shown)
             .range(Date::new(2025, 1, 1).unwrap()..=Date::new(2025, 6, 30).unwrap())

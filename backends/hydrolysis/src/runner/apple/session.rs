@@ -110,7 +110,7 @@ impl<P: AppleHostWindow> AppleSession<P> {
 
     /// Whether the window's content asked the host to close.
     pub(super) fn closed(&self) -> bool {
-        self.runtime.window.state.snapshot() == WindowState::Closed
+        self.runtime.window.state().snapshot() == WindowState::Closed
     }
 }
 

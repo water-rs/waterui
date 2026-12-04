@@ -33,7 +33,7 @@
 //! }
 //!
 //! fn people_table(
-//!     people: StateList<Person>,
+//!     people: BindingList<Person>,
 //!     selection: Binding<Option<u64>>,
 //!     sort_order: Binding<Option<TableSort<PersonSort>>>,
 //! ) -> impl View {
@@ -1039,7 +1039,7 @@ mod tests {
     use alloc::collections::BTreeSet;
     use alloc::vec;
 
-    use nami::collection::StateList;
+    use nami::collection::BindingList;
     use nami::{Binding, Signal as _};
     use waterui_core::id::{Id as RawId, Identifiable};
 
@@ -1067,8 +1067,8 @@ mod tests {
         Name,
     }
 
-    fn sample_people() -> StateList<Person> {
-        StateList::from(vec![
+    fn sample_people() -> BindingList<Person> {
+        BindingList::from(vec![
             Person {
                 id: 10,
                 name: "Ada",
@@ -1085,8 +1085,8 @@ mod tests {
     #[test]
     fn row_major_table_maps_heterogeneous_cells_selection_and_sort_order() {
         let people = sample_people();
-        let selection = Binding::new(Some(10_u64));
-        let sort_order = Binding::new(Some(TableSort::ascending(PersonSort::Name)));
+        let selection = Binding::container(Some(10_u64));
+        let sort_order = Binding::container(Some(TableSort::ascending(PersonSort::Name)));
 
         let config = Table::new(
             people,
@@ -1144,7 +1144,7 @@ mod tests {
     #[test]
     fn multi_selection_round_trips_identities() {
         let people = sample_people();
-        let selection = Binding::new(BTreeSet::from([20_u64]));
+        let selection = Binding::container(BTreeSet::from([20_u64]));
         let config = table(people, (col("Name", |p: &Person| text(p.name)),))
             .multi_selection(&selection)
             .config();
@@ -1168,7 +1168,7 @@ mod tests {
     )]
     fn foreign_selection_id_is_rejected() {
         let people = sample_people();
-        let selection = Binding::new(Some(10_u64));
+        let selection = Binding::container(Some(10_u64));
         let config = table(people, (col("Name", |p: &Person| text(p.name)),))
             .selection(&selection)
             .config();

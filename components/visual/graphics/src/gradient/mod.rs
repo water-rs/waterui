@@ -30,3 +30,15 @@ pub use animated_mesh::{
 pub use flowing::FlowingGradient;
 pub use mesh::MeshGradient;
 pub use paint::{Gradient, GradientStops, GradientType};
+
+/// Returns `speed` when finite and non-negative; otherwise records a contract
+/// violation and returns `0.0` so the gradient holds still.
+pub(super) fn checked_speed(kind: &str, speed: f32) -> f32 {
+    if speed.is_finite() && speed >= 0.0 {
+        return speed;
+    }
+    waterui_core::contract_violation!(
+        "{kind} speed must be finite and >= 0.0, got {speed}; 0.0 is used"
+    );
+    0.0
+}

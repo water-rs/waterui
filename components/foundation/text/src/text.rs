@@ -2,13 +2,14 @@ use alloc::{
     rc::Rc,
     string::{String, ToString},
 };
+use core::any::TypeId;
 use core::fmt;
 use core::num::NonZeroUsize;
 use core::ops::{Add, AddAssign};
 use fmt::Display;
 
-use nami::signal::{IntoComputed, IntoSignal};
-use nami::{Binding, Computed, Signal, SignalExt};
+use nami::signal::IntoSignal;
+use nami::{Binding, Computed, Signal, SignalExt, impl_constant};
 use suiteki::Str;
 use waterui_color::Color;
 use waterui_core::configurable;
@@ -37,7 +38,7 @@ pub struct TextSelectable(Computed<bool>);
 impl TextSelectable {
     /// Creates a text-selectability scope from a reactive boolean signal.
     #[must_use]
-    pub fn new(selectable: impl IntoComputed<bool>) -> Self {
+    pub fn new(selectable: impl IntoSignal<bool>) -> Self {
         Self(selectable.into_computed())
     }
 
@@ -193,7 +194,7 @@ impl TextConfig {
     /// Creates a raw text config from styled content, set in the font it
     /// inherits ([`Font::default`]).
     #[must_use]
-    pub fn new(content: impl IntoComputed<StyledStr>) -> Self {
+    pub fn new(content: impl IntoSignal<StyledStr>) -> Self {
         Self {
             content: content.into_signal().map(StyledStr::from).computed(),
             font: Computed::constant(Font::default()),
@@ -244,20 +245,39 @@ impl core::cmp::PartialOrd for Text {
     }
 }
 
+impl_constant!(Text);
+
 /// Conversion trait for semantic text construction.
+///
+/// String literals (`&'static str`) enter the localization pipeline, owned
+/// strings (`String`, `Str`, `StyledStr`) stay verbatim, and any reactive
+/// signal (`Binding`, `Computed`, `map`, `zip`, `select`, `s!(..)`, ...)
+/// whose output converts into [`Text`] updates reactively without `.computed()`.
 #[diagnostic::on_unimplemented(
     message = "`{Self}` cannot be used as WaterUI text",
     label = "expected a text value",
-    note = "`IntoText` is implemented by `&'static str`, `String`, `Str`, `StyledStr`, `Text`, and `Binding<T>` / `Computed<T>` whose `T` is `IntoText` — pass an owned `String`/`Str` or a reactive binding rather than `&String` or `Option<_>`."
+    note = "`IntoText` is implemented by `&'static str`, `String`, `Str`, `StyledStr`, `Text`, and any `Signal` (`Binding`, `Computed`, `map`, `zip`, `select`, `s!(..)`) whose output converts into `Text` — pass an owned `String`/`Str` or a reactive signal rather than `&String` or `Option<_>`."
 )]
 pub trait IntoText {
     /// Convert a value into semantic text.
     fn into_text(self) -> Text;
 }
 
-impl IntoText for Text {
+impl<S> IntoText for S
+where
+    S: IntoSignal<Text>,
+{
     fn into_text(self) -> Text {
-        self
+        let signal = self.into_signal();
+        // Constant sources (`&'static str`, `String`, `Str`, `StyledStr`, `Text`,
+        // `Constant<_>`) have `Guard = ()`: unwrap `snapshot()` directly so owned
+        // strings stay on `TextKind::Raw` and `&'static str` stays a single
+        // `Text::localized` layer without an extra signal wrapper.
+        if TypeId::of::<<S::Signal as Signal>::Guard>() == TypeId::of::<()>() {
+            signal.snapshot()
+        } else {
+            Text::from_signal(signal)
+        }
     }
 }
 
@@ -267,87 +287,45 @@ impl From<TextConfig> for Text {
     }
 }
 
-impl IntoText for &'static str {
-    fn into_text(self) -> Text {
-        Text::localized(self)
-    }
-}
-
-impl IntoText for String {
-    fn into_text(self) -> Text {
-        Text::verbatim(self)
-    }
-}
-
-impl IntoText for Str {
-    fn into_text(self) -> Text {
-        Text::verbatim(self)
-    }
-}
-
-impl IntoText for StyledStr {
-    fn into_text(self) -> Text {
-        Text::computed(self)
-    }
-}
-
-impl<T> IntoText for Computed<T>
-where
-    T: IntoText + Clone + 'static,
-{
-    fn into_text(self) -> Text {
-        Text::from_signal(self)
-    }
-}
-
-impl<T> IntoText for Binding<T>
-where
-    T: IntoText + Clone + 'static,
-{
-    fn into_text(self) -> Text {
-        Text::from_signal(self)
-    }
-}
-
 impl From<&'static str> for Text {
     fn from(value: &'static str) -> Self {
-        value.into_text()
+        Self::localized(value)
     }
 }
 
 impl From<String> for Text {
     fn from(value: String) -> Self {
-        value.into_text()
+        Self::verbatim(value)
     }
 }
 
 impl From<Str> for Text {
     fn from(value: Str) -> Self {
-        value.into_text()
+        Self::verbatim(value)
     }
 }
 
 impl From<StyledStr> for Text {
     fn from(value: StyledStr) -> Self {
-        value.into_text()
+        Self::computed(value)
     }
 }
 
 impl<T> From<Computed<T>> for Text
 where
-    T: IntoText + Clone + 'static,
+    T: Into<Self> + Clone + 'static,
 {
     fn from(value: Computed<T>) -> Self {
-        value.into_text()
+        Self::from_signal(value.map(T::into))
     }
 }
 
 impl<T> From<Binding<T>> for Text
 where
-    T: IntoText + Clone + 'static,
+    T: Into<Self> + Clone + 'static,
 {
     fn from(value: Binding<T>) -> Self {
-        value.into_text()
+        Self::from_signal(value.map(T::into))
     }
 }
 
@@ -411,7 +389,7 @@ impl Text {
     }
 
     /// Creates raw text from a computed styled string.
-    pub fn computed(content: impl IntoComputed<StyledStr>) -> Self {
+    pub fn computed(content: impl IntoSignal<StyledStr>) -> Self {
         Self::from_raw(TextConfig::new(content))
     }
 
@@ -472,10 +450,9 @@ impl Text {
         }
     }
 
-    fn from_signal<S, T>(source: S) -> Self
+    fn from_signal<S>(source: S) -> Self
     where
-        S: Signal<Output = T> + Clone + 'static,
-        T: IntoText + Clone + 'static,
+        S: Signal<Output = Self>,
     {
         Self::from_config_signal(move |env| {
             let env = env.clone();
@@ -483,7 +460,7 @@ impl Text {
                 .clone()
                 .zip(&locale_binding(&env))
                 .map(move |(value, _locale)| {
-                    let mut config = value.into_text().resolve(&env);
+                    let mut config = value.resolve(&env);
                     // Each inner value already resolved against `env`, so an
                     // outer scope must not clobber it; only an explicit
                     // `Text::selectable` on the outer `Text` overrides it.
@@ -561,7 +538,10 @@ impl Text {
     }
 
     /// Creates locale-formatted text.
-    pub fn format<T>(value: impl IntoComputed<T>, formatter: impl Formatter<T> + 'static) -> Self {
+    pub fn format<T: 'static>(
+        value: impl IntoSignal<T>,
+        formatter: impl Formatter<T> + 'static,
+    ) -> Self {
         Self::computed(
             value
                 .into_signal()
@@ -639,7 +619,7 @@ impl Text {
     /// the text and on each of its runs, so `.bold(true).body()` and
     /// `.body().bold(true)` are the same text. See
     /// [`Font::inherit`](crate::font::Font::inherit).
-    pub fn font(self, font: impl IntoSignal<Font> + 'static) -> Self {
+    pub fn font(self, font: impl IntoSignal<Font>) -> Self {
         self.map_font(font.into_signal().computed(), |base, font| {
             font.inherit(&base)
         })
@@ -647,7 +627,7 @@ impl Text {
 
     /// Sets the font size, keeping the font's slot; see
     /// [`Font::font_size`](crate::font::Font::font_size).
-    pub fn font_size(self, size: impl IntoSignal<f64> + 'static) -> Self {
+    pub fn font_size(self, size: impl IntoSignal<f64>) -> Self {
         #[allow(clippy::cast_possible_truncation)]
         let size = size.into_signal().map(|s| s as f32).computed();
         self.map_font(size, Font::font_size)
@@ -655,14 +635,14 @@ impl Text {
 
     /// Sets the font weight, keeping the font's slot; see
     /// [`Font::weight`](crate::font::Font::weight).
-    pub fn weight(self, weight: impl IntoSignal<FontWeight> + 'static) -> Self {
+    pub fn weight(self, weight: impl IntoSignal<FontWeight>) -> Self {
         self.map_font(weight.into_signal().computed(), |font, weight| {
             font.weight(weight)
         })
     }
 
     /// Applies a strikethrough to the text.
-    pub fn strikethrough(self, strikethrough: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn strikethrough(self, strikethrough: impl IntoSignal<bool>) -> Self {
         let strikethrough = strikethrough.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -675,7 +655,7 @@ impl Text {
     }
 
     /// Applies an underline to the text.
-    pub fn underline(self, underline: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn underline(self, underline: impl IntoSignal<bool>) -> Self {
         let underline = underline.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -693,7 +673,7 @@ impl Text {
     /// `Computed<Color>`, `Binding<Color>`, or any other `Signal<Output =
     /// Color>`. The styled-content pipeline subscribes to the signal so a
     /// changing binding re-emits the colored content automatically.
-    pub fn color(self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn color(self, color: impl IntoSignal<Color>) -> Self {
         let color = color.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -706,7 +686,7 @@ impl Text {
     }
 
     /// Sets the background color for the text.
-    pub fn background_color(self, color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn background_color(self, color: impl IntoSignal<Color>) -> Self {
         let color = color.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -719,7 +699,7 @@ impl Text {
     }
 
     /// Sets the paragraph alignment for multiline text layout.
-    pub fn text_align(self, alignment: impl IntoSignal<HorizontalAlignment> + 'static) -> Self {
+    pub fn text_align(self, alignment: impl IntoSignal<HorizontalAlignment>) -> Self {
         let alignment = alignment.into_signal().computed();
         self.map_config(move |mut config| {
             config.paragraph_alignment = alignment.clone();
@@ -735,7 +715,7 @@ impl Text {
     /// the view. Text past the limit is truncated at the last visible line,
     /// with a trailing ellipsis where the backend's native text machinery
     /// provides one.
-    pub fn line_limit(self, limit: impl IntoComputed<Option<NonZeroUsize>>) -> Self {
+    pub fn line_limit(self, limit: impl IntoSignal<Option<NonZeroUsize>>) -> Self {
         let limit = limit.into_computed();
         self.map_config(move |mut config| {
             config.line_limit = limit.clone();
@@ -765,18 +745,18 @@ impl Text {
     /// instead. Text with no font or text style takes the platform's plain
     /// bold (Bold on macOS), while a text style takes its own bold (`.body()`
     /// is Semibold on macOS). See [`Font::bold`](crate::font::Font::bold).
-    pub fn bold(self, bold: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn bold(self, bold: impl IntoSignal<bool>) -> Self {
         self.map_font(bold.into_signal().computed(), Font::bold)
     }
 
     /// Asks for the platform's fixed-pitch face when `monospaced` is `true`,
     /// keeping the font's slot, size and weight.
-    pub fn monospaced(self, monospaced: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn monospaced(self, monospaced: impl IntoSignal<bool>) -> Self {
         self.map_font(monospaced.into_signal().computed(), Font::monospaced)
     }
 
     /// Sets the italic style.
-    pub fn italic(self, is_italic: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn italic(self, is_italic: impl IntoSignal<bool>) -> Self {
         let is_italic = is_italic.into_signal();
         self.map_config(move |mut config| {
             config.content = config
@@ -792,7 +772,7 @@ impl Text {
     ///
     /// An explicit leaf call overrides any enclosing [`TextSelectable`] scope.
     /// Defaults to `false` when neither a scope nor a leaf override is present.
-    pub fn selectable(mut self, selectable: impl IntoSignal<bool> + 'static) -> Self {
+    pub fn selectable(mut self, selectable: impl IntoSignal<bool>) -> Self {
         self.selectable = Some(selectable.into_signal().computed());
         self
     }
@@ -902,7 +882,7 @@ mod tests {
     #[test]
     fn resolved_text_switches_with_outer_signal() {
         let env = test_env();
-        let key = Binding::new("greeting");
+        let key = Binding::container("greeting");
         let text: Text = key.clone().into();
         let content = text.resolve(&env).content;
 
@@ -1009,7 +989,7 @@ mod tests {
     #[test]
     fn size_signal_re_emits_content() {
         let env = type_scale_env();
-        let size = Binding::new(20.0_f64);
+        let size = Binding::container(20.0_f64);
         let content = Text::verbatim("x")
             .font_size(size.clone())
             .body()
@@ -1049,11 +1029,11 @@ mod tests {
     #[test]
     fn boolean_trait_modifiers_accept_literals_and_reactive_signals() {
         let env = type_scale_env();
-        let bold = Binding::new(false);
-        let monospaced = Binding::new(false);
-        let italic = Binding::new(false);
-        let underline = Binding::new(false);
-        let strikethrough = Binding::new(false);
+        let bold = Binding::bool(false);
+        let monospaced = Binding::bool(false);
+        let italic = Binding::bool(false);
+        let underline = Binding::bool(false);
+        let strikethrough = Binding::bool(false);
 
         let content = Text::verbatim("todo")
             .bold(bold.clone())
@@ -1110,7 +1090,7 @@ mod tests {
     #[test]
     fn line_limit_accepts_reactive_signal() {
         let env = test_env();
-        let expanded = Binding::new(false);
+        let expanded = Binding::bool(false);
         let text = Text::verbatim("body").line_limit(expanded.select(None, NonZeroUsize::new(3)));
         let config = text.resolve(&env);
 
@@ -1194,7 +1174,7 @@ mod tests {
         );
 
         // Reactive scope signal updates resolved config in place.
-        let scope_flag = Binding::new(false);
+        let scope_flag = Binding::bool(false);
         let mut reactive_env = env;
         TextSelectable::new(scope_flag.clone()).install(&mut reactive_env);
         let inherited = Text::verbatim("err").resolve(&reactive_env);
@@ -1208,7 +1188,7 @@ mod tests {
         assert!(!overridden.selectable().snapshot());
 
         // Reactive leaf signal overrides scope dynamically.
-        let leaf_flag = Binding::new(false);
+        let leaf_flag = Binding::bool(false);
         let leaf_config = Text::verbatim("err")
             .selectable(leaf_flag.clone())
             .resolve(&scoped_env);
@@ -1222,12 +1202,85 @@ mod tests {
         let mut scoped_env = test_env();
         TextSelectable::new(true).install(&mut scoped_env);
 
-        let inner = Binding::new(Text::verbatim("locked").selectable(false));
+        let inner = Binding::container(Text::verbatim("locked").selectable(false));
         let config = Text::new(inner.clone()).resolve(&scoped_env);
         assert!(!config.selectable().snapshot());
 
         inner.set(Text::verbatim("inherited"));
         assert!(config.selectable().snapshot());
+    }
+
+    #[test]
+    fn constant_sources_preserve_raw_and_localized_representations() {
+        let env = test_env();
+
+        // Owned strings and styled strings must stay on `TextKind::Raw`
+        // (direct `.content()` succeeds without contract violation).
+        assert_eq!(
+            Text::new(String::from("greeting"))
+                .content()
+                .snapshot()
+                .to_plain(),
+            "greeting"
+        );
+        assert_eq!(
+            Text::new(Str::from("greeting"))
+                .content()
+                .snapshot()
+                .to_plain(),
+            "greeting"
+        );
+        assert_eq!(
+            Text::new(StyledStr::plain("greeting"))
+                .content()
+                .snapshot()
+                .to_plain(),
+            "greeting"
+        );
+
+        // Static string literals still resolve through `TranslationCatalog`.
+        assert_eq!(resolved_plain(&Text::new("greeting"), &env), "Hello");
+    }
+
+    #[test]
+    fn arbitrary_derived_signals_satisfy_into_text_without_computed() {
+        let env = test_env();
+
+        // `map` signal producing `String`
+        let count = Binding::i32(1);
+        let mapped = text(count.map(|n| alloc::format!("Items: {n}")));
+        let mapped_content = mapped.resolve(&env).content;
+        assert_eq!(mapped_content.snapshot().to_plain(), "Items: 1");
+        count.set(4);
+        assert_eq!(mapped_content.snapshot().to_plain(), "Items: 4");
+
+        // `zip().map()` signal producing `Text`
+        let first = Binding::container(Str::from("Ada"));
+        let second = Binding::container(Str::from("Lovelace"));
+        let zipped = text(
+            first
+                .zip(&second)
+                .map(|(a, b)| Text::verbatim(alloc::format!("{a} {b}")).bold(true)),
+        );
+        let zipped_content = zipped.resolve(&env).content;
+        assert_eq!(zipped_content.snapshot().to_plain(), "Ada Lovelace");
+        first.set(Str::from("Grace"));
+        assert_eq!(zipped_content.snapshot().to_plain(), "Grace Lovelace");
+
+        // `select` over `&'static str` keys resolves through `TranslationCatalog`
+        let flag = Binding::bool(true);
+        let selected = text(flag.select("greeting", "farewell"));
+        let selected_content = selected.resolve(&env).content;
+        assert_eq!(selected_content.snapshot().to_plain(), "Hello");
+        flag.set(false);
+        assert_eq!(selected_content.snapshot().to_plain(), "Goodbye");
+
+        // `nami::s!` macro signal works directly
+        let formatted = text(nami::s!("Count={count}"));
+        let formatted_content = formatted.resolve(&env).content;
+        assert_eq!(formatted_content.snapshot().to_plain(), "Count=4");
+        count.set(9);
+        assert_eq!(formatted_content.snapshot().to_plain(), "Count=9");
     }
 
     fn test_env() -> Environment {

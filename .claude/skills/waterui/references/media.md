@@ -31,7 +31,7 @@ behind the `image` feature, which is not on by default: add `features = ["image"
 ```rust
 use waterui::media::{Image, Photo, PhotoCache, PhotoEvent, PhotoStatus, Url, photo};
 
-photo("https://waterui.dev/logo.png")        // impl IntoComputed<Url>; Url: From<&'static str>
+photo("https://waterui.dev/logo.png")        // impl IntoSignal<Url>; Url: From<&'static str>
     .resizable()
     .placeholder(loading)                    // static generic slot shown while Loading
     .on_failure(|err: &str| text!("{err}"))  // static generic slot shown on Failed(reason)
@@ -352,7 +352,7 @@ resources; `render(&mut self, frame: &mut Frame<'_>)` draws via accessors such a
 `frame.queue()`, `frame.view()`, `frame.width()`, `frame.height()`, `frame.elapsed()`, and
 `frame.delta()`, calling `frame.request_redraw()` at the end to keep animating) and wrap it in the
 authoring builder `GpuView::new(content).size(w, h)` (which lowers to the backend-only
-`waterui::graphics::backend::GpuContentLeaf`). The content is `Send`
+`waterui_graphics::backend::GpuContentLeaf`). The content is `Send`
 and lives on the render thread once installed — it must NOT hold `Binding`s or other UI-thread
 state. To feed reactive UI state into GPU content, set `type Params = MyParams;` (where
 `MyParams: Send + Clone + 'static`), override `update(&mut self, params: MyParams)`, and bind a
@@ -362,7 +362,7 @@ next `render` (omitting `.params(..)` on parameterized content fails to compile)
 `.on_frame(..)` for UI-thread-only work such as pumping non-`Send` producers; it composes with
 `.params(..)` in any order. `waterui::graphics` re-exports
 `bytemuck`. Verify GPU components with offscreen rendering, never by reasoning about the code.
-Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoComputed<Option<Str>>`).
+Give any graphics leaf a reactive accessibility name with `.offered_label(..)` and value with `.offered_value(..)` (`impl IntoSignal<Option<Str>>`). For multi-item canvases (charts, diagrams, interactive scenes), declare per-item child accessibility elements inside `Canvas::new(|cx| ..)` with `cx.accessibility(AccessibilityElement::new(id, bounds, role).label(..).value(..).state(..).on_activate(..))`; elements follow enclosing `cx.transform`, `cx.scope`, and `cx.each` scopes, while canvases with no children keep single-leaf behavior.
 
 Input for self-drawn views (a terminal, an editor, a game board) arrives through
 `Canvas::on_input(|event: &SurfaceInputEvent| ..)` (for 2D vector and shaped-glyph drawing) or
@@ -412,11 +412,11 @@ row, `guided_smooth`, `depth_aware_blur`, `temporal_denoise` and `displacement_w
 
 | Family | Methods |
 |---|---|
-| Color and tone | `brightness` `contrast` `saturation` `vibrance` `exposure` `gamma` `grayscale` `sepia` `hue_rotation` `invert()` `temperature_tint(t, tint)` `highlights_shadows(h, s)` `white_point(r, g, b)` `tone_curve(shadows, mids, highlights, gamma, amount)` `color_matrix(matrix)` (`IntoComputed<[[f32; 4]; 3]>`) `lut_color_grade(LutImage, intensity)` |
+| Color and tone | `brightness` `contrast` `saturation` `vibrance` `exposure` `gamma` `grayscale` `sepia` `hue_rotation` `invert()` `temperature_tint(t, tint)` `highlights_shadows(h, s)` `white_point(r, g, b)` `tone_curve(shadows, mids, highlights, gamma, amount)` `color_matrix(matrix)` (`IntoSignal<[[f32; 4]; 3]>`) `lut_color_grade(LutImage, intensity)` |
 | Blur, sharpen, denoise | `blur(radius)` `gaussian_blur(sigma)` `motion_blur(radius, angle)` `zoom_blur(amount, x, y)` `sharpen` `unsharp_mask(..)` `bloom(..)` `gloom(..)` `guided_smooth(..)` `depth_aware_blur(..)` `temporal_denoise(..)` `median3x3()` |
 | Edges, kernels | `sobel()` `prewitt()` `edge_work(..)` `convolution3x3([p; 9])` `convolution5x5([p; 25])` `morphology_min()` `morphology_max()` `morphology_gradient()` |
 | Stylize | `pixellate` `crystallize` `vignette(radius, softness)` `dot_halftone(..)` `line_halftone(..)` `kaleidoscope(..)` `mirror_tile(..)` `photo_effect_{mono,noir,chrome,instant,fade,process,tonal,transfer}()` |
-| Geometry | `bump_distortion(..)` `pinch_distortion(..)` `twirl_distortion(..)` `vortex_distortion(..)` `displacement_warp(..)` `perspective_transform(quad)` `perspective_correction(quad)` (`IntoComputed<[[f32; 2]; 4]>`) |
+| Geometry | `bump_distortion(..)` `pinch_distortion(..)` `twirl_distortion(..)` `vortex_distortion(..)` `displacement_warp(..)` `perspective_transform(quad)` `perspective_correction(quad)` (`IntoSignal<[[f32; 2]; 4]>`) |
 | Composite with an image (`FilterImage`) | `blend_with_image(image, amount, BlendMode)` `masked_blur(mask, ..)` `replace_background(matte, background, softness)` and the `{,swipe_,radial_,zoom_,displacement_}transition_to_image(..)` family |
 
 `.effect(..)` post-processes a view's rendered output with a fragment shader the app writes —
@@ -479,12 +479,12 @@ for `RoundedRectangle`.
 Charts (facade feature `chart`, `waterui::chart`; also usable as the `waterui-chart` crate).
 Two facts govern the whole family:
 
-- Every constructor takes a **`Signal` of the data**, not `impl IntoComputed`. `Vec<T>`
+- Every constructor takes a **`Signal` of the data**, not `impl IntoSignal`. `Vec<T>`
   of the point types is a constant signal already (`BarChart::new(vec![..])` compiles);
   the composite data structs (`DepthData`, `HeatmapData`, `RadarData`, `AreaData`,
   `GaugeData`, `ContourData`) are not — wrap them: `HeatmapChart::new(binding(data))`.
 - Every chart, series, region, tooltip, and legend color setter takes
-  **`impl IntoComputed<Color>`** and defaults to semantic theme tokens (`Accent`, `Tertiary`,
+  **`impl IntoSignal<Color>`** and defaults to semantic theme tokens (`Accent`, `Tertiary`,
   `Error`, `SurfaceVariant`, `Foreground`, `MutedForeground`, `Border`) so charts re-theme
   live in light and dark. Pass theme tokens (`waterui::theme::color::Accent`), color values,
   or reactive `Binding<Color>` / `Computed<Color>` signals.
@@ -530,12 +530,13 @@ Maps (`waterui-map`, or `waterui::map` with the facade feature `map`):
 use waterui_map::{Annotation, Coordinate, Map, MapStyle, Region};
 
 let center = Coordinate::from_degrees(37.33, -122.03).expect("valid coordinate");
-let region = binding(Region::new(center, 0.05, 0.05));   // deltas are degree spans
+let region: Binding<Region> = binding(Region::new(center, 0.05, 0.05));   // deltas are degree
+// spans; the annotation is needed — `binding`'s `impl Into<T>` cannot infer `T` here
 let selected: Binding<Option<&'static str>> = binding(None);
 
 Map::new(&region)                            // &Binding<Region>: two-way camera
     .style(MapStyle::Standard)               // Standard | Satellite | Hybrid
-    .annotations(pins.clone())               // impl IntoComputed<Vec<Annotation<T>>>
+    .annotations(pins.clone())               // impl IntoSignal<Vec<Annotation<T>>>
     .selection(&selected)                    // &Binding<Option<T>>: two-way pin selection
     .optional_user_location(loc.clone())     // starts None while permission is pending
     .shows_compass(true).shows_scale(true)   // plain bools
@@ -551,10 +552,11 @@ app can draw its own spinner or error over it.
 
 `waterui-map` is the semantic component; who *draws* it follows the backend and the app's
 dependencies. The Apple backend bridges MapKit and needs nothing. Hydrolysis — Android,
-Windows, Linux, the web — draws the map itself with `waterui-map-gpu`: depend on it
-(`waterui-map-gpu` + `waterui-url` as direct deps) and `water` builds Hydrolysis with the GPU
-map. It needs a tile source in `app(env)` — there is no built-in one, and a map without it,
-or a Hydrolysis build without `waterui-map-gpu`, draws nothing. `MapStyle::Satellite` and
+Windows, Linux, the web — draws the map itself with `waterui-map-gpu`: enable
+`waterui`'s `map-gpu` feature (or depend on `waterui-map-gpu` directly) and `water` builds
+Hydrolysis with the GPU map. It needs a tile source (`MapGpu` from `waterui-map-gpu`) in
+`app(env)` — there is no built-in one, and a map without it, or a Hydrolysis build without
+`map-gpu`, draws nothing. `MapStyle::Satellite` and
 `Hybrid` render there only when the options also carry `.satellite_style_url(url)` /
 `.hybrid_style_url(url)`; otherwise the map reports `MapStatus::Failed` instead of drawing
 the standard style. Tile limits, cache size, timeout and retry are further `MapGpu`
@@ -568,3 +570,28 @@ env.install(MapGpu::new(waterui_url::Url::new("https://tiles.openfreemap.org/sty
 Maps need the `internet` permission; showing the user's location needs the `location`
 permission declared in `Water.toml` *and* requested at runtime — see
 [project.md](project.md).
+
+## Camera Preview (`camera` feature)
+
+`camera_preview(&camera)` / `CameraPreview::new(&camera)` displays a live camera stream on the
+host GPU without a CPU round-trip. Enable the opt-in `camera` feature on `waterui` (not in
+`default`, so apps without camera capture carry none of `waterkit-camera`). Pass either a
+reactive `CameraSession` (`CameraSession::new()`, `CameraSession::front()`, `CameraSession::back()`,
+`CameraSession::device(id)`) or an already-opened `Arc<waterkit_camera::Camera>`. Configure
+scaling, horizontal mirroring, and orientation rotation with reactive attributes:
+
+```rust
+use waterui::component::{CameraOrientation, CameraSession, camera_preview};
+use waterui::layout::ContentMode;
+
+let camera = CameraSession::front();
+camera_preview(&camera)
+    .content_mode(ContentMode::Fill)
+    .mirrored(true)
+    .orientation(CameraOrientation::Automatic)
+```
+
+`CameraSession::state()` reports `Idle | Starting | Running { width, height } | Error(Str)`,
+`CameraSession::set_facing(...)` switches front/back cameras live, and `CameraSession::on_frame`
+attaches a zero-copy GPU frame observer for live analyzers such as barcode scanning. Camera
+access requires the `camera` permission declared in `Water.toml` and requested at runtime.

@@ -32,8 +32,9 @@ use rustc_hash::FxHashMap;
 
 use super::mirror::{LOCAL_READ, Mirror, MirrorError, PipeKey, Stamp};
 use crate::render::composite::demand::is_persistent;
+use crate::render::composite::plan::{ByRegionBarrier, TileOp, TileStepKind};
 use crate::render::composition as report;
-use crate::render::lower::{PipelineKind, ShaderVariant, Target};
+use crate::render::lower::{DrawRange, PipelineKind, ShaderVariant, Target};
 use crate::render::{SurfaceState, split_encoder};
 
 /// Borrowed engine resources the epoch's descriptor sets are written
@@ -84,6 +85,10 @@ pub struct Recording<'a> {
 /// One recorded draw, resolved before the native command buffer opens
 /// so that nothing borrows the surface inside it.
 struct Draw {
+    /// Explicit by-region barrier to record before this draw under
+    /// `Ordering::LocalReadByRegion`; always [`ByRegionBarrier::NONE`] under
+    /// `Ordering::PerPixel`.
+    barrier: ByRegionBarrier,
     key: PipeKey,
     pipeline: Option<vk::Pipeline>,
     /// The canonical pass the draw belongs to, for the attribution
@@ -138,7 +143,7 @@ pub fn encode(
         .epoch_at(first_pass)
         .expect("planned tile epoch");
     let output = &surf.composition.images[epoch.output.0];
-    let (view, texture) = match output.target {
+    let (_, texture) = match output.target {
         Target::Part(part) => surf.part(part),
         Target::Scratch(_) => {
             let slot = output.backing.expect("tile output has backing");
@@ -172,97 +177,144 @@ pub fn encode(
         ]
     };
 
-    // Resolve every draw, its pipeline key and its sampled views here,
-    // where the surface may be borrowed. The native recording below
-    // borrows only the mirror.
-    let mut draws = Vec::new();
-    let mut used = [false; super::SLOTS as usize];
-    for op in &epoch.ops {
-        tracing::trace!(pass = op.pass, target = op.target, backdrop = ?op.backdrop, "tile operation");
+    let make_clear = |op: &TileOp, barrier: ByRegionBarrier| {
+        let dynamic_offset = (surf.globals_base
+            + u32::try_from(op.pass).expect("a frame's passes fit in u32"))
+            * 256;
+        Draw {
+            barrier,
+            pipeline: None,
+            key: PipeKey {
+                target: op.target,
+                source: op.target,
+                variant: 3,
+                replace: true,
+                slots: epoch.slots,
+            },
+            pass: op.pass,
+            region: origin(op.clear_region),
+            dynamic_offset,
+            image: None,
+            mask: None,
+            vertices: 0..3,
+            instances: 0..1,
+        }
+    };
+    let make_draw = |op: &TileOp,
+                     range: &DrawRange,
+                     source: Option<u8>,
+                     instances: Range<u32>,
+                     barrier: ByRegionBarrier| {
         let canonical = &surf.frame.passes[op.pass];
         let dynamic_offset = (surf.globals_base
             + u32::try_from(op.pass).expect("a frame's passes fit in u32"))
             * 256;
-        if op.begin && used[usize::from(op.target)] {
-            // The slot still holds an image this epoch has finished
-            // with, over a region this draw need not cover. The
-            // planner's clear region is everywhere the opening image is
-            // written, which bounds every read of it.
-            draws.push(Draw {
-                pipeline: None,
-                key: PipeKey {
-                    target: op.target,
-                    source: op.target,
-                    variant: 3,
-                    replace: true,
-                    slots: epoch.slots,
-                },
-                pass: op.pass,
-                region: origin(op.clear_region),
-                dynamic_offset,
-                image: None,
-                mask: None,
-                vertices: 0..3,
-                instances: 0..1,
-            });
+        let variant = match range.variant {
+            ShaderVariant::Simple => 0,
+            ShaderVariant::Shadow => 1,
+            ShaderVariant::Full => 2,
+            // A union member is `PAINT_BACKDROP` sampling its
+            // group's capture: a neighbourhood read that
+            // `ExecutionPlan::epoch` never admits into an epoch.
+            // `Cell` is a draw module (`DrawRange::module`), never a
+            // range's lowered variant.
+            ShaderVariant::Cell
+            | ShaderVariant::CellSimple
+            | ShaderVariant::CellGlyph
+            | ShaderVariant::CellFull => {
+                unreachable!("no range is lowered with the cell module")
+            }
+            ShaderVariant::Union => {
+                unreachable!("a union sample reads its capture; no tile epoch admits it")
+            }
+            ShaderVariant::LongGradient => 4,
+            ShaderVariant::Image => 6,
+            ShaderVariant::Glyph => 7,
+            ShaderVariant::Composite => 8,
+        };
+        Draw {
+            barrier,
+            pipeline: None,
+            key: PipeKey {
+                target: op.target,
+                source: source.unwrap_or(op.target),
+                variant,
+                replace: range.pipeline == PipelineKind::Replace,
+                slots: epoch.slots,
+            },
+            pass: op.pass,
+            region: origin(canonical.region),
+            dynamic_offset,
+            image: range.image.as_ref().map(|image| {
+                crate::render::raw_vk_view(crate::render::image_view(
+                    image,
+                    resources.images,
+                    resources.bitmaps,
+                    &surf.shader_textures,
+                ))
+            }),
+            mask: range.mask.map(|key| {
+                crate::render::raw_vk_view(
+                    resources
+                        .atlas
+                        .mask_texture_view(key)
+                        .expect("prepared mask"),
+                )
+            }),
+            vertices: 0..6,
+            instances: surf.inst_base + instances.start..surf.inst_base + instances.end,
         }
-        used[usize::from(op.target)] = true;
-        for (range, source) in canonical.ranges.iter().zip(&op.sources) {
-            let variant = match range.variant {
-                ShaderVariant::Simple => 0,
-                ShaderVariant::Shadow => 1,
-                ShaderVariant::Full => 2,
-                // A union member is `PAINT_BACKDROP` sampling its
-                // group's capture: a neighbourhood read that
-                // `ExecutionPlan::epoch` never admits into an epoch.
-                // `Cell` is a draw module (`DrawRange::module`), never a
-                // range's lowered variant.
-                ShaderVariant::Cell
-                | ShaderVariant::CellSimple
-                | ShaderVariant::CellGlyph
-                | ShaderVariant::CellFull => {
-                    unreachable!("no range is lowered with the cell module")
+    };
+
+    // Resolve every draw, its pipeline key and its sampled views here,
+    // where the surface may be borrowed. The native recording below
+    // borrows only the mirror.
+    let mut draws = Vec::new();
+    if let Some(schedule) = &epoch.by_region {
+        for step in &schedule.steps {
+            let op = &epoch.ops[step.op];
+            tracing::trace!(
+                pass = op.pass,
+                target = op.target,
+                barrier = ?step.barrier,
+                "by-region tile step"
+            );
+            match &step.kind {
+                TileStepKind::Clear => draws.push(make_clear(op, step.barrier)),
+                TileStepKind::Draw { range, instances } => {
+                    let canonical = &surf.frame.passes[op.pass];
+                    draws.push(make_draw(
+                        op,
+                        &canonical.ranges[*range],
+                        op.sources[*range],
+                        instances.clone(),
+                        step.barrier,
+                    ));
                 }
-                ShaderVariant::Union => {
-                    unreachable!("a union sample reads its capture; no tile epoch admits it")
-                }
-                ShaderVariant::LongGradient => 4,
-                ShaderVariant::Image => 6,
-                ShaderVariant::Glyph => 7,
-                ShaderVariant::Composite => 8,
-            };
-            draws.push(Draw {
-                pipeline: None,
-                key: PipeKey {
-                    target: op.target,
-                    source: source.unwrap_or(op.target),
-                    variant,
-                    replace: range.pipeline == PipelineKind::Replace,
-                    slots: epoch.slots,
-                },
-                pass: op.pass,
-                region: origin(canonical.region),
-                dynamic_offset,
-                image: range.image.as_ref().map(|image| {
-                    crate::render::raw_vk_view(crate::render::image_view(
-                        image,
-                        resources.images,
-                        resources.bitmaps,
-                        &surf.shader_textures,
-                    ))
-                }),
-                mask: range.mask.map(|key| {
-                    crate::render::raw_vk_view(
-                        resources
-                            .atlas
-                            .mask_texture_view(key)
-                            .expect("prepared mask"),
-                    )
-                }),
-                vertices: 0..6,
-                instances: surf.inst_base + range.instances.start
-                    ..surf.inst_base + range.instances.end,
-            });
+            }
+        }
+    } else {
+        let mut used = [false; super::SLOTS as usize];
+        for op in &epoch.ops {
+            tracing::trace!(pass = op.pass, target = op.target, backdrop = ?op.backdrop, "tile operation");
+            let canonical = &surf.frame.passes[op.pass];
+            if op.begin && used[usize::from(op.target)] {
+                // The slot still holds an image this epoch has finished
+                // with, over a region this draw need not cover. The
+                // planner's clear region is everywhere the opening image is
+                // written, which bounds every read of it.
+                draws.push(make_clear(op, ByRegionBarrier::NONE));
+            }
+            used[usize::from(op.target)] = true;
+            for (range, source) in canonical.ranges.iter().zip(&op.sources) {
+                draws.push(make_draw(
+                    op,
+                    range,
+                    *source,
+                    range.instances.clone(),
+                    ByRegionBarrier::NONE,
+                ));
+            }
         }
     }
 
@@ -281,8 +333,8 @@ pub fn encode(
         views[slot + 1] = transient.view();
         images[slot + 1] = transient.image();
     }
-    views[0] = crate::render::raw_vk_view(view);
     images[0] = crate::render::raw_vk_image(texture);
+    views[0] = mirror.output_view(stamp, images[0])?;
 
     // The engine's own resources must be in the states the native
     // recording assumes before its command buffer runs. wgpu's tracker
@@ -543,10 +595,21 @@ unsafe fn record(
         let mut bound_input: Option<vk::DescriptorSet> = None;
         let mut bound_offset: Option<u32> = None;
         let mut remapped: Option<(u8, u8)> = None;
+        let mut pending_barrier = ByRegionBarrier::NONE;
         for draw in draws {
+            // Accumulate barriers before repaint culling so skipping a draw
+            // outside this repaint rect never drops the hazard ordering a
+            // subsequent visible draw depends on.
+            pending_barrier = pending_barrier.merge(draw.barrier);
             let Some(scissor) = crate::render::repaint::intersection(draw.region, repaint) else {
                 continue;
             };
+            if pending_barrier.any() {
+                // SAFETY: `cb` is recording inside the rendering begun above on
+                // a device with `dynamicRenderingLocalRead` enabled.
+                unsafe { mirror.by_region_barrier(cb, pending_barrier) };
+                pending_barrier = ByRegionBarrier::NONE;
+            }
             let pipeline = draw.pipeline.expect("epoch pipelines were prepared");
             let sampled = match mirror.sampled_set(epoch.stamp, epoch.dummy, draw.image, draw.mask)
             {

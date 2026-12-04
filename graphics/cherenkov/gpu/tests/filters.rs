@@ -2,7 +2,7 @@
 
 use cherenkov::Instant;
 use cherenkov::kurbo::Rect;
-use cherenkov::{__engine_test as split_test, __engine_wait as wait};
+use cherenkov::{__engine_fn as split_fn, __engine_test as split_test, __engine_wait as wait};
 use cherenkov::{
     BlendMode, BlendSpace, Draw, Engine, FrameTime, Group, Next, Offscreen, OffscreenFormat,
     WorkingColor,
@@ -67,6 +67,53 @@ impl Effect for CopyEffect {
     fn trim(&mut self) {}
 }
 
+struct WakeSignal {
+    #[cfg(not(target_arch = "wasm32"))]
+    rx: mpsc::Receiver<()>,
+}
+
+fn wake_signal() -> (impl Fn() + Send + Sync + 'static, WakeSignal) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let (tx, rx) = mpsc::channel();
+        (
+            move || {
+                let _ = tx.send(());
+            },
+            WakeSignal { rx },
+        )
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        (|| {}, WakeSignal {})
+    }
+}
+
+split_fn! {
+fn render_until_filters_ready(
+    engine: &Engine<Gpu>,
+    wake: &WakeSignal,
+    time: FrameTime,
+) -> Result<Next, cherenkov::RenderError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    while wake.rx.try_recv().is_ok() {}
+    let mut next = wait!(engine.render(time))?;
+    #[cfg(not(target_arch = "wasm32"))]
+    while engine.stats().filters_pending > 0 {
+        if matches!(next, Next::Idle) {
+            wake.rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("async filter setup should wake the surface");
+        }
+        while wake.rx.try_recv().is_ok() {}
+        next = engine.render(time)?;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = wake;
+    Ok(next)
+}
+}
+
 split_test! {
 fn filtered_group_isolates_blended_descendant_inside_pass_through_group()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -74,7 +121,8 @@ fn filtered_group_isolates_blended_descendant_inside_pass_through_group()
     let identity = engine.filter(filtrate::filters::ColorMatrix([
         1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
     ]));
-    let surface = wait!(engine.surface(Offscreen::new((8, 40), OffscreenFormat::LinearF32), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((8, 40), OffscreenFormat::LinearF32), wake))?;
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|r| {
             r.fill(
@@ -98,7 +146,7 @@ fn filtered_group_isolates_blended_descendant_inside_pass_through_group()
             });
         }));
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let pixels = wait!(surface.readback())?.pixels;
     for y in 0..40 {
         let expected = if (12..28).contains(&y) {
@@ -126,7 +174,8 @@ fn filtered_group_contains_direct_blended_descendant() -> Result<(), Box<dyn std
     let identity = engine.filter(filtrate::filters::ColorMatrix([
         1.0_f32, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
     ]));
-    let surface = wait!(engine.surface(Offscreen::new((8, 40), OffscreenFormat::LinearF32), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((8, 40), OffscreenFormat::LinearF32), wake))?;
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|r| {
             r.fill(
@@ -144,7 +193,7 @@ fn filtered_group_contains_direct_blended_descendant() -> Result<(), Box<dyn std
             });
         }));
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let pixels = wait!(surface.readback())?.pixels;
     for y in 0..40 {
         let expected = if (12..28).contains(&y) {
@@ -170,7 +219,8 @@ split_test! {
 fn engine_executes_composed_filters_and_effects_after_resize()
 -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((32, 32), OffscreenFormat::LinearF16), wake))?;
     let layer = surface.layer();
     let (send, receive) = mpsc::channel();
     let effect = engine.effect(EffectBox::from(CopyEffect(send)));
@@ -186,10 +236,18 @@ fn engine_executes_composed_filters_and_effects_after_resize()
     });
     let start = Instant::now();
     assert!(matches!(
-        wait!(engine.render(FrameTime::unpresented_at(start)))?,
+        wait!(render_until_filters_ready(
+            &engine,
+            &signal,
+            FrameTime::unpresented_at(start)
+        ))?,
         Next::At { .. }
     ));
     assert_eq!(receive.try_recv()?.presentation_time(), Duration::ZERO);
+    let mut sequence = 0;
+    while let Ok(extra) = receive.try_recv() {
+        sequence = extra.sequence();
+    }
     let readback = wait!(surface.readback())?;
     for (actual, expected) in readback.pixels[16 * 32 + 16]
         .into_iter()
@@ -205,7 +263,7 @@ fn engine_executes_composed_filters_and_effects_after_resize()
     let timing = receive.try_recv()?;
     assert_eq!(timing.presentation_time(), Duration::from_millis(250));
     assert_eq!(timing.delta(), Duration::from_millis(250));
-    assert_eq!(timing.sequence(), 1);
+    assert_eq!(timing.sequence(), sequence + 1);
     surface.update(|tx| {
         tx[surface.root()].clear_filter();
     });
@@ -431,7 +489,8 @@ fn layer_filter_reports_its_uploaded_image() -> Result<(), Box<dyn std::error::E
     // setup and retains for the chain's life.
     const IMAGE_BYTES: u64 = 16 * 16 * 4;
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((8, 8), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((8, 8), OffscreenFormat::LinearF16), wake))?;
     let layer = surface.layer();
     surface.update(|tx| {
         tx[surface.root()].push(&layer);
@@ -452,7 +511,7 @@ fn layer_filter_reports_its_uploaded_image() -> Result<(), Box<dyn std::error::E
     surface.update(|tx| {
         tx[&layer].filter(invert.id());
     });
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let plain = wait!(engine.memory())?;
     assert_eq!(plain.filter_images, cherenkov::Bytes(0));
     let blend = engine.filter(filtrate::filters::BlendWithImage {
@@ -464,7 +523,7 @@ fn layer_filter_reports_its_uploaded_image() -> Result<(), Box<dyn std::error::E
         tx[&layer].filter(blend.id());
     });
     drop(invert);
-    wait!(engine.render(FrameTime::now()))?;
+    wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?;
     let memory = wait!(engine.memory())?;
     assert_eq!(memory.filter_images, cherenkov::Bytes(IMAGE_BYTES));
     // The upload joins `gpu` exactly once: with each side's chain targets
@@ -495,7 +554,8 @@ split_test! {
 fn recorded_filter_groups_survive_opacity_speculation_and_live_patches()
 -> Result<(), Box<dyn std::error::Error>> {
     let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
-    let surface = wait!(engine.surface(Offscreen::new((8, 8), OffscreenFormat::LinearF16), || {}))?;
+    let (wake, signal) = wake_signal();
+    let surface = wait!(engine.surface(Offscreen::new((8, 8), OffscreenFormat::LinearF16), wake))?;
     let invert = engine.filter(filtrate::filters::Invert);
     let color = nami::binding(WorkingColor::new([0.25, 0.5, 0.75, 1.0]));
     surface.update(|tx| {
@@ -507,7 +567,10 @@ fn recorded_filter_groups_survive_opacity_speculation_and_live_patches()
             });
         }));
     });
-    assert_eq!(wait!(engine.render(FrameTime::now()))?, Next::Idle);
+    assert_eq!(
+        wait!(render_until_filters_ready(&engine, &signal, FrameTime::now()))?,
+        Next::Idle
+    );
     let pixel = wait!(surface.readback())?.pixels[4 * 8 + 4];
     for (actual, expected) in pixel.into_iter().zip([0.375, 0.25, 0.125, 0.5]) {
         assert!(
@@ -961,6 +1024,361 @@ fn nested_filters_and_srgb_scope_preserve_order_and_sizes() -> Result<(), Box<dy
         expanded_sample[1] > expanded_sample[2] && expanded_sample[2] > expanded_sample[0],
         "outer channel rotation preserved filter chain order: {expanded_sample:?}"
     );
+    Ok(())
+}
+}
+
+/// Shared gate for an asynchronous effect setup: the test releases it on
+/// demand and observes when setup completes and wakes the surface.
+#[cfg(not(target_arch = "wasm32"))]
+struct GatedSetup {
+    state: std::sync::Mutex<GatedState>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct GatedState {
+    result: Option<EffectSetupResult>,
+    waker: Option<std::task::Waker>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl GatedSetup {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(GatedState::default()),
+        })
+    }
+
+    fn complete(&self, result: EffectSetupResult) {
+        let waker = {
+            let mut state = self.state.lock().expect("gated setup lock");
+            state.result = Some(result);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GatedFuture(Arc<GatedSetup>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Future for GatedFuture {
+    type Output = EffectSetupResult;
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Self::Output> {
+        let mut state = self.0.state.lock().expect("gated setup lock");
+        if let Some(result) = state.result.take() {
+            return std::task::Poll::Ready(result);
+        }
+        state.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct GatedCopyEffect {
+    gate: Arc<GatedSetup>,
+    encodes: Arc<AtomicU32>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Effect for GatedCopyEffect {
+    fn setup(&mut self, _: &EffectContext<'_>) -> impl Future<Output = EffectSetupResult> {
+        GatedFuture(Arc::clone(&self.gate))
+    }
+
+    fn encode_render(
+        &mut self,
+        input: &EffectInput<'_>,
+        output: &EffectOutput<'_>,
+        encoder: &mut CommandEncoder,
+    ) -> EffectRenderResult {
+        self.encodes.fetch_add(1, Ordering::AcqRel);
+        let (width, height) = input.size();
+        encoder.copy_texture_to_texture(
+            input.texture().as_image_copy(),
+            output.texture().as_image_copy(),
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        Ok(false)
+    }
+
+    fn retained_memory(&self) -> RetainedMemory {
+        RetainedMemory::default()
+    }
+
+    fn trim(&mut self) {}
+}
+
+/// First frame reaching an unready native filter presents without blocking and
+/// omits that filter's output; completing setup wakes the surface once and the
+/// next frame draws the exact filtered result (#3632).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_filter_setup_does_not_block_first_frame_and_redraws_when_ready()
+-> Result<(), Box<dyn Error>> {
+    let engine = Engine::<Gpu>::new(GpuConfig::default())?;
+    let (wake, signal) = wake_signal();
+    let surface = engine.surface(Offscreen::new((16, 16), OffscreenFormat::LinearF16), wake)?;
+    let gate = GatedSetup::new();
+    let encodes = Arc::new(AtomicU32::new(0));
+    let effect = engine.effect(EffectBox::from(GatedCopyEffect {
+        gate: Arc::clone(&gate),
+        encodes: Arc::clone(&encodes),
+    }));
+    let filtered = surface.layer();
+    surface.update(|tx| {
+        tx[surface.root()]
+            .content(surface.record(|r| {
+                r.fill(
+                    Rect::new(0.0, 0.0, 16.0, 16.0),
+                    WorkingColor::new([0.0, 0.0, 1.0, 1.0]),
+                );
+            }))
+            .push(&filtered);
+        tx[&filtered]
+            .filter(effect.id())
+            .content(surface.record(|r| {
+                r.fill(
+                    Rect::new(0.0, 0.0, 16.0, 16.0),
+                    WorkingColor::new([1.0, 0.0, 0.0, 1.0]),
+                );
+            }));
+    });
+    // Drain the initial commit wake before measuring setup completion wakes.
+    while signal.rx.try_recv().is_ok() {}
+
+    // Frame 1 returns immediately even though setup is still blocked on `gate`.
+    assert_eq!(engine.render(FrameTime::now())?, Next::Idle);
+    assert_eq!(engine.stats().filters_pending, 1);
+    assert_eq!(engine.stats().filters_applied, 0);
+    assert_eq!(encodes.load(Ordering::Acquire), 0);
+    // The filtered layer's output is omitted, leaving only the blue background.
+    assert_rgba_near(
+        surface.readback()?.pixels[8 * 16 + 8],
+        [0.0, 0.0, 1.0, 1.0],
+        1e-3,
+        "first frame omits unready filter output",
+    );
+    assert!(
+        signal.rx.try_recv().is_err(),
+        "no wake before setup completes"
+    );
+
+    // Completing setup wakes the surface and the redraw encodes the filter.
+    gate.complete(Ok(()));
+    signal
+        .rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("setup completion wakes the surface");
+    assert_eq!(engine.render(FrameTime::now())?, Next::Idle);
+    assert_eq!(engine.stats().filters_pending, 0);
+    assert_eq!(engine.stats().filters_applied, 1);
+    assert_eq!(encodes.load(Ordering::Acquire), 1);
+    assert_rgba_near(
+        surface.readback()?.pixels[8 * 16 + 8],
+        [1.0, 0.0, 0.0, 1.0],
+        1e-3,
+        "redraw renders the filter output once setup finishes",
+    );
+    Ok(())
+}
+
+/// An asynchronous native filter setup failure does not block the first frame,
+/// wakes the surface when setup fails, surfaces the setup error on the redraw,
+/// and leaves the render thread healthy once the filter is detached (#3632).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_async_filter_setup_failure_wakes_and_recovers() -> Result<(), Box<dyn Error>> {
+    let engine = Engine::<Gpu>::new(GpuConfig::default())?;
+    let (wake, signal) = wake_signal();
+    let surface = engine.surface(Offscreen::new((8, 8), OffscreenFormat::LinearF16), wake)?;
+    let gate = GatedSetup::new();
+    let effect = engine.effect(EffectBox::from(GatedCopyEffect {
+        gate: Arc::clone(&gate),
+        encodes: Arc::new(AtomicU32::new(0)),
+    }));
+    surface.update(|tx| {
+        tx[surface.root()].filter(effect.id()).content(
+            surface.record(|r| r.fill(Rect::new(0.0, 0.0, 8.0, 8.0), WorkingColor::WHITE)),
+        );
+    });
+    while signal.rx.try_recv().is_ok() {}
+
+    assert_eq!(engine.render(FrameTime::now())?, Next::Idle);
+    assert_eq!(engine.stats().filters_pending, 1);
+    assert_eq!(engine.stats().filters_applied, 0);
+
+    gate.complete(Err(filtrate::EffectSetupError::EmptyGraph));
+    signal
+        .rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("setup failure wakes the surface");
+    assert!(matches!(
+        engine.render(FrameTime::now()),
+        Err(cherenkov::RenderError::Render(message)) if message.contains("setup")
+    ));
+
+    surface.update(|tx| {
+        tx[surface.root()].clear_filter();
+    });
+    assert_eq!(engine.render(FrameTime::now())?, Next::Idle);
+    assert_rgba_near(
+        surface.readback()?.pixels[4 * 8 + 4],
+        [1.0, 1.0, 1.0, 1.0],
+        1e-3,
+        "render thread recovers after clearing failed async filter",
+    );
+    Ok(())
+}
+
+split_test! {
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    reason = "small exact test coordinates and millisecond offsets fit in f32/f64"
+)]
+fn local_filter_space_tracks_animated_ancestor_transform_without_recommit()
+-> Result<(), Box<dyn Error>> {
+    use cherenkov::kurbo::{Affine, Vec2};
+    use cherenkov::{Animation, Curve, Display, FilterSpace};
+    use filtrate::filters::OverscrollStretch;
+
+    let engine = wait!(Engine::<Gpu>::new(GpuConfig::default()))?;
+    let size = (128_u32, 128_u32);
+    let scale = 2.0_f64;
+    let viewport = Rect::new(4.0, 6.0, 36.0, 54.0);
+    let stretch = [0.0_f32, 0.35_f32];
+    let local_filter = engine.filter(OverscrollStretch {
+        frame: [1.0_f32, 0.0, 0.0, 1.0, viewport.x0 as f32, viewport.y0 as f32],
+        size: [viewport.width() as f32, viewport.height() as f32],
+        stretch,
+    });
+
+    let (wake_local, signal_local) = wake_signal();
+    let surface_local = wait!(engine.surface(
+        Offscreen::new(size, OffscreenFormat::LinearF32),
+        wake_local,
+    ))?;
+    surface_local.display(Display {
+        scale,
+        ..Display::default()
+    })?;
+    let ancestor = surface_local.layer();
+    let child = surface_local.layer();
+    let start = Instant::now();
+    let duration = Duration::from_millis(200);
+    let anim = Animation::Curve(Curve::linear(duration));
+    let draw_stripes = |surface: &cherenkov::Surface<Gpu>| {
+        surface.record(|r| {
+            for row in 0..8 {
+                let y0 = f64::mul_add(f64::from(row), 6.0, viewport.y0);
+                let color = if row % 2 == 0 {
+                    WorkingColor::new([0.9, 0.2, 0.1, 1.0])
+                } else {
+                    WorkingColor::new([0.1, 0.4, 0.9, 1.0])
+                };
+                r.fill(Rect::new(viewport.x0, y0, viewport.x1, y0 + 6.0), color);
+            }
+        })
+    };
+    surface_local.update(|tx| {
+        tx[surface_local.root()]
+            .transform(Affine::scale(scale))
+            .push(&ancestor);
+        tx[&ancestor].translation(Vec2::new(4.0, 2.0)).push(&child);
+        tx[&child]
+            .clip(viewport)
+            .filter(local_filter.id())
+            .filter_space(FilterSpace::Local)
+            .content(draw_stripes(&surface_local));
+    });
+    wait!(render_until_filters_ready(
+        &engine,
+        &signal_local,
+        FrameTime::presented_at(start),
+    ))?;
+    // Animate the ancestor's translation on the engine side without touching
+    // the child's local-space stretch filter at all.
+    surface_local.update(|tx| {
+        tx[&ancestor]
+            .translation(Vec2::new(20.0, 10.0))
+            .animation(anim);
+    });
+
+    for elapsed_ms in [0_u64, 100, 200] {
+        let t = elapsed_ms as f64 / 200.0;
+        let tx_now = f64::mul_add(20.0 - 4.0, t, 4.0);
+        let ty_now = f64::mul_add(10.0 - 2.0, t, 2.0);
+        let at = start + Duration::from_millis(elapsed_ms);
+        wait!(render_until_filters_ready(
+            &engine,
+            &signal_local,
+            FrameTime::presented_at(at),
+        ))?;
+        let actual = wait!(surface_local.readback())?.pixels;
+
+        // Compare against a device-space reference whose frame is manually
+        // pre-composed at the exact animated transform of this instant.
+        let world = Affine::scale(scale) * Affine::translate((tx_now, ty_now));
+        let device_frame = world * Affine::translate(viewport.origin().to_vec2());
+        let coeffs = device_frame.as_coeffs().map(|c| c as f32);
+        let device_filter = engine.filter(OverscrollStretch {
+            frame: coeffs,
+            size: [viewport.width() as f32, viewport.height() as f32],
+            stretch,
+        });
+        let (wake_ref, signal_ref) = wake_signal();
+        let surface_ref = wait!(engine.surface(
+            Offscreen::new(size, OffscreenFormat::LinearF32),
+            wake_ref,
+        ))?;
+        surface_ref.display(Display {
+            scale,
+            ..Display::default()
+        })?;
+        let ref_ancestor = surface_ref.layer();
+        let ref_child = surface_ref.layer();
+        surface_ref.update(|tx| {
+            tx[surface_ref.root()]
+                .transform(Affine::scale(scale))
+                .push(&ref_ancestor);
+            tx[&ref_ancestor]
+                .translation(Vec2::new(tx_now, ty_now))
+                .push(&ref_child);
+            tx[&ref_child]
+                .clip(viewport)
+                .filter(device_filter.id())
+                .content(draw_stripes(&surface_ref));
+        });
+        wait!(render_until_filters_ready(
+            &engine,
+            &signal_ref,
+            FrameTime::presented_at(at),
+        ))?;
+        let expected = wait!(surface_ref.readback())?.pixels;
+
+        let max_diff = actual
+            .iter()
+            .zip(&expected)
+            .flat_map(|(a, b)| a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()))
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff <= 1e-3,
+            "elapsed {elapsed_ms}ms: local FilterSpace differed from pre-composed Device frame by {max_diff}"
+        );
+    }
     Ok(())
 }
 }

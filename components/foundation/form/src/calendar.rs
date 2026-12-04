@@ -17,7 +17,7 @@ use jiff::{
 };
 use nami::watcher::BoxWatcherGuard;
 use nami::{
-    Binding, Computed, Signal, SignalExt, collection::SignalCollection, signal::IntoComputed,
+    Binding, Computed, Signal, SignalExt, collection::SignalCollection, signal::IntoSignal,
 };
 use waterui_controls::label::{ControlLabel, Label, LabelKind, TitleLabel};
 use waterui_controls::{IntoLabel, button, impl_label_style_methods};
@@ -208,10 +208,11 @@ impl<L> Calendar<L> {
     /// The label is required so screen readers always have meaningful text to
     /// announce. Use [`hide_label`](Self::hide_label) to omit it visually
     /// while keeping it in the accessibility tree.
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, date: &Binding<Date>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, date: &Binding<Date>) -> Self {
         let initial_range = Date::MIN..=Date::MAX;
-        let visible_month =
-            Binding::new(initial_visible_month(Some(date.snapshot()), &initial_range).first_day());
+        let visible_month = Binding::container(
+            initial_visible_month(Some(date.snapshot()), &initial_range).first_day(),
+        );
         Self {
             label: label.into_label(),
             value: date.clone(),
@@ -231,7 +232,7 @@ impl<L> Calendar<L> {
     ///
     /// A reversed range panics in debug builds and logs and clamps in release
     /// builds.
-    pub fn range(mut self, range: impl IntoComputed<RangeInclusive<Date>>) -> Self {
+    pub fn range(mut self, range: impl IntoSignal<RangeInclusive<Date>>) -> Self {
         let mapped = range.into_computed().map(sanitize_date_range).computed();
         let initial = mapped.snapshot();
         clamp_date_to_range(&self.value, &initial);
@@ -253,7 +254,7 @@ impl<L> Calendar<L> {
     }
 
     /// Marks calendar days with a passive decoration dot.
-    pub fn decorated(mut self, decorated: impl IntoComputed<BTreeSet<Date>>) -> Self {
+    pub fn decorated(mut self, decorated: impl IntoSignal<BTreeSet<Date>>) -> Self {
         self.decorated = decorated.into_computed();
         self
     }
@@ -824,14 +825,14 @@ mod tests {
 
     #[test]
     fn owned_visible_month_defaults_to_selection_and_opt_in_replaces_it() {
-        let selected = Binding::new(Date::new(2025, 6, 15).unwrap());
+        let selected = Binding::container(Date::new(2025, 6, 15).unwrap());
         let default_cfg = Calendar::new("Trip", &selected).config();
         assert_eq!(
             default_cfg.visible_month().snapshot(),
             Date::new(2025, 6, 1).unwrap()
         );
 
-        let shown = Binding::new(Date::new(2025, 10, 12).unwrap());
+        let shown = Binding::container(Date::new(2025, 10, 12).unwrap());
         let opt_in_cfg = Calendar::new("Trip", &selected)
             .range(Date::new(2025, 1, 1).unwrap()..=Date::new(2025, 8, 31).unwrap())
             .visible_month(&shown)
@@ -850,7 +851,7 @@ mod tests {
         let mut env = Environment::new();
         install_color_signal::<Accent>(&mut env, Computed::constant(accent));
 
-        let selected = Binding::new(true).computed();
+        let selected = Binding::bool(true).computed();
         let fill = selection_fill_color(&selected);
 
         assert_eq!(fill.resolve(&env).snapshot().components, accent.components);

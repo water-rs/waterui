@@ -165,6 +165,83 @@ pub fn affine_blur(
     out
 }
 
+/// Apply signed local-space disk morphology (`spread > 0` dilates,
+/// `spread < 0` erodes) to a coverage buffer before blurring.
+#[must_use]
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "bounded shadow capture dimensions and morphology radius"
+)]
+pub fn morph_spread(
+    src: &[f64],
+    width: usize,
+    height: usize,
+    spread: f64,
+    matrix: [f64; 4],
+) -> Vec<f64> {
+    if spread == 0.0 || width == 0 || height == 0 {
+        return src.to_vec();
+    }
+    let [a, b, c, d] = matrix;
+    let radius = spread.abs();
+    let steps = (radius * a.hypot(b).max(c.hypot(d)).max(1.0) * 2.0)
+        .ceil()
+        .max(1.0);
+    let side = 2.0f64.mul_add(steps, 1.0) as usize;
+    let mut taps = Vec::with_capacity(side * side);
+    for iy in 0..side {
+        for ix in 0..side {
+            let px = (ix as f64 - steps) / steps * radius;
+            let py = (iy as f64 - steps) / steps * radius;
+            if px.hypot(py) <= radius {
+                taps.push((a.mul_add(px, c * py), b.mul_add(px, d * py)));
+            }
+        }
+    }
+    let dilate = spread > 0.0;
+    let mut out = vec![if dilate { 0.0 } else { 1.0 }; width * height];
+    for y in 0..height {
+        for x in 0..width {
+            let mut acc = if dilate { 0.0_f64 } else { 1.0_f64 };
+            for &(dx, dy) in &taps {
+                let sample = sample_bilinear(src, width, height, x as f64 + dx, y as f64 + dy);
+                acc = if dilate {
+                    acc.max(sample)
+                } else {
+                    acc.min(sample)
+                };
+            }
+            out[y * width + x] = acc;
+        }
+    }
+    out
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "validated bounded coordinates within capture bounds"
+)]
+fn sample_bilinear(src: &[f64], width: usize, height: usize, x: f64, y: f64) -> f64 {
+    let left = x.floor();
+    let top = y.floor();
+    let fx = x - left;
+    let fy = y - top;
+    let at = |px: f64, py: f64| {
+        if px < 0.0 || py < 0.0 || px >= width as f64 || py >= height as f64 {
+            0.0
+        } else {
+            src[py as usize * width + px as usize]
+        }
+    };
+    let a = (at(left + 1.0, top) - at(left, top)).mul_add(fx, at(left, top));
+    let b = (at(left + 1.0, top + 1.0) - at(left, top + 1.0)).mul_add(fx, at(left, top + 1.0));
+    (b - a).mul_add(fy, a)
+}
+
 /// Convolve independent strided lines with transparent padding. Keeping the
 /// layout explicit lets rows and columns use the same accumulation order.
 fn convolve_lines(
@@ -194,7 +271,24 @@ fn convolve_lines(
 
 #[cfg(test)]
 mod tests {
-    use super::affine_blur;
+    use super::{affine_blur, morph_spread};
+
+    #[test]
+    fn morph_spread_grows_and_erodes_coverage() {
+        let (w, h) = (17, 17);
+        let mut src = vec![0.0; w * h];
+        for y in 6..=10 {
+            for x in 6..=10 {
+                src[y * w + x] = 1.0;
+            }
+        }
+        let dilated = morph_spread(&src, w, h, 2.0, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(dilated[8 * w + 4], 1.0);
+        assert_eq!(dilated[8 * w + 3], 0.0);
+        let eroded = morph_spread(&src, w, h, -2.0, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(eroded[8 * w + 8], 1.0);
+        assert_eq!(eroded[6 * w + 8], 0.0);
+    }
 
     #[test]
     fn diagonal_covariance_matches_dense_limit() {

@@ -5,9 +5,9 @@
 
 use core::fmt;
 
-use crate::{ControlLabel, IntoLabel};
+use crate::{ControlLabel, IntoLabel, Label, LabelKind, TitleLabel};
 use nami::Computed;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
 use waterui_core::layout::StretchAxis;
 use waterui_core::{AnyView, Environment, Native, NativeView, View};
@@ -83,35 +83,31 @@ impl<S: 'static> fmt::Display for LinkConfig<S> {
 /// let my_link = link("Visit website", "https://waterui.dev");
 /// ```
 #[derive(Debug, Clone)]
-pub struct Link<Label> {
-    label: Label,
+pub struct Link<L = TitleLabel> {
+    label: Label<L>,
     url: Computed<Url>,
 }
 
-impl<Label> Link<Label>
-where
-    Label: IntoLabel + 'static,
-{
+impl<L> Link<L> {
     /// Creates a new `Link` view with the specified label and URL.
-    pub fn new(label: Label, url: impl IntoComputed<Url>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, url: impl IntoSignal<Url>) -> Self {
         Self {
-            label,
+            label: label.into_label(),
             url: url.into_computed(),
         }
     }
+}
 
+impl<L: LabelKind> Link<L> {
     fn into_config<S: ChildSlot>(self, env: &Environment) -> LinkConfig<S> {
         LinkConfig {
-            label: self.label.into_label().into_control_label::<S>(env),
+            label: self.label.into_control_label::<S>(env),
             url: self.url,
         }
     }
 }
 
-impl<Label> View for Link<Label>
-where
-    Label: IntoLabel + 'static,
-{
+impl<L: LabelKind> View for Link<L> {
     fn body(self, env: &Environment) -> impl View {
         Native::new(self.into_config::<AnyView>(env))
     }
@@ -127,10 +123,7 @@ where
 ///
 /// * `label` - The text or view to display as the link
 /// * `url` - The URL to navigate to when the link is tapped
-pub fn link<Label>(label: Label, url: impl IntoComputed<Url>) -> Link<Label>
-where
-    Label: IntoLabel + 'static,
-{
+pub fn link<M, L: IntoLabel<M>>(label: L, url: impl IntoSignal<Url>) -> Link<L::Kind> {
     Link::new(label, url)
 }
 
@@ -150,7 +143,7 @@ mod tests {
         let parsed = Url::new("https://waterui.dev/docs");
         let _ = link("Url", parsed.clone());
 
-        let url_binding = Binding::new(parsed);
+        let url_binding = Binding::container(parsed);
         let bound_link = Link::new("Binding", url_binding.clone());
         assert_eq!(
             bound_link.url.snapshot().as_str(),

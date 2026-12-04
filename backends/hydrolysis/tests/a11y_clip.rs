@@ -36,7 +36,7 @@ use hydrolysis::{
 use waterui::component::list::List;
 use waterui::component::{hstack, spacer, text};
 use waterui::id::SelfId;
-use waterui::reactive::collection::StateList;
+use waterui::reactive::collection::BindingList;
 use waterui::{Binding, Signal as _, ViewExt as _};
 use waterui_controls::button;
 use waterui_controls::menu::CommandExt as _;
@@ -55,8 +55,8 @@ const SCROLL: f32 = 40.0;
 const PARTIAL_SCROLL: f32 = 28.0;
 const ROW_COUNT: i32 = 10;
 
-fn row_items() -> StateList<SelfId<i32>> {
-    StateList::from((1..=ROW_COUNT).map(SelfId::new).collect::<Vec<_>>())
+fn row_items() -> BindingList<SelfId<i32>> {
+    BindingList::from((1..=ROW_COUNT).map(SelfId::new).collect::<Vec<_>>())
 }
 
 fn row_label(row: i32) -> String {
@@ -243,7 +243,7 @@ fn a_button_clipped_by_a_scroll_rail_activates_through_the_clip() {
 /// never needed a point at all.
 #[test]
 fn a_list_row_straddling_the_viewport_edge_activates_its_retained_action() {
-    let selection = Binding::new(Option::<i32>::None);
+    let selection = Binding::container(Option::<i32>::None);
     let binding = selection.clone();
     let reactions = Rc::new(Cell::new(0));
     let reactions_for_view = Rc::clone(&reactions);
@@ -311,7 +311,7 @@ fn a_list_row_straddling_the_viewport_edge_activates_its_retained_action() {
 /// inside the surviving fragment, and a real tap there fires the gesture.
 #[test]
 fn a_list_row_partially_straddling_resolves_a_point_inside_the_strip() {
-    let selection = Binding::new(Option::<i32>::None);
+    let selection = Binding::container(Option::<i32>::None);
     let binding = selection;
     let reactions = Rc::new(Cell::new(0));
     let reactions_for_view = Rc::clone(&reactions);

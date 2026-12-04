@@ -262,7 +262,7 @@ Toolbar items carry a *semantic* placement. Each platform decides where that lan
 the semantic form — its name and icon reach each platform's native item — while
 `NavigationToolbarItem::new(placement, view)` places an arbitrary view as given.
 Chain `.disabled(signal)` and `.visible(signal)` directly on `NavigationToolbarItem` (both take
-`impl IntoComputed<bool>`) to disable or hide an item reactively while keeping its semantic title
+`impl IntoSignal<bool>`) to disable or hide an item reactively while keeping its semantic title
 and icon:
 
 ```rust
@@ -406,13 +406,13 @@ The `Window` builder, precisely:
   the open window. Only platforms with a per-window icon show it (X11 and Windows);
   Wayland, macOS, iOS and Android always show the application icon.
 - `.resizable(bool)` — plain bool, default `true`. `.min_size(..)`/`.max_size(..)` each
-  take one `impl IntoComputed<Size>` (a `Size` or a signal of one, not two floats);
+  take one `impl IntoSignal<Size>` (a `Size` or a signal of one, not two floats);
   without a min, the backend derives one by measuring content at a zero proposal.
 - `.toolbar(..)` — window-level chrome; it installs `LabelDisplayMode::IconOnly` for its
   items automatically.
-- `.level(..)` — one `impl IntoComputed<WindowLevel>`; `WindowLevel::Normal` (default)
+- `.level(..)` — one `impl IntoSignal<WindowLevel>`; `WindowLevel::Normal` (default)
   or `AlwaysOnTop` to float above other applications' windows.
-- `.resize_increments(..)` — one `impl IntoComputed<Size>`; the window's content size
+- `.resize_increments(..)` — one `impl IntoSignal<Size>`; the window's content size
   then snaps to those steps while the user resizes.
 - `.placement(MonitorSelector, |monitor: &Monitor| -> Rect)` — each time the window is
   shown the backend resolves the monitor (`Primary` default, `Pointer`, `Focused`), calls
@@ -587,16 +587,51 @@ violation (a debug panic, a logged error in release).
 Quitting: `App::on_quit_request(handler)` is asked on a *cancellable* quit (menu Quit,
 the platform quit gesture, `MenuItem::Quit`, `Quit::request`) and its future must return
 `waterui::app::QuitReply` — `Quit` lets termination proceed, `Cancel` vetoes it. A
-*required* termination (termination signal, last window closing under
-`LastWindowPolicy::Quit`, a Windows session ending) never asks.
+*required* termination (`Quit::terminate`, a termination signal, last window closing under
+`LastWindowPolicy::Quit`, a Windows session ending) never asks and supersedes any open
+quit question.
 `App::on_terminate(handler)` runs exactly once — after `on_quit_request` answers `Quit`,
 or straight away for a required termination — and the runner waits for its future (which
 returns `()`) before tearing down, so it is the place to persist state and release
 resources. Both handlers take extractors; iOS, Android and web
-kill the process and call neither. Any menu or action handler can quit the app by
-extracting the `waterui::app::Quit` handle and calling `quit.request()` (it files a
-cancellable request, so `on_quit_request` still answers; extraction fails on iOS, Android,
-web and headless hosts).
+kill the process and call neither. Any menu or action handler extracts the
+`waterui::app::Quit` handle (extraction fails on iOS, Android, web and headless hosts):
+call `quit.request()` for a cancellable quit that still asks `on_quit_request`, or
+`quit.terminate()` to skip `on_quit_request` and run `on_terminate` — the path a
+confirmation dialog takes so confirming quit does not loop back into `on_quit_request`:
+
+```rust
+use waterui::app::{App, Quit, QuitReply, Windows};
+use waterui::dialog::{Dialog, DialogAction};
+
+fn app(env: Environment) -> App<impl Windows> {
+    let unsaved = binding(true);
+    let confirm_quit = binding(false);
+    let dialog_presented = confirm_quit.clone();
+
+    App::new(env)
+        .on_quit_request(move || {
+            let ask = unsaved.snapshot();
+            confirm_quit.set(ask);
+            async move {
+                if ask {
+                    QuitReply::Cancel
+                } else {
+                    QuitReply::Quit
+                }
+            }
+        })
+        .window(Window::new("Editor", move || {
+            editor_content().dialog(
+                Dialog::new(&dialog_presented, "Unsaved changes")
+                    .action(DialogAction::cancel("Cancel", || {}))
+                    .action(DialogAction::destructive("Quit Anyway", |q: Quit| {
+                        q.terminate();
+                    })),
+            )
+        }))
+}
+```
 
 Lifecycle phases and background persistence: `AppPhase` (`Active`, `Inactive`, `Background`,
 re-exported in `waterui::app` and `waterui::prelude`) tracks the application's foreground state
@@ -632,7 +667,7 @@ fn app(env: Environment) -> App<impl Windows> {
         })
         .window(Window::new("Editor", || {
             use_env(|State(phase): State<Computed<AppPhase>>| {
-                text(phase.map(|p| format!("{p:?}")).computed())
+                text(phase.map(|p| format!("{p:?}")))
             })
         }))
 }

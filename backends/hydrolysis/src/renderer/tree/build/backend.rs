@@ -15,6 +15,14 @@ use waterui_backend_core::navigation::ResolvedNavigationView;
 use waterui_backend_core::{
     ChildView, NativeBackend, NativeBackendFamily, Realize, mark_reached, report_unprovided,
 };
+#[cfg(any(
+    waterui_feature = "calendar",
+    waterui_feature = "multi-date-picker",
+    feature = "menu",
+    hydrolysis_video_plane
+))]
+use waterui_core::backend::ChildSlot;
+use waterui_core::backend::ErasedPayload;
 #[cfg(waterui_feature = "navigation")]
 use waterui_core::backend::MapSlots;
 #[cfg(any(
@@ -23,7 +31,6 @@ use waterui_core::backend::MapSlots;
     all(target_vendor = "apple", hydrolysis_cherenkov)
 ))]
 use waterui_core::backend::cast;
-use waterui_core::backend::{ChildSlot, ErasedPayload};
 use waterui_core::metadata::MetadataKey;
 use waterui_core::{NativeView, View};
 #[cfg(waterui_feature = "gpu")]
@@ -312,6 +319,18 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         }
     }
 
+    #[cfg(waterui_feature = "camera")]
+    fn camera_preview(
+        &mut self,
+        native: waterui_backend_core::media::camera::CameraPreviewConfig,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("camera_preview");
+        let renderer = &mut *self.renderer;
+        RenderNode::build_camera_preview(native, env, renderer)
+    }
+
     // Video is the page's `<video>` element on the web and the GPU player
     // (`video-gpu`) elsewhere; a build with neither draws no video.
     #[cfg(waterui_feature = "video")]
@@ -421,7 +440,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         mark_reached!("color");
         let renderer = &mut *self.renderer;
         RenderNode::Color(ColorNode {
-            bounds: nami::Binding::new(kurbo::Rect::ZERO),
+            bounds: nami::Binding::container(kurbo::Rect::ZERO),
             core: renderer.new_core(),
             color: native.resolve(env),
         })
@@ -1242,7 +1261,7 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
             gesture_group_identity: child.gesture_group_identity(),
             gesture_target: Cell::new(None),
             chrome: RefCell::new(None),
-            chrome_state: nami::Binding::new(
+            chrome_state: nami::Binding::container(
                 waterui_interaction::interaction::InteractionState::empty(),
             ),
         };
@@ -1333,6 +1352,28 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
             env: env.clone(),
             surface: std::rc::Rc::default(),
         }))
+    }
+
+    fn pager<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::pager::PagerConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("pager");
+        let renderer = &mut *self.renderer;
+        RenderNode::build_pager(native.map_slots(C::into_child), env, renderer)
+    }
+
+    fn resizable_split<C: ChildView<Self>>(
+        &mut self,
+        native: waterui_layout::resizable_split::ResizableSplitConfig<C>,
+        env: &Environment,
+        (): (),
+    ) -> RenderNode<E> {
+        mark_reached!("resizable_split");
+        let renderer = &mut *self.renderer;
+        RenderNode::build_resizable_split(native.map_slots(C::into_child), env, renderer)
     }
 
     #[cfg(waterui_feature = "canvas")]

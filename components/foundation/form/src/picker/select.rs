@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use nami::SignalExt;
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::{Binding, Computed};
 use waterui_controls::label::{ControlLabel, Label, LabelKind};
 use waterui_controls::{ControlSize, IntoLabel, impl_label_style_methods};
@@ -188,9 +188,9 @@ impl<L> Picker<L> {
     /// [the label module](mod@waterui_controls::label). Chain [`Self::hide_label`]
     /// when the surrounding chrome already names the picker; the label stays in
     /// the accessibility tree.
-    pub fn new<T: Ord + Clone + 'static, I: IntoLabel<Kind = L>>(
+    pub fn new<T: Ord + Clone + 'static, M, I: IntoLabel<M, Kind = L>>(
         label: I,
-        items: impl IntoComputed<Vec<PickerItem<T>>>,
+        items: impl IntoSignal<Vec<PickerItem<T>>>,
         selection: &Binding<T>,
     ) -> Self {
         let mapping: Mapping<T> = Mapping::new();
@@ -316,9 +316,9 @@ impl_label_style_methods!(Picker<L>);
 
 /// Creates a new `Picker` with the given label, items, and selection binding.
 /// See [`Picker`] for more details.
-pub fn picker<T: Ord + Clone + 'static, L: IntoLabel>(
+pub fn picker<T: Ord + Clone + 'static, M, L: IntoLabel<M>>(
     label: L,
-    items: impl IntoComputed<Vec<PickerItem<T>>>,
+    items: impl IntoSignal<Vec<PickerItem<T>>>,
     selection: &Binding<T>,
 ) -> Picker<L::Kind> {
     Picker::new(label, items, selection)
@@ -338,7 +338,7 @@ mod tests {
     /// the payload a backend receives.
     #[test]
     fn only_the_segmented_style_stretches() {
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let cases = [
             (PickerStyle::Automatic, StretchAxis::None),
             (PickerStyle::Menu, StretchAxis::None),
@@ -365,7 +365,7 @@ mod tests {
     fn picker_control_size_inherits_from_environment_and_explicit_size_wins() {
         use waterui_controls::ControlSize;
 
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let base_env = Environment::new();
         let mut ambient_env = Environment::new();
         ControlSize::ExtraSmall.install(&mut ambient_env);
@@ -399,7 +399,7 @@ mod tests {
 
     #[test]
     fn style_shorthands_select_their_variant() {
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let items = || alloc::vec![TaggedView::new(0, Text::new("One"))];
         assert_eq!(
             Picker::new("Mode", items(), &selection)
@@ -433,7 +433,7 @@ mod tests {
 
     #[test]
     fn ambient_picker_style_applies_unless_overridden() {
-        let selection = Binding::new(0_i32);
+        let selection = Binding::i32(0);
         let items = || alloc::vec![TaggedView::new(0, Text::new("One"))];
         let mut env = Environment::new();
         PickerStyle::Wheel.install(&mut env);

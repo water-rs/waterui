@@ -146,7 +146,7 @@ impl SemanticWindow {
             ParleyEngine::from_collection(fonts, family_resolution),
         );
         core.set_window_id(window_id);
-        core.set_window_closable(window.closable);
+        core.set_window_closable(window.is_closable());
         install_core_window_openers(&mut core, opener);
         // The semantic pump is driven explicitly by the harness — a request
         // recorded on the frame signals is consumed by the next `pump` the
@@ -154,7 +154,7 @@ impl SemanticWindow {
         core.install_host_wake(Rc::new(|| {}));
         #[cfg(feature = "accessibility")]
         {
-            core.set_window_frame(kurbo_frame(window.frame.snapshot()));
+            core.set_window_frame(kurbo_frame(window.frame().snapshot()));
             core.use_semantic_keyboard_activation();
             core.use_semantic_walk();
         }
@@ -200,6 +200,9 @@ pub struct SemanticRuntime {
     /// still-queued spawned work while this thread's locals are intact, so no
     /// runnable is ever dropped during thread-local teardown.
     _executor_teardown: DrainExecutorOnDrop,
+    /// Declared after `_executor_teardown` so drained tasks still observe the
+    /// main-thread runtime context while shutting down.
+    _main_thread_context: waterui_backend_core::task::MainThreadContextGuard,
 }
 
 impl std::fmt::Debug for SemanticRuntime {
@@ -223,6 +226,16 @@ impl SemanticRuntime {
         family_resolution: FontFamilyResolution,
     ) -> Self {
         let window = root_window(Window::new("", content), &env);
+        Self::with_root_window(env, window, width, height, family_resolution)
+    }
+
+    fn with_root_window(
+        env: Environment,
+        window: RootWindow<crate::text::ParleyEngine>,
+        width: u32,
+        height: u32,
+        family_resolution: FontFamilyResolution,
+    ) -> Self {
         // A native app loads the fonts its `ResourceContext` stages; a browser
         // page has no synchronous resource directory to scan, so the semantic
         // runtime there shapes with the default collection alone.
@@ -252,16 +265,16 @@ impl SemanticRuntime {
         // The inspector endpoint is opt-in and unavailable on wasm32 —
         // without it the executor installs alone, with no probe to report to.
         #[cfg(hydrolysis_inspector)]
-        let inspector = init_main_thread_executors();
+        let (main_thread_context, inspector) = init_main_thread_executors();
         #[cfg(hydrolysis_inspector)]
         let inspector_probe = inspector.as_ref().map(|inspector| {
             inspector.task_probe() as Arc<dyn waterui_backend_core::task::RuntimeProbe>
         });
         #[cfg(not(hydrolysis_inspector))]
-        let inspector_probe: Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>> = {
-            init_global_executor();
-            None
-        };
+        let (main_thread_context, inspector_probe): (
+            waterui_backend_core::task::MainThreadContextGuard,
+            Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>>,
+        ) = (init_global_executor(), None);
         let mut env = env;
         #[cfg(not(target_arch = "wasm32"))]
         waterui_backend_core::install_application_resources(&mut env);
@@ -304,7 +317,7 @@ impl SemanticRuntime {
             ),
         );
 
-        window.frame.set(waterui_core::layout::Rect::new(
+        window.frame().set(waterui_core::layout::Rect::new(
             waterui_core::layout::Point::zero(),
             waterui_core::layout::Size::new(
                 crate::num_cast::u32_as_f32(width.max(1)),
@@ -333,6 +346,7 @@ impl SemanticRuntime {
             fonts,
             family_resolution,
             _executor_teardown: DrainExecutorOnDrop::new(local_executor.clone()),
+            _main_thread_context: main_thread_context,
             local_executor,
         }
     }
@@ -505,10 +519,10 @@ impl SemanticRuntime {
         // — leaves the tree. Flag the main window so the merged update
         // re-emits without it.
         if self.popup_windows.iter().any(|popup| {
-            popup.window.state.snapshot() == waterui_backend_core::window::WindowState::Closed
+            popup.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed
         }) {
             self.popup_windows.retain(|popup| {
-                popup.window.state.snapshot() != waterui_backend_core::window::WindowState::Closed
+                popup.window.state().snapshot() != waterui_backend_core::window::WindowState::Closed
             });
             self.window.refresh_requested = true;
         }
@@ -621,8 +635,8 @@ fn kurbo_frame(frame: waterui_core::layout::Rect) -> kurbo::Rect {
 #[cfg(any(feature = "menu", feature = "color-picker"))]
 fn semantic_window_origin(window: &SemanticWindow) -> HydrolysisWindowOrigin {
     HydrolysisWindowOrigin {
-        x: window.window.frame.snapshot().x(),
-        y: window.window.frame.snapshot().y(),
+        x: window.window.frame().snapshot().x(),
+        y: window.window.frame().snapshot().y(),
     }
 }
 
@@ -635,7 +649,7 @@ fn semantic_window_origin(window: &SemanticWindow) -> HydrolysisWindowOrigin {
 )]
 fn handle_semantic_input_events(window: &mut SemanticWindow, env: &Environment) -> bool {
     let mut should_close =
-        window.window.state.snapshot() == waterui_backend_core::window::WindowState::Closed;
+        window.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed;
     let events: Vec<InputEvent> = window.pending_events.drain(..).collect();
     // Same ordered IME keystroke ownership as the rendered runner
     // (`ime::ime_owned_events` tracks the composition through the batch).
@@ -654,26 +668,26 @@ fn handle_semantic_input_events(window: &mut SemanticWindow, env: &Environment) 
                 // closable one files it through the close-request machine —
                 // an `on_close_request` handler answers it on the local
                 // executor.
-                if window.window.closable {
+                if window.window.is_closable() {
                     window.window.request_close(env);
-                    should_close = window.window.state.snapshot()
+                    should_close = window.window.state().snapshot()
                         == waterui_backend_core::window::WindowState::Closed;
                 }
                 true
             }
             InputEvent::Moved { x, y } => {
-                let frame = window.window.frame.snapshot();
+                let frame = window.window.frame().snapshot();
                 let frame = waterui_core::layout::Rect::new(
                     waterui_core::layout::Point::new(x, y),
                     *frame.size(),
                 );
-                window.window.frame.set(frame);
+                window.window.frame().set(frame);
                 #[cfg(feature = "accessibility")]
                 window.core.set_window_frame(kurbo_frame(frame));
                 false
             }
             InputEvent::Resize { width, height } => {
-                let frame = window.window.frame.snapshot();
+                let frame = window.window.frame().snapshot();
                 let frame = waterui_core::layout::Rect::new(
                     frame.origin(),
                     waterui_core::layout::Size::new(
@@ -681,7 +695,7 @@ fn handle_semantic_input_events(window: &mut SemanticWindow, env: &Environment) 
                         crate::num_cast::u32_as_f32(height),
                     ),
                 );
-                window.window.frame.set(frame);
+                window.window.frame().set(frame);
                 #[cfg(feature = "accessibility")]
                 window.core.set_window_frame(kurbo_frame(frame));
                 false
@@ -824,7 +838,7 @@ fn pump_semantic_window(window: &mut SemanticWindow, env: &Environment) -> bool 
     #[cfg(feature = "accessibility")]
     window
         .core
-        .set_accessibility_root_label(window.window.title.snapshot().as_str());
+        .set_accessibility_root_label(window.window.title().snapshot().as_str());
 
     if window.core.has_structure_marks() {
         window.refresh_requested = true;
@@ -848,7 +862,7 @@ fn pump_semantic_window(window: &mut SemanticWindow, env: &Environment) -> bool 
     }
     window
         .window
-        .content
+        .content()
         .capture_semantics(&mut window.core, env);
     window.refresh_requested = false;
     true
@@ -923,7 +937,7 @@ mod tests {
 
     #[test]
     fn semantic_pump_emits_widgets_and_click_activates() {
-        let fired = Binding::new(false);
+        let fired = Binding::container(false);
         let fired_for_button = fired.clone();
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let fired = fired_for_button.clone();
@@ -961,7 +975,7 @@ mod tests {
 
     #[test]
     fn semantic_menu_popup_emits_items_and_dismisses() {
-        let fired = Binding::new(String::new());
+        let fired = Binding::container(String::new());
         let fired_for_menu = fired.clone();
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let save = fired_for_menu.clone();
@@ -1032,7 +1046,7 @@ mod tests {
         }
 
         let store = Store {
-            hits: Binding::new(0),
+            hits: Binding::container(0),
         };
         let store_for_view = store.clone();
         let builder = AnyViewBuilder::<AnyView>::new(move || {
@@ -1079,6 +1093,24 @@ mod tests {
     #[test]
     fn a_close_request_closes_only_a_closable_window() {
         let builder = AnyViewBuilder::<AnyView>::new(|| AnyView::new(vstack(((),))));
+        let env = semantic_environment();
+        let non_closable = root_window(Window::new("", builder).closable(false), &env);
+        let mut runtime = SemanticRuntime::with_root_window(
+            env,
+            non_closable,
+            800,
+            600,
+            FontFamilyResolution::Strict,
+        );
+        runtime.push_input_event(InputEvent::CloseRequested);
+        runtime.pump();
+        assert_eq!(
+            runtime.window.window.state().snapshot(),
+            waterui_backend_core::window::WindowState::Normal,
+            "a non-closable window must ignore a close request"
+        );
+
+        let builder = AnyViewBuilder::<AnyView>::new(|| AnyView::new(vstack(((),))));
         let mut runtime = SemanticRuntime::new(
             semantic_environment(),
             builder,
@@ -1086,20 +1118,10 @@ mod tests {
             600,
             FontFamilyResolution::Strict,
         );
-        runtime.window.window.closable = false;
         runtime.push_input_event(InputEvent::CloseRequested);
         runtime.pump();
         assert_eq!(
-            runtime.window.window.state.snapshot(),
-            waterui_backend_core::window::WindowState::Normal,
-            "a non-closable window must ignore a close request"
-        );
-
-        runtime.window.window.closable = true;
-        runtime.push_input_event(InputEvent::CloseRequested);
-        runtime.pump();
-        assert_eq!(
-            runtime.window.window.state.snapshot(),
+            runtime.window.window.state().snapshot(),
             waterui_backend_core::window::WindowState::Closed,
             "a closable window must close on a close request"
         );
@@ -1107,7 +1129,7 @@ mod tests {
 
     #[test]
     fn semantic_text_field_focuses_and_edits() {
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let value_for_field = value.clone();
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             AnyView::new(vstack((waterui_controls::text_field::field(
@@ -1244,9 +1266,9 @@ mod tests {
 
     #[test]
     fn unconsumed_escape_bubbles_to_ancestor_on_key_press() {
-        let hits = Binding::new(Vec::<String>::new());
+        let hits = Binding::container(Vec::<String>::new());
         let hits_for_view = hits.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
             let hits = hits_for_view.clone();
@@ -1268,11 +1290,11 @@ mod tests {
 
     #[test]
     fn handled_stops_the_bubble_before_outer_handlers() {
-        let inner_hits = Binding::new(Vec::<String>::new());
-        let outer_hits = Binding::new(Vec::<String>::new());
+        let inner_hits = Binding::container(Vec::<String>::new());
+        let outer_hits = Binding::container(Vec::<String>::new());
         let inner_for_view = inner_hits.clone();
         let outer_for_view = outer_hits.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
             AnyView::new(
@@ -1303,10 +1325,10 @@ mod tests {
 
         // With the nearer handler ignoring, the same key reaches the outer one.
         inner_hits.set(Vec::new());
-        let inner_ignores = Binding::new(Vec::<String>::new());
+        let inner_ignores = Binding::container(Vec::<String>::new());
         let outer_ignores = outer_hits.clone();
         let inner_for_second = inner_ignores.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
             let outer = outer_ignores.clone();
@@ -1336,9 +1358,9 @@ mod tests {
 
     #[test]
     fn return_submits_a_line_limited_field_with_on_submit() {
-        let submitted = Binding::new(0u32);
+        let submitted = Binding::container(0u32);
         let submitted_for_view = submitted.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
             let submitted = submitted_for_view.clone();
@@ -1356,9 +1378,9 @@ mod tests {
 
     #[test]
     fn return_without_on_submit_bubbles() {
-        let hits = Binding::new(Vec::<String>::new());
+        let hits = Binding::container(Vec::<String>::new());
         let hits_for_view = hits.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
             let hits = hits_for_view.clone();
@@ -1380,9 +1402,9 @@ mod tests {
 
     #[test]
     fn arrow_up_and_down_bubble_from_a_single_line_field() {
-        let hits = Binding::new(Vec::<String>::new());
+        let hits = Binding::container(Vec::<String>::new());
         let hits_for_view = hits.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
             let hits = hits_for_view.clone();
@@ -1408,9 +1430,9 @@ mod tests {
 
     #[test]
     fn characters_never_bubble() {
-        let hits = Binding::new(Vec::<String>::new());
+        let hits = Binding::container(Vec::<String>::new());
         let hits_for_view = hits.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let value_for_assert = value.clone();
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
@@ -1446,9 +1468,9 @@ mod tests {
     #[test]
     fn a_consumed_key_press_suppresses_its_paired_text() {
         // The ancestor consumes 'x' only; 'y' falls through to the field.
-        let hits = Binding::new(Vec::<String>::new());
+        let hits = Binding::container(Vec::<String>::new());
         let hits_for_view = hits.clone();
-        let value = Binding::new(waterui_core::Str::default());
+        let value = Binding::container(waterui_core::Str::default());
         let value_for_assert = value.clone();
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let value = value.clone();
@@ -1508,7 +1530,7 @@ mod tests {
         // water-rs/waterui#1265: the bubble starts at whatever node holds
         // keyboard focus, not only at text inputs — a focused button inside
         // an `on_key_press` overlay hands Escape to the overlay's handler.
-        let hits = Binding::new(Vec::<String>::new());
+        let hits = Binding::container(Vec::<String>::new());
         let hits_for_view = hits.clone();
         let builder = AnyViewBuilder::<AnyView>::new(move || {
             let hits = hits_for_view.clone();
@@ -1562,9 +1584,9 @@ mod tests {
         // the scopes enclosing every registration — sibling `on_key_press`
         // handlers are not ancestors of one another, so only the shared root
         // handler hears the key.
-        let root_hits = Binding::new(Vec::<String>::new());
-        let a_hits = Binding::new(Vec::<String>::new());
-        let b_hits = Binding::new(Vec::<String>::new());
+        let root_hits = Binding::container(Vec::<String>::new());
+        let a_hits = Binding::container(Vec::<String>::new());
+        let b_hits = Binding::container(Vec::<String>::new());
         let root_for_view = root_hits.clone();
         let a_for_view = a_hits.clone();
         let b_for_view = b_hits.clone();

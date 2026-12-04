@@ -279,7 +279,7 @@ fn retained_subview_relayouts_when_a_layout_signal_invalidates() {
 
     let env = test_environment();
     let mut renderer = test_renderer();
-    let max_width = nami::Binding::new(120.0f32);
+    let max_width = nami::Binding::container(120.0f32);
     let constraint = max_width.clone();
     let trace = Rc::new(RefCell::new(Vec::new()));
     let mut retained = RetainedSubview::new(AnyView::new(
@@ -342,9 +342,9 @@ fn retained_subview_relayouts_when_a_widget_leaf_label_invalidates() {
     for (style, relaid) in [(ToggleStyle::Checkbox, 160.0), (ToggleStyle::Switch, 400.0)] {
         let env = test_environment();
         let mut renderer = test_renderer();
-        let max_width = nami::Binding::new(120.0f32);
+        let max_width = nami::Binding::container(120.0f32);
         let constraint = max_width.clone();
-        let on = nami::Binding::new(false);
+        let on = nami::Binding::container(false);
         let trace = Rc::new(RefCell::new(Vec::new()));
         let probe_trace = Rc::clone(&trace);
         // The toggle always wraps its label in a `RetainedSubview`; a
@@ -483,7 +483,7 @@ fn retained_subview_relayouts_when_a_scene_leaves_natural_size_moves() {
 
     let env = test_environment();
     let mut renderer = test_renderer();
-    let natural = Binding::new(Some(Size::new(100.0, 50.0)));
+    let natural = Binding::container(Some(Size::new(100.0, 50.0)));
     let trace = Rc::new(RefCell::new(Vec::new()));
     let mut retained = RetainedSubview::new(AnyView::new(DriftingRow {
         scene: Canvas::new(|_cx| {}).intrinsic_size(natural.clone()),

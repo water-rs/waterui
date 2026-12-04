@@ -107,16 +107,8 @@ fn compare_retained_outputs(filtered: bool) {
             });
             engine.render(FrameTime::now()).unwrap();
             let expected = reference.readback().unwrap();
-            let actual = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: actual.pixels,
-            };
-            let expected = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: expected.pixels,
-            };
+            let actual = F32Image::from(actual);
+            let expected = F32Image::from(expected);
             assert_images_match(&expected, &actual);
             let path = std::env::temp_dir().join(format!(
                 "cherenkov-cpu-damage-{filtered}-{format:?}-{step}.png"
@@ -132,7 +124,7 @@ fn retained_command_motion_preserves_background_and_layer_changes() {
         let engine = engine();
         let size = (128, 1024);
         let surface = engine.surface(Offscreen::new(size, format), || {}).unwrap();
-        let shape = nami::Binding::new(Rect::new(20.0, 32.0, 28.0, 40.0));
+        let shape = nami::Binding::container(Rect::new(20.0, 32.0, 28.0, 40.0));
         let background = WorkingColor::new([0.1, 0.3, 0.2, 0.5]);
         let foreground = WorkingColor::new([3.0, 0.2, 0.8, 0.6]);
         surface.update(|tx| {
@@ -188,16 +180,8 @@ fn retained_command_motion_preserves_background_and_layer_changes() {
             });
             engine.render(FrameTime::now()).unwrap();
             let expected = reference.readback().unwrap();
-            let actual = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: actual.pixels,
-            };
-            let expected = F32Image {
-                width: size.0,
-                height: size.1,
-                pixels: expected.pixels,
-            };
+            let actual = F32Image::from(actual);
+            let expected = F32Image::from(expected);
             assert_images_match(&expected, &actual);
             actual
                 .write_png(&std::env::temp_dir().join(format!(

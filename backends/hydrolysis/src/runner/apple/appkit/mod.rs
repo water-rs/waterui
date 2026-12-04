@@ -29,7 +29,7 @@ use cocoa_ui::reduce_motion::{
     observe_changes as observe_reduce_motion_changes, system_reduce_motion,
 };
 use nami::{Binding, Signal as _};
-use waterui_backend_core::app::{App, AppMenuBar, AppParts, Windows};
+use waterui_backend_core::app::{App, AppMenuBar, Windows};
 use waterui_backend_core::window::{Activation, Monitor, MonitorSelector, WindowState};
 use waterui_core::Environment;
 use waterui_locale::regional::refresh_system_locale;
@@ -213,7 +213,7 @@ impl DesktopHost for AppKitHost<'_> {
                 controller.tick_window(id);
             }
         });
-        if runtime.window.state.snapshot() != WindowState::Closed {
+        if runtime.window.state().snapshot() != WindowState::Closed {
             runtime.platform.show_at_mount(activates, activation, tick);
         }
         let occluded = runtime.platform.is_occluded();
@@ -593,7 +593,7 @@ impl FrameHost for AppKitFrameHost<'_> {
     }
 
     fn should_close(&self) -> bool {
-        self.runtime.window.state.snapshot() == WindowState::Closed
+        self.runtime.window.state().snapshot() == WindowState::Closed
     }
 
     fn presentation_attached(&self) -> bool {
@@ -846,7 +846,7 @@ struct MacosSystemObservers {
 }
 
 fn observe_macos_signals(mtm: MainThreadMarker, application: &Application) -> MacosSystemObservers {
-    let color_scheme = Binding::new(framework_scheme(application.color_scheme()));
+    let color_scheme = Binding::container(framework_scheme(application.color_scheme()));
     let appearance = application.observe_color_scheme({
         let color_scheme = color_scheme.clone();
         move |scheme| {
@@ -854,7 +854,7 @@ fn observe_macos_signals(mtm: MainThreadMarker, application: &Application) -> Ma
             crate::theme::sync_color_scheme(&color_scheme, resolved);
         }
     });
-    let reduce_motion_binding = Binding::new(system_reduce_motion());
+    let reduce_motion_binding = Binding::container(system_reduce_motion());
     let reduce_motion = ReduceMotion::new(reduce_motion_binding.clone());
     let reduce_motion_observer = observe_reduce_motion_changes(mtm, move |reduced| {
         if reduce_motion_binding.snapshot() != reduced {
@@ -881,9 +881,9 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     let mtm = MainThreadMarker::new().expect("hydrolysis::run must be called on the main thread");
     crate::runner::init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = init_main_thread_executors();
+    let (_main_thread_context, inspector) = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
 
     #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector.as_ref().map(|inspector| {
@@ -912,18 +912,13 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
         #[cfg(hydrolysis_inspector)]
         inspector,
     );
-    let app = app(prepared.env);
-    let AppParts {
-        windows,
-        #[cfg(feature = "menu")]
-        menu_bar,
-        #[cfg(not(feature = "menu"))]
-            menu_bar: _,
-        env,
-        last_window,
-        termination,
-        phase,
-    } = app.into_parts();
+    let (windows, mut parts) = app(prepared.env).into_parts().take_windows();
+    let env = parts.take_env();
+    let last_window = parts.last_window();
+    let termination = parts.take_termination();
+    let phase = parts.take_phase();
+    #[cfg(feature = "menu")]
+    let menu_bar = parts.into_menu_bar();
 
     let windows = RootWindows::collect(windows, &env);
     let activate_at_launch = should_activate_at_launch(&windows.initial);

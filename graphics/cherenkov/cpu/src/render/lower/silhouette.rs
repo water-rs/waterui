@@ -1,13 +1,29 @@
 //! Coverage convolution for silhouettes without an analytic shadow form.
 use super::{FLATTEN_TOL, IRect, Item, Lowering, coverage_mask, flatten_edges};
 use crate::names;
+use crate::render::paint::PaintData;
 use crate::render::raster::Edge;
-use crate::render::{glyph::GlyphMask, paint::PaintData};
 use cherenkov::lowering::shadow::{gaussian_taps, spread_taps};
 use cherenkov::lowering::shape_outline;
 use cherenkov::{RenderError, Shadow, ShapeData};
 use kurbo::Affine;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+
+/// Convolved silhouette coverage retained in full `f32` precision for soft
+/// shadows.
+#[derive(Debug)]
+pub struct SilhouetteMask {
+    /// Mask's left edge in device pixels.
+    pub left: i32,
+    /// Mask's top edge in device pixels.
+    pub top: i32,
+    /// Mask width in pixels.
+    pub w: u32,
+    /// Mask height in pixels.
+    pub h: u32,
+    /// Coverage, `w * h` pixels.
+    pub cov: Vec<f32>,
+}
 
 impl Lowering<'_, '_> {
     #[expect(
@@ -93,18 +109,16 @@ impl Lowering<'_, '_> {
             coverage = pool.install(|| convolve(level, &coverage, from, to, taps, *mode));
             from = to;
         }
-        let slot = Arc::new(OnceLock::new());
-        slot.set(Arc::new(GlyphMask {
+        let mask = Arc::new(SilhouetteMask {
             left: visible.x0,
             top: visible.y0,
             w: visible.width() as u32,
             h: visible.height() as u32,
             cov: coverage,
-        }))
-        .expect("new coverage slot");
+        });
         let [red, green, blue, alpha] = shadow.color.components;
         self.items.push(Item::Silhouette {
-            slot,
+            mask,
             paint: PaintData::Solid([red * alpha, green * alpha, blue * alpha, alpha]),
             clip: self.clip.clone(),
         });

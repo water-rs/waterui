@@ -633,7 +633,7 @@ pub struct ForegroundOverride {
 
 impl ForegroundOverride {
     /// Creates a new foreground override with the specified color.
-    pub fn new(color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn new(color: impl IntoSignal<Color>) -> Self {
         Self {
             color: Color::from_signal(color),
         }
@@ -683,7 +683,7 @@ mod tests {
     fn system_color_scheme_tracks_host_independently_of_theme_override() {
         use waterui_core::extract::Extractor;
 
-        let host = Binding::new(ColorScheme::Light);
+        let host = Binding::container(ColorScheme::Light);
         let mut env = Environment::new();
         env.insert(SystemColorScheme::new(host.clone()));
         install_color_scheme(&mut env, host.computed());
@@ -727,7 +727,7 @@ mod tests {
 
     #[test]
     fn tint_signal_updates_in_place() {
-        let source = Binding::new(WorkingColor::BLACK);
+        let source = Binding::container(WorkingColor::BLACK);
         let tint = Tint::new(source.map(|color| Color::new(Working(color))));
         let env = Environment::new().extending(tint.clone());
         let resolved = resolve_tint(&env).resolve(&env);
@@ -789,8 +789,8 @@ mod tests {
         let red = WorkingColor::new([1.0, 0.0, 0.0, 1.0]);
         let green = WorkingColor::new([0.0, 1.0, 0.0, 1.0]);
         let blue = WorkingColor::new([0.0, 0.0, 1.0, 1.0]);
-        let light = Binding::new(red);
-        let dark = Binding::new(blue);
+        let light = Binding::container(red);
+        let dark = Binding::container(blue);
         let mut env = Environment::new();
         install_color_scheme(&mut env, Computed::constant(ColorScheme::Light));
         install_color_derivation::<color::Background>(
@@ -821,7 +821,7 @@ mod tests {
 
     #[test]
     fn color_accent_tracks_installed_theme_signal() {
-        let accent = Binding::new(WorkingColor::BLACK);
+        let accent = Binding::container(WorkingColor::BLACK);
         let mut env = Environment::new();
         install_color_signal::<color::Accent>(&mut env, accent.computed());
         let resolved = Color::accent().resolve(&env);

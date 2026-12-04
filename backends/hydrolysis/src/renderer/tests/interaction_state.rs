@@ -454,7 +454,7 @@ fn custom_button_and_toggle_styles_report_interaction_without_chrome() {
     let button_state = Rc::new(RefCell::new(None));
     let toggle_state = Rc::new(RefCell::new(None));
     let clicks = Rc::new(Cell::new(0u32));
-    let toggled = Binding::new(false);
+    let toggled = Binding::bool(false);
     let disabled = binding(false);
 
     let view = AnyView::new(
@@ -572,8 +572,8 @@ fn async_button_ignores_pointer_double_tap_and_reports_disabled_while_pending() 
         }
     }
 
-    let saving = Binding::new(false);
-    let state = Binding::new(InteractionState::empty());
+    let saving = Binding::bool(false);
+    let state = Binding::container(InteractionState::empty());
     let calls = Rc::new(Cell::new(0u32));
     let gate = Rc::new(RefCell::new(Gate::new()));
 

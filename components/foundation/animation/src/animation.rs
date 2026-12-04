@@ -414,6 +414,7 @@ enum AnimationKind {
         stiffness: f32,
         damping: f32,
     },
+    SpringResponse(Spring),
 }
 
 /// Configuration for UI animations.
@@ -571,6 +572,48 @@ impl Animation {
         Self::from_kind(AnimationKind::Spring { stiffness, damping })
     }
 
+    /// Creates a spring from perceptual `response` (undamped period) and
+    /// `damping_ratio` (`1.0` is critically damped, `< 1.0` bounces, `> 1.0`
+    /// is overdamped).
+    ///
+    /// Both `response` and `damping_ratio` must be finite and greater than
+    /// zero: an undamped spring never settles. A debug build asserts this; a
+    /// consumer calls [`validated`](Self::validated) to fall back to
+    /// [`Animation::DEFAULT`].
+    #[must_use]
+    pub const fn spring_response(response: Duration, damping_ratio: f32) -> Self {
+        #[allow(clippy::cast_lossless)] // f64::from is not const
+        let spring = Spring {
+            response: response.as_secs_f64(),
+            damping: damping_ratio as f64,
+        };
+        debug_assert!(
+            spring.is_valid(),
+            "Animation::spring_response requires response > 0 and finite damping_ratio > 0"
+        );
+        Self::from_kind(AnimationKind::SpringResponse(spring))
+    }
+
+    /// Creates a critically damped spring with a half-second response.
+    #[must_use]
+    pub const fn smooth() -> Self {
+        Self::from_kind(AnimationKind::SpringResponse(Spring::smooth()))
+    }
+
+    /// Creates a responsive spring with slight overshoot and a half-second
+    /// response.
+    #[must_use]
+    pub const fn snappy() -> Self {
+        Self::from_kind(AnimationKind::SpringResponse(Spring::snappy()))
+    }
+
+    /// Creates a bouncy spring with visible overshoot and a half-second
+    /// response.
+    #[must_use]
+    pub const fn bouncy() -> Self {
+        Self::from_kind(AnimationKind::SpringResponse(Spring::bouncy()))
+    }
+
     /// Creates a new custom cubic bezier animation
     ///
     /// Control points define the shape of the easing curve.
@@ -658,6 +701,7 @@ impl Animation {
             AnimationKind::Default => true,
             AnimationKind::Bezier { x1, y1, x2, y2, .. } => bezier_is_valid(x1, y1, x2, y2),
             AnimationKind::Spring { stiffness, damping } => spring_is_valid(stiffness, damping),
+            AnimationKind::SpringResponse(spring) => spring.is_valid(),
         };
         if kind_valid && speed_is_valid(self.speed) {
             self
@@ -691,6 +735,7 @@ impl Animation {
             AnimationKind::Spring { stiffness, damping } => {
                 Timing::Spring(physical(stiffness, damping))
             }
+            AnimationKind::SpringResponse(spring) => Timing::Spring(spring),
         }
     }
 
@@ -710,18 +755,18 @@ impl Animation {
     /// How long one unscaled cycle runs from rest to its target.
     #[must_use]
     pub fn cycle_duration(&self) -> Duration {
-        match self.kind {
-            AnimationKind::Default => DEFAULT_TIMED_DURATION,
-            AnimationKind::Bezier { duration, .. } => duration,
-            AnimationKind::Spring { stiffness, damping } => physical(stiffness, damping)
-                .unit_settling_duration()
-                .unwrap_or_else(|| {
-                    waterui_contract::contract_violation!(
-                        "a spring that never settles has no duration: {self:?}"
-                    );
-                    Duration::MAX
-                }),
-        }
+        let spring = match self.kind {
+            AnimationKind::Default => return DEFAULT_TIMED_DURATION,
+            AnimationKind::Bezier { duration, .. } => return duration,
+            AnimationKind::Spring { stiffness, damping } => physical(stiffness, damping),
+            AnimationKind::SpringResponse(spring) => spring,
+        };
+        spring.unit_settling_duration().unwrap_or_else(|| {
+            waterui_contract::contract_violation!(
+                "a spring that never settles has no duration: {self:?}"
+            );
+            Duration::MAX
+        })
     }
 
     /// Total wall-clock duration from activation to settlement for a unit step
@@ -1312,5 +1357,69 @@ mod tests {
         let value = animation.interpolate(&from, &to, Duration::from_millis(50));
         assert!((value.x - 5.0).abs() < 0.001);
         assert!((value.y - 10.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn perceptual_spring_presets_match_easing_presets() {
+        assert_eq!(
+            Animation::smooth().timing(),
+            Timing::Spring(Spring::smooth())
+        );
+        assert_eq!(
+            Animation::snappy().timing(),
+            Timing::Spring(Spring::snappy())
+        );
+        assert_eq!(
+            Animation::bouncy().timing(),
+            Timing::Spring(Spring::bouncy())
+        );
+        assert_eq!(
+            Animation::smooth(),
+            Animation::spring_response(Duration::from_millis(500), 1.0)
+        );
+        assert_eq!(Animation::smooth().validated(), Animation::smooth());
+        assert_eq!(Animation::snappy().validated(), Animation::snappy());
+        assert_eq!(Animation::bouncy().validated(), Animation::bouncy());
+
+        let custom = Animation::spring_response(Duration::from_millis(350), 0.8);
+        assert_eq!(
+            custom.timing(),
+            Timing::Spring(Spring {
+                response: 0.35,
+                damping: f64::from(0.8_f32),
+            })
+        );
+        assert_eq!(custom.clone().validated(), custom);
+
+        // `smooth` (ζ = 1.0) never overshoots; `snappy` (0.85) and `bouncy` (0.7) overshoot in order.
+        let smooth_peak = (1..=600)
+            .map(|ms| Animation::smooth().progress(Duration::from_millis(ms)))
+            .fold(0.0_f64, f64::max);
+        let snappy_peak = (1..=600)
+            .map(|ms| Animation::snappy().progress(Duration::from_millis(ms)))
+            .fold(0.0_f64, f64::max);
+        let bouncy_peak = (1..=600)
+            .map(|ms| Animation::bouncy().progress(Duration::from_millis(ms)))
+            .fold(0.0_f64, f64::max);
+        assert!(smooth_peak <= 1.0 + 1e-12, "smooth peak {smooth_peak}");
+        assert!(snappy_peak > 1.0, "snappy peak {snappy_peak}");
+        assert!(
+            bouncy_peak > snappy_peak,
+            "bouncy {bouncy_peak} <= snappy {snappy_peak}"
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "response > 0")]
+    fn spring_response_asserts_zero_response_in_debug() {
+        let _ = Animation::spring_response(Duration::ZERO, 0.8);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "damping_ratio > 0")]
+    fn spring_response_asserts_non_positive_damping_in_debug() {
+        let _ = Animation::spring_response(Duration::from_millis(350), 0.0);
     }
 }

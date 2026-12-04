@@ -31,7 +31,7 @@ APIs take the loosest thing that works, in three flavors:
 
 | Parameter type | Accepts |
 |---|---|
-| `impl IntoComputed<T>` | a plain `T`, a `Binding<T>`, a `Computed<T>`, any signal of `T` |
+| `impl IntoSignal<T>` | a plain `T`, a `Binding<T>`, a `Computed<T>`, any signal of `T` |
 | `impl IntoSignalF32` | any primitive number (`f32`, `f64`, integers) and signals of one |
 | `&Binding<T>` | a binding specifically — the API writes back to it |
 
@@ -43,22 +43,25 @@ and `Picker` all take `&Binding<..>` because they mutate it.
 ```rust
 use waterui::reactive::binding;
 
-let count = Binding::new(0);                     // Binding<i32>
-let ratio = binding(1.5_f64);                    // Binding<f64>
-let flag  = binding(false);                      // Binding<bool>
-let name  = binding(Str::from("Ada"));           // any Clone type
-let items = binding(Vec::<Row>::new());
-let status = binding("Waiting…");                // Binding<&'static str> — fine for status text
+let count = Binding::i32(0);                    // typed constructors, primitives:
+let ratio = Binding::f64(1.5);                  // bool f32 f64 i32 i64 isize u32 u64 usize
+let flag  = Binding::bool(false);
+let name  = Binding::container(Str::from("Ada"));  // any Clone type
+let items = Binding::container(Vec::<Row>::new());
+let status = Binding::container("Waiting…");    // Binding<&'static str> — fine for status text
 
 let sel: Binding<Option<Media>> = Binding::default();      // empty optional selection
-let pane = binding(Pane::Inbox);                           // Binding<Pane>
+let pane: Binding<Pane> = binding(Pane::Inbox);            // general form
+let ws = binding::<WindowState>(WindowState::default());   // …or pin T with a turbofish
 ```
 
-`Binding::new(v)` and `binding(v)` both take `T` directly (no `impl Into<T>`), so Rust
-infers the binding's type from the value without annotations (`binding(0)` is
-`Binding<i32>`). Pass owned values directly (`binding(Str::from("Ada"))`,
-`binding(String::new())`). A `#[form]` struct also provides `Settings::binding()` (from
-`FormBuilder`).
+`Binding::new` does not exist. `binding(v)` is declared as `binding<T>(value: impl
+Into<T>)`, so `T` cannot be inferred from the argument alone — it works when something
+downstream pins the type: a `let` annotation, a turbofish, a struct field, a control such
+as `toggle(.., &b)`, or a helper parameter typed `&Binding<i32>`. When a helper with a
+typed parameter consumes the binding, plain `binding(0)` / `binding(false)` is the
+idiomatic spelling — no typed constructor needed. A `#[form]` struct has the cleanest
+form of all: `Settings::binding()` (from `FormBuilder`), which needs no annotation.
 
 Writing:
 
@@ -144,8 +147,8 @@ arguments.
 ```rust
 use waterui::reactive::s;
 
-let count = Binding::new(3);
-let total = Binding::new(10);
+let count = Binding::i32(3);
+let total = Binding::i32(10);
 let progress = s!("{count} of {total}");   // Signal<Output = String>
 ```
 
@@ -155,7 +158,7 @@ what replaces a hand-written `.map(|..| format!(..))` over zipped signals.
 
 ## Constants as signals
 
-`impl IntoComputed<T>` accepts a plain `T`, and nami pre-declares the primitives,
+`impl IntoSignal<T>` accepts a plain `T`, and nami pre-declares the primitives,
 `String`, `Duration`, `Vec<T>`, `BTreeMap`, and `BTreeSet` as constant signals. Two
 pieces close the gaps:
 
@@ -166,7 +169,7 @@ impl_constant!(ChartMode);              // your own Clone type as a constant sig
 let dates = Computed::constant(decorated_dates());   // a nameable, shareable constant Computed<T>
 ```
 
-Without `impl_constant!`, passing a custom enum where `impl IntoComputed<T>` is expected
+Without `impl_constant!`, passing a custom enum where `impl IntoSignal<T>` is expected
 fails to compile; without `Computed::constant`, there is no way to *name* a constant one.
 
 ## Projecting struct fields
@@ -282,14 +285,16 @@ pass the animated signal wherever the plain one would go.
 ```rust
 use core::time::Duration;
 
-let scale = Binding::new(1.0_f32);
-let animated = scale.with(Animation::spring(300.0, 15.0));
+let scale = Binding::f32(1.0);
+let animated = scale.with(Animation::snappy());
 
 view.scale(animated)
 ```
 
 Curves: `Animation::linear(d)`, `ease_in(d)`, `ease_out(d)`, `ease_in_out(d)`,
-`spring(stiffness, damping)`, `bezier(d, x1, y1, x2, y2)`, and `Animation::default()`
+`smooth()`, `snappy()`, `bouncy()`, `spring_response(response, damping_ratio)`,
+`spring(stiffness, damping)` (for physical specification), `bezier(d, x1, y1, x2, y2)`,
+and `Animation::default()`
 (the system default), modified with `.delay(d)`, `.speed(factor)`, and `.repeat(Repeat::Once | Count { count, autoreverse } | Forever { autoreverse })`. `.with(animation)` is the one attachment spelling to use.
 `.animated()` is shorthand for `.with(Animation::default())`; it comes from `AnimationExt`,
 which the prelude re-exports and `waterui::animation` also exports — one trait, one
@@ -305,35 +310,39 @@ Because the animation rides on the signal, any signal can be animated — includ
 ones — and independently-animated signals compose:
 
 ```rust
-let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::spring(400.0, 15.0));
-let drop_bounce = bounce.with(Animation::spring(500.0, 10.0));
+let hover_scale = hovered.select(1.05_f32, 1.0).with(Animation::snappy());
+let drop_bounce = bounce.with(Animation::bouncy());
 let combined = hover_scale.zip(&drop_bounce).map(|(a, b)| a * b);   // still animated
 ```
 
 ## Reactive collections
 
-`StateList<T>` (in the prelude; `waterui::reactive::collection::StateList`) is a reactive
+`BindingList<T>` (in the prelude; `waterui::reactive::collection::BindingList`) is a reactive
 sequence: mutating it emits a membership patch rather than a whole-collection invalidation.
 
 ```rust
 use waterui::layout::scroll::scroll_horizontal;
 
-let mut rows = StateList::from(seed_vec);      // bulk-seed in one move — not a push loop
+let mut rows = BindingList::from(seed_vec);      // bulk-seed in one move — not a push loop
 rows.push(Row { id: 9, title: "Last".into() });
 rows.insert(0, Row { id: 0, title: "First".into() });   // positional splice, id-diffed
+rows.move_item(0, 1);                // single move patch — no remove + insert pair
+let _ = rows.position(&9);           // O(n) id lookup without snapshotting
 let _ = rows.remove(0);              // #[must_use] — bind the removed value
+let count = rows.len_signal();       // reactive length (CollectionExt in prelude); also is_empty_signal()
 let snapshot = rows.snapshot();      // Vec<Row>, for read-only work
 let _ = rows.replace(new_vec);       // wholesale swap, diffed by id: moves and changed rows
 
 scroll(VStack::for_each(rows.clone(), row_view))
 scroll_horizontal(HStack::for_each(rows.clone(), row_view))
+// Pass `rows.bindings()` to receive a per-element two-way `Binding<Row>` (field writes do not rebuild rows).
 ```
 
 `ForEach` implements `Views` (a collection of views), not `View`, so a container has to
 consume it. `VStack::for_each` / `HStack::for_each` virtualize automatically when inside a
 co-axial `ScrollView` (`scroll` / `scroll_horizontal` / `scroll_both`) and materialize
 eagerly outside one (or when `.eager()` is called). They accept any `nami::collection::Collection`
-— a `StateList` of `Identifiable` items, or an array or static slice identified by index
+— a `BindingList` of `Identifiable` items, or an array or static slice identified by index
 (see components.md for per-row `.transition(PropertyTransition::opacity())` membership
 animation).
 
@@ -479,6 +488,10 @@ button("Fetch")
     .state(&result);
 
 view.task(|| async { warm_cache().await }); // starts on appear, cancels on disappear; supports extractors
+view.task_for(&query, |q: Str, State(out): State<Binding<Vec<Str>>>| async move {
+    out.set(search(&q).await);
+})
+.state(&results); // restarts whenever key changes, cancelling the previous future first
 view.on_appear(|| debug!("shown"));
 view.on_disappear(|| ());
 view.lifecycle(LifeCycle::Appear, || ());   // what on_appear/on_disappear call

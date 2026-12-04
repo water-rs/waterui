@@ -308,26 +308,191 @@ tuple_windows!(A, B, C, D, E, F, G, H);
 #[derive(Debug)]
 pub struct AppParts<W, M = NoMenuBar> {
     /// The windows opened at startup, in declaration order; possibly none.
-    pub windows: W,
+    windows: W,
     /// The application menu bar.
-    pub menu_bar: M,
+    menu_bar: M,
     /// The application environment, the composition root every window renders
     /// under.
-    pub env: Environment,
+    env: Environment,
     /// What the runner does once the application has no open window.
-    pub last_window: LastWindowPolicy,
+    last_window: LastWindowPolicy,
     /// The application's termination hooks. The runner starts the machine
     /// with [`Termination::start`] once its local executor exists, then
     /// reports every quit path through the returned handle.
-    pub termination: Termination,
+    termination: Termination,
     /// The application's lifecycle phase binding and `on_phase_change` hooks.
     /// The runner starts it with [`Phase::start`] or [`Phase::start_with`]
     /// once its composition-root environment is assembled, then reports
     /// platform lifecycle changes through the returned [`PhaseHandle`].
-    pub phase: Phase,
+    phase: Phase,
 }
 
 impl<W, M> AppParts<W, M> {
+    /// Creates application parts from their resolved components.
+    #[must_use]
+    pub const fn new(
+        windows: W,
+        menu_bar: M,
+        env: Environment,
+        last_window: LastWindowPolicy,
+        termination: Termination,
+        phase: Phase,
+    ) -> Self {
+        Self {
+            windows,
+            menu_bar,
+            env,
+            last_window,
+            termination,
+            phase,
+        }
+    }
+
+    /// The windows opened at startup, in declaration order; possibly none.
+    #[must_use]
+    pub const fn windows(&self) -> &W {
+        &self.windows
+    }
+
+    /// Mutable access to the windows opened at startup.
+    #[must_use]
+    pub const fn windows_mut(&mut self) -> &mut W {
+        &mut self.windows
+    }
+
+    /// The application menu bar.
+    #[must_use]
+    pub const fn menu_bar(&self) -> &M {
+        &self.menu_bar
+    }
+
+    /// The application environment, the composition root every window renders
+    /// under.
+    #[must_use]
+    pub const fn env(&self) -> &Environment {
+        &self.env
+    }
+
+    /// Mutable access to the application environment.
+    #[must_use]
+    pub const fn env_mut(&mut self) -> &mut Environment {
+        &mut self.env
+    }
+
+    /// What the runner does once the application has no open window.
+    #[must_use]
+    pub const fn last_window(&self) -> LastWindowPolicy {
+        self.last_window
+    }
+
+    /// The application's termination hooks.
+    #[must_use]
+    pub const fn termination(&self) -> &Termination {
+        &self.termination
+    }
+
+    /// The application's lifecycle phase binding and `on_phase_change` hooks.
+    #[must_use]
+    pub const fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    /// Consumes these parts and returns the startup windows.
+    #[must_use]
+    pub fn into_windows(self) -> W {
+        self.windows
+    }
+
+    /// Consumes these parts and returns the application menu bar.
+    #[must_use]
+    pub fn into_menu_bar(self) -> M {
+        self.menu_bar
+    }
+
+    /// Consumes these parts and returns the application environment.
+    #[must_use]
+    pub fn into_env(self) -> Environment {
+        self.env
+    }
+
+    /// Consumes these parts and returns the termination hooks.
+    #[must_use]
+    pub fn into_termination(self) -> Termination {
+        self.termination
+    }
+
+    /// Consumes these parts and returns the lifecycle phase hooks.
+    #[must_use]
+    pub fn into_phase(self) -> Phase {
+        self.phase
+    }
+
+    /// Splits the startup windows out of these parts, leaving `()` in their place.
+    #[must_use]
+    pub fn take_windows(self) -> (W, AppParts<(), M>) {
+        let Self {
+            windows,
+            menu_bar,
+            env,
+            last_window,
+            termination,
+            phase,
+        } = self;
+        (
+            windows,
+            AppParts {
+                windows: (),
+                menu_bar,
+                env,
+                last_window,
+                termination,
+                phase,
+            },
+        )
+    }
+
+    /// Splits the application menu bar out of these parts, leaving [`NoMenuBar`] in its place.
+    #[must_use]
+    pub fn take_menu_bar(self) -> (M, AppParts<W, NoMenuBar>) {
+        let Self {
+            windows,
+            menu_bar,
+            env,
+            last_window,
+            termination,
+            phase,
+        } = self;
+        (
+            menu_bar,
+            AppParts {
+                windows,
+                menu_bar: NoMenuBar,
+                env,
+                last_window,
+                termination,
+                phase,
+            },
+        )
+    }
+
+    /// Takes the application environment out of these parts, leaving an empty [`Environment`].
+    #[must_use]
+    pub fn take_env(&mut self) -> Environment {
+        core::mem::take(&mut self.env)
+    }
+
+    /// Takes the termination hooks out of these parts, leaving an empty [`Termination`].
+    #[must_use]
+    pub fn take_termination(&mut self) -> Termination {
+        core::mem::take(&mut self.termination)
+    }
+
+    /// Takes the lifecycle phase hooks out of these parts, leaving a default [`Phase`].
+    #[must_use]
+    pub fn take_phase(&mut self) -> Phase {
+        core::mem::take(&mut self.phase)
+    }
+
     /// The same parts with the windows replaced by `f(windows)`: a runner
     /// that stores the application turns its windows into the form it holds.
     #[inline]
@@ -559,11 +724,12 @@ impl<W: Windows, M: AppMenuBar> App<W, M> {
     /// `MenuItem::Quit`, or [`Quit::request`]. Returning
     /// [`QuitReply::Cancel`] vetoes the quit and the application keeps
     /// running; [`QuitReply::Quit`] lets termination proceed to
-    /// [`App::on_terminate`]. A *required* termination — a termination
-    /// signal, the last window closing under [`LastWindowPolicy::Quit`], or
-    /// a Windows session that ends whatever the application answered —
-    /// never asks. At most one question is open at a time; a required
-    /// request arriving while the question is open supersedes it.
+    /// [`App::on_terminate`]. A *required* termination — [`Quit::terminate`],
+    /// a termination signal, the last window closing under
+    /// [`LastWindowPolicy::Quit`], or a Windows session that ends whatever the
+    /// application answered — never asks. At most one question is open at a
+    /// time; a required request arriving while the question is open supersedes
+    /// it.
     ///
     /// The handler extracts from the application environment like any other
     /// [`Handler`], and its future is driven on the runner's local executor.
@@ -597,11 +763,11 @@ impl<W: Windows, M: AppMenuBar> App<W, M> {
     ///
     /// `handler` runs exactly once, after [`App::on_quit_request`] answered
     /// [`QuitReply::Quit`] — or immediately for a *required* termination,
-    /// which skips the question: a termination signal, the last window
-    /// closing under [`LastWindowPolicy::Quit`], or a Windows session that
-    /// ends whatever the application answered. The runner waits for the
-    /// future to complete before tearing down, so this is where state is
-    /// persisted and resources released.
+    /// which skips the question: [`Quit::terminate`], a termination signal,
+    /// the last window closing under [`LastWindowPolicy::Quit`], or a Windows
+    /// session that ends whatever the application answered. The runner waits
+    /// for the future to complete before tearing down, so this is where state
+    /// is persisted and resources released.
     ///
     /// The handler extracts from the application environment like any other
     /// [`HandlerOnce`], and its future is driven on the runner's local
@@ -736,7 +902,7 @@ mod tests {
 
     #[test]
     fn application_direction_tracks_locale_binding() {
-        let locale = Binding::new(locales::AR);
+        let locale = Binding::container(locales::AR);
         let mut env = Environment::new();
         env.insert(locale.clone());
         let app = App::new(env).window(Window::new("", || ()));
@@ -767,7 +933,7 @@ mod tests {
 
         assert_eq!(app.last_window_policy(), LastWindowPolicy::StayResident);
         let parts = app.into_parts();
-        assert_eq!(parts.last_window, LastWindowPolicy::StayResident);
+        assert_eq!(parts.last_window(), LastWindowPolicy::StayResident);
     }
 
     #[test]
@@ -787,10 +953,10 @@ mod tests {
 
         let parts = app.into_parts();
         let menu_bar = parts
-            .menu_bar
+            .menu_bar()
             .declared()
             .expect("the test application must declare a menu bar");
-        let bars = resolve_menu_bar_items::<_, NoopSlot>(menu_bar, &parts.env).snapshot();
+        let bars = resolve_menu_bar_items::<_, NoopSlot>(menu_bar, parts.env()).snapshot();
         let [ResolvedMenuItem::Menu(menu)] = bars.as_slice() else {
             panic!("expected one resolved menu, got {bars:?}");
         };
@@ -803,7 +969,7 @@ mod tests {
                 _ => None,
             })
             .expect("the menu must contain the declared command");
-        command.action().run(&parts.env);
+        command.action().run(parts.env());
     }
 
     /// The environment `into_parts` hands a runner decides the Close
@@ -822,7 +988,7 @@ mod tests {
             ))
             .into_parts();
         assert_eq!(
-            CloseWindowChord::of(&parts.env),
+            CloseWindowChord::of(parts.env()),
             Some(Shortcut::new('w').command().shift()),
             "the bar's own ⌘W command moves every Close Window item to ⇧⌘W"
         );

@@ -23,7 +23,7 @@ use nami::Signal;
 use serde::Deserialize;
 use wasm_bindgen::{JsCast, closure::Closure};
 use wasm_bindgen_futures::JsFuture;
-use waterui_backend_core::app::{App, AppMenuBar, AppParts, AppPhase, Phase, PhaseHandle, Windows};
+use waterui_backend_core::app::{App, AppMenuBar, AppPhase, Phase, PhaseHandle, Windows};
 use waterui_backend_core::window::WindowState;
 use waterui_core::{Environment, Retain, contract_violation};
 use waterui_structural_transition::ReduceMotion;
@@ -448,7 +448,7 @@ impl BrowserRunner {
             }
         }
         let should_close = handle_input_events(&mut self.runtime, &self.env);
-        if should_close || self.runtime.window.state.snapshot() == WindowState::Closed {
+        if should_close || self.runtime.window.state().snapshot() == WindowState::Closed {
             return false;
         }
         let _ = advance_runtime(&mut self.runtime, &self.env, Instant::now());
@@ -458,7 +458,8 @@ impl BrowserRunner {
         // work on a visible window encodes a frame; continuous votes below
         // 60Hz self-pace across rAF callbacks while keeping reactive refreshes
         // immediate.
-        let redraw_requested = self.runtime.renderer.take_redraw_request();
+        let redraw_requested = self.runtime.renderer.take_redraw_request()
+            || self.runtime.platform.take_redraw_request();
         let vote = self.runtime.effective_frame_rate_vote();
         let self_paced = self_pace_interval(vote, 60.0);
         let should_render = if self.runtime.is_hidden() {
@@ -518,7 +519,8 @@ impl BrowserRunner {
         // redraws survive for the restore frame, but no rAF is posted
         // into a parked pump.
         !self.runtime.is_hidden()
-            && (self.runtime.platform.take_redraw_request()
+            && (self.runtime.platform.has_redraw_request()
+                || self.runtime.renderer.has_pending_frame_request()
                 || self.runtime.mode.is_pending()
                 || matches!(self.runtime.engine_next, Next::At { .. })
                 || !self.runnable_queue.borrow().is_empty())
@@ -689,17 +691,11 @@ pub fn run<W: Windows, M: AppMenuBar>(
         // whatever its policy says. The browser kills the page without
         // notice, so the termination hooks are never called and the machine
         // is never started.
-        let AppParts {
-            windows,
-            #[cfg(feature = "menu")]
-            menu_bar,
-            #[cfg(not(feature = "menu"))]
-                menu_bar: _,
-            mut env,
-            last_window: _,
-            termination: _,
-            phase,
-        } = app.into_parts();
+        let (windows, mut parts) = app.into_parts().take_windows();
+        let mut env = parts.take_env();
+        let phase = parts.take_phase();
+        #[cfg(feature = "menu")]
+        let menu_bar = parts.into_menu_bar();
         let RootWindows {
             initial: windows,
             channels,
@@ -791,7 +787,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
                 .expect("the web runner seeds WindowIdentities")
                 .mint_window_id(),
         );
-        renderer.set_window_closable(window.closable);
+        renderer.set_window_closable(window.is_closable());
         super::install_core_window_openers(&mut renderer, unsupported_opener);
         let runtime =
             RuntimeWindow::new_painted(window, platform, renderer, render_diagnostics_config, &env);

@@ -24,14 +24,14 @@ pub const {{ vb.const_name }}: (f32, f32) = {{ vb.literal }};
 /// `{{ icon.source_name }}` icon.
 #[inline]
 pub fn {{ icon.fn_name }}() -> crate::Icon {
-    {{ svg.ctor }}
+    {{ svg.ctor }}{% if icon.auto_mirror %}.auto_mirror(true){% endif %}
 }
 {% if let Some(glyph) = icon.glyph -%}
 #[cfg(all(feature = "webfont", not(feature = "svg")))]
 /// `{{ icon.source_name }}` icon.
 #[inline]
 pub const fn {{ icon.fn_name }}() -> crate::Icon {
-    crate::Icon::from_glyph({{ glyph.type_path }}::new('{{ glyph.escape }}', FONT_FAMILY))
+    crate::Icon::from_glyph({{ glyph.type_path }}::new('{{ glyph.escape }}', FONT_FAMILY){% if icon.auto_mirror %}.with_auto_mirror(true){% endif %})
 }
 {% endif -%}
 {%- else if let Some(glyph) = icon.glyph %}
@@ -39,7 +39,7 @@ pub const fn {{ icon.fn_name }}() -> crate::Icon {
 /// `{{ icon.source_name }}` icon.
 #[inline]
 pub const fn {{ icon.fn_name }}() -> crate::Icon {
-    crate::Icon::from_glyph({{ glyph.type_path }}::new('{{ glyph.escape }}', FONT_FAMILY))
+    crate::Icon::from_glyph({{ glyph.type_path }}::new('{{ glyph.escape }}', FONT_FAMILY){% if icon.auto_mirror %}.with_auto_mirror(true){% endif %})
 }
 {% endif -%}
 {% endfor %}

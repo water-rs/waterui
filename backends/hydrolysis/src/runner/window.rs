@@ -261,9 +261,9 @@ pub(super) fn split_open_and_watch_dormant<E: TextEngine>(
     let mut open = Vec::new();
     let mut dormant_watches = Vec::new();
     for window in windows {
-        if window.state.snapshot() == WindowState::Closed {
+        if window.state().snapshot() == WindowState::Closed {
             let on_unsupported = Rc::clone(&on_unsupported);
-            let guard = window.state.watch(move |ctx| {
+            let guard = window.state().watch(move |ctx| {
                 if *ctx.value() != WindowState::Closed {
                     on_unsupported();
                 }
@@ -401,11 +401,11 @@ impl<P: PlatformWindow, E: crate::text::TextEngine> RuntimeWindow<P, E> {
         &self,
         target: waterui_backend_core::window::WindowState,
     ) {
-        if self.window.state.snapshot() == target {
+        if self.window.state().snapshot() == target {
             return;
         }
         self.suppress_state_echo.set(true);
-        self.window.state.set(target);
+        self.window.state().set(target);
         self.suppress_state_echo.set(false);
     }
 }
@@ -987,13 +987,11 @@ pub(super) fn apply_window_size_limits<P: PlatformWindow, E: crate::text::TextEn
     }
     let explicit_min = runtime
         .window
-        .min_size
-        .as_ref()
+        .min_size()
         .map(|signal| validated_min_size(signal.snapshot()));
     let explicit_max = runtime
         .window
-        .max_size
-        .as_ref()
+        .max_size()
         .map(|signal| validated_max_size(signal.snapshot()));
     let min = match explicit_min {
         Some(min) => Some(min),
@@ -1011,13 +1009,13 @@ pub(super) fn apply_window_size_limits<P: PlatformWindow, E: crate::text::TextEn
     let moved = axes_whose_limits_changed(runtime.applied_size_limits.replace(limits), limits);
     runtime.platform.set_size_limits(min, max);
     if moved != (false, false) {
-        let frame = crate::platform::validated_window_frame(runtime.window.frame.snapshot());
+        let frame = crate::platform::validated_window_frame(runtime.window.frame().snapshot());
         let size = *frame.size();
         let clamped = clamp_window_size(size, min, max, moved);
         if clamped != size {
             runtime
                 .window
-                .frame
+                .frame()
                 .set(waterui_core::layout::Rect::new(frame.origin(), clamped));
         }
     }
@@ -1968,7 +1966,7 @@ fn build_window_scene<P: PlatformWindow, E: crate::text::TextEngine>(
     // The capture records the presentation hosts too — an open text
     // context menu or `.context_menu` presentation builds and places its
     // sub-views there, under its host cell.
-    runtime.window.content.capture_tree(
+    runtime.window.content().capture_tree(
         &mut runtime.renderer,
         env,
         bounds,
@@ -2111,7 +2109,7 @@ pub(super) fn pump_window_semantics<P: PlatformWindow, E: crate::text::TextEngin
     #[cfg(all(hydrolysis_desktop_host, feature = "accessibility"))]
     runtime
         .renderer
-        .set_accessibility_root_label(runtime.window.title.snapshot().as_str());
+        .set_accessibility_root_label(runtime.window.title().snapshot().as_str());
 
     if runtime.renderer.has_structure_marks() {
         runtime.request_refresh();
@@ -2508,10 +2506,10 @@ impl PaintedFrame for crate::platform::BrowserSurface {
         if !self.ensure_live().await? {
             return Err(crate::platform::SurfaceError::Lost.into());
         }
-        let (target, root, color_space, window_slot) =
+        let (target, root, primary_canvas, color_space, window_slot) =
             self.render_targets(display_scale, crate::renderer::working_color(clear_color));
         renderer
-            .render_dom_frame(&target, root, color_space, window_slot)
+            .render_dom_frame(&target, root, primary_canvas, color_space, window_slot)
             .await?;
         self.device_loss().note_frame_presented();
         Ok(SurfaceRenderResult {
@@ -2748,7 +2746,7 @@ crate::engine::cfg_async_fn! {
     #[cfg(all(hydrolysis_desktop_host, feature = "accessibility"))]
     runtime
         .renderer
-        .set_accessibility_root_label(runtime.window.title.snapshot().as_str());
+        .set_accessibility_root_label(runtime.window.title().snapshot().as_str());
     let mut snapshot = None;
     let mut rebuilt = false;
     let profile;
@@ -2897,7 +2895,7 @@ crate::engine::cfg_async_fn! {
         };
 
         if diagnostics_enabled {
-            let window_title = runtime.window.title.snapshot();
+            let window_title = runtime.window.title().snapshot();
             let sample = RenderPhaseSample {
                     rebuild: rebuild_phases.rebuild,
                     build_content: rebuild_phases.build_content,
@@ -3032,7 +3030,7 @@ pub(super) fn handle_input_events<P: PlatformWindow, E: crate::text::TextEngine>
 pub(super) fn runtime_window_origin<P: PlatformWindow, E: crate::text::TextEngine>(
     runtime: &RuntimeWindow<P, E>,
 ) -> HydrolysisWindowOrigin {
-    let frame = crate::platform::validated_window_frame(runtime.window.frame.snapshot());
+    let frame = crate::platform::validated_window_frame(runtime.window.frame().snapshot());
     HydrolysisWindowOrigin {
         x: frame.x(),
         y: frame.y(),
@@ -3116,7 +3114,7 @@ where
     F: Fn(&RuntimeWindow<P, E>, &Environment) -> Environment,
 {
     let mut should_close =
-        runtime.window.state.snapshot() == waterui_backend_core::window::WindowState::Closed;
+        runtime.window.state().snapshot() == waterui_backend_core::window::WindowState::Closed;
     // The platform's touch-gesture parameters ride the event drain: a host
     // update (metrics, configuration) reaches the gesture before the
     // events it applies to.
@@ -3185,28 +3183,28 @@ where
                 // `closable` says, a window-manager close and a `WM_CLOSE`
                 // sent straight to a Windows window: a non-closable window
                 // ignores them all.
-                if runtime.window.closable {
+                if runtime.window.is_closable() {
                     // Files through the close-request machine: an
                     // `on_close_request` handler answers it on the local
                     // executor — `Close` writes `Closed` then and the watch
                     // on `state` wakes the loop for the reap — while a
                     // handlerless request closes synchronously as before.
                     runtime.window.request_close(env);
-                    should_close = runtime.window.state.snapshot()
+                    should_close = runtime.window.state().snapshot()
                         == waterui_backend_core::window::WindowState::Closed;
                 }
             }
             InputEvent::Moved { x, y } => {
                 let frame =
-                    crate::platform::validated_window_frame(runtime.window.frame.snapshot());
-                runtime.window.frame.set(waterui_core::layout::Rect::new(
+                    crate::platform::validated_window_frame(runtime.window.frame().snapshot());
+                runtime.window.frame().set(waterui_core::layout::Rect::new(
                     waterui_core::layout::Point::new(x, y),
                     *frame.size(),
                 ));
             }
             InputEvent::Resize { width, height } => {
                 let frame =
-                    crate::platform::validated_window_frame(runtime.window.frame.snapshot());
+                    crate::platform::validated_window_frame(runtime.window.frame().snapshot());
                 let logical_width =
                     physical_to_logical_dimension(width, runtime.platform.scale_factor());
                 let logical_height =
@@ -3215,7 +3213,7 @@ where
                     frame.origin(),
                     waterui_core::layout::Size::new(logical_width, logical_height),
                 );
-                runtime.window.frame.set(frame);
+                runtime.window.frame().set(frame);
                 runtime.request_refresh();
                 runtime.request_redraw();
                 runtime.renderer.frame_work_counters_mut().host_wakeups += 1;
@@ -3294,6 +3292,9 @@ where
                 schedule_redraw_or_refresh(runtime, changed);
             }
             InputEvent::PointerCancel { id, kind } => {
+                if kind == crate::PointerKind::Mouse {
+                    runtime.pointer_position = None;
+                }
                 let changed = runtime.renderer.handle_pointer_cancel_with_source(
                     id,
                     kind,
@@ -3536,7 +3537,7 @@ where
                 // directly; write it back so `Window::state` tracks the real
                 // window. Only Normal/Maximized are touched — a minimized or
                 // fullscreen window's state is not overridden by the flag.
-                let state = runtime.window.state.snapshot();
+                let state = runtime.window.state().snapshot();
                 let next = if maximized {
                     waterui_backend_core::window::WindowState::Maximized
                 } else {
@@ -3549,15 +3550,15 @@ where
                 ) && state != next
                 {
                     runtime.suppress_state_echo.set(true);
-                    runtime.window.state.set(next);
+                    runtime.window.state().set(next);
                     runtime.suppress_state_echo.set(false);
                 }
             }
             InputEvent::Focused(focused) => {
                 // The window gained focus: any outstanding attention request
                 // is spent — the contract hands the binding back as `None`.
-                if focused && runtime.window.attention.snapshot().is_some() {
-                    runtime.window.attention.set(None);
+                if focused && runtime.window.attention().snapshot().is_some() {
+                    runtime.window.attention().set(None);
                 }
                 let changed = runtime.renderer.handle_window_focused(focused);
                 tracing::trace!(

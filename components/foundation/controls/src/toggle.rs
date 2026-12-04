@@ -4,7 +4,7 @@
 
 use core::fmt;
 
-use nami::signal::IntoComputed;
+use nami::signal::IntoSignal;
 use nami::{Binding, Computed, Signal as _, SignalExt as _};
 use waterui_accessibility::{
     AccessibilityRole, AccessibilityState, AccessibilityStateSignal, default_role,
@@ -769,7 +769,7 @@ impl<L> Toggle<L, ToggleStyle> {
     ///
     /// The label is mandatory. To keep it out of the visual chrome without
     /// losing its accessibility name, chain [`Self::hide_label`].
-    pub fn new<I: IntoLabel<Kind = L>>(label: I, toggle: &Binding<bool>) -> Self {
+    pub fn new<M, I: IntoLabel<M, Kind = L>>(label: I, toggle: &Binding<bool>) -> Self {
         Self {
             label: label.into_label(),
             toggle: toggle.clone(),
@@ -836,7 +836,7 @@ impl<L, Style> Toggle<L, Style> {
     /// While mixed, a checkbox draws its indeterminate dash and announces a
     /// mixed state to assistive technology; activating it sets the binding to
     /// `true`.
-    pub fn mixed(mut self, mixed: impl IntoComputed<bool>) -> Self {
+    pub fn mixed(mut self, mixed: impl IntoSignal<bool>) -> Self {
         self.mixed = mixed.into_computed();
         self
     }
@@ -897,7 +897,7 @@ impl<L: LabelKind, Style: SealedToggleStyle> View for Toggle<L, Style> {
 impl_label_style_methods!(Toggle<L, Style>);
 
 /// Creates a new `Toggle` with the specified label and binding for the toggle state.
-pub fn toggle<L: IntoLabel>(label: L, toggle: &Binding<bool>) -> Toggle<L::Kind> {
+pub fn toggle<M, L: IntoLabel<M>>(label: L, toggle: &Binding<bool>) -> Toggle<L::Kind> {
     Toggle::new(label, toggle)
 }
 
@@ -915,7 +915,7 @@ mod tests {
     /// the resolved payload a backend receives.
     #[test]
     fn stretch_axis_follows_style_and_label_visibility() {
-        let on = Binding::new(false);
+        let on = Binding::bool(false);
         let switch_axis = |visible: bool| {
             if visible {
                 StretchAxis::Horizontal
@@ -973,7 +973,7 @@ mod tests {
             assert_eq!(style.resolve(&checkbox_default), style);
         }
 
-        let on = Binding::new(false);
+        let on = Binding::bool(false);
         let resolved: ToggleConfig<AnyView> =
             Toggle::new("Wi-Fi", &on).into_config(&checkbox_default);
         assert_eq!(resolved.style, ToggleStyle::Checkbox);
@@ -998,7 +998,7 @@ mod tests {
     /// a switch whose label the environment hides is content-sized.
     #[test]
     fn an_environment_hidden_label_stops_a_switch_stretching() {
-        let on = Binding::new(false);
+        let on = Binding::bool(false);
         let mut env = test_env();
         env.insert(LabelDisplayMode::Hidden);
         let resolved = Toggle::new("Wi-Fi", &on)
@@ -1060,8 +1060,8 @@ mod custom_style_tests {
 
     #[test]
     fn custom_toggle_style_exposes_mixed_and_tap_resolves_to_on() {
-        let on = Binding::new(false);
-        let mixed = Binding::new(true);
+        let on = Binding::bool(false);
+        let mixed = Binding::bool(true);
         let recorded = Rc::new(RefCell::new(None));
         let env = Environment::new();
 
@@ -1118,8 +1118,8 @@ mod custom_style_tests {
         use waterui_core::backend::HookableParent as _;
         use waterui_core::view::hook::Hook as _;
 
-        let on = Binding::new(false);
-        let mixed = Binding::new(true);
+        let on = Binding::bool(false);
+        let mixed = Binding::bool(true);
         let env = Environment::new();
         let config = Toggle::new("Select all", &on)
             .mixed(mixed.clone())
@@ -1148,7 +1148,7 @@ mod custom_style_tests {
 
     #[test]
     fn custom_toggle_style_exposes_binding_and_toggles_on_tap() {
-        let on = Binding::new(false);
+        let on = Binding::bool(false);
         let recorded = Rc::new(RefCell::new(None));
         let disabled_binding = binding(false);
         let mut env = Environment::new();
@@ -1221,7 +1221,7 @@ mod custom_style_tests {
     fn control_size_inherits_from_environment_and_explicit_size_wins() {
         use waterui_core::plugin::Plugin as _;
 
-        let on = Binding::new(false);
+        let on = Binding::bool(false);
         let base_env = Environment::new();
         let mut ambient_env = Environment::new();
         ControlSize::ExtraSmall.install(&mut ambient_env);

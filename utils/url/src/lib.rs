@@ -779,7 +779,7 @@ impl From<Url> for Str {
 }
 
 // Implement Signal for Url as a constant value
-// This allows Url to be used directly with `IntoComputed<Url>`
+// This allows Url to be used directly with `IntoSignal<Url>`
 nami_core::impl_constant!(Url);
 
 #[cfg(feature = "remote")]
@@ -797,7 +797,7 @@ struct FetchedState {
 impl FetchedState {
     fn new() -> Self {
         Self {
-            result: Binding::new(None),
+            result: Binding::container(None),
             in_flight: Cell::new(false),
             remaining_attempts: Cell::new(FETCH_RETRY_BUDGET),
         }

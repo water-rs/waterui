@@ -341,13 +341,13 @@ pub unsafe fn mount<W: Windows, M: AppMenuBar>(
     #[cfg(target_os = "ios")]
     let (controller, root, host_scope) =
         prepare_mount_root(&mut env, host, &mut keepalive, mtm, host_environment);
-    let parts = app(env).into_parts();
+    let (windows, mut parts) = app(env).into_parts().take_windows();
     // An embedded application's lifetime belongs to its host — iOS kills the
     // process without notice — so the termination machine is never started.
-    let _ = parts.termination;
-    let env = parts.env;
-    keepalive.keep(crate::phase::start(parts.phase, &env, mtm));
-    let mut windows = crate::windows::connect_windows(parts.windows, &env).into_iter();
+    let _ = parts.take_termination();
+    let env = parts.take_env();
+    keepalive.keep(crate::phase::start(parts.take_phase(), &env, mtm));
+    let mut windows = crate::windows::connect_windows(windows, &env).into_iter();
     let Some(declaration) = windows.next() else {
         waterui_core::contract_violation!(
             "an embedded app must declare a root window; nothing is mounted and the host shows no content"
@@ -368,7 +368,7 @@ pub unsafe fn mount<W: Windows, M: AppMenuBar>(
     cocoa_ui::uikit::view_controller::did_move_to_parent(&controller);
     let mut mount_env = env.clone();
     mount_env.insert(WindowFrameRateVotes::default());
-    let leaf = (declaration.content)(&mount_env, mtm);
+    let leaf = (declaration.content())(&mount_env, mtm);
     let content = mount_leaf(&root, leaf, &mount_env, &mut keepalive);
     #[cfg(target_os = "macos")]
     {
@@ -384,7 +384,7 @@ pub unsafe fn mount<W: Windows, M: AppMenuBar>(
             keepalive.keep(crate::windows::declare_embedded(window, &env, mtm));
         }
         #[cfg(waterui_feature = "menu")]
-        keepalive.keep(parts.menu_bar);
+        keepalive.keep(parts.into_menu_bar());
     }
     #[cfg(target_os = "ios")]
     {
@@ -398,7 +398,7 @@ pub unsafe fn mount<W: Windows, M: AppMenuBar>(
         let declarations = std::iter::once(declaration).chain(windows).collect();
         crate::windows::declare(&scenes.state, declarations, &env, 1, mtm);
         #[cfg(waterui_feature = "menu")]
-        keepalive.keep(parts.menu_bar);
+        keepalive.keep(parts.into_menu_bar());
     }
     cocoa_ui::view::layout_immediately(&root);
     crate::first_paint::mark(&root, &env);

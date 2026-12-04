@@ -13,7 +13,7 @@ categories = ["gui"]
 [features]
 default = ["gpu"]
 # Canvas styled text and backend `TextBackend` registration (`waterui-text`).
-text = ["dep:waterui-text"]
+text = []
 # Interactive surface keyboard, pointer, scroll and IME events (`keyboard-types`).
 input = ["dep:keyboard-types"]
 # Raster image decoding (`ImageSource::decode`, `PixelBuffer::decode`) and offscreen PNG encoding (`image`, `mp4parse`).
@@ -23,7 +23,7 @@ image-decode = ["dep:image", "dep:mp4parse"]
 # parameters and their reactive bindings, and its auxiliary images. It needs no
 # device, so a render target that lowers filters into its own primitives builds
 # it without the GPU stack.
-effects = ["dep:filtrate", "dep:arc-swap"]
+effects = ["dep:filtrate"]
 # The Cherenkov engine itself: `Engine<B>` as the `SceneBackend`/`ShaderBackend`
 # registry, `cherenkov-cpu`'s raster path, `cherenkov-gpu`'s surfaces, and the
 # `cherenkov` re-export a host that owns its engine needs. With it off the crate
@@ -63,12 +63,13 @@ cpu = [
 ]
 
 [dependencies]
-arc-swap = { workspace = true, optional = true }
+arc-swap.workspace = true
 waterui-animation.workspace = true
 waterui-core.workspace = true
 waterui-signal.workspace = true
 waterui-layout.workspace = true
 waterui-frame-rate.workspace = true
+waterui-structural-transition.workspace = true
 waterui-macros = { workspace = true, features = ["shader"], optional = true }
 nami.workspace = true
 # The render-target-neutral recorder: always on — `draw`, `CanvasView`,
@@ -82,8 +83,10 @@ cherenkov-cpu = { workspace = true, optional = true }
 # The colour types (`Color`, `Srgb`, `P3`, `Oklch`, the theme tokens),
 # re-exported as `color`.
 waterui-color.workspace = true
-# `StyledStr`, the text `Cx::text` draws.
-waterui-text = { workspace = true, optional = true }
+# Accessibility roles, states, and labels for canvas child accessibility elements.
+waterui-accessibility.workspace = true
+# Semantic `Text` and `StyledStr` (used by child accessibility elements and `Cx::text`).
+waterui-text.workspace = true
 # The working-space ↔ sRGB matrices and transfer, the engine's one
 # definition (`filtrate_core::space`).
 filtrate-core.workspace = true
@@ -104,7 +107,6 @@ mp4parse = { version = "0.17", optional = true }
 # Operational failures of the canvas — a refused font, an unlayoutable text —
 # are logged and skipped, with or without the GPU stack.
 tracing.workspace = true
-pollster = { workspace = true, optional = true }
 # The single publication signal [`GpuRuntime`] notifies when a rebuilt
 # context lands: `context_after` waits on it without a timer or a poll loop.
 event-listener = { version = "5", optional = true }
@@ -124,8 +126,11 @@ wgpu-external-frame = { workspace = true, optional = true }
 # its WebGPU handles `!Send` unless this feature is on; it has no effect on a
 # target with atomics. With it, content that keeps its device resources, as
 # every pipeline-owning `GpuContent` does, builds for the web.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = { workspace = true, optional = true }
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-atomic-wasm"] }
+wgpu = { workspace = true, optional = true, features = ["fragile-send-sync-non-atomic-wasm", "webgl"] }
 
 [dev-dependencies]
 # Tests record against `cherenkov::testing::Null` engines.

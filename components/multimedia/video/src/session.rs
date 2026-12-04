@@ -3,7 +3,7 @@
 use core::fmt;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use nami::{Computed, Signal, SignalExt as _, collection::StateList};
+use nami::{Computed, Signal, SignalExt as _, collection::BindingList};
 use waterui_core::{Binding, binding, contract_violation};
 
 use crate::{
@@ -50,7 +50,7 @@ pub enum RepeatMode {
 /// A non-empty reactive media playlist.
 #[derive(Clone)]
 pub struct Playlist {
-    items: StateList<MediaItem>,
+    items: BindingList<MediaItem>,
 }
 
 impl fmt::Debug for Playlist {
@@ -72,7 +72,7 @@ impl Playlist {
         let mut items = vec![first.into()];
         items.extend(remaining);
         Self {
-            items: StateList::from(items),
+            items: BindingList::from(items),
         }
     }
 
@@ -514,7 +514,7 @@ impl PlayerController {
     /// Appends one item to the active playlist.
     pub fn add_item(&self, item: impl Into<MediaItem>) {
         let state = self.state.borrow();
-        // `StateList` handles share one list: mutate through a handle of our own.
+        // `BindingList` handles share one list: mutate through a handle of our own.
         state.playlist.items.clone().push(item.into());
         state.update_navigation();
     }
@@ -747,19 +747,19 @@ impl PlaybackSession {
             video_track_selection: binding(VideoTrackSelection::Auto),
             track_catalog: binding(TrackCatalog::default()),
             live_window: binding(None),
-            has_next: Binding::new(playlist.len() > 1),
-            has_previous: Binding::new(false),
+            has_next: Binding::bool(playlist.len() > 1),
+            has_previous: Binding::bool(false),
             volume: binding(Volume::default()),
-            muted: Binding::new(false),
+            muted: Binding::bool(false),
             playback_rate: binding(1.0_f32),
             preserve_pitch: binding(true),
-            desired_playing: Binding::new(false),
-            seek_target_seconds: Binding::new(0.0_f64),
+            desired_playing: Binding::bool(false),
+            seek_target_seconds: Binding::f64(0.0),
             seek_generation: binding(0_u64),
             step_forward_generation: binding(0_u64),
             step_backward_generation: binding(0_u64),
-            position_seconds: Binding::new(0.0_f64),
-            duration_seconds: Binding::<f64>::new(
+            position_seconds: Binding::f64(0.0),
+            duration_seconds: Binding::f64(
                 first
                     .get_metadata()
                     .duration()
@@ -769,7 +769,7 @@ impl PlaybackSession {
             current_item_id: binding(first.get_id()),
             current_item_index: binding(0_usize),
             repeat: binding(RepeatMode::Off),
-            shuffle: Binding::new(false),
+            shuffle: Binding::bool(false),
             playback_policy,
         };
         Self {

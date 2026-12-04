@@ -8,7 +8,7 @@
 
 use alloc::collections::BTreeSet;
 use nami::collection::Collection;
-use nami::{Binding, Computed, signal::IntoComputed};
+use nami::{Binding, Computed, signal::IntoSignal};
 
 use crate::selection_support::{SelectionThemed, WithId};
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
@@ -379,7 +379,7 @@ where
     ///
     /// When edit mode is enabled, delete buttons and drag handles are shown.
     #[must_use]
-    pub fn editing(self, editing: impl IntoComputed<bool>) -> ListBuilder<V> {
+    pub fn editing(self, editing: impl IntoSignal<bool>) -> ListBuilder<V> {
         self.builder().editing(editing)
     }
 
@@ -699,7 +699,7 @@ where
 
     /// Enables edit mode with the given reactive signal.
     #[must_use]
-    pub fn editing(mut self, editing: impl IntoComputed<bool>) -> Self {
+    pub fn editing(mut self, editing: impl IntoSignal<bool>) -> Self {
         self.editing = editing.into_computed();
         self
     }
@@ -980,7 +980,7 @@ mod tests {
             Computed::constant(WorkingColor::new([1.0, 1.0, 1.0, 1.0])),
         );
 
-        let selection = nami::Binding::new(Option::<i32>::None);
+        let selection = nami::Binding::container(Option::<i32>::None);
         let config = render_config(
             List::content((
                 TaggedView::new(1, || {
@@ -1032,7 +1032,7 @@ mod tests {
         use alloc::vec;
         use alloc::vec::Vec;
         use core::cell::{Cell, RefCell};
-        use nami::collection::StateList;
+        use nami::collection::BindingList;
         use waterui_core::id::Identifiable;
 
         use waterui_text::text;
@@ -1054,12 +1054,12 @@ mod tests {
         let deleted_ids = Rc::new(RefCell::new(Vec::new()));
         let moved_events = Rc::new(RefCell::new(Vec::new()));
 
-        let first = StateList::from(vec![
+        let first = BindingList::from(vec![
             Entry { id: 10, title: "A" },
             Entry { id: 20, title: "B" },
             Entry { id: 30, title: "C" },
         ]);
-        let second = StateList::from(vec![
+        let second = BindingList::from(vec![
             Entry {
                 id: 100,
                 title: "X",
@@ -1165,7 +1165,7 @@ mod tests {
         assert_eq!(explicit.style(), ListStyle::Plain);
 
         // Chaining `.style(...)` after `.selection(...)` (on `ListBuilder`) works identically.
-        let sel = Binding::new(Option::<i32>::None);
+        let sel = Binding::container(Option::<i32>::None);
         let builder_styled = render_config(
             List::content((TaggedView::new(1, || text!("Row")),))
                 .selection(&sel)
@@ -1222,7 +1222,7 @@ mod tests {
             Computed::constant(WorkingColor::new([1.0, 1.0, 1.0, 1.0])),
         );
 
-        let selection = Binding::new(Some(1_i32));
+        let selection = Binding::container(Some(1_i32));
         let sidebar_config = render_config(
             List::content((TaggedView::new(1, || text!("Item")),))
                 .style(ListStyle::Sidebar)
@@ -1245,8 +1245,8 @@ mod tests {
     #[test]
     fn collapsible_section_threads_expanded_binding_and_preserves_tags() {
         let env = Environment::new();
-        let expanded = Binding::new(false);
-        let selection = Binding::new(Some(1_i32));
+        let expanded = Binding::bool(false);
+        let selection = Binding::container(Some(1_i32));
         let config = render_config(
             List::content((
                 Section::new("Pinned").expanded(&expanded).content((

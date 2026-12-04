@@ -65,6 +65,24 @@ fn group_item_indices(group: usize) -> Vec<usize> {
         .collect()
 }
 
+/// Steps shown in the Pager gallery demo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum OnboardingStep {
+    Welcome,
+    Sync,
+    Done,
+}
+
+impl OnboardingStep {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Welcome => "Welcome",
+            Self::Sync => "Sync",
+            Self::Done => "Done",
+        }
+    }
+}
+
 /// Reactive state for every interactive demo, owned at the window scope so it
 /// survives the split view rebuilding its detail.
 #[derive(Clone)]
@@ -76,6 +94,7 @@ struct DemoState {
     quantity: Binding<i32>,
     name: Binding<Str>,
     size: Binding<&'static str>,
+    onboarding: Binding<OnboardingStep>,
 }
 
 impl DemoState {
@@ -86,8 +105,9 @@ impl DemoState {
             bluetooth: binding(false),
             volume: binding(40.0),
             quantity: binding(2),
-            name: binding(Str::from("")),
-            size: Binding::new("Medium"),
+            name: binding(""),
+            size: Binding::container("Medium"),
+            onboarding: binding(OnboardingStep::Welcome),
         }
     }
 }
@@ -150,6 +170,12 @@ fn controls() -> Vec<Control> {
             icon: gauge,
             category: Category::Display,
             demo: |_| AnyView::new(progress_demo()),
+        },
+        Control {
+            title: "Pager",
+            icon: home,
+            category: Category::Display,
+            demo: |s| AnyView::new(pager_demo(&s.onboarding)),
         },
     ]
 }
@@ -368,6 +394,37 @@ fn progress_demo() -> impl View {
     .leading()
 }
 
+fn pager_demo(step: &Binding<OnboardingStep>) -> impl View {
+    let step_label = step.map(OnboardingStep::title);
+    vstack((
+        note("Pager snaps horizontally between identity-keyed pages with a page indicator."),
+        text!("Current step: {step_label}"),
+        Pager::new(
+            step,
+            (
+                card(vstack((
+                    text("Welcome").title(),
+                    note("Swipe or adjust the page indicator to move between steps."),
+                )))
+                .tag(OnboardingStep::Welcome),
+                card(vstack((
+                    text("Sync").title(),
+                    note("Your selection stays bound by identity across updates."),
+                )))
+                .tag(OnboardingStep::Sync),
+                card(vstack((
+                    text("Done").title(),
+                    note("You are ready to explore the rest of the catalog."),
+                )))
+                .tag(OnboardingStep::Done),
+            ),
+        )
+        .height(200.0),
+    ))
+    .spacing(16.0)
+    .leading()
+}
+
 // ---------------------------------------------------------------------------
 // Entry points
 // ---------------------------------------------------------------------------
@@ -379,7 +436,7 @@ type CatalogState = (Binding<Option<usize>>, Vec<Binding<bool>>, DemoState);
 /// Builds fresh catalog state: `selected` starts on the first control, every
 /// group starts expanded, and the demo state starts at its defaults.
 fn new_state() -> CatalogState {
-    let selected = Binding::new(Some(0));
+    let selected = Binding::container(Some(0));
     let groups_open = Category::ALL.iter().map(|_| binding(true)).collect();
     (selected, groups_open, DemoState::new())
 }
@@ -425,6 +482,7 @@ mod tests {
             ("Picker", "Segmented"),
             ("Label", "Title Only"),
             ("Progress", "Downloading"),
+            ("Pager", "Current step: Welcome"),
             ("Buttons", "Bordered Prominent"),
         ];
         for (item, confirm) in controls {

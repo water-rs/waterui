@@ -1,47 +1,86 @@
-//! The parley adapter: a shaped [`parley::Layout`] whose brush is the
-//! engine's [`Paint`], lowered to the engine's glyph runs and rectangle
-//! fills.
+//! Shaped text lowering: turns shaper-produced lines of glyph runs and
+//! horizontal decorations into the engine's glyph runs and rectangle fills.
 //!
-//! Shaping stays outside the engine. [`TextLayout::new`] resolves every
-//! font the layout shaped with to an engine [`Font`] and lowers the layout
-//! once; [`draw_text`] then records those primitives at an origin through
-//! any [`Draw`], so text reaches both backends through the same glyph-run
-//! path as [`Draw::glyphs`](crate::Draw::glyphs).
+//! Shaping stays outside the engine. Callers build a [`TextLayout`] through
+//! [`TextLayout::builder`] — feeding registered [`Font`] handles, positioned
+//! [`Glyph`]s, synthetic oblique/bold parameters ([`TextSynthesis`]), and
+//! underline/strikethrough spans ([`TextDecoration`]) line by line.
+//! [`draw_text`] then records those primitives at an origin through any
+//! [`Draw`], so text reaches both backends through the same glyph-run path as
+//! [`Draw::glyphs`](crate::Draw::glyphs).
 
 use std::sync::Arc;
 
 use kurbo::{Affine, Cap, Join, Point, Rect, Stroke};
-use parley::{Decoration, GlyphRun as ParleyRun, Layout, PositionedLayoutItem};
-
-use crate::error::ResourceError;
-use crate::glyph::{FontId, Glyph, GlyphRun, GlyphStyle};
-use crate::paint::Paint;
-use crate::resource::{Font, FontSource};
-use crate::{DisplayList, Draw, Fixed, Group, Picture, ResourceId, TextLayoutId};
 use rustc_hash::FxHashMap;
 
-/// A shaped parley layout, ready to record with [`draw_text`].
+use crate::glyph::{FontId, Glyph, GlyphRun, GlyphStyle};
+use crate::paint::Paint;
+use crate::resource::Font;
+use crate::{DisplayList, Draw, Fixed, Group, Picture, ResourceId, TextLayoutId};
+
+/// Synthetic style adjustments when no native face or variation axis provides
+/// the requested slant or weight.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TextSynthesis {
+    /// Synthetic oblique lean angle in degrees (`None` when none).
+    pub skew: Option<f32>,
+    /// Whether to synthetically embolden the run with a fill-and-stroke pair.
+    pub embolden: bool,
+}
+
+/// One shaped glyph run ready to lower into a [`TextLayout`].
+#[derive(Clone, Debug)]
+pub struct TextRun {
+    /// The registered engine font this run draws with.
+    pub font: Font,
+    /// Size in layout units per em.
+    pub size: f32,
+    /// Normalized variation coordinates, in `F2Dot14`.
+    pub coords: Arc<[i16]>,
+    /// Positioned glyphs in layout coordinates.
+    pub glyphs: Arc<[Glyph]>,
+    /// Synthetic oblique and bold parameters for this run.
+    pub synthesis: TextSynthesis,
+    /// Fill paint for this run.
+    pub paint: Paint,
+}
+
+/// One horizontal text decoration span (underline or strikethrough) across a
+/// run, in layout coordinates.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextDecoration {
+    /// Horizontal start of the decoration span.
+    pub start: f32,
+    /// Horizontal end of the decoration span.
+    pub end: f32,
+    /// Top edge of the decoration bar.
+    pub top: f32,
+    /// Vertical thickness of the decoration bar.
+    pub thickness: f32,
+    /// Fill paint for the decoration bar.
+    pub paint: Paint,
+}
+
+/// A lowered text layout, ready to record with [`draw_text`] or register with
+/// [`Engine::text_layout`](crate::Engine::text_layout).
 ///
-/// Every style's brush is a [`Paint`]. The layout lowers to:
-/// - one [`GlyphRun`] per parley glyph run, filled with the style's brush;
-///   a synthetic oblique (fontique's `skew`) becomes each glyph's
+/// Built line by line through [`TextLayout::builder`]. The layout lowers to:
+/// - one [`GlyphRun`] per shaped glyph run, filled with the run's paint; a
+///   synthetic oblique ([`TextSynthesis::skew`]) becomes each glyph's
 ///   transform;
-/// - for a run fontique asks to embolden (a heavier weight than any face
-///   or axis of the font offers), the same run filled and then stroked
-///   with a mitred outline 1/24 of the em wide at 9 px and below, 1/32
-///   at 36 px and above and linear in between, so each outline grows by
-///   half that width on every side. Unless the brush is an opaque
-///   colour, the pair draws in an isolated group, so a translucent or
-///   patterned brush covers the overlap once;
-/// - one rectangle fill per underline and strikethrough, at the
-///   decoration's offset and thickness (the run's font metrics when the
-///   style leaves them unset), filled with the decoration's brush.
-///   Decorations that continue across adjacent runs of a line with the
-///   same brush and geometry are one rectangle.
+/// - for a run with [`TextSynthesis::embolden`] set, the same run filled and
+///   then stroked with a mitred outline 1/24 of the em wide at 9 px and below,
+///   1/32 at 36 px and above and linear in between, so each outline grows by
+///   half that width on every side. Unless the brush is an opaque colour, the
+///   pair draws in an isolated group, so a translucent or patterned brush
+///   covers the overlap once;
+/// - one rectangle fill per underline and strikethrough span. Decorations that
+///   continue across adjacent runs of a line with the same paint and geometry
+///   are merged into one rectangle.
 ///
-/// Each line draws its underlines, then its glyphs, then its
-/// strikethroughs. Inline boxes draw nothing: their content belongs to
-/// the host.
+/// Each line draws its underlines, then its glyph runs, then its
+/// strikethroughs.
 #[derive(Debug)]
 pub struct TextLayout {
     commands: Vec<TextCommand>,
@@ -50,6 +89,132 @@ pub struct TextLayout {
     default: Option<Paint>,
     /// Keeps every font the commands name registered.
     fonts: Vec<Font>,
+}
+
+/// Builds a [`TextLayout`] line by line from shaped glyph runs and
+/// decorations, keeping every referenced [`Font`] alive and merging contiguous
+/// decorations along each line.
+#[derive(Debug, Default)]
+pub struct TextLayoutBuilder {
+    commands: Vec<TextCommand>,
+    default: Option<Paint>,
+    fonts: Vec<Font>,
+}
+
+impl TextLayoutBuilder {
+    /// Creates an empty builder.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            commands: Vec::new(),
+            default: None,
+            fonts: Vec::new(),
+        }
+    }
+
+    /// Lowers one line of shaped runs and decorations.
+    ///
+    /// Within each line, underlines draw first, then glyph runs in order, then
+    /// strikethroughs. Contiguous decorations with the same geometry and paint
+    /// merge into one rectangle.
+    pub fn line(&mut self, build: impl FnOnce(&mut TextLineBuilder<'_>)) -> &mut Self {
+        let mut line = TextLineBuilder {
+            fonts: &mut self.fonts,
+            underlines: Vec::new(),
+            glyphs: Vec::new(),
+            strikethroughs: Vec::new(),
+        };
+        build(&mut line);
+        line.finish_into(&mut self.commands);
+        self
+    }
+
+    /// Fallible variant of [`Self::line`].
+    ///
+    /// # Errors
+    /// Any error `build` returns.
+    pub fn try_line<E>(
+        &mut self,
+        build: impl FnOnce(&mut TextLineBuilder<'_>) -> Result<(), E>,
+    ) -> Result<&mut Self, E> {
+        let mut line = TextLineBuilder {
+            fonts: &mut self.fonts,
+            underlines: Vec::new(),
+            glyphs: Vec::new(),
+            strikethroughs: Vec::new(),
+        };
+        build(&mut line)?;
+        line.finish_into(&mut self.commands);
+        Ok(self)
+    }
+
+    /// Names the colour of the paragraph's unstyled runs: the colour a
+    /// [`Command::Text`](crate::Command::Text) paint replaces. Runs styled
+    /// with another colour keep theirs.
+    pub fn default_paint(&mut self, paint: Paint) -> &mut Self {
+        self.default = Some(paint);
+        self
+    }
+
+    /// Finishes building the [`TextLayout`].
+    #[must_use]
+    pub fn build(self) -> TextLayout {
+        TextLayout {
+            commands: self.commands,
+            default: self.default,
+            fonts: self.fonts,
+        }
+    }
+}
+
+/// Collects one line's glyph runs, underlines and strikethroughs inside
+/// [`TextLayoutBuilder::line`] or [`TextLayoutBuilder::try_line`].
+#[derive(Debug)]
+pub struct TextLineBuilder<'a> {
+    fonts: &'a mut Vec<Font>,
+    underlines: Vec<Stripe>,
+    glyphs: Vec<TextCommand>,
+    strikethroughs: Vec<Stripe>,
+}
+
+impl TextLineBuilder<'_> {
+    /// Adds a shaped glyph run to the line, lowering synthetic oblique and
+    /// bold parameters and retaining the run's [`Font`].
+    pub fn glyph_run(&mut self, run: TextRun) -> &mut Self {
+        let font_id = run.font.id();
+        if !self.fonts.iter().any(|existing| existing.id() == font_id) {
+            self.fonts.push(run.font);
+        }
+        self.glyphs.push(lower_run(
+            font_id,
+            run.size,
+            run.coords,
+            run.glyphs,
+            run.synthesis,
+            run.paint,
+        ));
+        self
+    }
+
+    /// Adds an underline span to the line, merging with the previous underline
+    /// when contiguous with the same geometry and paint.
+    pub fn underline(&mut self, decoration: TextDecoration) -> &mut Self {
+        stripe(&mut self.underlines, decoration);
+        self
+    }
+
+    /// Adds a strikethrough span to the line, merging with the previous
+    /// strikethrough when contiguous with the same geometry and paint.
+    pub fn strikethrough(&mut self, decoration: TextDecoration) -> &mut Self {
+        stripe(&mut self.strikethroughs, decoration);
+        self
+    }
+
+    fn finish_into(mut self, commands: &mut Vec<TextCommand>) {
+        commands.extend(self.underlines.into_iter().map(Stripe::into_command));
+        commands.append(&mut self.glyphs);
+        commands.extend(self.strikethroughs.into_iter().map(Stripe::into_command));
+    }
 }
 
 /// One lowered primitive, in layout coordinates.
@@ -67,6 +232,7 @@ pub enum TextCommand {
 /// A decoration rectangle still open for extension along its line, in
 /// the layout's f32 coordinates so contiguity and geometry compare
 /// exactly.
+#[derive(Debug)]
 struct Stripe {
     start: f32,
     end: f32,
@@ -90,76 +256,10 @@ impl Stripe {
 }
 
 impl TextLayout {
-    /// Lowers `layout`, whose styles' brushes `brush` turns into engine
-    /// paints, resolving each font it shaped with through `font`.
-    ///
-    /// `font` is called once per distinct font data (blob and collection
-    /// index) in the layout. It should hand out the same engine [`Font`]
-    /// for the same data across layouts, typically from a cache over
-    /// [`Engine::font`](crate::Engine::font) and [`FontSource::from`]: the
-    /// engine keys its glyph caches on the font id.
-    ///
-    /// # Errors
-    /// Any error `font` returns.
-    pub fn new<B: parley::Brush>(
-        layout: &Layout<B>,
-        brush: impl Fn(&B) -> Paint,
-        mut font: impl FnMut(&parley::FontData) -> Result<Font, ResourceError>,
-    ) -> Result<Self, ResourceError> {
-        let mut fonts: Vec<(u64, u32, Font)> = Vec::new();
-        let mut commands = Vec::new();
-        for line in layout.lines() {
-            let mut underlines: Vec<Stripe> = Vec::new();
-            let mut strikethroughs: Vec<Stripe> = Vec::new();
-            let mut glyphs = Vec::new();
-            for item in line.items() {
-                let PositionedLayoutItem::GlyphRun(run) = item else {
-                    continue;
-                };
-                let data = run.run().font();
-                let key = (data.data.id(), data.index);
-                let id = if let Some((_, _, registered)) =
-                    fonts.iter().find(|(blob, index, _)| (*blob, *index) == key)
-                {
-                    registered.id()
-                } else {
-                    let registered = font(data)?;
-                    let id = registered.id();
-                    fonts.push((key.0, key.1, registered));
-                    id
-                };
-                glyphs.push(lower_run(&run, id, brush(&run.style().brush)));
-                let metrics = run.run().font_metrics();
-                if let Some(underline) = &run.style().underline {
-                    stripe(
-                        &mut underlines,
-                        &run,
-                        brush(&underline.brush),
-                        underline,
-                        metrics.underline_offset,
-                        metrics.underline_size,
-                    );
-                }
-                if let Some(strikethrough) = &run.style().strikethrough {
-                    stripe(
-                        &mut strikethroughs,
-                        &run,
-                        brush(&strikethrough.brush),
-                        strikethrough,
-                        metrics.strikethrough_offset,
-                        metrics.strikethrough_size,
-                    );
-                }
-            }
-            commands.extend(underlines.into_iter().map(Stripe::into_command));
-            commands.append(&mut glyphs);
-            commands.extend(strikethroughs.into_iter().map(Stripe::into_command));
-        }
-        Ok(Self {
-            commands,
-            default: None,
-            fonts: fonts.into_iter().map(|(_, _, font)| font).collect(),
-        })
+    /// Starts building a lowered text layout line by line.
+    #[must_use]
+    pub const fn builder() -> TextLayoutBuilder {
+        TextLayoutBuilder::new()
     }
 
     /// Names the colour of the paragraph's unstyled runs: the colour a
@@ -214,84 +314,72 @@ fn embolden_width(size: f32) -> f64 {
     size * t.mul_add(1.0 / 32.0 - 1.0 / 24.0, 1.0 / 24.0)
 }
 
-/// `run`'s glyphs in layout coordinates, drawn with font `font` and the
-/// run's brush.
-fn lower_run<B: parley::Brush>(run: &ParleyRun<'_, B>, font: FontId, paint: Paint) -> TextCommand {
-    let shaped = run.run();
-    let synthesis = shaped.synthesis();
+/// Lowers one shaped run's glyphs in layout coordinates, applying synthetic
+/// oblique and bold synthesis.
+fn lower_run(
+    font: FontId,
+    size: f32,
+    coords: Arc<[i16]>,
+    glyphs: Arc<[Glyph]>,
+    synthesis: TextSynthesis,
+    paint: Paint,
+) -> TextCommand {
     // A synthetic oblique leans the glyph's top forward: `x' = x − y·tan θ`
     // in the glyph's y-down space, about its origin.
-    let transform = synthesis
-        .skew()
-        .map(|degrees| Affine::skew(-libm::tan(f64::from(degrees).to_radians()), 0.0));
-    let glyphs = GlyphRun {
-        font,
-        size: shaped.font_size(),
-        coords: shaped
-            .normalized_coords()
+    let glyphs = if let Some(degrees) = synthesis.skew {
+        let skew = Affine::skew(-libm::tan(f64::from(degrees).to_radians()), 0.0);
+        glyphs
             .iter()
-            .map(|coord| coord.to_bits())
-            .collect(),
-        glyphs: run
-            .positioned_glyphs()
             .map(|glyph| Glyph {
-                id: glyph.id,
-                x: glyph.x,
-                y: glyph.y,
-                transform,
+                transform: Some(glyph.transform.map_or(skew, |existing| existing * skew)),
+                ..*glyph
             })
-            .collect(),
+            .collect()
+    } else {
+        glyphs
+    };
+    let run = GlyphRun {
+        font,
+        size,
+        coords,
+        glyphs,
         style: GlyphStyle::Fill,
     };
-    if synthesis.embolden() {
-        let stroke = Stroke::new(embolden_width(shaped.font_size()))
+    if synthesis.embolden {
+        let stroke = Stroke::new(embolden_width(size))
             .with_join(Join::Miter)
             .with_caps(Cap::Butt);
-        TextCommand::Bold(glyphs, stroke, paint)
+        TextCommand::Bold(run, stroke, paint)
     } else {
-        TextCommand::Glyphs(glyphs, paint)
+        TextCommand::Glyphs(run, paint)
     }
 }
 
-/// Adds `run`'s span of `decoration` to `stripes`, extending the last
-/// stripe when it ends where the run starts with the same brush and
-/// geometry. `offset` and `size` are the run's metrics, used where the
-/// decoration leaves them unset; `offset` is the top edge's distance above
-/// the baseline.
-fn stripe<B: parley::Brush>(
-    stripes: &mut Vec<Stripe>,
-    run: &ParleyRun<'_, B>,
-    paint: Paint,
-    decoration: &Decoration<B>,
-    offset: f32,
-    size: f32,
-) {
-    let top = run.baseline() - decoration.offset.unwrap_or(offset);
-    let size = decoration.size.unwrap_or(size);
-    let start = run.offset();
-    let end = start + run.advance();
+/// Adds `decoration` to `stripes`, extending the last stripe when it ends
+/// where the new span starts with the same paint and geometry.
+fn stripe(stripes: &mut Vec<Stripe>, decoration: TextDecoration) {
     if let Some(last) = stripes.last_mut()
-        && contiguous(last, start, top, size)
-        && last.paint == paint
+        && contiguous(last, decoration.start, decoration.top, decoration.thickness)
+        && last.paint == decoration.paint
     {
-        last.end = end;
+        last.end = decoration.end;
         return;
     }
     stripes.push(Stripe {
-        start,
-        end,
-        top,
-        size,
-        paint,
+        start: decoration.start,
+        end: decoration.end,
+        top: decoration.top,
+        size: decoration.thickness,
+        paint: decoration.paint,
     });
 }
 
 /// Whether a stripe starting at `start` with `top` and `size` continues
-/// `last`: parley accumulates run offsets in f32, so a run that follows
+/// `last`: shapers accumulate run offsets in f32, so a run that follows
 /// another starts exactly where it ends.
 #[expect(
     clippy::float_cmp,
-    reason = "contiguity is exact: parley adds each run's advance to the previous offset"
+    reason = "contiguity is exact: shapers add each run's advance to the previous offset"
 )]
 fn contiguous(last: &Stripe, start: f32, top: f32, size: f32) -> bool {
     last.end == start && last.top == top && last.size == size
@@ -498,37 +586,21 @@ impl TextLayouts {
     }
 }
 
-impl From<&parley::FontData> for FontSource {
-    /// The font a parley run shaped with. The bytes are copied once into
-    /// the source, as [`FontSource::mapped`] reads them.
-    fn from(font: &parley::FontData) -> Self {
-        Self::bytes(font.data.data()).with_index(font.index)
-    }
-}
-
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use std::borrow::Cow;
-    use std::cell::Cell;
-    use std::ops::Range;
     use std::sync::Arc;
 
     use kurbo::{Affine, Point, Rect};
-    use parley::fontique::{Blob, Collection, CollectionOptions, SourceCache};
-    use parley::{
-        FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, Layout, LayoutContext,
-        PositionedLayoutItem, StyleProperty,
-    };
 
-    use super::{TextCommand, TextLayout, TextLayouts, draw_text};
+    use super::{
+        TextCommand, TextDecoration, TextLayout, TextLayouts, TextRun, TextSynthesis, draw_text,
+    };
     use crate::display_list::Command;
-    use crate::error::ResourceError;
-    use crate::glyph::{FontId, GlyphStyle};
+    use crate::glyph::{FontId, Glyph, GlyphStyle};
     use crate::paint::Paint;
     use crate::resource::Font;
     use crate::shape::ShapeData;
-    use crate::{Draw, Fixed, ResourceId, TextLayoutId};
-    use crate::{Group, Picture, WorkingColor};
+    use crate::{Draw, Fixed, Group, Picture, ResourceId, TextLayoutId, WorkingColor};
 
     const INK: Paint = Paint::Solid(WorkingColor::new([0.1, 0.2, 0.3, 1.0]));
     const RED: Paint = Paint::Solid(WorkingColor::new([1.0, 0.0, 0.0, 1.0]));
@@ -537,73 +609,36 @@ mod tests {
     /// Glyph ids and positions.
     type Placed = Vec<(u32, f32, f32)>;
 
-    /// A style a test applies to a byte range.
-    enum Style {
-        Brush(Paint),
-        Underline(Option<Paint>),
-        Strikethrough(Option<Paint>),
-        Italic,
-        Bold,
+    fn test_font(id: u64) -> Font {
+        Font::new(FontId::new(id), || {})
     }
 
-    /// Lays `text` out in the generated font `file` at 20 px, with no
-    /// system fonts.
-    fn layout(file: &str, text: &str, styles: &[(Range<usize>, Style)]) -> Layout<Paint> {
-        let data = std::fs::read(
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("scenes/fonts")
-                .join(file),
-        )
-        .expect("the scene fonts are generated; run `scenes/tools/generate.py` first");
-        let mut fcx = FontContext {
-            collection: Collection::new(CollectionOptions {
-                shared: false,
-                system_fonts: false,
-            }),
-            source_cache: SourceCache::default(),
-        };
-        let registered = fcx
-            .collection
-            .register_fonts(Blob::new(Arc::new(data)), None);
-        let family = fcx
-            .collection
-            .family_name(registered[0].0)
-            .expect("the font names its family")
-            .to_owned();
-        let mut lcx = LayoutContext::new();
-        let mut builder = lcx.ranged_builder(&mut fcx, text, 1.0, false);
-        builder.push_default(StyleProperty::FontFamily(FontFamily::Single(
-            FontFamilyName::Named(Cow::Owned(family)),
-        )));
-        builder.push_default(StyleProperty::FontSize(20.0));
-        builder.push_default(StyleProperty::Brush(INK));
-        for (range, style) in styles {
-            let range = range.clone();
-            match style {
-                Style::Brush(paint) => builder.push(StyleProperty::Brush(paint.clone()), range),
-                Style::Underline(paint) => {
-                    builder.push(StyleProperty::Underline(true), range.clone());
-                    builder.push(StyleProperty::UnderlineBrush(paint.clone()), range);
-                }
-                Style::Strikethrough(paint) => {
-                    builder.push(StyleProperty::Strikethrough(true), range.clone());
-                    builder.push(StyleProperty::StrikethroughBrush(paint.clone()), range);
-                }
-                Style::Italic => builder.push(StyleProperty::FontStyle(FontStyle::Italic), range),
-                Style::Bold => builder.push(StyleProperty::FontWeight(FontWeight::BOLD), range),
-            }
+    fn glyphs(items: &[(u32, f32, f32)]) -> Arc<[Glyph]> {
+        items
+            .iter()
+            .map(|&(id, x, y)| Glyph {
+                id,
+                x,
+                y,
+                transform: None,
+            })
+            .collect()
+    }
+
+    fn run(
+        font: &Font,
+        items: &[(u32, f32, f32)],
+        paint: Paint,
+        synthesis: TextSynthesis,
+    ) -> TextRun {
+        TextRun {
+            font: font.clone(),
+            size: 20.0,
+            coords: Arc::from([]),
+            glyphs: glyphs(items),
+            synthesis,
+            paint,
         }
-        let mut layout = builder.build(text);
-        layout.break_all_lines(None);
-        layout
-    }
-
-    /// Lowers `layout`, counting font resolutions.
-    fn lower(layout: &Layout<Paint>, calls: &Cell<usize>) -> Result<TextLayout, ResourceError> {
-        TextLayout::new(layout, Paint::clone, |_| {
-            calls.set(calls.get() + 1);
-            Ok(Font::new(FontId::new(7), || {}))
-        })
     }
 
     fn fills(text: &TextLayout) -> Vec<(Rect, Paint)> {
@@ -618,29 +653,33 @@ mod tests {
 
     #[test]
     fn a_layout_lowers_to_its_runs_and_decorations_in_line_order() {
-        let text = "Hello world again";
-        let parley = layout(
-            "NotoSans.ttf",
-            text,
-            &[
-                (6..11, Style::Brush(RED)),
-                (6..11, Style::Underline(None)),
-                (12..17, Style::Strikethrough(Some(BLUE))),
-            ],
-        );
-        let line = parley.lines().next().expect("one line");
-        let baseline = f64::from(line.metrics().baseline);
-        let mut expected = Vec::new();
-        for item in line.items() {
-            let PositionedLayoutItem::GlyphRun(run) = item else {
-                continue;
-            };
-            let glyphs: Placed = run.positioned_glyphs().map(|g| (g.id, g.x, g.y)).collect();
-            expected.push((glyphs, run.style().brush.clone()));
-        }
-        let calls = Cell::new(0);
-        let lowered = lower(&parley, &calls).expect("lowers");
-        assert_eq!(calls.get(), 1, "one font, resolved once");
+        let font = test_font(7);
+        let baseline = 18.0_f32;
+        let first = [(10, 0.0, baseline), (11, 12.0, baseline)];
+        let second = [(20, 24.0, baseline), (21, 36.0, baseline)];
+        let third = [(30, 48.0, baseline), (31, 60.0, baseline)];
+
+        let mut builder = TextLayout::builder();
+        builder.line(|line| {
+            line.glyph_run(run(&font, &first, INK, TextSynthesis::default()));
+            line.glyph_run(run(&font, &second, RED, TextSynthesis::default()));
+            line.underline(TextDecoration {
+                start: 24.0,
+                end: 48.0,
+                top: baseline + 2.0,
+                thickness: 1.5,
+                paint: RED,
+            });
+            line.glyph_run(run(&font, &third, INK, TextSynthesis::default()));
+            line.strikethrough(TextDecoration {
+                start: 48.0,
+                end: 72.0,
+                top: baseline - 6.0,
+                thickness: 1.5,
+                paint: BLUE,
+            });
+        });
+        let lowered = builder.build();
 
         let commands = lowered.commands();
         assert!(
@@ -651,6 +690,12 @@ mod tests {
             matches!(commands.last(), Some(TextCommand::Fill(..))),
             "the strikethrough draws last"
         );
+
+        let expected: Vec<(Placed, Paint)> = vec![
+            (first.to_vec(), INK),
+            (second.to_vec(), RED),
+            (third.to_vec(), INK),
+        ];
         let runs: Vec<(Placed, Paint)> = commands
             .iter()
             .filter_map(|command| match command {
@@ -668,45 +713,61 @@ mod tests {
             .collect();
         assert_eq!(
             runs, expected,
-            "each parley run is one glyph run with its brush"
+            "each shaped run is one glyph run with its brush"
         );
 
         let fills = fills(&lowered);
         assert_eq!(fills.len(), 2);
         let (underline, paint) = &fills[0];
-        assert_eq!(*paint, RED, "an underline without a brush takes the text's");
+        assert_eq!(*paint, RED);
         assert!(
-            underline.y0 > baseline,
+            underline.y0 > f64::from(baseline),
             "the underline sits below the baseline"
         );
         let (strikethrough, paint) = &fills[1];
         assert_eq!(*paint, BLUE);
         assert!(
-            strikethrough.y1 < baseline && strikethrough.y0 > baseline - 20.0,
+            strikethrough.y1 < f64::from(baseline) && strikethrough.y0 > f64::from(baseline) - 20.0,
             "the strikethrough crosses the lowercase letters: {strikethrough:?}"
         );
         assert!(
             underline.x1 <= strikethrough.x0,
             "each decoration spans its own range"
         );
+
+        let (_, _, held_fonts) = lowered.into_parts();
+        assert_eq!(held_fonts.len(), 1, "one font, retained once");
+        assert_eq!(held_fonts[0].id(), FontId::new(7));
     }
 
     #[test]
     fn a_decoration_continuing_across_runs_is_one_rectangle() {
-        let text = "abcdef";
-        let merged = lower(
-            &layout(
-                "NotoSans.ttf",
-                text,
-                &[
-                    (0..3, Style::Brush(RED)),
-                    (3..6, Style::Brush(BLUE)),
-                    (0..6, Style::Underline(Some(INK))),
-                ],
-            ),
-            &Cell::new(0),
-        )
-        .expect("lowers");
+        let font = test_font(7);
+        let mut merged_builder = TextLayout::builder();
+        merged_builder.line(|line| {
+            line.glyph_run(run(&font, &[(1, 0.0, 16.0)], RED, TextSynthesis::default()));
+            line.underline(TextDecoration {
+                start: 0.0,
+                end: 18.25,
+                top: 18.0,
+                thickness: 1.5,
+                paint: INK,
+            });
+            line.glyph_run(run(
+                &font,
+                &[(2, 18.25, 16.0)],
+                BLUE,
+                TextSynthesis::default(),
+            ));
+            line.underline(TextDecoration {
+                start: 18.25,
+                end: 36.5,
+                top: 18.0,
+                thickness: 1.5,
+                paint: INK,
+            });
+        });
+        let merged = merged_builder.build();
         let runs = merged
             .commands()
             .iter()
@@ -714,24 +775,35 @@ mod tests {
             .count();
         assert_eq!(runs, 2, "the brush change splits the glyphs");
         assert_eq!(fills(&merged).len(), 1, "the shared underline does not");
+        assert_eq!(fills(&merged)[0].0, Rect::new(0.0, 18.0, 36.5, 19.5));
 
-        let split = lower(
-            &layout(
-                "NotoSans.ttf",
-                text,
-                &[
-                    (0..3, Style::Underline(Some(RED))),
-                    (3..6, Style::Underline(Some(BLUE))),
-                ],
-            ),
-            &Cell::new(0),
-        )
-        .expect("lowers");
+        let mut split_builder = TextLayout::builder();
+        split_builder.line(|line| {
+            line.glyph_run(run(&font, &[(1, 0.0, 16.0)], INK, TextSynthesis::default()));
+            line.underline(TextDecoration {
+                start: 0.0,
+                end: 18.25,
+                top: 18.0,
+                thickness: 1.5,
+                paint: RED,
+            });
+            line.glyph_run(run(
+                &font,
+                &[(2, 18.25, 16.0)],
+                INK,
+                TextSynthesis::default(),
+            ));
+            line.underline(TextDecoration {
+                start: 18.25,
+                end: 36.5,
+                top: 18.0,
+                thickness: 1.5,
+                paint: BLUE,
+            });
+        });
+        let split = split_builder.build();
         let fills = fills(&split);
         assert_eq!(fills.len(), 2, "a brush change splits the underline");
-        // parley starts each run at the f32 sum of the previous run's
-        // offset and advance, the same sum that ends the first stripe, and
-        // both widen to f64 exactly.
         assert_eq!(
             fills[0].0.x1.to_bits(),
             fills[1].0.x0.to_bits(),
@@ -741,11 +813,20 @@ mod tests {
 
     #[test]
     fn a_synthetic_oblique_leans_each_glyph_about_its_origin() {
-        let lowered = lower(
-            &layout("NotoSans.ttf", "lean", &[(0..4, Style::Italic)]),
-            &Cell::new(0),
-        )
-        .expect("lowers");
+        let font = test_font(7);
+        let mut builder = TextLayout::builder();
+        builder.line(|line| {
+            line.glyph_run(run(
+                &font,
+                &[(1, 0.0, 16.0), (2, 10.0, 16.0)],
+                INK,
+                TextSynthesis {
+                    skew: Some(14.0),
+                    embolden: false,
+                },
+            ));
+        });
+        let lowered = builder.build();
         let Some(TextCommand::Glyphs(run, _)) = lowered.commands().first() else {
             panic!("one glyph run");
         };
@@ -758,27 +839,36 @@ mod tests {
     #[test]
     fn a_synthetic_bold_fills_then_strokes_and_isolates_a_translucent_brush() {
         const GLASS: Paint = Paint::Solid(WorkingColor::new([0.0, 0.0, 1.0, 0.5]));
-        let styles = [(0..10, Style::Bold), (5..10, Style::Brush(GLASS))];
+        let font = test_font(7);
 
-        // A weight axis carries the bold itself.
-        let axis = lower(
-            &layout("NotoSans.ttf", "bold glass", &styles),
-            &Cell::new(0),
-        )
-        .expect("lowers");
+        let mut unemboldened_builder = TextLayout::builder();
+        unemboldened_builder.line(|line| {
+            line.glyph_run(run(&font, &[(1, 0.0, 16.0)], INK, TextSynthesis::default()));
+            line.glyph_run(run(
+                &font,
+                &[(2, 12.0, 16.0)],
+                GLASS,
+                TextSynthesis::default(),
+            ));
+        });
+        let axis = unemboldened_builder.build();
         assert!(
             axis.commands()
                 .iter()
                 .all(|command| matches!(command, TextCommand::Glyphs(..))),
-            "a variable font is not emboldened"
+            "a non-emboldened run lowers to filled glyphs"
         );
 
-        // A single regular face has nothing heavier, so fontique emboldens.
-        let lowered = lower(
-            &layout("CherenkovStaticSans.ttf", "bold glass", &styles),
-            &Cell::new(0),
-        )
-        .expect("lowers");
+        let mut emboldened_builder = TextLayout::builder();
+        let embolden = TextSynthesis {
+            skew: None,
+            embolden: true,
+        };
+        emboldened_builder.line(|line| {
+            line.glyph_run(run(&font, &[(1, 0.0, 16.0)], INK, embolden));
+            line.glyph_run(run(&font, &[(2, 12.0, 16.0)], GLASS, embolden));
+        });
+        let lowered = emboldened_builder.build();
         let [
             TextCommand::Bold(ink, stroke, ink_paint),
             TextCommand::Bold(glass, _, glass_paint),
@@ -821,15 +911,24 @@ mod tests {
 
     #[test]
     fn text_records_its_primitives_at_the_origin() {
-        let lowered = lower(
-            &layout(
-                "NotoSans.ttf",
-                "Shift me",
-                &[(0..5, Style::Underline(None))],
-            ),
-            &Cell::new(0),
-        )
-        .expect("lowers");
+        let font = test_font(7);
+        let mut builder = TextLayout::builder();
+        builder.line(|line| {
+            line.glyph_run(run(
+                &font,
+                &[(1, 3.25, 16.5), (2, 14.75, 16.5)],
+                INK,
+                TextSynthesis::default(),
+            ));
+            line.underline(TextDecoration {
+                start: 3.25,
+                end: 25.0,
+                top: 18.5,
+                thickness: 1.25,
+                paint: INK,
+            });
+        });
+        let lowered = builder.build();
         let origin = Point::new(12.5, 40.25);
         let picture = Picture::record(|c| draw_text(c, &lowered, origin));
         let recorded = picture.display_list().commands();
@@ -840,10 +939,6 @@ mod tests {
                     assert_eq!(paint, expected);
                     for (glyph, source) in run.glyphs.iter().zip(source.glyphs.iter()) {
                         assert_eq!(glyph.id, source.id);
-                        // `place_run` adds the origin in f64 and rounds once to
-                        // f32. A layout offset of a few hundred pixels plus 12.5
-                        // or 40.25 is exact in f64, so that one rounding is the
-                        // correctly rounded f32 sum computed here.
                         assert_eq!(glyph.x.to_bits(), (source.x + 12.5).to_bits());
                         assert_eq!(glyph.y.to_bits(), (source.y + 40.25).to_bits());
                     }
@@ -863,14 +958,22 @@ mod tests {
         }
     }
 
-    /// Registers a layout of `text` whose unstyled runs draw in `INK`,
-    /// returning its data.
-    fn registered(text: &str, styles: &[(Range<usize>, Style)]) -> super::TextLayoutData {
-        let (commands, default, fonts) =
-            lower(&layout("NotoSans.ttf", text, styles), &Cell::new(0))
-                .expect("lowers")
-                .with_default_paint(INK)
-                .into_parts();
+    fn registered(paints: &[Paint]) -> super::TextLayoutData {
+        let font = test_font(7);
+        let mut builder = TextLayout::builder();
+        builder.line(|line| {
+            for (index, paint) in paints.iter().enumerate() {
+                #[expect(clippy::cast_precision_loss, reason = "test indices are tiny integers")]
+                let x = index as f32 * 10.0;
+                line.glyph_run(run(
+                    &font,
+                    &[(u32::try_from(index + 1).expect("small"), x, 16.0)],
+                    paint.clone(),
+                    TextSynthesis::default(),
+                ));
+            }
+        });
+        let (commands, default, fonts) = builder.build().with_default_paint(INK).into_parts();
         super::TextLayoutData::new(commands, default, &fonts)
     }
 
@@ -890,7 +993,7 @@ mod tests {
     fn a_registered_layout_expands_to_its_runs_and_a_paint_replaces_the_default() {
         let id = TextLayoutId::new(3);
         let mut layouts = TextLayouts::default();
-        layouts.add(id, registered("Red Blue", &[(4..8, Style::Brush(BLUE))]));
+        layouts.add(id, registered(&[INK, BLUE]));
 
         let plain = layouts.expand(id, None);
         assert_eq!(run_paints(&plain), [INK, BLUE]);
@@ -907,7 +1010,7 @@ mod tests {
     fn a_layout_keeps_its_fonts_sampled_while_content_names_it() {
         let id = TextLayoutId::new(1);
         let mut layouts = TextLayouts::default();
-        layouts.add(id, registered("Font", &[]));
+        layouts.add(id, registered(&[INK]));
         let font = ResourceId::Font(FontId::new(7));
 
         let naming = Picture::record(|c| c.text(id, Fixed(Affine::IDENTITY)));
@@ -916,6 +1019,20 @@ mod tests {
         assert!(layouts.samples(naming.display_list(), ResourceId::TextLayout(id)));
         assert!(!layouts.samples(unrelated.display_list(), font));
         assert!(!layouts.samples(Picture::record(|_| {}).display_list(), font));
+    }
+
+    #[test]
+    fn try_line_propagates_errors_without_committing_partial_line() {
+        let font = test_font(7);
+        let mut builder = TextLayout::builder();
+        let err = builder
+            .try_line(|line| {
+                line.glyph_run(run(&font, &[(1, 0.0, 16.0)], INK, TextSynthesis::default()));
+                Err::<(), &str>("font lookup failed")
+            })
+            .unwrap_err();
+        assert_eq!(err, "font lookup failed");
+        assert!(builder.build().commands().is_empty());
     }
 
     #[test]

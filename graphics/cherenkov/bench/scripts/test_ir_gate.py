@@ -80,6 +80,21 @@ CPU_RUN = {
 }
 
 
+GPU_ALLOC_REHASH_CHUNKS = (
+    '_RINvMs6_NtCs1_9hashbrown3rawINtB6_8RawTableTINtNtNtCsi1_4core3num7nonzero7NonZeroy'
+    'ENtNtNtCs2_13gpu_allocator9allocator19free_list_allocator11MemoryChunkEE14reserve_rehash'
+    'NCINvNtB8_3map11make_hasherBQ_B1C_NtNtB8_6hasher18DefaultHashBuilderE0EB1I_'
+)
+GPU_ALLOC_REHASH_FREE = (
+    '_RINvMs6_NtCs1_9hashbrown3rawINtB6_8RawTableTINtNtNtCsi1_4core3num7nonzero7NonZeroyEuEE'
+    '14reserve_rehashNCINvNtB8_3map11make_hasherBQ_uNtNtB8_6hasher18DefaultHashBuilderE0ECs2_13gpu_allocator'
+)
+ENGINE_REHASH = (
+    '_RINvMs6_NtCs1_9hashbrown3rawINtB6_8RawTableTNtNtCs3_16cherenkov_record3ops9SurfaceIduEE'
+    '14reserve_rehashNCINvNtB8_3map11make_hasherBQ_uNtCs4_10rustc_hash13FxBuildHasherE0ECs5_13cherenkov_gpu'
+)
+
+
 class Host(unittest.TestCase):
     def write_icd(self, directory, name, library='libvulkan_lvp.so'):
         path = directory / name
@@ -218,9 +233,9 @@ class Sampling(unittest.TestCase):
         with self.assertRaises(AssertionError):
             ir_gate.call_samples(DATA, 'run', ROOT, after=[1, 5],
                                  count=1, allow_inflight=False)
-        self.assertTrue(ir_gate.sampled({'lower': [2], 'encode': [3], 'run_transaction': [1]},
+        self.assertTrue(ir_gate.sampled({'lower': [2], 'commit': [3], 'encode': [4], 'run_transaction': [1]},
                                         ir_gate.EVERY_FRAME, 'fresh', returns=1))
-        self.assertFalse(ir_gate.sampled({'lower': [], 'encode': [], 'run_transaction': [1]},
+        self.assertFalse(ir_gate.sampled({'lower': [], 'commit': [], 'encode': [], 'run_transaction': [1]},
                                          ir_gate.EVERY_FRAME, 'fresh', returns=1))
 
     def test_call_nested_in_a_subtracted_call_counts_once(self):
@@ -239,12 +254,12 @@ class Sampling(unittest.TestCase):
 
     def test_profile_stops_on_its_declared_roots(self):
         every, once = ir_gate.EVERY_FRAME, ir_gate.RECORDED_ONCE
-        self.assertTrue(ir_gate.sampled({'lower': [2] * 4, 'encode': [1] * 4, 'run_transaction': []}, once, 's'))
-        self.assertFalse(ir_gate.sampled({'lower': [2] * 3, 'encode': [1] * 8, 'run_transaction': []}, once, 's'))
+        self.assertTrue(ir_gate.sampled({'lower': [2] * 4, 'commit': [3] * 4, 'encode': [1] * 4, 'run_transaction': []}, once, 's'))
+        self.assertFalse(ir_gate.sampled({'lower': [2] * 3, 'commit': [3] * 4, 'encode': [1] * 8, 'run_transaction': []}, once, 's'))
         with self.assertRaisesRegex(RuntimeError, 'declare'):
-            ir_gate.sampled({'lower': [2], 'encode': [1], 'run_transaction': [3]}, once, 's')
+            ir_gate.sampled({'lower': [2], 'commit': [3], 'encode': [1], 'run_transaction': [3]}, once, 's')
         with self.assertRaisesRegex(RuntimeError, 'does not run every frame'):
-            ir_gate.sampled({'lower': [2] * 9, 'encode': [1] * 9, 'run_transaction': []}, every, 's')
+            ir_gate.sampled({'lower': [2] * 9, 'commit': [3] * 9, 'encode': [1] * 9, 'run_transaction': []}, every, 's')
 
     def test_options_name_each_function_once(self):
         options = ir_gate.function_options(['_RNvCs1_5bench4root', '_RNvCs1_5bench6nested'])
@@ -298,7 +313,8 @@ class Sampling(unittest.TestCase):
         functions = [ALLOC, '_RNvCs1_7___rustc19___rust_alloc_zeroed', '_RNvCs1_7___rustc14___rust_realloc',
                      '_RNvCs1_7___rustc14___rust_dealloc', '_RNvCs1_7___rustc11___rdl_alloc', 'malloc', 'realloc',
                      'free', 'posix_memalign', 'memcpy', '__memcpy_avx_unaligned_erms', '__memset_avx2_unaligned_erms',
-                     'bcmp', '__memcmp_evex_movbe', LATCH, WAIT, f'{FUTEX}14lock_contended', f'{FUTEX}4wake',
+                     'bcmp', '__memcmp_evex_movbe', GPU_ALLOC_REHASH_CHUNKS, GPU_ALLOC_REHASH_FREE,
+                     LATCH, WAIT, f'{FUTEX}14lock_contended', f'{FUTEX}4wake',
                      '_RNvMs4_NtCs1_10rayon_core8registryNtB5_8Registry6inject',
                      '_RNvMNtCs1_10rayon_core5sleepNtB2_5Sleep16wake_any_threads',
                      '_RNvMs0_NtCs1_17crossbeam_channel5wakerNtB5_9SyncWaker6notify',
@@ -331,12 +347,40 @@ class Sampling(unittest.TestCase):
                  '_RNvCs1_7___rustc11___rdl_alloc': ('alloc', None),
                  'free': ('alloc', 'deallocs'), 'posix_memalign': ('alloc', 'allocs'),
                  '__memcpy_avx_unaligned_erms': ('mem', None), 'bcmp': ('mem', None),
+                 GPU_ALLOC_REHASH_CHUNKS: ('alloc', None),
+                 GPU_ALLOC_REHASH_FREE: ('alloc', None),
+                 ENGINE_REHASH: None,
                  'freelist': None, '_RNvCs1_5alloc10deallocate': None}
         for name, share in cases.items():
             self.assertEqual(ir_gate.subtracted(name), share, name)
         options = ir_gate.function_options([])
         self.assertIn(f'--separate-callers{ir_gate.CALLERS}=*___rust_dealloc', options)
         self.assertIn(f'--separate-callers{ir_gate.CALLERS}=__memset_*', options)
+        self.assertIn(f'--separate-callers{ir_gate.CALLERS}={ir_gate.HASHBROWN_REHASH}', options)
+
+    def test_gpu_allocator_reserve_rehash_is_subtracted_while_engine_rehash_remains_gated(self):
+        commit = '_RNvCs1_13cherenkov_gpu14commit_rasters'
+        caller = '_RNvCs1_5batch10lower_batch'
+        command = ir_gate.function_options([commit])
+        with tempfile.TemporaryDirectory() as directory:
+            root = pathlib.Path(directory)
+            write_dump(root, 1, ('after', commit), [
+                (caller, commit, 1, 5000),
+                (commit, chain(GPU_ALLOC_REHASH_CHUNKS, commit), 1, 2600),
+                (GPU_ALLOC_REHASH_CHUNKS, chain('malloc', GPU_ALLOC_REHASH_CHUNKS, commit), 1, 340),
+                (GPU_ALLOC_REHASH_CHUNKS, chain('free', GPU_ALLOC_REHASH_CHUNKS, commit), 1, 180),
+                (GPU_ALLOC_REHASH_CHUNKS, chain('__memset_avx2_unaligned_erms', GPU_ALLOC_REHASH_CHUNKS, commit), 1, 26),
+                (commit, chain(ENGINE_REHASH, commit), 1, 1000),
+                (ENGINE_REHASH, chain('malloc', ENGINE_REHASH, commit), 1, 300),
+                (ENGINE_REHASH, chain('free', ENGINE_REHASH, commit), 1, 150),
+                (ENGINE_REHASH, chain('memcpy', ENGINE_REHASH, commit), 1, 40),
+            ])
+            ir_gate.check_separated(command, root, 'cpu')
+            [sample] = ir_gate.call_samples(root, 'cpu', commit, [1], count=1, allow_inflight=False)
+            self.assertEqual(sample['alloc_ir'], 2600 + 300 + 150)
+            self.assertEqual((sample['allocs'], sample['reallocs'], sample['deallocs']), (1, 0, 1))
+            self.assertEqual((sample['mem_ir'], sample['mem_calls']), (40, 1))
+            self.assertEqual(sample['rust_ir'], 5000 - (2600 + 300 + 150 + 40))
 
 
 class Comparison(unittest.TestCase):
@@ -358,14 +402,51 @@ class Comparison(unittest.TestCase):
 class Roots(unittest.TestCase):
     def test_gpu_roots_exclude_picture_adapter_instantiations(self):
         lower = '_RNvCs1_13cherenkov_gpu13lower_content'
+        commit = '_RNvCs1_13cherenkov_gpu14commit_rasters'
         adapter = '_RNvXs7_NtCs1_15cherenkov_bench12cherenkov_adINtB5_7AdapterKb{}_ENtB7_6Engine6encodeB7_'
         transaction = '_RINvCs1_16cherenkov_record15run_transactionNC' + adapter
-        symbols = [lower, adapter.format(0), adapter.format(1),
+        symbols = [lower, commit, adapter.format(0), adapter.format(1),
                    transaction.format(0), transaction.format(1)]
         self.assertEqual(ir_gate.gpu_roots(symbols, 't'), {
-            'lower': lower, 'encode': adapter.format(0),
+            'lower': lower, 'commit': commit, 'encode': adapter.format(0),
             'run_transaction': transaction.format(0),
         })
+
+    def test_commit_rasters_is_distinct_from_lower_and_excludes_shares(self):
+        lower = '_RNvCs1_13cherenkov_gpu13lower_content'
+        commit = '_RNvCs1_13cherenkov_gpu14commit_rasters'
+        encode = '_RNvXs7_NtCs1_15cherenkov_bench12cherenkov_adNtB5_9CherenkovNtB7_6Engine6encode'
+        latch = '_RNvXs4_NtCs1_10rayon_core5latchNtB5_9LockLatchNtB5_5Latch3set'
+        caller = '_RNvCs1_5batch10lower_batch'
+        options = ir_gate.function_options([lower, commit, encode], ir_gate.SYNC)
+        ir_gate.check_roots(options, {lower: '--dump-after', commit: '--dump-after', encode: '--dump-after'}, 'gpu')
+        with tempfile.TemporaryDirectory() as root:
+            directory = pathlib.Path(root)
+            write_dump(directory, 1, ('after', encode), [])
+            # Frame 1: lower then sequential commit under lower_batch; commit counts once.
+            write_dump(directory, 2, ('after', lower), [
+                (caller, lower, 1, 200),
+                (lower, chain(ALLOC, lower), 1, 15),
+                (lower, chain(latch, lower), 1, 20),
+            ])
+            write_dump(directory, 3, ('after', commit), [
+                (caller, commit, 1, 120),
+                (commit, chain(ALLOC, commit), 1, 10),
+                (commit, chain('memcpy', commit), 1, 8),
+                (commit, chain(latch, commit), 1, 12),
+            ])
+            write_dump(directory, 4, ('after', encode), [
+                (caller, encode, 1, 400),
+            ])
+            write_dump(directory, 5, ('after', lower), [(caller, lower, 1, 200)])
+            write_dump(directory, 6, ('after', commit), [(caller, commit, 1, 120)])
+            write_dump(directory, 7, ('after', encode), [(caller, encode, 1, 400)])
+            [lower_s] = ir_gate.call_samples(directory, 'cpu', lower, [2, 5], count=1, allow_inflight=False, sync=ir_gate.SYNC)
+            [commit_s] = ir_gate.call_samples(directory, 'cpu', commit, [3, 6], count=1, allow_inflight=False, sync=ir_gate.SYNC)
+            self.assertEqual((lower_s['ir'], lower_s['alloc_ir'], lower_s['sync_ir'], lower_s['rust_ir']), (200, 15, 20, 165))
+            self.assertEqual((commit_s['ir'], commit_s['alloc_ir'], commit_s['mem_ir'], commit_s['sync_ir'], commit_s['rust_ir']),
+                             (120, 10, 8, 12, 90))
+            self.assertEqual((commit_s['allocs'], commit_s['mem_calls'], commit_s['sync_calls']), (1, 1, 1))
 
 
     def test_run_transaction_is_the_instantiation_encode_opens(self):
@@ -376,6 +457,13 @@ class Roots(unittest.TestCase):
             self.assertEqual(ir_gate.one_symbol(symbols, suffix, parts, 't', 'run_transaction'), encode)
         with self.assertRaisesRegex(RuntimeError, 'expected one run_transaction symbol'):
             ir_gate.one_symbol([prepare], suffix, parts, 't', 'run_transaction')
+
+    def test_one_symbol_ignores_nc_inside_crate_hash(self):
+        encode = '_RINvMs1_NtCs1NCa_16cherenkov_record7surfaceINtB6_6SharedNtCsNC9_13cherenkov_gpu3GpuE15run_transactionNCNvXs7_NtCs2NCb_15cherenkov_bench12cherenkov_adNtB1Y_9CherenkovNtB20_6Engine6encodes_0EB20_'
+        suffix, parts = ir_gate.ROOTS['run_transaction']
+        self.assertEqual(ir_gate.one_symbol([encode], suffix, parts, 't', 'run_transaction'), encode)
+        adapter = '_RNvXs7_NtCsNC0_15cherenkov_bench12cherenkov_adINtB5_7AdapterKb0_ENtB7_6Engine6encodeB7_'
+        self.assertEqual(ir_gate.one_symbol([adapter], *ir_gate.ROOTS['encode'], 't', 'encode'), adapter)
 
 
 class CpuFrames(unittest.TestCase):

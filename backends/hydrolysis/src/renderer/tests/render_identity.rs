@@ -27,7 +27,7 @@ use waterui_layout::container::LazyContainer;
 use waterui_layout::stack::vstack;
 use waterui_layout::stack::zstack;
 
-use nami::collection::StateList;
+use nami::collection::BindingList;
 
 use super::{MinimalTestTheme, test_environment};
 use crate::HeadlessRuntime;
@@ -68,7 +68,7 @@ fn runtime(build: impl Fn() -> AnyView + 'static) -> HeadlessRuntime {
 /// `NodeCell` across the animated frames.
 #[test]
 fn scalar_update_preserves_node_cells() {
-    let value = Binding::new(1.0_f32);
+    let value = Binding::f32(1.0);
     let mut runtime = {
         let value = value.clone();
         runtime(move || {
@@ -164,7 +164,7 @@ fn collection_reconcile_replaces_only_the_touched_mounts() {
         }
     }
 
-    let overlay = |list: &StateList<Shade>| {
+    let overlay = |list: &BindingList<Shade>| {
         let list = list.clone();
         AnyView::new(zstack((
             ().size(360.0, 600.0),
@@ -179,7 +179,7 @@ fn collection_reconcile_replaces_only_the_touched_mounts() {
 
     // Removal: only the dropped item's cells leave; every survivor keeps its
     // node.
-    let mut list: StateList<Shade> = StateList::from(vec![
+    let mut list: BindingList<Shade> = BindingList::from(vec![
         Shade { id: 0, level: 0 },
         Shade { id: 1, level: 1 },
         Shade { id: 2, level: 2 },

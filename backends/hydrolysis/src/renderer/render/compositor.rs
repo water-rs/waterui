@@ -114,15 +114,62 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         ) -> Result<(), FrameError> {
             let headroom = SurfaceProvider::display_headroom(surface);
             let output_color = SurfaceProvider::output_color(surface);
-            engine_await!(self.render_generation_to_texture_with(
-                surface.generation(),
-                texture,
-                surface.format(),
-                surface.size(),
-                base_color,
-                headroom,
-                output_color,
-            ))
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let (wake_tx, wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+                let previous_handle = self.core.host_redraw_handle.clone();
+                let forwarded = previous_handle.clone();
+                self.core.host_redraw_handle =
+                    Some(crate::renderer::HostRedraw::new(move || {
+                        let _ = wake_tx.try_send(());
+                        if let Some(handle) = &forwarded {
+                            handle.request_redraw();
+                        }
+                    }));
+                let deadline = crate::time::Instant::now() + std::time::Duration::from_secs(30);
+                let result = loop {
+                    while wake_rx.try_recv().is_ok() {}
+                    match self.render_generation_to_texture_with(
+                        surface.generation(),
+                        texture,
+                        surface.format(),
+                        surface.size(),
+                        base_color,
+                        headroom,
+                        output_color,
+                    ) {
+                        Ok(()) if self.frame_pending_filter_count == 0 => break Ok(()),
+                        Ok(()) => {
+                            let remaining =
+                                deadline.saturating_duration_since(crate::time::Instant::now());
+                            if remaining.is_zero() {
+                                break Err(FrameError::Render(cherenkov::RenderError::Render(
+                                    format!(
+                                        "offscreen render timed out waiting for {} pending filter(s)",
+                                        self.frame_pending_filter_count
+                                    ),
+                                )));
+                            }
+                            let _ = wake_rx.recv_timeout(remaining);
+                        }
+                        Err(error) => break Err(error),
+                    }
+                };
+                self.core.host_redraw_handle = previous_handle;
+                result
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                engine_await!(self.render_generation_to_texture_with(
+                    surface.generation(),
+                    texture,
+                    surface.format(),
+                    surface.size(),
+                    base_color,
+                    headroom,
+                    output_color,
+                ))
+            }
         }
     }
 
@@ -291,6 +338,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         self.applied_filter_metrics.reset();
         let rendered = crate::engine::engine_await!(window.surface.render(self.frame_time()));
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
         self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);
         self.cherenkov_window = Some(window);
@@ -454,6 +502,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
     ) -> Result<(), FrameError> {
         let next = window.surface.completed(result)?;
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         #[cfg(feature = "frame-profile")]
         {
             let device = &context.shared_device.device;
@@ -480,6 +529,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         self.applied_filter_metrics.reset();
         let rendered = render(&mut window.surface);
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         #[cfg(feature = "frame-profile")]
         {
             let queue = &target.shared_device.queue;
@@ -513,6 +563,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         &mut self,
         target: &FrameRenderTarget<'_>,
         root: &web_sys::HtmlElement,
+        primary_canvas: Option<web_sys::HtmlCanvasElement>,
         color_space: Option<waterui_backend_core::window::WindowColorSpace>,
         window_slot: &mut Option<
             CherenkovWindow<crate::engine::DomCherenkovSurface, crate::text::ParleyEngine>,
@@ -530,6 +581,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
             let surface = crate::engine::DomCherenkovSurface::new(
                 Rc::clone(&target.engine.engine),
                 root.clone(),
+                primary_canvas,
                 (target.width, target.height),
                 color_space,
                 self.host_wake(),
@@ -552,6 +604,7 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         self.applied_filter_metrics.reset();
         let rendered = window.surface.render(self.frame_time()).await;
         self.take_applied_filter_metrics();
+        self.frame_pending_filter_count = window.surface.core().filters_pending();
         self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
         self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);
         *window_slot = Some(window);
@@ -793,6 +846,8 @@ impl HydrolysisRenderer<crate::text::ParleyEngine> {
         // The raster applies each filter inside its bands: the frame reports
         // the filters it ran, with no encode leg of its own to time.
         self.frame_applied_filter_count = state.engine.stats().filters_applied;
+        self.frame_pending_filter_count =
+            crate::engine::EngineSurface::core(&window.surface).filters_pending();
         self.frame_applied_filter_effect = std::time::Duration::ZERO;
         self.engine_tracks = crate::engine::EngineSurface::running_tracks(&window.surface);
         self.engine_rate_vote = EngineSurface::rate_vote(&window.surface);

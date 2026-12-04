@@ -34,7 +34,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use cherenkov_gpu::interop::{ExternalFrame, SharedDevice};
 use nami::{Computed, Signal};
 use waterui_core::layout::{ProposalSize, Size, StretchAxis, ViewDimensions};
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_frame_rate::FrameRate;
 
 use super::SourceRateUpdate;
@@ -460,7 +460,21 @@ impl ExternalFrameView {
         self.hooks.ime_caret()
     }
 
-    /// Runs the per-frame UI hook, if any.
+    /// Reports whether the host can currently present this view.
+    ///
+    /// While hidden, [`frame`](Self::frame) does not invoke the view's
+    /// `on_frame` hook.
+    pub fn set_visible(&self, visible: bool) {
+        self.hooks.set_visible(visible);
+    }
+
+    /// Whether the host last reported this view visible.
+    #[must_use]
+    pub const fn is_visible(&self) -> bool {
+        self.hooks.is_visible()
+    }
+
+    /// Runs the per-frame UI hook, if any, while the view is visible.
     pub fn frame(&self) {
         self.hooks.frame();
     }
@@ -468,7 +482,7 @@ impl ExternalFrameView {
     /// The accessible name the frames offer. An app's own `.a11y_label(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_label(mut self, label: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_label(mut self, label: impl IntoSignal<Option<Str>>) -> Self {
         self.label = label.into_computed();
         self
     }
@@ -476,7 +490,7 @@ impl ExternalFrameView {
     /// The accessible value the frames offer. An app's own `.a11y_value(…)`
     /// overrides it.
     #[must_use]
-    pub fn offered_value(mut self, value: impl IntoComputed<Option<Str>>) -> Self {
+    pub fn offered_value(mut self, value: impl IntoSignal<Option<Str>>) -> Self {
         self.value = value.into_computed();
         self
     }

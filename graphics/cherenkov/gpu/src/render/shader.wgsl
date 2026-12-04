@@ -58,15 +58,13 @@ fn erf_tail(t: f32) -> f32 {
 
 // non-effect
 fn erf(x: f32) -> f32 {
-    let s = sign(x);
     let a = abs(x);
+    if a >= 4.0 {
+        return sign(x);
+    }
     let t = 1.0 / (1.0 + 0.3275911 * a);
     let y = 1.0 - erf_tail(t) * exp(-a * a);
-    return s * y;
-}
-
-fn gaussian(x: f32, sigma: f32) -> f32 {
-    return exp(-(x * x) / (2.0 * sigma * sigma)) / (2.5066282746 * sigma);
+    return sign(x) * y;
 }
 
 // Horizontal inset of a circular corner of radius `r` at distance `dy` past
@@ -79,33 +77,70 @@ fn corner_inset(r: f32, dy: f32) -> f32 {
     return r - sqrt(max(r * r - dd * dd, 0.0));
 }
 
-// One corner-band row of the shadow integrand: the analytic x integral of
-// row `y` (sides inset by the corners of radii `rl`, `rr`) times the
-// Gaussian weight of its distance to `p.y`.
-fn corner_row(s: Shape, p: vec2<f32>, sigma: f32, k: f32, rl: f32, rr: f32, y: f32) -> f32 {
+// Unscaled corner-band row of the shadow integrand: `(erf_r - erf_l) * exp(-dk^2)`.
+// The band-constant factor `0.5 / (sqrt(2*pi) * sigma) * hw = 0.2820947918 * k * hw`
+// is applied once after summing the Gauss–Legendre pairs.
+fn corner_row(
+    s: Shape,
+    p: vec2<f32>,
+    k: f32,
+    rl: f32,
+    rr: f32,
+    far_left: bool,
+    far_right: bool,
+    y: f32,
+) -> f32 {
     let ay = abs(y);
-    let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
-    let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
-    if xr <= xl {
-        return 0.0;
+    var erf_l: f32;
+    var erf_r: f32;
+    if far_left && far_right {
+        erf_l = -1.0;
+        erf_r = 1.0;
+    } else if far_left {
+        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        erf_l = -1.0;
+        erf_r = erf((xr - p.x) * k);
+    } else if far_right {
+        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
+        erf_l = erf((xl - p.x) * k);
+        erf_r = 1.0;
+    } else {
+        let xl = -s.half.x + corner_inset(rl, ay - (s.half.y - rl));
+        let xr = s.half.x - corner_inset(rr, ay - (s.half.y - rr));
+        if xr <= xl {
+            return 0.0;
+        }
+        erf_l = erf((xl - p.x) * k);
+        erf_r = erf((xr - p.x) * k);
     }
-    let row = 0.5 * (erf((xr - p.x) * k) - erf((xl - p.x) * k));
-    return row * gaussian(y - p.y, sigma);
+    let dk = (y - p.y) * k;
+    return (erf_r - erf_l) * exp(-(dk * dk));
 }
 
-// The symmetric pair of Gauss–Legendre nodes `mid ± hw * x` with weight `w`.
+// The symmetric pair of Gauss–Legendre nodes `mid ± hw * x` with weight `w`
+// (without the band-constant `0.2820947918 * k * hw` factor).
 fn corner_pair(
-    s: Shape, p: vec2<f32>, sigma: f32, k: f32, rl: f32, rr: f32,
-    mid: f32, hw: f32, x: f32, w: f32,
+    s: Shape,
+    p: vec2<f32>,
+    k: f32,
+    rl: f32,
+    rr: f32,
+    far_left: bool,
+    far_right: bool,
+    mid: f32,
+    hw: f32,
+    x: f32,
+    w: f32,
 ) -> f32 {
-    return (corner_row(s, p, sigma, k, rl, rr, mid - hw * x)
-        + corner_row(s, p, sigma, k, rl, rr, mid + hw * x)) * w * hw;
+    return (corner_row(s, p, k, rl, rr, far_left, far_right, mid - hw * x)
+        + corner_row(s, p, k, rl, rr, far_left, far_right, mid + hw * x)) * w;
 }
 
 // Indicator of the rounded box `s` (circular corners), convolved with an
 // isotropic Gaussian of standard deviation `sigma`, evaluated at `p`. The x
 // integral of each row is analytic (erf); the y integral over the corner
-// bands within ±3σ is an 8-point Gauss–Legendre rule.
+// bands within ±3σ uses an adaptive 4-, 6- or 8-point Gauss–Legendre rule
+// sized to the band half-width in units of `sigma`.
 fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
     let k = 1.0 / (sigma * 1.4142135624);
     // Rows within ±3σ of p that intersect the box.
@@ -126,7 +161,7 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         let row = 0.5 * (erf((s.half.x - p.x) * k) - erf((-s.half.x - p.x) * k));
         acc += row * 0.5 * (erf((yb - p.y) * k) - erf((ya - p.y) * k));
     }
-    // Corner bands: Gauss–Legendre over the rows still inside ±3σ.
+    // Corner bands: adaptive Gauss–Legendre over the rows still inside ±3σ.
     for (var side = 0; side < 2; side++) {
         let top = side == 0;
         let a = max(select(band, lo, top), lo);
@@ -136,12 +171,27 @@ fn shadow(s: Shape, p: vec2<f32>, sigma: f32) -> f32 {
         }
         let rl = select(s.radii.w, s.radii.x, top);
         let rr = select(s.radii.z, s.radii.y, top);
+        let valid_radii = rl + rr <= 2.0 * s.half.x;
+        let far_left = valid_radii && (-s.half.x + rl - p.x) * k <= -4.0;
+        let far_right = valid_radii && (s.half.x - rr - p.x) * k >= 4.0;
         let mid = 0.5 * (a + b);
         let hw = 0.5 * (b - a);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.1834346425, 0.3626837834);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.5255324099, 0.3137066459);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.7966664774, 0.2223810345);
-        acc += corner_pair(s, p, sigma, k, rl, rr, mid, hw, 0.9602898565, 0.1012285363);
+        var sum = 0.0;
+        if hw <= sigma {
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.3399810436, 0.6521451549);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.8611363116, 0.3478548451);
+        } else if hw <= 2.0 * sigma {
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.2386191861, 0.4679139346);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.6612093865, 0.3607615730);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9324695142, 0.1713244924);
+        } else {
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.1834346425, 0.3626837834);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.5255324099, 0.3137066459);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.7966664774, 0.2223810345);
+            sum += corner_pair(s, p, k, rl, rr, far_left, far_right, mid, hw, 0.9602898565, 0.1012285363);
+        }
+        // `0.5 / (sqrt(2*pi) * sigma) * hw = (0.5 / sqrt(pi)) * k * hw`.
+        acc += sum * (0.2820947918 * k * hw);
     }
     return clamp(acc, 0.0, 1.0);
 }

@@ -12,9 +12,6 @@ use cherenkov_oracle::F32Image;
 use cherenkov_oracle::metrics::assert_images_match;
 use nami::Binding;
 
-#[path = "support/visual.rs"]
-mod visual;
-
 const COLR_FONT_PATH: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/../scenes/corpus/text-colr/resources/",
@@ -57,7 +54,7 @@ fn surface_with(
     let surface = engine
         .surface(Offscreen::new((96, 72), OffscreenFormat::LinearF16), || {})
         .expect("surface");
-    let value = Binding::new(run);
+    let value = Binding::container(run);
     let content = surface.record(|c| {
         c.glyphs(value.clone(), WorkingColor::WHITE);
     });
@@ -68,7 +65,7 @@ fn surface_with(
 }
 
 fn pixels(surface: &cherenkov::Surface<Gpu>) -> F32Image {
-    visual::image(&surface.readback().expect("pixels"))
+    F32Image::from(surface.readback().expect("pixels"))
 }
 
 #[test]

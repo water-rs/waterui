@@ -593,6 +593,8 @@ mod tests {
             video: waterui_backend_core::video::video::NativeVideoConfig,
             #[cfg(waterui_feature = "video")]
             video_player: waterui_backend_core::video::video::NativeVideoPlayerConfig,
+            #[cfg(waterui_feature = "camera")]
+            camera_preview: waterui_backend_core::media::camera::CameraPreviewConfig,
             #[cfg(waterui_feature = "webview")]
             web_view: waterui_backend_core::webview::WebViewOpen,
             #[cfg(waterui_feature = "map")]
@@ -632,6 +634,8 @@ mod tests {
             #[cfg(waterui_feature = "menu")]
             menu<C>: waterui_controls::menu::ResolvedMenu<C>,
             scroll<C>: waterui_layout::scroll::ScrollView<C>,
+            pager<C>: waterui_layout::pager::PagerConfig<C>,
+            resizable_split<C>: waterui_layout::resizable_split::ResizableSplitConfig<C>,
             fixed_container<C>: waterui_layout::container::FixedContainer<alloc::vec::Vec<C>>,
             dynamic<C>: waterui_core::Dynamic<C>,
             lazy_container<C>: waterui_layout::container::LazyContainer<C>,
@@ -806,7 +810,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn declared_semantics_are_reachable_through_waterui_testing() {
-        use nami::{binding, signal::IntoComputed as _};
+        use nami::{binding, signal::IntoSignal as _};
         use waterui::ViewExt as _;
         use waterui_testing::{Role, ui};
 

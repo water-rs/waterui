@@ -1,6 +1,6 @@
 //! Exact structural keys: changing paint values never repeats lifetime analysis.
 
-use super::plan::{Combine, ExecutionPlan, Formats, Limits, ReadKind};
+use super::plan::{Combine, ExecutionPlan, Formats, Limits, Ordering, ReadKind};
 use crate::render::composition::Materialization;
 use crate::render::lower::{Frame, ImageSource, Pass, PipelineKind, Source, Target};
 
@@ -16,10 +16,10 @@ struct Draw {
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PassShape {
     target: Target,
-    clear: bool,
     capture: Option<Target>,
-    backdrop: bool,
-    boundary: bool,
+    /// Bit 0: clear, bit 1: `backdrop_copy`, bit 2: materialization boundary,
+    /// bit 3: dense coverage-order pass.
+    flags: u8,
     ranges: usize,
 }
 
@@ -39,6 +39,10 @@ pub struct Cache {
     draws: Vec<Draw>,
     placements: Vec<Placement>,
     samples: Vec<[u32; 6]>,
+    /// Instance footprints (`kind`, `bounds`, `affine[0..6]`) cached only
+    /// under [`Ordering::LocalReadByRegion`], where moving geometry can change
+    /// run overlap and barrier placement (#2570).
+    footprints: Vec<[u32; 11]>,
     /// The formats and the executor mode the cached structure was
     /// analyzed under: `Ok` limits for a native partition, `Err` for a
     /// portable graph attributed to that reason.
@@ -50,7 +54,8 @@ impl Cache {
         (self.passes.capacity() * std::mem::size_of::<PassShape>()
             + self.draws.capacity() * std::mem::size_of::<Draw>()
             + self.placements.capacity() * std::mem::size_of::<Placement>()
-            + self.samples.capacity() * std::mem::size_of::<[u32; 6]>()) as u64
+            + self.samples.capacity() * std::mem::size_of::<[u32; 6]>()
+            + self.footprints.capacity() * std::mem::size_of::<[u32; 11]>()) as u64
     }
 
     /// Returns whether lifetime analysis changed. Geometry-only updates
@@ -73,11 +78,12 @@ impl Cache {
                 .enumerate()
                 .map(|(index, pass)| PassShape {
                     target: pass.target,
-                    clear: pass.clear.is_some(),
                     capture: pass.capture.map(|capture| capture.copy_from),
-                    backdrop: pass.backdrop_copy.is_some(),
+                    flags: u8::from(pass.clear.is_some())
+                        | (u8::from(pass.backdrop_copy.is_some()) << 1)
+                        | (u8::from(super::plan::materialization_boundary(frame, index)) << 2)
+                        | (u8::from(super::plan::dense_coverage_pass(pass)) << 3),
                     ranges: pass.ranges.len(),
-                    boundary: super::plan::materialization_boundary(frame, index),
                 })
         };
         let draws = || {
@@ -128,25 +134,37 @@ impl Cache {
                 .flat_map(|range| {
                     &frame.instances[range.instances.start as usize..range.instances.end as usize]
                 })
-                .map(|instance| {
-                    [
-                        instance.grad[0],
-                        instance.grad[1],
-                        instance.bounds[0],
-                        instance.bounds[1],
-                        instance.bounds[2],
-                        instance.bounds[3],
-                    ]
-                    .map(f32::to_bits)
+                .map(sample_key)
+        };
+        let track_footprints = matches!(
+            limits,
+            Ok(Limits {
+                ordering: Ordering::LocalReadByRegion,
+                ..
+            })
+        );
+        let footprints = || {
+            frame
+                .passes
+                .iter()
+                .flat_map(|pass| &pass.ranges)
+                .flat_map(|range| {
+                    &frame.instances[range.instances.start as usize..range.instances.end as usize]
                 })
+                .map(footprint_key)
         };
         let moved = !self.placements.iter().copied().eq(placements())
-            || !self.samples.iter().copied().eq(samples());
+            || !self.samples.iter().copied().eq(samples())
+            || (track_footprints && !self.footprints.iter().copied().eq(footprints()));
         if changed || moved {
             self.placements.clear();
             self.placements.extend(placements());
             self.samples.clear();
             self.samples.extend(samples());
+            self.footprints.clear();
+            if track_footprints {
+                self.footprints.extend(footprints());
+            }
             if !changed {
                 plan.update_placement(frame, formats, limits);
             }
@@ -166,4 +184,31 @@ fn placement(pass: &Pass, extended_range: bool, filter_output: Option<(u32, u32)
             .clear
             .is_some_and(|clear| clear.iter().all(|v| *v == 0.0)),
     }
+}
+
+const fn sample_key(instance: &crate::render::instance::Instance) -> [u32; 6] {
+    [
+        instance.grad[0].to_bits(),
+        instance.grad[1].to_bits(),
+        instance.bounds[0].to_bits(),
+        instance.bounds[1].to_bits(),
+        instance.bounds[2].to_bits(),
+        instance.bounds[3].to_bits(),
+    ]
+}
+
+const fn footprint_key(instance: &crate::render::instance::Instance) -> [u32; 11] {
+    [
+        instance.meta[0],
+        instance.bounds[0].to_bits(),
+        instance.bounds[1].to_bits(),
+        instance.bounds[2].to_bits(),
+        instance.bounds[3].to_bits(),
+        instance.affine[0].to_bits(),
+        instance.affine[1].to_bits(),
+        instance.affine[2].to_bits(),
+        instance.affine[3].to_bits(),
+        instance.affine[4].to_bits(),
+        instance.affine[5].to_bits(),
+    ]
 }

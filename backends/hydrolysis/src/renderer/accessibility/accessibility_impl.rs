@@ -481,9 +481,19 @@ pub enum AccessibilityActionTarget<E: crate::text::TextEngine> {
         selection: nami::Binding<waterui_core::id::Id>,
         tags: Vec<waterui_core::id::Id>,
     },
+    PagerIndicator {
+        selection: nami::Binding<waterui_core::id::Id>,
+        pages: Vec<waterui_core::id::Id>,
+    },
     Scroll {
         handle: ScrollHandle,
         axis: ScrollAxis,
+    },
+    SplitDivider {
+        dividers: nami::Binding<Vec<f32>>,
+        min_sizes: Vec<f32>,
+        divider_index: usize,
+        available_extent: f32,
     },
     /// A `List` row. `ScrollIntoView` reveals the row's measured span through
     /// the list's scroll handle; `Click` resolves the activation a pointer
@@ -2450,8 +2460,150 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
                 AccessibilityAction::Focus => true,
                 _ => declined_action("wheel picker", action),
             },
+            AccessibilityActionTarget::PagerIndicator { selection, pages } => match action {
+                AccessibilityAction::Increment => {
+                    if pages.is_empty() {
+                        false
+                    } else {
+                        let current = pages
+                            .iter()
+                            .position(|id| *id == selection.snapshot())
+                            .unwrap_or(0);
+                        let next = (current + 1).min(pages.len() - 1);
+                        if pages[next] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[next]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::Decrement => {
+                    if pages.is_empty() {
+                        false
+                    } else {
+                        let current = pages
+                            .iter()
+                            .position(|id| *id == selection.snapshot())
+                            .unwrap_or(0);
+                        let prev = current.saturating_sub(1);
+                        if pages[prev] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[prev]);
+                            true
+                        }
+                    }
+                }
+                AccessibilityAction::SetValue => match action_data {
+                    Some(AccessibilityActionData::NumericValue(target)) if !pages.is_empty() => {
+                        #[expect(
+                            clippy::cast_possible_truncation,
+                            clippy::cast_sign_loss,
+                            reason = "target is clamped into 1..=pages.len() before converting to index"
+                        )]
+                        let index = (target.round() as i64)
+                            .clamp(1, i64::try_from(pages.len()).unwrap_or(i64::MAX))
+                            as usize
+                            - 1;
+                        if pages[index] == selection.snapshot() {
+                            false
+                        } else {
+                            selection.set(pages[index]);
+                            true
+                        }
+                    }
+                    _ => declined_action_data("pager indicator", action, "NumericValue"),
+                },
+                AccessibilityAction::Focus => true,
+                _ => declined_action("pager indicator", action),
+            },
             AccessibilityActionTarget::Scroll { handle, axis } => {
                 handle_accessibility_scroll_action(self, &handle, axis, action, target_node)
+            }
+            AccessibilityActionTarget::SplitDivider {
+                dividers,
+                min_sizes,
+                divider_index,
+                available_extent,
+            } => {
+                const STEP: f32 = 0.05;
+                let current = dividers.snapshot();
+                let resolved = waterui_layout::resizable_split::resolve_split_fractions(
+                    &current,
+                    &min_sizes,
+                    available_extent,
+                );
+                let Some(&cur_fraction) = resolved.get(divider_index) else {
+                    return false;
+                };
+                match action {
+                    AccessibilityAction::Increment => {
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            cur_fraction + STEP,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::Decrement => {
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            cur_fraction - STEP,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::SetValue => {
+                        let parsed = match action_data {
+                            Some(accesskit::ActionData::NumericValue(value)) =>
+                            {
+                                #[allow(clippy::cast_possible_truncation)]
+                                Some(value as f32)
+                            }
+                            Some(accesskit::ActionData::Value(raw)) => {
+                                let trimmed = raw.trim();
+                                trimmed.strip_suffix('%').map_or_else(
+                                    || trimmed.parse::<f32>().ok(),
+                                    |percent| percent.trim().parse::<f32>().ok().map(|p| p / 100.0),
+                                )
+                            }
+                            _ => None,
+                        };
+                        let Some(target) = parsed else {
+                            return false;
+                        };
+                        let next = waterui_layout::resizable_split::drag_split_divider(
+                            &resolved,
+                            &min_sizes,
+                            divider_index,
+                            target,
+                            available_extent,
+                        );
+                        if next == current {
+                            false
+                        } else {
+                            dividers.set(next);
+                            true
+                        }
+                    }
+                    AccessibilityAction::Focus => true,
+                    _ => declined_action("split divider", action),
+                }
             }
             #[cfg(feature = "list")]
             AccessibilityActionTarget::ListRow {
@@ -3339,6 +3491,34 @@ impl<E: crate::text::TextEngine> SemanticCore<E> {
         )
     }
 
+    /// Registers an accessibility node keyed by `semantic_key` under the
+    /// active owner, carrying `bounds` on the rendered walk or `None` on the
+    /// semantic walk.
+    #[cfg(all(feature = "accessibility", waterui_feature = "canvas"))]
+    pub(crate) fn register_accessibility_node_keyed(
+        &mut self,
+        node: AccessibilityNode,
+        bounds: Option<kurbo::Rect>,
+        env: &Environment,
+        action_target: Option<AccessibilityActionTarget<E>>,
+        semantic_key: i64,
+    ) -> Option<AccessibilityNodeId> {
+        let placement = bounds.map(|local| NodePlacement {
+            region: crate::renderer::mount::Region {
+                local,
+                placement: self.current_placement(),
+            },
+        });
+        self.register_accessibility_node_inner(
+            node,
+            placement,
+            env,
+            action_target,
+            true,
+            Some(semantic_key),
+        )
+    }
+
     /// Registers a leaf accessibility node in either runtime: bounds from
     /// `ctx` when a rendered frame supplies one, or none when the semantic
     /// walk emits the same node without layout.
@@ -4138,9 +4318,24 @@ impl<E: crate::text::TextEngine> Clone for AccessibilityActionTarget<E> {
                 selection: selection.clone(),
                 tags: tags.clone(),
             },
+            Self::PagerIndicator { selection, pages } => Self::PagerIndicator {
+                selection: selection.clone(),
+                pages: pages.clone(),
+            },
             Self::Scroll { handle, axis } => Self::Scroll {
                 handle: handle.clone(),
                 axis: *axis,
+            },
+            Self::SplitDivider {
+                dividers,
+                min_sizes,
+                divider_index,
+                available_extent,
+            } => Self::SplitDivider {
+                dividers: dividers.clone(),
+                min_sizes: min_sizes.clone(),
+                divider_index: *divider_index,
+                available_extent: *available_extent,
             },
             #[cfg(feature = "list")]
             Self::ListRow {

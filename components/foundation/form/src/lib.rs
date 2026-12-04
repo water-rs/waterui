@@ -43,33 +43,36 @@ use waterui_controls::slider::slider;
 #[cfg(feature = "stepper")]
 use waterui_controls::stepper::stepper;
 use waterui_controls::{IntoLabel, LabelKind, TitleLabel};
-use waterui_core::{Binding, Str, View};
+use waterui_core::backend::Backend;
+use waterui_core::{Binding, Environment, Str, View};
 
 /// Trait for types that can be automatically converted to form UI components.
 ///
 /// This trait enables ergonomic form creation by mapping Rust data structures
 /// to interactive UI components. It can be implemented manually for custom layouts
-/// or automatically derived using `#[derive(FormBuilder)]`.
+/// or automatically derived using `#[derive(FormBuilder)]` (or `#[form]`).
 ///
 /// # Automatic Implementation via Derive Macro
 ///
-/// The most convenient way to use this trait is through the derive macro:
+/// The most convenient way to use this trait is through the `#[form]` attribute
+/// or `#[derive(FormBuilder)]`:
 ///
 /// ```text
-/// use waterui_form::FormBuilder;
+/// use waterui::prelude::*;
 ///
-/// #[derive(Default, Clone, Debug, FormBuilder)]
+/// #[form]
 /// pub struct UserProfile {
-///     /// User's display name
+///     #[form(prompt = "Enter your full name")]
 ///     pub name: String,
-///     /// Account active status
 ///     pub active: bool,
-///     /// User's current level
+///     #[form(range = 1..=100, step = 1)]
 ///     pub level: i32,
 /// }
 /// ```
 ///
-/// This automatically generates appropriate form components for each field type.
+/// Field options such as `label`, `prompt`, `secure`, `range`, `step`, and `skip`
+/// are configured explicitly with `#[form(...)]`; Rust doc comments are never
+/// turned into UI placeholder text.
 ///
 /// # Manual Implementation
 ///
@@ -79,47 +82,44 @@ use waterui_core::{Binding, Str, View};
 /// use waterui_form::FormBuilder;
 /// use waterui::prelude::*;
 ///
+/// #[derive(Clone, Project)]
 /// struct CustomForm {
 ///     title: String,
 ///     enabled: bool,
 /// }
 ///
 /// impl FormBuilder for CustomForm {
-///     type View = VStack;
+///     type View<L: waterui_controls::LabelKind> = waterui::component::stack::VStack<((
+///         waterui_controls::TextField<waterui_controls::TitleLabel>,
+///         waterui_controls::Toggle<waterui_controls::TitleLabel>,
+///     ),)>;
 ///
-///     fn view(binding: &Binding<Self>) -> Self::View {
+///     fn view<M, L: waterui_controls::IntoLabel<M>>(
+///         binding: &Binding<Self>,
+///         _label: L,
+///     ) -> Self::View<L::Kind> {
+///         let projected = binding.project();
 ///         vstack((
-///             TextField::new("Title", &binding.title),
-///             Toggle::new("Enabled", &binding.enabled),
+///             <String as FormBuilder>::view(&projected.title, "Title"),
+///             <bool as FormBuilder>::view(&projected.enabled, "Enabled"),
 ///         ))
 ///     }
 /// }
 /// ```
-pub trait FormBuilder: Sized {
+pub trait FormBuilder: Sized + 'static {
     /// The view type that represents this form field.
     ///
     /// This associated type determines what UI component will be rendered
-    /// for this form. For derived implementations, this is typically a
-    /// layout containing multiple form fields.
+    /// for this form, preserving the concrete label kind for static dispatch.
     type View<L: LabelKind>: View;
 
-    /// Creates a view representation of this form field bound to the given binding.
-    ///
-    /// This method is the core of the form building system. It takes a binding
-    /// to the form data and returns a view that displays interactive form controls.
+    /// Creates a view representation of this form field bound to `binding`.
     ///
     /// # Parameters
     ///
     /// * `binding` - A reference to a binding that holds the form's data state
-    ///
-    /// # Returns
-    ///
-    /// A view that renders the form's UI components, automatically bound to the data
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        placeholder: Str,
-    ) -> Self::View<L::Kind>;
+    /// * `label` - The label for this form control
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind>;
 
     /// Creates a new binding with the default value for this form.
     ///
@@ -146,17 +146,6 @@ pub trait FormBuilder: Sized {
 }
 
 #[cfg(feature = "text-field")]
-fn with_optional_prompt<L: LabelKind>(
-    mut field: waterui_controls::TextField<L>,
-    placeholder: Str,
-) -> waterui_controls::TextField<L> {
-    if !placeholder.is_empty() {
-        field = field.prompt(placeholder);
-    }
-    field
-}
-
-#[cfg(feature = "text-field")]
 fn map_string_binding(binding: &Binding<String>) -> Binding<Str> {
     Binding::mapping(binding, Str::from, |binding, str_val: Str| {
         binding.set(str_val.into());
@@ -167,15 +156,8 @@ fn map_string_binding(binding: &Binding<String>) -> Binding<Str> {
 impl FormBuilder for Str {
     type View<L: LabelKind> = waterui_controls::TextField<L>;
 
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        placeholder: Str,
-    ) -> Self::View<L::Kind> {
-        with_optional_prompt(
-            waterui_controls::TextField::new(label, binding),
-            placeholder,
-        )
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+        waterui_controls::TextField::new(label, binding)
     }
 }
 
@@ -183,28 +165,26 @@ impl FormBuilder for Str {
 impl FormBuilder for String {
     type View<L: LabelKind> = waterui_controls::TextField<L>;
 
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        placeholder: Str,
-    ) -> Self::View<L::Kind> {
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         let str_binding = map_string_binding(binding);
-        with_optional_prompt(
-            waterui_controls::TextField::new(label, &str_binding),
-            placeholder,
-        )
+        waterui_controls::TextField::new(label, &str_binding)
     }
 }
 
-// Other components don't have prompt
+#[cfg(feature = "secure-field")]
+impl FormBuilder for secure::Secure {
+    type View<L: LabelKind> = secure::SecureField<L>;
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+        secure::SecureField::new(label, binding)
+    }
+}
+
 #[cfg(feature = "stepper")]
 impl FormBuilder for i32 {
     type View<L: LabelKind> = waterui_controls::Stepper<L, Self>;
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        _placeholder: Str,
-    ) -> Self::View<L::Kind> {
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         stepper(label, binding).range(Self::MIN..=Self::MAX)
     }
 }
@@ -212,11 +192,8 @@ impl FormBuilder for i32 {
 #[cfg(feature = "toggle")]
 impl FormBuilder for bool {
     type View<L: LabelKind> = waterui_controls::Toggle<L>;
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        _placeholder: Str,
-    ) -> Self::View<L::Kind> {
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         waterui_controls::Toggle::new(label, binding)
     }
 }
@@ -224,11 +201,8 @@ impl FormBuilder for bool {
 #[cfg(feature = "color-picker")]
 impl FormBuilder for Color {
     type View<L: LabelKind> = picker::ColorPicker<L>;
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        _placeholder: Str,
-    ) -> Self::View<L::Kind> {
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         picker::ColorPicker::new(label, binding)
     }
 }
@@ -236,11 +210,8 @@ impl FormBuilder for Color {
 #[cfg(feature = "slider")]
 impl FormBuilder for f64 {
     type View<L: LabelKind> = waterui_controls::Slider<L, (), ()>;
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        _placeholder: Str,
-    ) -> Self::View<L::Kind> {
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         slider(label, binding)
     }
 }
@@ -248,12 +219,36 @@ impl FormBuilder for f64 {
 #[cfg(feature = "slider")]
 impl FormBuilder for f32 {
     type View<L: LabelKind> = waterui_controls::Slider<L, (), (), Self>;
-    fn view<L: IntoLabel>(
-        binding: &Binding<Self>,
-        label: L,
-        _placeholder: Str,
-    ) -> Self::View<L::Kind> {
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
         slider(label, binding)
+    }
+}
+
+#[cfg(feature = "date-picker")]
+impl FormBuilder for picker::date::Date {
+    type View<L: LabelKind> = picker::DatePicker<L, Self>;
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+        picker::DatePicker::new(label, binding)
+    }
+}
+
+#[cfg(feature = "date-picker")]
+impl FormBuilder for picker::date::Time {
+    type View<L: LabelKind> = picker::DatePicker<L, Self>;
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+        picker::DatePicker::new(label, binding)
+    }
+}
+
+#[cfg(feature = "date-picker")]
+impl FormBuilder for picker::date::DateTime {
+    type View<L: LabelKind> = picker::DatePicker<L, Self>;
+
+    fn view<M, L: IntoLabel<M>>(binding: &Binding<Self>, label: L) -> Self::View<L::Kind> {
+        picker::DatePicker::new(label, binding)
     }
 }
 
@@ -262,6 +257,66 @@ impl FormBuilder for f32 {
 pub mod secure;
 #[cfg(feature = "secure-field")]
 pub use secure::{SecureField, secure};
+
+/// A form view built for a [`FormBuilder`] type.
+///
+/// Holds the generated view alongside its [`Binding`] so the entire form can
+/// be wrapped in [`valid::ValidatableView`] while preserving static view
+/// dispatch.
+#[must_use = "this builds the form's view; dropping it renders no controls"]
+pub struct Form<T: FormBuilder> {
+    binding: Binding<T>,
+    view: T::View<TitleLabel>,
+}
+
+impl<T: FormBuilder> Form<T> {
+    /// Creates a new form view for `binding`.
+    pub fn new(binding: &Binding<T>) -> Self {
+        Self {
+            binding: binding.clone(),
+            view: T::view(binding, Str::default()),
+        }
+    }
+
+    /// Returns a mutable reference to the form's binding.
+    pub const fn value_binding(&mut self) -> &mut Binding<T> {
+        &mut self.binding
+    }
+}
+
+impl<T: FormBuilder> core::fmt::Debug for Form<T>
+where
+    T::View<TitleLabel>: core::fmt::Debug,
+{
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Form")
+            .field("binding", &self.binding)
+            .field("view", &self.view)
+            .finish()
+    }
+}
+
+impl<T: FormBuilder> Clone for Form<T>
+where
+    T::View<TitleLabel>: Clone,
+{
+    fn clone(&self) -> Self {
+        Self {
+            binding: self.binding.clone(),
+            view: self.view.clone(),
+        }
+    }
+}
+
+impl<T: FormBuilder> View for Form<T> {
+    fn body(self, _env: &Environment) -> impl View {
+        self.view
+    }
+
+    fn dispatch<B: Backend>(self, backend: &mut B, env: &Environment, cx: B::Ctx) -> B::Output {
+        self.view.dispatch(backend, env, cx)
+    }
+}
 
 /// Creates a form view from a binding to a type that implements [`FormBuilder`].
 ///
@@ -303,7 +358,7 @@ pub use secure::{SecureField, secure};
 ///         name: "Lexo Liu".to_string(),
 ///         email: "me@lexo.cool".to_string(),
 ///     };
-///     let form_binding = Binding::new(initial_data);
+///     let form_binding = Binding::container(initial_data);
 ///     form(&form_binding)
 /// }
 /// ```
@@ -337,8 +392,8 @@ pub use secure::{SecureField, secure};
 ///
 /// A view that renders interactive form controls for all fields in the bound data structure
 #[must_use = "this builds the form's view; dropping it renders no controls"]
-pub fn form<T: FormBuilder>(binding: &Binding<T>) -> T::View<TitleLabel> {
-    T::view(binding, Str::default(), Str::default())
+pub fn form<T: FormBuilder>(binding: &Binding<T>) -> Form<T> {
+    Form::new(binding)
 }
 
 #[cfg(all(test, feature = "text-field"))]
@@ -352,7 +407,7 @@ mod tests {
 
     #[test]
     fn map_string_binding_round_trip() {
-        let source = Binding::new(String::from("hello"));
+        let source = Binding::container(String::from("hello"));
         let mapped = map_string_binding(&source);
         assert_eq!(mapped.snapshot().as_str(), "hello");
 

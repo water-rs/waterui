@@ -466,7 +466,13 @@ async fn browser_incremental_matches_full_lowering() {
             .into(),
         index: 0,
     };
-    cherenkov::testing::incremental::equivalence(&mut renderer, font).await;
+    cherenkov::testing::incremental::equivalence(&mut renderer, font, |expected, actual| {
+        cherenkov_oracle::metrics::assert_images_match(
+            &cherenkov_oracle::F32Image::from(expected),
+            &cherenkov_oracle::F32Image::from(actual),
+        );
+    })
+    .await;
 }
 
 // ---- Foreign GPUTexture external frames (#167) --------------------------

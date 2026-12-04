@@ -40,7 +40,7 @@ use waterui_core::dynamic::{Dynamic, DynamicHandler};
 use waterui_core::handler::{
     BoxedEventAction, EventHandler, ReportExtraction as _, boxed_event_handler,
 };
-use waterui_core::reactive::signal::IntoComputed;
+use waterui_core::reactive::signal::IntoSignal;
 use waterui_core::reactive::watcher::BoxWatcherGuard;
 use waterui_core::{
     Binding, Computed, Environment, Metadata, OneOf2, OneOf3, Retain, Signal, SignalExt as _, Str,
@@ -309,7 +309,7 @@ impl fmt::Debug for PhotoSource {
 impl PhotoSource {
     /// Creates a photo source from a URL or reactive signal of URLs.
     #[must_use]
-    pub fn url(source: impl IntoComputed<Url>) -> Self {
+    pub fn url(source: impl IntoSignal<Url>) -> Self {
         Self(PhotoSourceInner::Url(source.into_computed()))
     }
 
@@ -1216,17 +1216,17 @@ mod tests {
     };
     use crate::Url;
     use image::ImageEncoder as _;
-    use waterui::graphics::backend::draw::{
-        Content, FontId, ImageId, ImageLimits, Instant, LayoutSize,
-    };
-    use waterui::graphics::backend::{
-        CanvasSession, CanvasView, FontSource, Handle, ImageData, ResourceError, ResourceHandle,
-        Rgba8, Rgba16F, SceneBackend, SceneFrame, SceneResources,
-    };
     use waterui::graphics::canvas::Canvas;
     use waterui_capture::ContentLedger;
     use waterui_core::handler::BoxedEventAction;
     use waterui_core::{AnyView, Binding, Environment, Signal, View, reactive::watcher::Context};
+    use waterui_graphics::backend::draw::{
+        Content, FontId, ImageId, ImageLimits, Instant, LayoutSize,
+    };
+    use waterui_graphics::backend::{
+        CanvasSession, CanvasView, FontSource, Handle, ImageData, ResourceError, ResourceHandle,
+        Rgba8, Rgba16F, SceneBackend, SceneFrame, SceneResources,
+    };
     use waterui_image::{DecodePath, Image, ReactiveImage, ReactiveImageHandle, reactive_image};
     use waterui_layout::container::FixedContainer;
 
@@ -1268,7 +1268,7 @@ mod tests {
     #[test]
     fn source_subscription_and_appear_start_each_url_once() {
         let replacement = Url::from_file_path_str("/photos/replacement.png");
-        let source = Binding::new(Url::from_file_path_str("/photos/initial.png"));
+        let source = Binding::container(Url::from_file_path_str("/photos/initial.png"));
         let signal = EmitsDuringSubscription {
             source: source.clone(),
             replacement: replacement.clone(),
@@ -1306,7 +1306,7 @@ mod tests {
         let ledger = ContentLedger::new();
         env.insert(ledger.clone());
         let initial = Url::from_file_path_str("/photos/initial.png");
-        let source = Binding::new(initial.clone());
+        let source = Binding::container(initial.clone());
         let load_state = Rc::new(RefCell::new(PhotoLoadState::default()));
         let owe = move |url: &Url| ContentLedger::owe::<Photo>(&env, url.as_str().to_owned());
 
@@ -1466,11 +1466,7 @@ mod tests {
 
     fn settle_frame(content: &mut CanvasView, resources: &SceneResources) {
         let mut session = CanvasSession::new();
-        let frame = SceneFrame {
-            width: 8.0,
-            height: 8.0,
-            time: Instant::now(),
-        };
+        let frame = SceneFrame::new(8.0, 8.0, 1.0, Instant::now());
         let recorded = Content::record(&LayoutSize::new(), |recorder| {
             content.record(&mut session, recorder, resources, frame);
         });

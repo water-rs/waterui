@@ -65,6 +65,10 @@ mod tests {
             Animation::spring(300.0, 15.0),
             Animation::spring(400.0, 40.0),
             Animation::spring(150.0, 60.0),
+            Animation::smooth(),
+            Animation::snappy(),
+            Animation::bouncy(),
+            Animation::spring_response(Duration::from_millis(350), 0.8),
             Animation::ease_in_out(Duration::from_millis(400))
                 .delay(Duration::from_millis(80))
                 .speed(2.0),
@@ -77,6 +81,22 @@ mod tests {
                 .speed(1.5)
                 .repeat(Repeat::Forever { autoreverse: true }),
         ]
+    }
+
+    #[test]
+    fn perceptual_spring_presets_map_to_identical_engine_springs() {
+        assert_eq!(
+            engine_animation(&Animation::smooth()),
+            draw::Animation::Spring(draw::Spring::smooth())
+        );
+        assert_eq!(
+            engine_animation(&Animation::snappy()),
+            draw::Animation::Spring(draw::Spring::snappy())
+        );
+        assert_eq!(
+            engine_animation(&Animation::bouncy()),
+            draw::Animation::Spring(draw::Spring::bouncy())
+        );
     }
 
     /// Elapsed times from the start to well past every animation's end,

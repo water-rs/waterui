@@ -12,6 +12,7 @@ use lucide::plus;
 use waterkit_location::{Location, Permission, PermissionStatus};
 use waterkit_permission::request;
 use waterui::app::{App, Windows};
+use waterui::map::{Coordinate, Map, MapStyle, Region};
 use waterui::prelude::*;
 use waterui::preview;
 use waterui::reactive::Signal;
@@ -19,7 +20,6 @@ use waterui::reactive::binding;
 use waterui::shape::CornerRadius;
 use waterui::theme::color::Surface;
 use waterui_icons_lucide as lucide;
-use waterui_map::{Coordinate, Map, MapStyle, Region};
 use waterui_map_gpu::MapGpu;
 use waterui_url::Url;
 
@@ -62,7 +62,7 @@ impl MapExampleState {
         Self {
             region: binding(Region::new(manhattan, 0.030, 0.050)),
             user_location: binding(None),
-            location_status: binding(Str::from("Location is not requested")),
+            location_status: binding("Location is not requested"),
         }
     }
 }

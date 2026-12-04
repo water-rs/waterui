@@ -599,7 +599,7 @@ pub struct StateLayer {
 impl StateLayer {
     /// A layer of `color` with no opacity in any state.
     #[must_use]
-    pub fn new(color: impl IntoSignal<Color> + 'static) -> Self {
+    pub fn new(color: impl IntoSignal<Color>) -> Self {
         Self {
             color: Color::from_signal(color),
             hover: 0.0,

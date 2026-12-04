@@ -127,11 +127,7 @@ fn invalid_swap_chain_is_reconfigured_and_retried_in_the_same_frame() {
 fn text_caret_tick_wakes_redraw_without_layout_rebuild() {
     let mut runtime = test_runtime_window(&test_environment());
     let now = Instant::now();
-    let motion = TextCaretMotion {
-        fade_cycle_duration: Duration::from_millis(1_000),
-        frame_interval: Duration::from_millis(16),
-        min_opacity: 0.2,
-    };
+    let motion = TextCaretMotion::new(Duration::from_millis(1_000), Duration::from_millis(16), 0.2);
     runtime.renderer.set_frame_instant(now);
     runtime.renderer.set_text_caret_motion(motion);
     // Focus by identity: the caret animates off the focused field's identity, and
@@ -153,7 +149,7 @@ fn text_caret_tick_wakes_redraw_without_layout_rebuild() {
     assert!(!runtime.platform.take_redraw_request());
 
     let deadline = now
-        .checked_add(motion.frame_interval)
+        .checked_add(motion.frame_interval())
         .expect("test caret deadline overflow");
     let env = Environment::new();
 
@@ -285,11 +281,7 @@ fn a_terminal_frame_failure_requests_no_further_frame() {
 fn hidden_window_reports_no_deadline_for_an_armed_animation() {
     let mut runtime = test_runtime_window(&test_environment());
     let now = Instant::now();
-    let motion = TextCaretMotion {
-        fade_cycle_duration: Duration::from_millis(1_000),
-        frame_interval: Duration::from_millis(16),
-        min_opacity: 0.2,
-    };
+    let motion = TextCaretMotion::new(Duration::from_millis(1_000), Duration::from_millis(16), 0.2);
     runtime.renderer.set_frame_instant(now);
     runtime.renderer.set_text_caret_motion(motion);
     let focused_field = Rc::new(());
@@ -299,7 +291,7 @@ fn hidden_window_reports_no_deadline_for_an_armed_animation() {
 
     let env = Environment::new();
     let deadline = now
-        .checked_add(motion.frame_interval)
+        .checked_add(motion.frame_interval())
         .expect("test caret deadline overflow");
 
     // The same arm the caret test proves wakes a visible pump.
@@ -580,7 +572,7 @@ fn an_infinite_max_size_component_leaves_that_axis_unbounded() {
     let _ = handle_input_events(&mut runtime, &env);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(900.0, 700.0)
     );
 
@@ -592,7 +584,7 @@ fn an_infinite_max_size_component_leaves_that_axis_unbounded() {
         .expect("runner must apply size limits on the pump");
     assert_eq!(applied_max, Some(Size::new(500.0, f32::INFINITY)));
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(500.0, 700.0),
         "the bounded axis clamps while the +∞ axis keeps the user size"
     );
@@ -615,7 +607,7 @@ fn a_nan_frame_reports_the_field_and_value() {
     let window = Window::new("", || ().size(100.0, 50.0)).frame(&frame);
     let mut runtime = runtime_window_for(window, &test_environment());
     let _ = pump_window_semantics(&mut runtime, &test_environment());
-    let read = crate::platform::validated_window_frame(runtime.window.frame.snapshot());
+    let read = crate::platform::validated_window_frame(runtime.window.frame().snapshot());
     assert!(read.width().abs() < f32::EPSILON);
     assert!((read.height() - 300.0).abs() < f32::EPSILON);
 }
@@ -701,7 +693,7 @@ fn a_remeasure_preserves_the_user_size_inside_the_new_limits() {
     let _ = handle_input_events(&mut runtime, &env);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(900.0, 700.0)
     );
 
@@ -715,7 +707,7 @@ fn a_remeasure_preserves_the_user_size_inside_the_new_limits() {
     assert_eq!(min, Some(Size::new(700.0, 500.0)));
     assert_eq!(max, None);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(900.0, 700.0),
         "a re-measure must not override a user size inside the new limits"
     );
@@ -749,7 +741,7 @@ fn a_remeasure_clamps_the_window_size_into_the_new_limits() {
     let _ = handle_input_events(&mut runtime, &env);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(400.0, 300.0)
     );
 
@@ -758,7 +750,7 @@ fn a_remeasure_clamps_the_window_size_into_the_new_limits() {
     main.set(true);
     let _ = pump_window_semantics(&mut runtime, &env);
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(700.0, 500.0),
         "a size outside the new limits clamps to the nearer bound"
     );
@@ -774,19 +766,19 @@ fn an_explicit_maximum_clamps_a_larger_window() {
 
     // The pin is reactive: tightening it below the settled window size is a
     // limits change, so the window is clamped into it.
-    let pinned_max = Binding::new(Size::new(2000.0, 2000.0));
+    let pinned_max = Binding::container(Size::new(2000.0, 2000.0));
     let window = Window::new("", || ()).max_size(pinned_max.clone());
     let mut runtime = runtime_window_sized(window, 800, 600, &test_environment());
     let _ = pump_window_semantics(&mut runtime, &Environment::new());
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(800.0, 600.0),
         "a pin the window already satisfies leaves its size alone"
     );
     pinned_max.set(Size::new(500.0, 400.0));
     let _ = pump_window_semantics(&mut runtime, &Environment::new());
     assert_eq!(
-        *runtime.window.frame.snapshot().size(),
+        *runtime.window.frame().snapshot().size(),
         Size::new(500.0, 400.0),
         "tightening the app-pinned maximum clamps the window into it"
     );
@@ -918,8 +910,8 @@ fn rapid_resize_events_keep_the_retained_tree_at_the_latest_size() {
         "resize must retain the existing view tree"
     );
     assert_eq!(runtime.platform.surface().size(), (640, 480));
-    approx::assert_relative_eq!(runtime.window.frame.snapshot().width(), 640.0);
-    approx::assert_relative_eq!(runtime.window.frame.snapshot().height(), 480.0);
+    approx::assert_relative_eq!(runtime.window.frame().snapshot().width(), 640.0);
+    approx::assert_relative_eq!(runtime.window.frame().snapshot().height(), 480.0);
 
     // The runtime's own `frame` write on a resize must not loop
     // (water-rs/waterui#2131): the declaration's subscription requests one
@@ -1575,7 +1567,7 @@ fn debounced_on_change_fires_after_the_quiet_period() {
 /// installed over the runtime's wake, and the binding belongs to content.
 #[test]
 fn a_binding_set_outside_a_frame_fires_the_installed_wake_once() {
-    let value = Binding::new(0_i32);
+    let value = Binding::i32(0);
     let content = value.clone();
     let env = test_environment();
     let mut runtime =
@@ -2036,7 +2028,7 @@ fn app_phase_updates_environment_signal_and_runs_background_hook_in_headless_run
     let store = Store {
         saves: Rc::clone(&saves),
     };
-    let parts = App::new(Environment::new())
+    let mut parts = App::new(Environment::new())
         .state(&store)
         .on_phase_change(|phase: AppPhase, store: Store| async move {
             if phase == AppPhase::Background {
@@ -2047,12 +2039,12 @@ fn app_phase_updates_environment_signal_and_runs_background_hook_in_headless_run
         .into_parts();
 
     let phase_signal = parts
-        .env
+        .env()
         .get::<nami::Computed<AppPhase>>()
         .expect("App::new installs Computed<AppPhase> in env")
         .clone();
     let mut runtime = HeadlessRuntime::new_for_tests(
-        parts.env.clone(),
+        parts.env().clone(),
         AnyViewBuilder::new(|| {
             AnyView::new(use_env(
                 |waterui::State(phase): waterui::State<nami::Computed<AppPhase>>| {
@@ -2065,7 +2057,8 @@ fn app_phase_updates_environment_signal_and_runs_background_hook_in_headless_run
         TestStyle::new(),
     );
 
-    let phase_handle = parts.phase.start(&parts.env);
+    let phase = parts.take_phase();
+    let phase_handle = phase.start(parts.env());
     let _ = runtime.pump(false);
     assert_eq!(phase_signal.snapshot(), AppPhase::Active);
     assert_eq!(saves.get(), 0);

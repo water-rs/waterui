@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use accesskit::Role;
 use nami::Binding;
+use nami::collection::BindingList;
 use nami::collection::SignalCollection;
-use nami::collection::StateList;
 use waterui::animation::Animation;
 use waterui::component::list::List;
 use waterui::component::text;
@@ -165,7 +165,7 @@ fn a_hidden_tabs_button_is_not_hittable_after_the_switch() {
             })
         })
         .collect::<Vec<_>>();
-    let selection = Binding::new(0usize);
+    let selection = Binding::container(0usize);
     let second = 1;
     let builder = {
         let selection = selection.clone();
@@ -569,7 +569,7 @@ fn a_host_pixel_touch_reaches_the_platform_view_drawn_under_it() {
 fn materialized_paint_order_keeps_devs_ranking() {
     const ROWS: usize = 40;
     let builder = AnyViewBuilder::<AnyView>::new(move || {
-        let selection = Binding::new(Option::<usize>::None);
+        let selection = Binding::container(Option::<usize>::None);
         let rows = (0..ROWS).map(SelfId::new).collect::<Vec<_>>();
         AnyView::new(scroll(
             List::for_each(SignalCollection::new(rows), |row| {
@@ -871,7 +871,8 @@ fn a_list_row_inside_a_pushed_navigation_page_is_hit_below_the_stack_offset() {
 #[test]
 fn a_collection_entry_mid_transition_is_hit_at_its_single_offset_position() {
     let tapped = Rc::new(Cell::new(None));
-    let mut list: StateList<SelfId<u64>> = StateList::from(vec![SelfId::new(0), SelfId::new(1)]);
+    let mut list: BindingList<SelfId<u64>> =
+        BindingList::from(vec![SelfId::new(0), SelfId::new(1)]);
     let builder = {
         let list = list.clone();
         let tapped = tapped.clone();
@@ -935,7 +936,7 @@ fn a_collection_entry_mid_transition_is_hit_at_its_single_offset_position() {
 /// handles both report not hovering once the subtree is unhittable.
 #[test]
 fn a_hovered_target_that_turns_unhittable_clears_its_hover() {
-    let enabled = Binding::new(true);
+    let enabled = Binding::container(true);
     let builder = {
         let enabled = enabled.clone();
         AnyViewBuilder::<AnyView>::new(move || {

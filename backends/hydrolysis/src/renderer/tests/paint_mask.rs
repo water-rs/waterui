@@ -26,7 +26,7 @@ fn snapshot<V: View + 'static>(
     height: u32,
     view: impl Fn() -> V + 'static,
 ) -> crate::runner::HeadlessSnapshot {
-    let keep = Binding::new(0_i32);
+    let keep = Binding::i32(0);
     let builder = AnyViewBuilder::<waterui_core::AnyView>::new(move || {
         let _ = &keep;
         waterui_core::AnyView::new(view())

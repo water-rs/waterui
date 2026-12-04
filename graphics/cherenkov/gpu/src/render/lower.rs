@@ -284,6 +284,9 @@ pub struct Frame {
     /// order — rendered and submitted alike.
     pub external: Vec<ProducerId>,
     pub filters: Vec<(usize, FilterKey)>,
+    /// Layer-local-to-target transforms for passes whose layer filter runs in
+    /// [`cherenkov::FilterSpace::Local`], keyed by pass index.
+    pub filter_transforms: Vec<(usize, Affine)>,
     /// Declared `(width, height)` output dimensions for filtered passes
     /// (`(pass_index, (output_width, output_height))`), resolved before
     /// execution planning and allocation.
@@ -342,6 +345,7 @@ struct FrameSnapshot {
     stops: usize,
     passes: usize,
     filters: usize,
+    filter_transforms: usize,
     filter_outputs: usize,
     filter_scopes: usize,
     shadows: usize,
@@ -358,6 +362,7 @@ impl Frame {
             stops: self.stops.len(),
             passes: self.passes.len(),
             filters: self.filters.len(),
+            filter_transforms: self.filter_transforms.len(),
             filter_outputs: self.filter_outputs.len(),
             filter_scopes: self.filter_scopes.len(),
             shadows: self.shadows.len(),
@@ -374,6 +379,7 @@ impl Frame {
         self.passes.truncate(snap.passes);
         self.reduces.retain(|&(pass, _)| pass < snap.passes);
         self.filters.truncate(snap.filters);
+        self.filter_transforms.truncate(snap.filter_transforms);
         self.filter_outputs.truncate(snap.filter_outputs);
         self.filter_scopes.truncate(snap.filter_scopes);
         self.shadows.truncate(snap.shadows);
@@ -405,6 +411,7 @@ impl Frame {
         self.passes.remove(i);
         shift(&mut self.shadows, i);
         shift(&mut self.filters, i);
+        shift(&mut self.filter_transforms, i);
         shift(&mut self.filter_outputs, i);
         shift(&mut self.mips, i);
         shift(&mut self.reduces, i);
@@ -449,6 +456,7 @@ impl Frame {
         self.content.clear();
         self.external.clear();
         self.filters.clear();
+        self.filter_transforms.clear();
         self.filter_outputs.clear();
         self.filter_scopes.clear();
         self.shadows.clear();
@@ -466,6 +474,16 @@ impl Frame {
             .iter()
             .find(|&&(index, _)| index == pass_index)
             .map(|&(_, size)| size)
+    }
+
+    /// Returns the layer-local-to-target transform for `pass_index` if its
+    /// filter runs in [`cherenkov::FilterSpace::Local`].
+    #[must_use]
+    pub fn filter_transform(&self, pass_index: usize) -> Option<Affine> {
+        self.filter_transforms
+            .iter()
+            .find(|&&(index, _)| index == pass_index)
+            .map(|&(_, transform)| transform)
     }
 
     /// Resolves declared output dimensions for every filtered layer scope
@@ -2039,10 +2057,44 @@ impl AnchorScratch {
 /// declared composite inputs (enough to reopen it identically), the
 /// scratch depth it draws into, and the enclosing state its tail
 /// restores.
+/// A layer or group filter carried on an open [`Isolation`].
+#[derive(Clone, Copy)]
+struct LayerFilter {
+    id: cherenkov::FilterId,
+    /// Layer-local-to-target transform when the filter runs in
+    /// [`cherenkov::FilterSpace::Local`]; `None` for
+    /// [`cherenkov::FilterSpace::Device`].
+    transform: Option<Affine>,
+}
+
+impl LayerFilter {
+    const fn device(id: cherenkov::FilterId) -> Self {
+        Self {
+            id,
+            transform: None,
+        }
+    }
+
+    fn for_node(
+        id: cherenkov::FilterId,
+        space: cherenkov::FilterSpace,
+        layer_transform: Affine,
+    ) -> Self {
+        Self {
+            id,
+            transform: match space {
+                cherenkov::FilterSpace::Device => None,
+                cherenkov::FilterSpace::Local => Some(layer_transform),
+                other => unreachable!("unsupported FilterSpace variant: {other:?}"),
+            },
+        }
+    }
+}
+
 struct Isolation {
     /// The clip the scope's body draws under.
     inner_clip: Option<DeviceClip>,
-    filter: Option<cherenkov::FilterId>,
+    filter: Option<LayerFilter>,
     opacity: f32,
     blend: cherenkov::BlendMode,
     /// The scope's declared space; `storage` resolves it at open.
@@ -2084,7 +2136,7 @@ impl Isolation {
     /// and the scratch covers the surface).
     fn splittable(&self) -> bool {
         self.filter
-            .is_none_or(cherenkov::FilterId::is_coordinate_remap)
+            .is_none_or(|filter| filter.id.is_coordinate_remap())
             && self.opacity >= 1.0
             && self.blend == cherenkov::BlendMode::Normal
             && self.storage == cherenkov::BlendSpace::Linear
@@ -3368,7 +3420,7 @@ impl<'a> Lowering<'a> {
     fn isolate(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -3399,7 +3451,7 @@ impl<'a> Lowering<'a> {
     fn isolate_direct(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -3418,7 +3470,7 @@ impl<'a> Lowering<'a> {
     fn open_isolation(
         &mut self,
         inner_clip: Option<DeviceClip>,
-        filter: Option<cherenkov::FilterId>,
+        filter: Option<LayerFilter>,
         opacity: f32,
         blend: cherenkov::BlendMode,
         space: cherenkov::BlendSpace,
@@ -3511,7 +3563,7 @@ impl<'a> Lowering<'a> {
         let bounds = self.isolation_scope_bounds(&entry, inner_capture, destructive);
         let last_pass = self.frame.passes.len() - 1;
         let filter_pass = entry.filter.map(|_| last_pass);
-        let filter_key = entry.filter.map(|f| FilterKey::Layer(f.raw()));
+        let filter_key = entry.filter.map(|f| FilterKey::Layer(f.id.raw()));
         let region = self.isolation_region(filter_key, bounds, &entry);
         if region[2] == 0 || region[3] == 0 {
             debug_assert!(!inner_capture);
@@ -3615,6 +3667,9 @@ impl<'a> Lowering<'a> {
         let last_pass = self.frame.passes.len() - 1;
         if let Some(key) = filter_key {
             self.frame.filters.push((last_pass, key));
+            if let Some(transform) = entry.filter.and_then(|filter| filter.transform) {
+                self.frame.filter_transforms.push((last_pass, transform));
+            }
             return [0, 0, self.width as u32, self.height as u32];
         }
         match bounds {
@@ -4612,10 +4667,14 @@ impl<'a> Lowering<'a> {
         ),
         isolates: bool,
     ) -> Result<(), RenderError> {
+        let layer_transform = self.transform;
+        let layer_filter = node
+            .filter
+            .map(|filter| LayerFilter::for_node(filter, node.filter_space, layer_transform));
         // A filtered member whose opacity, blend or space is not a no-op
         // composites in two nested member scopes; the scope carries the
         // member's sample and filter by type.
-        let member_scope = node.backdrop.as_ref().zip(node.filter).filter(|_| {
+        let member_scope = node.backdrop.as_ref().zip(layer_filter).filter(|_| {
             opacity < 1.0
                 || blend != cherenkov::BlendMode::Normal
                 || declared_space.is_some_and(|space| space != self.current_space())
@@ -4710,7 +4769,7 @@ impl<'a> Lowering<'a> {
                             let inner = s.clip;
                             s.isolate(
                                 inner,
-                                node.filter,
+                                layer_filter,
                                 opacity,
                                 blend,
                                 s.resolve_space(declared_space),
@@ -4921,6 +4980,11 @@ impl<'a> Lowering<'a> {
         let has_descendant_filters = self.frame.filter_scopes.len() > filters_start;
         let scratch_region = if let Some(key) = filter_key {
             self.frame.filters.push((last_pass, key));
+            if node.filter_space == cherenkov::FilterSpace::Local {
+                self.frame
+                    .filter_transforms
+                    .push((last_pass, layer_transform));
+            }
             [0, 0, self.width as u32, self.height as u32]
         } else if inner_capture {
             [0, 0, self.width as u32, self.height as u32]
@@ -5103,7 +5167,7 @@ impl<'a> Lowering<'a> {
         content_space: Affine,
         (opacity, blend, space): (f32, cherenkov::BlendMode, cherenkov::BlendSpace),
         sample: &cherenkov::BackdropSample,
-        filter: cherenkov::FilterId,
+        filter: LayerFilter,
     ) -> Result<(), RenderError> {
         // The member scope's contents: the sample at full strength —
         // outside the filter — beside a nested filter scope over the
@@ -5416,7 +5480,7 @@ impl<'a> Lowering<'a> {
                     let space = space.unwrap_or(self.current_space());
                     self.isolate(
                         None,
-                        *filter,
+                        filter.map(LayerFilter::device),
                         *opacity,
                         *blend,
                         space,
@@ -5656,6 +5720,111 @@ impl<'a> Lowering<'a> {
         Ok((i, changed))
     }
 
+    /// Whether `self.clip` is absent or an unmasked axis-aligned rectangle
+    /// covering the entire active target `[0, width] × [0, height]`, so every
+    /// pixel inside the target has analytic clip coverage identically 1.
+    #[inline]
+    fn clip_covers_viewport(&self) -> bool {
+        let Some(clip) = self.clip else {
+            return true;
+        };
+        clip.mask.is_none()
+            && clip.aligned_rect.is_some_and(|cr| {
+                cr.x0 <= 0.0
+                    && cr.y0 <= 0.0
+                    && cr.x1 >= f64::from(self.width)
+                    && cr.y1 >= f64::from(self.height)
+            })
+    }
+
+    /// Whether `self.clip` has coverage identically 1 across every pixel of
+    /// `placed` inside `[0, width] × [0, height]`.
+    #[inline]
+    fn clip_redundant_for(&self, placed: Rect) -> bool {
+        let Some(clip) = self.clip else {
+            return true;
+        };
+        if clip.mask.is_some() {
+            return false;
+        }
+        let Some(cr) = clip.aligned_rect else {
+            return false;
+        };
+        let w = f64::from(self.width);
+        let h = f64::from(self.height);
+        (cr.x0 <= 0.0 || placed.x0 >= cr.x0 + 1.0)
+            && (cr.y0 <= 0.0 || placed.y0 >= cr.y0 + 1.0)
+            && (cr.x1 >= w || placed.x1 <= cr.x1 - 1.0)
+            && (cr.y1 >= h || placed.y1 <= cr.y1 - 1.0)
+    }
+
+    /// Active visible rectangle in device space: the target viewport
+    /// intersected with any active axis-aligned clip rectangle.
+    #[inline]
+    fn visible_rect(&self) -> Rect {
+        let viewport = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
+        self.clip
+            .and_then(|c| c.aligned_rect)
+            .map_or(viewport, |cr| viewport.intersect(cr))
+    }
+
+    /// Fast conservative device-space bounding box of `rect` under `aff`,
+    /// avoiding 4-corner projection when `aff` is axis-aligned.
+    #[inline]
+    fn device_bbox_fast(aff: Affine, rect: Rect) -> Rect {
+        let [sx, ky, kx, sy, tx, ty] = aff.as_coeffs();
+        if ky == 0.0 && kx == 0.0 {
+            let x0 = sx.mul_add(rect.x0, tx);
+            let x1 = sx.mul_add(rect.x1, tx);
+            let y0 = sy.mul_add(rect.y0, ty);
+            let y1 = sy.mul_add(rect.y1, ty);
+            Rect::new(x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1))
+        } else {
+            aff.transform_rect_bbox(rect)
+        }
+    }
+
+    /// Conservative device-space bounding box for leaves whose quad extent is
+    /// known directly from `op`, used for visibility culling and redundant-clip
+    /// elimination. When `self.clip` is `None`, only `Op::Glyphs` runs this
+    /// check so unclipped analytic-shape leaves avoid redundant transform work.
+    #[inline]
+    fn leaf_device_bbox(&mut self, op: &Op) -> Option<Rect> {
+        match op {
+            Op::Glyphs { local, bounds, .. } => Some(
+                // Include the atlas apron and integer rounding. The active
+                // target includes filter/silhouette capture expansion.
+                Self::device_bbox_fast(self.transform * *local, *bounds).inflate(2.0, 2.0),
+            ),
+            Op::Shaped {
+                local,
+                ambient,
+                bounds,
+                extra_margin,
+                ..
+            } if self.clip.is_some() => {
+                let margin = *extra_margin + self.margin(self.transform * *ambient);
+                let b = bounds.inflate(margin, margin);
+                if b.width() <= 0.0 || b.height() <= 0.0 {
+                    return Some(Rect::ZERO);
+                }
+                Some(Self::device_bbox_fast(self.transform * *local, b).inflate(1.0, 1.0))
+            }
+            Op::Shadow {
+                local,
+                ambient,
+                bounds,
+                sigma_eff,
+                ..
+            } if self.clip.is_some() => {
+                let margin = sigma_eff.mul_add(3.0, 1.0) + self.margin(self.transform * *ambient);
+                let b = bounds.inflate(margin, margin);
+                Some(Self::device_bbox_fast(self.transform * *local, b).inflate(1.0, 1.0))
+            }
+            _ => None,
+        }
+    }
+
     /// Retain each leaf's instances and gradient stops independently. A dirty
     /// command drops just its entries; atlas resets invalidate device addresses.
     ///
@@ -5704,22 +5873,36 @@ impl<'a> Lowering<'a> {
             });
         cache.valid = true;
         let (changed, revision) = if hit || replaced {
+            let effective_clip = if self.clip.is_none() || self.clip_covers_viewport() {
+                None
+            } else if let Some(placed) = self.leaf_device_bbox(op) {
+                if placed.intersect(self.visible_rect()).is_zero_area() {
+                    self.frame.commands.push(super::damage::Command {
+                        instances_end: self.frame.instances.len(),
+                        revision: self.frame.revision,
+                    });
+                    return Ok(false);
+                }
+                if self.clip_redundant_for(placed) {
+                    None
+                } else {
+                    self.clip
+                }
+            } else {
+                self.clip
+            };
             let emission = cache.data.as_mut().expect("a retained leaf has data");
             if replaced {
                 emission.revision = self.frame.revision;
             }
-            self.compose(emission, storage);
+            self.compose(emission, storage, effective_clip);
             (replaced, emission.revision)
-        } else {
+        } else if self.clip.is_none() {
             // An unchanged retained emission has already passed visibility testing.
-            let visibility = match op {
-                Op::Glyphs { local, bounds, .. } => Some((*local, *bounds)),
-                _ => None,
-            };
-            if let Some((local, bounds)) = visibility {
+            if let Op::Glyphs { local, bounds, .. } = op {
                 // Include the atlas apron and integer rounding. The active
                 // target includes filter/silhouette capture expansion.
-                let placed = (self.transform * local).transform_rect_bbox(bounds);
+                let placed = Self::device_bbox_fast(self.transform * *local, *bounds);
                 let visible = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
                 if placed.inflate(2.0, 2.0).intersect(visible).is_zero_area() {
                     *cache = Realization::default();
@@ -5730,13 +5913,42 @@ impl<'a> Lowering<'a> {
                     return Ok(false);
                 }
             }
+            self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
+            (true, self.frame.revision)
+        } else {
+            // Under an active clip, cull off-clip leaves (including shaped
+            // fills and shadows) and strip redundant unmasked aligned rect
+            // clips so enclosed leaves bypass rollback and FLAG_HAS_CLIP.
+            let placed = self.leaf_device_bbox(op);
+            if let Some(placed) = placed
+                && placed.intersect(self.visible_rect()).is_zero_area()
+            {
+                *cache = Realization::default();
+                self.frame.commands.push(super::damage::Command {
+                    instances_end: self.frame.instances.len(),
+                    revision: self.frame.revision,
+                });
+                return Ok(false);
+            }
+            let needs_clip = placed.map_or_else(
+                || !self.clip_covers_viewport(),
+                |placed| !self.clip_redundant_for(placed),
+            );
             // GPU leaves retain like CPU leaves (water-rs/waterui#3081): the
             // anchor instance and its coverage draw record live on the
             // emission; the coverage entry itself survives by placement key.
-            if self.clip.is_some() {
+            if needs_clip {
                 self.realize_clipped_leaf(indexed, cover, cache, storage, glyphs, source)?;
             } else {
-                self.realize_leaf(indexed, cover, cache, storage, glyphs, source)?;
+                // An unmasked aligned rect clip enclosing this leaf (or the
+                // whole viewport) has coverage identically 1 across every
+                // covered pixel; realize directly without rollback or
+                // FLAG_HAS_CLIP. `mask_key` and `mask_pending` are already
+                // `None` because `clip.mask.is_none()`.
+                let saved_clip = self.clip.take();
+                let result = self.realize_leaf(indexed, cover, cache, storage, glyphs, source);
+                self.clip = saved_clip;
+                result?;
             }
             (true, self.frame.revision)
         };
@@ -5749,14 +5961,7 @@ impl<'a> Lowering<'a> {
 
     fn path_visible(&self, bounds: Rect, raster: Affine) -> bool {
         let placed = raster.transform_rect_bbox(bounds).inflate(2.0, 2.0);
-        !placed
-            .intersect(Rect::new(
-                0.0,
-                0.0,
-                f64::from(self.width),
-                f64::from(self.height),
-            ))
-            .is_zero_area()
+        !placed.intersect(self.visible_rect()).is_zero_area()
     }
 
     /// The automatic route's predicate (decisions R1 and R2): a path
@@ -5918,6 +6123,7 @@ impl<'a> Lowering<'a> {
         self.compose(
             cache.data.as_ref().expect("realized leaf has data"),
             storage,
+            self.clip,
         );
         Ok(())
     }
@@ -6050,8 +6256,13 @@ impl<'a> Lowering<'a> {
     }
 
     /// Emits a retained leaf's instances and stops into this frame under
-    /// the current clip, rebasing its stop and pending-cell indices.
-    fn compose(&mut self, emission: &Emission, storage: &EmissionStorage) {
+    /// `clip`, rebasing its stop and pending-cell indices.
+    fn compose(
+        &mut self,
+        emission: &Emission,
+        storage: &EmissionStorage,
+        clip: Option<DeviceClip>,
+    ) {
         let offset = u32::try_from(self.frame.stops.len()).expect("stop count fits u32");
         self.frame
             .stops
@@ -6065,7 +6276,7 @@ impl<'a> Lowering<'a> {
             let stored_template = &storage.templates[emission.template];
             let mut template = first.restore(stored_template, offset);
             template.meta[0] = stored_template.kind;
-            Self::apply_clip(&mut template, self.clip);
+            Self::apply_clip(&mut template, clip);
             self.set_variant(&template);
             if let Some(gpu) = &emission.gpu {
                 // The retained anchor re-enters the frame under the
@@ -9552,7 +9763,9 @@ mod tests {
                 (mid, square(4.0, 4.0)),
                 (inner, square(12.0, 4.0)),
                 (overlay, square(4.0, 12.0)),
-                (tail, square(12.0, 12.0)),
+                // Crosses the merged rect clip edge (`x0 = 2.0`) so the clip is
+                // active rather than stripped as redundant for an interior leaf.
+                (tail, square(1.0, 12.0)),
                 (above, square(20.0, 20.0)),
             ],
             video,
@@ -10080,5 +10293,132 @@ mod tests {
         assert_eq!(frame.filter_output_size(0), Some((28, 28)));
         assert_eq!(frame.instances[1].bounds, [59.0, 59.0, 87.0, 87.0]);
         assert_eq!(frame.instances[1].grad[..2], [59.0, 59.0]);
+    }
+
+    fn lower_clipped_root(device: &wgpu::Device, clip_rect: Rect, content: ContentData) -> Frame {
+        let atlas = Atlas::new(device, u64::MAX);
+        let fonts = FxHashMap::default();
+        let images = FxHashMap::default();
+        let bitmaps = FxHashMap::default();
+        let glyphs = GlyphContext {
+            atlas: &atlas,
+            live_stamp: atlas.live_stamp(),
+            fonts: &fonts,
+            images: &images,
+            bitmaps: &bitmaps,
+            content: &FxHashMap::default(),
+        };
+        let root = LayerId::new(1);
+        let mut tree = tree_of(&[root], &[(None, root)]);
+        tree.apply(clip(root, ShapeData::Rect(clip_rect)));
+        let mut caches: FxHashMap<LayerId, ContentData> =
+            std::iter::once((root, content)).collect();
+        let mut frame = Frame::default();
+        let mut anchor_scratch = AnchorScratch::default();
+        let mut raster_scratch = path::EmitScratch::new();
+        let mut lowering = Lowering::new(
+            &mut frame,
+            (128, 128),
+            &mut anchor_scratch,
+            &mut raster_scratch,
+            Some(test_limit()),
+        );
+        lowering
+            .prepare(&mut caches, &glyphs, &cherenkov::TextLayouts::default())
+            .expect("prepared");
+        lowering
+            .run(
+                &tree,
+                &mut caches,
+                (WorkingColor::BLACK, cherenkov::BlendSpace::Linear),
+                &glyphs,
+                &FxHashMap::default(),
+                FxHashMap::default(),
+                &plan(&[], false),
+            )
+            .expect("lowered");
+        frame
+    }
+
+    #[test]
+    fn redundant_rect_clip_strips_flag_and_culls_offscreen_leaves() {
+        use cherenkov::{Draw as _, Picture, Shadow};
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let shadow = Shadow {
+            offset: kurbo::Vec2::ZERO,
+            sigma: 4.0,
+            spread: 0.0,
+            color: WorkingColor::new([0.0, 0.0, 0.0, 0.5]),
+        };
+        // Full-viewport rect clip strips FLAG_HAS_CLIP (using Shadow/Simple
+        // variants) and culls completely off-screen shadow + shaped leaves.
+        let full_clip_content = ContentData::new(Picture::record(|c| {
+            c.shadow(kurbo::RoundedRect::new(20.0, 20.0, 80.0, 80.0, 8.0), shadow);
+            c.fill(
+                kurbo::RoundedRect::new(20.0, 20.0, 80.0, 80.0, 8.0),
+                WorkingColor::WHITE,
+            );
+            c.shadow(
+                kurbo::RoundedRect::new(20.0, 500.0, 80.0, 560.0, 8.0),
+                shadow,
+            );
+            c.fill(
+                kurbo::RoundedRect::new(20.0, 500.0, 80.0, 560.0, 8.0),
+                WorkingColor::WHITE,
+            );
+        }));
+        let frame = lower_clipped_root(
+            &device,
+            Rect::new(0.0, 0.0, 128.0, 128.0),
+            full_clip_content,
+        );
+        assert!(
+            frame
+                .instances
+                .iter()
+                .all(|inst| inst.meta[3] & (FLAG_HAS_CLIP << 24) == 0),
+            "full-viewport rect clip should not set FLAG_HAS_CLIP"
+        );
+        assert!(
+            frame
+                .passes
+                .iter()
+                .flat_map(|p| &p.ranges)
+                .all(|r| matches!(r.variant, ShaderVariant::Shadow | ShaderVariant::Simple)),
+            "full-viewport rect clip should route to Shadow/Simple variants"
+        );
+        assert!(
+            frame
+                .instances
+                .iter()
+                .all(|inst| device_bbox(inst)[1] < 200.0),
+            "off-screen shadow and fill leaves must be culled"
+        );
+
+        // Sub-viewport rect clip strips FLAG_HAS_CLIP for strictly interior
+        // leaves, preserves it for straddling leaves, and culls outside leaves.
+        let sub_clip_content = ContentData::new(Picture::record(|c| {
+            c.fill(Rect::new(32.0, 32.0, 48.0, 48.0), WorkingColor::WHITE);
+            c.fill(Rect::new(8.0, 32.0, 24.0, 48.0), WorkingColor::WHITE);
+            c.fill(Rect::new(32.0, 0.0, 48.0, 8.0), WorkingColor::WHITE);
+        }));
+        let sub = lower_clipped_root(
+            &device,
+            Rect::new(16.0, 16.0, 112.0, 112.0),
+            sub_clip_content,
+        );
+        assert_eq!(sub.instances.len(), 2, "outside rect must be culled");
+        assert_eq!(
+            sub.instances[0].meta[3] & (FLAG_HAS_CLIP << 24),
+            0,
+            "strictly interior leaf drops redundant clip"
+        );
+        assert_ne!(
+            sub.instances[1].meta[3] & (FLAG_HAS_CLIP << 24),
+            0,
+            "straddling leaf keeps clip"
+        );
     }
 }

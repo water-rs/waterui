@@ -24,6 +24,9 @@ waterui-layout.workspace = true
 waterui-controls = { workspace = true, optional = true }
 waterui-text = { workspace = true, optional = true }
 waterui-video = { workspace = true, optional = true }
+waterui-graphics = { workspace = true, default-features = false, optional = true }
+waterui-frame-rate = { workspace = true, optional = true }
+waterkit-camera = { workspace = true, optional = true }
 waterkit-dialog = { workspace = true, optional = true }
 filtrate-core.workspace = true
 executor-core.workspace = true
@@ -58,6 +61,17 @@ media-picker = ["std", "dep:waterui-controls", "dep:waterui-text", "dep:waterkit
 # picker) re-exports `waterui-video`. Off by default so an image-only
 # application carries no video graph.
 video = ["dep:waterui-video"]
+# Live camera preview (`CameraPreview`, `camera_preview`, `CameraSession`) over
+# `waterkit-camera` and zero-copy GPU external frames. Off by default so apps
+# without camera capture carry none of the camera or codec stack.
+camera = [
+    "std",
+    "dep:waterkit-camera",
+    "dep:waterui-graphics",
+    "waterui-graphics/gpu",
+    "dep:waterui-frame-rate",
+    "dep:futures",
+]
 # Remote media sources (`Photo`/`video` pointed at web URLs) link the `zenwave`
 # HTTP client. Off by default so an application showing only bundled media
 # carries no HTTP client.
@@ -67,6 +81,7 @@ remote = ["dep:zenwave", "dep:futures", "waterui-url/remote"]
 futures-lite.workspace = true
 waterui = { path = "../../..", features = ["video-gpu"] }
 waterui-testing = { path = "../../../testing", features = ["video-gpu"] }
+waterui-graphics = { workspace = true, default-features = false }
 # This crate's own tests cover `LivePhoto` and `Media::Video`, which are behind
 # `video`, not in `default`. A dev-dependency on itself turns the feature on for
 # this crate's test targets without turning it on for anything that depends on

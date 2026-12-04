@@ -41,8 +41,10 @@ use waterui_structural_transition::{ReduceMotion, TransitionSpec};
 use crate::num_cast::f64_as_f32;
 #[cfg(feature = "menu")]
 use crate::renderer::mount::ScopeKey;
+#[cfg(feature = "menu")]
+use crate::renderer::tree::transition::TransitionBlur;
 use crate::renderer::tree::transition::{
-    TransitionBlur, TransitionPaint, TransitionRun, claim_transition, flush_transitioned,
+    TransitionPaint, TransitionRun, claim_transition, flush_transitioned,
 };
 #[cfg(feature = "menu")]
 use crate::renderer::{NodeCell, RenderNode, SafeAreaLayout, ScopeDelta};

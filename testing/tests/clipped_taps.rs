@@ -17,15 +17,15 @@ use waterui::ViewExt as _;
 use waterui::component::list::List;
 use waterui::component::{hstack, spacer, text};
 use waterui::id::SelfId;
-use waterui::reactive::collection::StateList;
+use waterui::reactive::collection::BindingList;
 use waterui_testing::{
     AccessibilityActivationPointError, ElementRef, HeadlessRuntime, NodeId, OffscreenApp, Role, ui,
 };
 
 const ROW_COUNT: i32 = 10;
 
-fn row_items() -> StateList<SelfId<i32>> {
-    StateList::from((1..=ROW_COUNT).map(SelfId::new).collect::<Vec<_>>())
+fn row_items() -> BindingList<SelfId<i32>> {
+    BindingList::from((1..=ROW_COUNT).map(SelfId::new).collect::<Vec<_>>())
 }
 
 fn row_label(row: i32) -> String {
@@ -36,9 +36,9 @@ fn row_label(row: i32) -> String {
 /// app, the row tap counter and the selection binding — the view's
 /// evidence a tap reached the row's `on_tap`.
 fn mount_list() -> (OffscreenApp, Binding<i32>, Binding<Option<i32>>) {
-    let selection = Binding::new(Option::<i32>::None);
+    let selection = Binding::container(Option::<i32>::None);
     let binding = selection.clone();
-    let taps = Binding::new(0_i32);
+    let taps = Binding::container(0_i32);
     let counter = taps.clone();
     let mut app = ui()
         .theme(hydrolysis_m3::Material3::defaults())

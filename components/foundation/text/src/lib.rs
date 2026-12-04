@@ -27,7 +27,10 @@ pub mod text;
 #[cfg(feature = "highlight")]
 pub use code::{Code, CodeConfig, CodeLanguage, OnCopied, code};
 #[cfg(feature = "font-collection")]
-pub use collection::{FontBytes, FontCollection, FontFace};
+pub use collection::{
+    FontBytes, FontCollection, FontFace, FontProvider, ShapedGlyph, ShapedRun, ShapedText,
+};
+pub use font::DefaultFont;
 pub use styled::{StyledStr, TapSpan};
 pub use text::{Formatter, IntoText, Text, TextConfig, TextSelectable, text};
 
@@ -35,9 +38,9 @@ pub use text::{Formatter, IntoText, Text, TextConfig, TextSelectable, text};
 /// that owns no font stack of its own.
 ///
 /// The native backends — Apple, Android, GTK — draw text with the platform's
-/// own text engine and never build a `parley` collection, so a component that
-/// typesets text itself (a formula, a canvas, a vector map) has no host
-/// collection to share. This gives them one, discovered once for the
+/// own text engine and never build a font collection of their own, so a
+/// component that typesets text itself (a formula, a canvas, a vector map) has
+/// no host collection to share. This gives them one, discovered once for the
 /// application rather than once per view.
 ///
 /// It installs nothing at all when this build has no collection to install,

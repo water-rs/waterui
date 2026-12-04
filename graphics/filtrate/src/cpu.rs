@@ -176,6 +176,7 @@ impl<T: FilterParam> CpuFilter for GaussianBlur<T> {
                 gaussian_blur(params[0], image);
                 from_srgb(image.pixels);
             }
+            other => unreachable!("unsupported OperatingSpace variant: {other:?}"),
         }
         Ok(())
     }
@@ -353,26 +354,16 @@ fn gaussian_blur(sigma: f32, image: &mut CpuImage<'_>) {
     debug_assert_eq!(height * width, image.pixels.len());
     let sigma = sigma.max(0.001);
     let radius = (sigma * GAUSSIAN_RADIUS_PER_SIGMA).ceil() as usize;
-    let (weights, weight_total) = gaussian_weights(sigma, radius);
+    let (mut weights, weight_total) = gaussian_weights(sigma, radius);
+    let inv_total = 1.0 / weight_total;
+    for weight in &mut weights {
+        *weight *= inv_total;
+    }
     let mut temporary = vec![[0.0; 4]; image.pixels.len()];
-    gaussian_pass(
-        image.pixels,
-        &mut temporary,
-        width,
-        height,
-        false,
-        &weights,
-        weight_total,
-    );
-    gaussian_pass(
-        &temporary,
-        image.pixels,
-        width,
-        height,
-        true,
-        &weights,
-        weight_total,
-    );
+    cherenkov_simd::dispatch!(cherenkov_simd::detect(), simd => {
+        gaussian_pass_horizontal_simd(simd, image.pixels, &mut temporary, width, height, &weights);
+        gaussian_pass_vertical_simd(simd, &temporary, image.pixels, width, height, &weights);
+    });
 }
 
 fn gaussian_weights(sigma: f32, radius: usize) -> (Vec<f32>, f32) {
@@ -412,41 +403,133 @@ fn gaussian_weights_simd<S: Simd>(simd: S, sigma: f32, radius: usize) -> (Vec<f3
     (weights, total)
 }
 
-#[expect(
-    clippy::suboptimal_flops,
-    reason = "the per-pixel accumulation order mirrors WGSL"
-)]
-fn gaussian_pass(
+#[expect(clippy::inline_always, reason = "inherits dispatched target features")]
+#[inline(always)]
+fn gaussian_pass_horizontal_simd<S: Simd>(
+    simd: S,
     input: &[[f32; 4]],
     output: &mut [[f32; 4]],
     width: usize,
     height: usize,
-    vertical: bool,
     weights: &[f32],
-    weight_total: f32,
 ) {
+    let radius = weights.len().saturating_sub(1);
+    let w0 = simd.splat_f32x4(weights[0]);
+    let inner_start = radius.min(width);
+    let inner_end = width.saturating_sub(radius).max(inner_start);
+    let last_x = width - 1;
+
     for y in 0..height {
-        for x in 0..width {
-            let center = y * width + x;
-            let mut sum = input[center].map(|channel| channel * weights[0]);
-            for (offset, weight) in weights.iter().enumerate().skip(1) {
-                let (minus, plus) = if vertical {
-                    let y0 = y.saturating_sub(offset) * width + x;
-                    let y1 = y.saturating_add(offset).min(height - 1) * width + x;
-                    (input[y0], input[y1])
-                } else {
-                    let x0 = x.saturating_sub(offset);
-                    let x1 = x.saturating_add(offset).min(width - 1);
-                    (input[y * width + x0], input[y * width + x1])
-                };
-                for channel in 0..4 {
-                    sum[channel] += (minus[channel] + plus[channel]) * *weight;
-                }
+        let row_start = y * width;
+        let in_row = &input[row_start..row_start + width];
+        let out_row = &mut output[row_start..row_start + width];
+
+        for (x, dst) in out_row[..inner_start].iter_mut().enumerate() {
+            let mut sum = f32x4::load_array(simd, in_row[x]) * w0;
+            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+                let minus = f32x4::load_array(simd, in_row[x.saturating_sub(offset)]);
+                let plus = f32x4::load_array(simd, in_row[x.saturating_add(offset).min(last_x)]);
+                sum = (minus + plus).mul_add(simd.splat_f32x4(weight), sum);
             }
-            for channel in &mut sum {
-                *channel /= weight_total;
+            *dst = sum.to_array();
+        }
+
+        let mut x = inner_start;
+        while x + 4 <= inner_end {
+            let mut s0 = f32x4::load_array(simd, in_row[x]) * w0;
+            let mut s1 = f32x4::load_array(simd, in_row[x + 1]) * w0;
+            let mut s2 = f32x4::load_array(simd, in_row[x + 2]) * w0;
+            let mut s3 = f32x4::load_array(simd, in_row[x + 3]) * w0;
+            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+                let w = simd.splat_f32x4(weight);
+                let l = &in_row[x - offset..x - offset + 4];
+                let r = &in_row[x + offset..x + offset + 4];
+                s0 = (f32x4::load_array(simd, l[0]) + f32x4::load_array(simd, r[0])).mul_add(w, s0);
+                s1 = (f32x4::load_array(simd, l[1]) + f32x4::load_array(simd, r[1])).mul_add(w, s1);
+                s2 = (f32x4::load_array(simd, l[2]) + f32x4::load_array(simd, r[2])).mul_add(w, s2);
+                s3 = (f32x4::load_array(simd, l[3]) + f32x4::load_array(simd, r[3])).mul_add(w, s3);
             }
-            output[center] = sum;
+            out_row[x] = s0.to_array();
+            out_row[x + 1] = s1.to_array();
+            out_row[x + 2] = s2.to_array();
+            out_row[x + 3] = s3.to_array();
+            x += 4;
+        }
+        for x in x..inner_end {
+            let mut sum = f32x4::load_array(simd, in_row[x]) * w0;
+            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+                let minus = f32x4::load_array(simd, in_row[x - offset]);
+                let plus = f32x4::load_array(simd, in_row[x + offset]);
+                sum = (minus + plus).mul_add(simd.splat_f32x4(weight), sum);
+            }
+            out_row[x] = sum.to_array();
+        }
+
+        for (i, dst) in out_row[inner_end..].iter_mut().enumerate() {
+            let x = inner_end + i;
+            let mut sum = f32x4::load_array(simd, in_row[x]) * w0;
+            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+                let minus = f32x4::load_array(simd, in_row[x.saturating_sub(offset)]);
+                let plus = f32x4::load_array(simd, in_row[x.saturating_add(offset).min(last_x)]);
+                sum = (minus + plus).mul_add(simd.splat_f32x4(weight), sum);
+            }
+            *dst = sum.to_array();
+        }
+    }
+}
+
+#[expect(clippy::inline_always, reason = "inherits dispatched target features")]
+#[inline(always)]
+fn gaussian_pass_vertical_simd<S: Simd>(
+    simd: S,
+    input: &[[f32; 4]],
+    output: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    weights: &[f32],
+) {
+    let w0 = simd.splat_f32x4(weights[0]);
+    let last_y = height - 1;
+
+    for y in 0..height {
+        let row_start = y * width;
+        let center_row = &input[row_start..row_start + width];
+        let out_row = &mut output[row_start..row_start + width];
+
+        let mut x = 0;
+        while x + 4 <= width {
+            let mut s0 = f32x4::load_array(simd, center_row[x]) * w0;
+            let mut s1 = f32x4::load_array(simd, center_row[x + 1]) * w0;
+            let mut s2 = f32x4::load_array(simd, center_row[x + 2]) * w0;
+            let mut s3 = f32x4::load_array(simd, center_row[x + 3]) * w0;
+            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+                let y0 = y.saturating_sub(offset) * width + x;
+                let y1 = y.saturating_add(offset).min(last_y) * width + x;
+                let a = &input[y0..y0 + 4];
+                let b = &input[y1..y1 + 4];
+                let w = simd.splat_f32x4(weight);
+                s0 = (f32x4::load_array(simd, a[0]) + f32x4::load_array(simd, b[0])).mul_add(w, s0);
+                s1 = (f32x4::load_array(simd, a[1]) + f32x4::load_array(simd, b[1])).mul_add(w, s1);
+                s2 = (f32x4::load_array(simd, a[2]) + f32x4::load_array(simd, b[2])).mul_add(w, s2);
+                s3 = (f32x4::load_array(simd, a[3]) + f32x4::load_array(simd, b[3])).mul_add(w, s3);
+            }
+            out_row[x] = s0.to_array();
+            out_row[x + 1] = s1.to_array();
+            out_row[x + 2] = s2.to_array();
+            out_row[x + 3] = s3.to_array();
+            x += 4;
+        }
+        for x in x..width {
+            let mut sum = f32x4::load_array(simd, center_row[x]) * w0;
+            for (offset, &weight) in weights.iter().enumerate().skip(1) {
+                let a = f32x4::load_array(simd, input[y.saturating_sub(offset) * width + x]);
+                let b = f32x4::load_array(
+                    simd,
+                    input[y.saturating_add(offset).min(last_y) * width + x],
+                );
+                sum = (a + b).mul_add(simd.splat_f32x4(weight), sum);
+            }
+            out_row[x] = sum.to_array();
         }
     }
 }
@@ -469,45 +552,129 @@ fn box_blur(radius: f32, image: &mut CpuImage<'_>) {
         return;
     }
     let mut temporary = vec![[0.0; 4]; image.pixels.len()];
-    box_pass(image.pixels, &mut temporary, width, height, radius, false);
-    box_pass(&temporary, image.pixels, width, height, radius, true);
+    box_pass_horizontal(image.pixels, &mut temporary, width, height, radius);
+    box_pass_vertical(&temporary, image.pixels, width, height, radius);
 }
 
 #[expect(
     clippy::cast_precision_loss,
-    reason = "blur radii are bounded by the Raster surface dimensions"
+    clippy::cast_possible_truncation,
+    reason = "blur radii fit f64 exactly and outputs are f32 RGBA channels"
 )]
-fn box_pass(
+fn box_pass_horizontal(
     input: &[[f32; 4]],
     output: &mut [[f32; 4]],
     width: usize,
     height: usize,
     radius: usize,
-    vertical: bool,
 ) {
-    let divisor = radius.saturating_mul(2).saturating_add(1) as f32;
+    let inv_divisor = 1.0 / (radius.saturating_mul(2).saturating_add(1) as f64);
+    let last_x = width - 1;
+    let init_weight = (radius + 1) as f64;
+
     for y in 0..height {
-        for x in 0..width {
-            let center = y * width + x;
-            let mut sum = input[center];
-            for offset in 1..=radius {
-                let (minus, plus) = if vertical {
-                    let y0 = y.saturating_sub(offset) * width + x;
-                    let y1 = y.saturating_add(offset).min(height - 1) * width + x;
-                    (input[y0], input[y1])
-                } else {
-                    let x0 = x.saturating_sub(offset);
-                    let x1 = x.saturating_add(offset).min(width - 1);
-                    (input[y * width + x0], input[y * width + x1])
-                };
-                for channel in 0..4 {
-                    sum[channel] += minus[channel] + plus[channel];
-                }
+        let row_start = y * width;
+        let in_row = &input[row_start..row_start + width];
+        let out_row = &mut output[row_start..row_start + width];
+
+        let first = in_row[0];
+        let mut running = [
+            f64::from(first[0]) * init_weight,
+            f64::from(first[1]) * init_weight,
+            f64::from(first[2]) * init_weight,
+            f64::from(first[3]) * init_weight,
+        ];
+        for offset in 1..=radius {
+            let pixel = in_row[offset.min(last_x)];
+            for c in 0..4 {
+                running[c] += f64::from(pixel[c]);
             }
-            for channel in &mut sum {
-                *channel /= divisor;
+        }
+        out_row[0] = [
+            (running[0] * inv_divisor) as f32,
+            (running[1] * inv_divisor) as f32,
+            (running[2] * inv_divisor) as f32,
+            (running[3] * inv_divisor) as f32,
+        ];
+
+        for x in 1..width {
+            let old = in_row[(x - 1).saturating_sub(radius)];
+            let new = in_row[x.saturating_add(radius).min(last_x)];
+            for c in 0..4 {
+                running[c] += f64::from(new[c]) - f64::from(old[c]);
             }
-            output[center] = sum;
+            out_row[x] = [
+                (running[0] * inv_divisor) as f32,
+                (running[1] * inv_divisor) as f32,
+                (running[2] * inv_divisor) as f32,
+                (running[3] * inv_divisor) as f32,
+            ];
+        }
+    }
+}
+
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    reason = "blur radii fit f64 exactly and outputs are f32 RGBA channels"
+)]
+fn box_pass_vertical(
+    input: &[[f32; 4]],
+    output: &mut [[f32; 4]],
+    width: usize,
+    height: usize,
+    radius: usize,
+) {
+    let inv_divisor = 1.0 / (radius.saturating_mul(2).saturating_add(1) as f64);
+    let last_y = height - 1;
+    let init_weight = (radius + 1) as f64;
+
+    let first_row = &input[..width];
+    let mut running: Vec<[f64; 4]> = first_row
+        .iter()
+        .map(|p| {
+            [
+                f64::from(p[0]) * init_weight,
+                f64::from(p[1]) * init_weight,
+                f64::from(p[2]) * init_weight,
+                f64::from(p[3]) * init_weight,
+            ]
+        })
+        .collect();
+    for offset in 1..=radius {
+        let row_start = offset.min(last_y) * width;
+        let src_row = &input[row_start..row_start + width];
+        for (acc, pixel) in running.iter_mut().zip(src_row) {
+            for c in 0..4 {
+                acc[c] += f64::from(pixel[c]);
+            }
+        }
+    }
+    for (dst, acc) in output[..width].iter_mut().zip(&running) {
+        *dst = [
+            (acc[0] * inv_divisor) as f32,
+            (acc[1] * inv_divisor) as f32,
+            (acc[2] * inv_divisor) as f32,
+            (acc[3] * inv_divisor) as f32,
+        ];
+    }
+
+    for y in 1..height {
+        let old_start = (y - 1).saturating_sub(radius) * width;
+        let new_start = y.saturating_add(radius).min(last_y) * width;
+        let old_row = &input[old_start..old_start + width];
+        let new_row = &input[new_start..new_start + width];
+        let out_row = &mut output[y * width..(y + 1) * width];
+        for (((acc, old), new), dst) in running.iter_mut().zip(old_row).zip(new_row).zip(out_row) {
+            for c in 0..4 {
+                acc[c] += f64::from(new[c]) - f64::from(old[c]);
+            }
+            *dst = [
+                (acc[0] * inv_divisor) as f32,
+                (acc[1] * inv_divisor) as f32,
+                (acc[2] * inv_divisor) as f32,
+                (acc[3] * inv_divisor) as f32,
+            ];
         }
     }
 }
@@ -589,6 +756,7 @@ pub fn aux_pixel(data: AuxData<'_>, index: usize) -> [f32; 4] {
                 ])
             })
         }
+        other => unreachable!("unsupported AuxFormat variant: {other:?}"),
     }
 }
 

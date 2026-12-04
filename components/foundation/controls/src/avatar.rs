@@ -8,10 +8,7 @@
 use alloc::string::String;
 use core::fmt;
 
-use nami::{
-    Computed, SignalExt,
-    signal::{IntoComputed, IntoSignal},
-};
+use nami::{Computed, SignalExt, signal::IntoSignal};
 use unicode_segmentation::UnicodeSegmentation as _;
 use waterui_color::Color;
 use waterui_core::backend::{Backend, ChildSlot, MapSlots};
@@ -247,14 +244,14 @@ impl<F: ViewBuilder> Avatar<F> {
     /// # }
     /// ```
     #[must_use]
-    pub fn new(name: impl IntoLabel, fallback: F) -> Self {
+    pub fn new<M>(name: impl IntoLabel<M>, fallback: F) -> Self {
         Self::with_fallback(name, fallback)
     }
 }
 
 impl<F> Avatar<F> {
     /// The shared constructor: [`Monogram`] means "derive a monogram from the name".
-    fn with_fallback(name: impl IntoLabel, fallback: F) -> Self {
+    fn with_fallback<M>(name: impl IntoLabel<M>, fallback: F) -> Self {
         Self {
             label: name.into_label().into_semantic(),
             fallback,
@@ -277,7 +274,7 @@ impl<F> Avatar<F> {
     /// frame decodes, and again if the load fails.
     #[cfg(feature = "image")]
     #[must_use]
-    pub fn image(mut self, source: impl IntoComputed<Url>) -> Self {
+    pub fn image(mut self, source: impl IntoSignal<Url>) -> Self {
         self.image = Some(source.into_computed());
         self
     }
@@ -310,7 +307,7 @@ impl<F> Avatar<F> {
     /// The ring is drawn inside the avatar's own side length, so a ring never
     /// changes how much room the avatar takes in a row.
     #[must_use]
-    pub fn ring(mut self, color: impl IntoSignal<Color> + 'static, width: f32) -> Self {
+    pub fn ring(mut self, color: impl IntoSignal<Color>, width: f32) -> Self {
         self.ring = Some(AvatarRing::new(Color::from_signal(color), width));
         self
     }
@@ -326,7 +323,7 @@ impl<F> Avatar<F> {
     /// picture is the subject rather than a marker — a profile header at full width,
     /// say.
     #[must_use]
-    pub fn dynamic_range(mut self, range: impl IntoComputed<DynamicRange>) -> Self {
+    pub fn dynamic_range(mut self, range: impl IntoSignal<DynamicRange>) -> Self {
         self.dynamic_range = range.into_computed();
         self
     }
@@ -403,7 +400,7 @@ impl<F: AvatarFallback> View for Avatar<F> {
 /// # }
 /// ```
 #[must_use]
-pub fn avatar(name: impl IntoLabel) -> Avatar {
+pub fn avatar<M>(name: impl IntoLabel<M>) -> Avatar {
     Avatar::with_fallback(name, Monogram)
 }
 

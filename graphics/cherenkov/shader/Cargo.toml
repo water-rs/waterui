@@ -1,6 +1,6 @@
 [package]
 name = "cherenkov-shader"
-version = "0.0.0"
+version = "0.1.0"
 description = "Shader composer on naga IR, shared by Cherenkov and filtrate"
 edition.workspace = true
 license.workspace = true
@@ -19,7 +19,7 @@ lanes = ["dep:half"]
 # naga's `Literal::F16` payload; the evaluator reads it.
 half = { version = "2.7.1", default-features = false, optional = true }
 # The same naga major version wgpu 30 links, so composed modules reach wgpu without conversion.
-naga = { version = "30.0.1", features = ["wgsl-in", "wgsl-out", "msl-out", "spv-out"] }
+naga = { version = "30.0.2", features = ["wgsl-in", "wgsl-out", "msl-out", "spv-out"] }
 thiserror = "2"
 
 [dev-dependencies]
