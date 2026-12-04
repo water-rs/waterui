@@ -532,7 +532,7 @@ constructor(context: Context, internal val session: HydrolysisSession? = null) :
     private fun applyWindowColorMode(request: Int) {
         val activity = hostActivity()
         val wideGamut = activity.resources.configuration.isScreenWideColorGamut
-        val hdr = activity.display?.isHdr == true
+        val hdr = activity.attachedOrDefaultDisplay()?.isHdr == true
         val mode =
             when (request) {
                 0 ->
