@@ -244,9 +244,8 @@ impl Lowering<'_> {
             .clip
             .and_then(|clip| clip.aligned_rect)
             .map_or(viewport, |clip| viewport.intersect(clip));
-        let visible = inverse
-            .transform_rect_bbox(viewport)
-            .intersect(source_bounds);
+        let viewport_in_picture = inverse.transform_rect_bbox(viewport);
+        let visible = viewport_in_picture.intersect(source_bounds);
         if visible.is_zero_area() {
             if let Some(tiling) = &mut prepared.tiling {
                 for tile in tiling.cells.values_mut() {
@@ -303,7 +302,7 @@ impl Lowering<'_> {
             let Some(grid) = Grid::for_view(
                 inverse,
                 source_bounds,
-                visible,
+                viewport_in_picture,
                 context.inputs.limits.max_dimension,
             ) else {
                 return Ok(None);

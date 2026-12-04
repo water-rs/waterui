@@ -13,7 +13,11 @@
 #   package         application/bundle id the built APK installs as
 #   mode            "verify" | "smoke" | "skip" — resolved CI policy
 #   reason          required for smoke/skip; the CI-recorded justification
-#   golden          path under bench/android/ to the baseline frame, or none
+#   golden          expected local path under bench/android/ where the cached
+#                   baseline frame is materialized, or "none"
+#   golden_revision source android-backend commit hash the baseline frame comes from
+#   golden_path     path of the baseline frame inside android_backend.repository
+#   golden_sha256   expected lowercase SHA-256 hex digest of the baseline PNG
 #   compose_twin    "registered" — a hand-written MD3 twin exists in
 #                   reference/ — "skipped" — a documented skip whose
 #                   `compose_twin_skip_reason` says why no twin can exist —
@@ -183,13 +187,14 @@ compose_twin = "registered"
 
 # ---------------------------------------------------------------------------
 # verify — default-policy entries: settle, then pixel-compare against the
-# baseline golden under reference/goldens/. The goldens are not stored (no
-# binary assets): run.py generates a missing one during the run by capturing
-# the fixture's registered Compose twin in the reference app
-# (water-rs/hydrolysis#343). Every fixture below was run by CI in verify
-# mode; golden = none marks the verified fixture whose golden the frozen
-# inventory does not carry (anchored_overlay — CI runs it in verify mode but
-# e2e/goldens holds no baseline for it).
+# baseline golden under reference/goldens/. Binary PNG baselines are not
+# committed to this repository; scripts/e2e.py fetches each fixture's baseline
+# from provenance.android_backend at golden_revision/golden_path and verifies
+# golden_sha256 before comparing. run.py can also generate missing reference
+# pairs locally from registered Compose twins (water-rs/hydrolysis#343). Every
+# fixture below was run by CI in verify mode; golden = none marks the verified
+# fixture whose golden the frozen inventory does not carry (anchored_overlay —
+# CI runs it in verify mode but e2e/goldens holds no baseline for it).
 # ---------------------------------------------------------------------------
 
 [fixtures.anchored_overlay]
@@ -206,6 +211,9 @@ source = "examples/drag_drop"
 package = "com.waterui.example.drop_and_drop"
 mode = "verify"
 golden = "reference/goldens/drag_drop.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/drag_drop.png"
+golden_sha256 = "9fb99010dddcd19b4733c83f528317a14eec242feab2466f8a9a528d63c5e241"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -215,6 +223,9 @@ source = "examples/edge_layout"
 package = "dev.waterui.edge_layout"
 mode = "verify"
 golden = "reference/goldens/edge_layout.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/edge_layout.png"
+golden_sha256 = "b56ca33ea56a5255c6ee656f51e9df1dd9b8b62236e7c413b1c9cc183b35169a"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -224,6 +235,9 @@ source = "examples/edge_list"
 package = "dev.waterui.edge_list"
 mode = "verify"
 golden = "reference/goldens/edge_list.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/edge_list.png"
+golden_sha256 = "18d4c876c005f2fffbbefbf943dad352d9dcf652eef45122a33478bddcfa1d68"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -233,6 +247,9 @@ source = "examples/edge_text"
 package = "dev.waterui.edge_text"
 mode = "verify"
 golden = "reference/goldens/edge_text.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/edge_text.png"
+golden_sha256 = "8aea7416a2cd77f07d29b2b3c0be1b6d3c15ea628ca1ff1a8daac7f29f454b72"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -242,6 +259,9 @@ source = "examples/flow_markdown"
 package = "dev.waterui.examples.flow_markdown"
 mode = "verify"
 golden = "reference/goldens/flow_markdown.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/flow_markdown.png"
+golden_sha256 = "9f3b05cd58e3fc584ad72d1cea3d03ba91ec25640518b49bdc83f5c31a76253a"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -251,6 +271,9 @@ source = "examples/form"
 package = "com.waterui.form_example"
 mode = "verify"
 golden = "reference/goldens/form.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/form.png"
+golden_sha256 = "331570398440ba0fb0df7b608752d463b16021f67788583f117f27db8227fb56"
 compose_twin = "registered"
 parity_budget = 0.20
 parity_budget_source = "blessed"
@@ -260,6 +283,9 @@ source = "examples/gesture"
 package = "com.waterui.gesture_example"
 mode = "verify"
 golden = "reference/goldens/gesture.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/gesture.png"
+golden_sha256 = "fe3f5ce237a53e77def704d6a87ba60ea1524aeb5f46038eea8a1a8dfe17f24c"
 compose_twin = "registered"
 parity_budget = 0.10
 parity_budget_source = "blessed"
@@ -269,6 +295,9 @@ source = "examples/hover"
 package = "com.waterui.hover_example"
 mode = "verify"
 golden = "reference/goldens/hover.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/hover.png"
+golden_sha256 = "875594096441e94a2b4a08d512460edac60a480d4faefb4e7da4c0398fe019cb"
 compose_twin = "registered"
 parity_budget = 0.28
 parity_budget_source = "blessed"
@@ -278,6 +307,9 @@ source = "examples/icons"
 package = "com.waterui.example.icons"
 mode = "verify"
 golden = "reference/goldens/icons.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/icons.png"
+golden_sha256 = "ddda288ddc345bb70fa71500a3c6219b7aae1b44edde6cbaf1bf0a26e5e6c047"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -287,6 +319,9 @@ source = "examples/list"
 package = "com.waterui.listexample"
 mode = "verify"
 golden = "reference/goldens/list.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/list.png"
+golden_sha256 = "5c5408b8a2be9d8980aa6adaf6d50e80d73dab14772ae06513d7a90b94157f65"
 compose_twin = "registered"
 parity_budget = 0.20
 parity_budget_source = "blessed"
@@ -296,6 +331,9 @@ source = "examples/locale"
 package = "com.waterui.example.locale"
 mode = "verify"
 golden = "reference/goldens/locale.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/locale.png"
+golden_sha256 = "465e83e10da4c11640c34024eeedb9663fb2265727cb766e6490e16990c5a3c7"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -305,6 +343,9 @@ source = "examples/markdown"
 package = "com.waterui.example.markdown"
 mode = "verify"
 golden = "reference/goldens/markdown.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/markdown.png"
+golden_sha256 = "c44023f395a61faf27bf00235f55640867cf2e47314ceb8e5a0f0d9e6f8dbd84"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -314,6 +355,9 @@ source = "examples/media_picker"
 package = "com.waterui.media_picker_example"
 mode = "verify"
 golden = "reference/goldens/media_picker.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/media_picker.png"
+golden_sha256 = "14943670d325a974e90a44923b284c51343d0477d8047c6d12fb8a0a2a4d060d"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -323,6 +367,9 @@ source = "examples/menu"
 package = "com.waterui.menu_example"
 mode = "verify"
 golden = "reference/goldens/menu.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/menu.png"
+golden_sha256 = "110c6779eb203588aeb5c35f3da7e2a6999d7134c45126b5cec63c8304e99d42"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -332,6 +379,9 @@ source = "examples/navigation"
 package = "dev.waterui.navigation"
 mode = "verify"
 golden = "reference/goldens/navigation.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/navigation.png"
+golden_sha256 = "7e38d89d591946462d70d80bd573a0399562b726d1678b0f25e9a92a9178354a"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -341,6 +391,9 @@ source = "examples/picker"
 package = "com.waterui.example.picker"
 mode = "verify"
 golden = "reference/goldens/picker.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/picker.png"
+golden_sha256 = "ac3a48b25902fc37d6baeac0e34222b025d539de9622cc077e2e113ec880d252"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -350,6 +403,9 @@ source = "examples/shape"
 package = "com.waterui.example.shape"
 mode = "verify"
 golden = "reference/goldens/shape.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/shape.png"
+golden_sha256 = "e257928dbf22726b99f8fcaf38375cd195280bc15c3d8cdb0541e35c3792b93b"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -359,6 +415,9 @@ source = "examples/snackbar"
 package = "com.waterui.snackbar_example"
 mode = "verify"
 golden = "reference/goldens/snackbar.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/snackbar.png"
+golden_sha256 = "be8dbc527116c665f26451f32f93bc565ee50ffb096a9ccbf4f70636992ad234"
 compose_twin = "registered"
 parity_budget = 0.02
 parity_budget_source = "default"
@@ -386,6 +445,9 @@ source = "examples/typography-rtl"
 package = "dev.waterui.typography_rtl"
 mode = "verify"
 golden = "reference/goldens/typography-rtl.png"
+golden_revision = "ebaf59f04b987474ba099e62c94a288b189726cf"
+golden_path = "e2e/goldens/typography-rtl.png"
+golden_sha256 = "e6132b1b426323b444c198a80c3b3e84417eb654ff7381cf9623a92ad917a217"
 compose_twin = "registered"
 parity_budget = 0.33
 parity_budget_source = "blessed"

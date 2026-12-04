@@ -1070,7 +1070,18 @@ fn retained_picture_reuses_pixels_across_fractional_translation() -> Result<(), 
     assert_eq!(engine.stats().picture_tiles_composed, 4);
     placement.set(Affine::rotate(0.4));
     wait!(engine.render(cherenkov::FrameTime::now()))?;
-    assert_eq!(engine.stats().paths_rasterized, 2, "rotation exposes one new row of two cells");
+    assert_eq!(
+        engine.stats().paths_rasterized,
+        0,
+        "viewport-sized cells already cover the rotated overhang without extra rasterization"
+    );
+    placement.set(Affine::translate((70.0, 0.0)));
+    wait!(engine.render(cherenkov::FrameTime::now()))?;
+    assert_eq!(
+        engine.stats().paths_rasterized,
+        2,
+        "scrolling past the initial viewport cell exposes one new column of two cells"
+    );
     for x in [0.25, -10.5, 8.125] {
         placement.set(Affine::translate((x, 0.375)));
         wait!(engine.render(cherenkov::FrameTime::now()))?;
@@ -1093,11 +1104,15 @@ fn retained_picture_reuses_pixels_across_fractional_translation() -> Result<(), 
     surface.update(|tx| {
         tx[surface.root()].content(surface.record(|c| c.picture(&picture, placement.clone())));
     });
-    for scale in [0.25, 2.0] {
+    for (scale, expected) in [(0.25, 1), (2.0, 4)] {
         placement.set(Affine::scale(scale));
         wait!(engine.render(cherenkov::FrameTime::now()))?;
-        assert_eq!(engine.stats().paths_rasterized, 4, "new density replaces the four visible cells");
-        assert_eq!(engine.stats().picture_tiles_invalidated, 4);
+        assert_eq!(
+            engine.stats().paths_rasterized,
+            expected,
+            "new density replaces the visible cells at scale {scale}"
+        );
+        assert_eq!(engine.stats().picture_tiles_invalidated, expected);
     }
     let green = Picture::record(|c| c.fill(overhang(), WorkingColor::new([0.0, 1.0, 0.0, 1.0])));
     surface.update(|tx| {

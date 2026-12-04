@@ -410,7 +410,7 @@ fn themed_test_environment() -> Environment {
 pub fn test_environment_with_scheme(
     scheme: impl nami::signal::IntoSignal<waterui::theme::ColorScheme>,
 ) -> Environment {
-    let _ = executor_core::try_init_global_executor(native_executor::NativeExecutor::new());
+    waterui_backend_core::task::init_global_executor();
     let mut env = Environment::new();
     crate::theme::install_theme_tokens(&mut env, None, scheme);
     crate::localization::install(&mut env);

@@ -1274,6 +1274,8 @@ pub fn commit_cell<T: LayerTarget<E>, E: crate::text::TextEngine>(
             .or(canvas);
         commit_chrome(cx, &mut layers, child_canvas);
         refresh_scope_content_effects(cx, &mut layers.scopes);
+        #[cfg(hydrolysis_gpu)]
+        tick_mounted_producer(cx, cell, &mut layers, &retained.lowered);
         for child in committed_cells(&layers) {
             commit_cell(cx, &child, child_canvas, true);
         }
@@ -1283,6 +1285,55 @@ pub fn commit_cell<T: LayerTarget<E>, E: crate::text::TextEngine>(
     lower_program(cx, cell, &mut layers, transform, &program, canvas);
     *retained.lowered.borrow_mut() = Some(program);
     *retained.layers.borrow_mut() = Some(layers);
+}
+
+/// Pumps a mounted GPU or external-frame view's per-frame UI hook when the
+/// window renders a frame without re-flushing this cell — for example, when the
+/// producer itself requested a redraw via `frame.request_redraw()` or
+/// `RedrawHandle::request_redraw()` (water-rs/waterui#5451).
+#[cfg(hydrolysis_gpu)]
+fn tick_mounted_producer<T: LayerTarget<E>, E: crate::text::TextEngine>(
+    cx: &mut CommitCx<'_, '_, '_, T, E>,
+    cell: &Rc<NodeCell<E>>,
+    layers: &mut NodeLayers<E>,
+    lowered: &RefCell<Option<Program<E>>>,
+) {
+    enum MountedProducer {
+        Gpu(Rc<RefCell<crate::gpu_view::GpuContentRuntime>>, kurbo::Rect),
+        External(
+            Rc<RefCell<crate::gpu_view::ExternalFrameRuntime>>,
+            kurbo::Rect,
+        ),
+    }
+    let producer = lowered
+        .borrow()
+        .as_ref()
+        .and_then(|program| match &program.producer {
+            Some(ProducerContent::Gpu {
+                runtime,
+                bounds,
+                visible: true,
+            }) if runtime.borrow().producer.is_some() || cfg!(hydrolysis_hwui_gpu) => {
+                Some(MountedProducer::Gpu(Rc::clone(runtime), *bounds))
+            }
+            Some(ProducerContent::External {
+                runtime,
+                bounds,
+                visible: true,
+            }) if runtime.borrow().receiver.is_some() || cfg!(hydrolysis_hwui_gpu) => {
+                Some(MountedProducer::External(Rc::clone(runtime), *bounds))
+            }
+            _ => None,
+        });
+    match producer {
+        Some(MountedProducer::Gpu(runtime, bounds)) => {
+            mount_gpu(cx, cell, layers, &runtime, bounds, true);
+        }
+        Some(MountedProducer::External(runtime, bounds)) => {
+            mount_external(cx, cell, layers, &runtime, bounds, true);
+        }
+        None => {}
+    }
 }
 
 /// The mounted child cells a node's `committed` lists reach — its own

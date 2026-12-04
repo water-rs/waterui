@@ -832,9 +832,9 @@ pub fn run<W: Windows, M: AppMenuBar>(
 ) {
     crate::runner::init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = crate::runner::init_main_thread_executors();
+    let (_main_thread_context, inspector) = crate::runner::init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    crate::runner::init_global_executor();
+    let _main_thread_context = crate::runner::init_global_executor();
     #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector
         .as_ref()

@@ -315,19 +315,25 @@ fn subscribe_window_declaration_signals<E: crate::text::TextEngine, C, T>(
     watches
 }
 
-/// The global executor every runner installs before anything can spawn.
-fn init_global_executor() {
-    let _ = executor_core::try_init_global_executor(native_executor::NativeExecutor::new());
+/// The global executor and main-thread context every runner installs before
+/// anything can spawn.
+fn init_global_executor() -> waterui_backend_core::task::MainThreadContextGuard {
+    waterui_backend_core::task::init_main_thread_runtime()
 }
 
-/// Installs the global executor and prepares inspection.
+/// Installs the global executor, enters the main-thread runtime context, and
+/// prepares inspection.
 ///
 /// Only compiled when `hydrolysis/inspector` is enabled off wasm32; otherwise
 /// runners call [`init_global_executor`] alone.
 #[cfg(hydrolysis_inspector)]
-fn init_main_thread_executors() -> Option<waterui_backend_core::inspector::InspectorRuntime> {
-    init_global_executor();
-    waterui_backend_core::inspector::maybe_init_from_env("hydrolysis")
+fn init_main_thread_executors() -> (
+    waterui_backend_core::task::MainThreadContextGuard,
+    Option<waterui_backend_core::inspector::InspectorRuntime>,
+) {
+    let main_thread_context = init_global_executor();
+    let inspector = waterui_backend_core::inspector::maybe_init_from_env("hydrolysis");
+    (main_thread_context, inspector)
 }
 
 /// Physical pixels per logical pixel for offscreen rendering, from
@@ -514,9 +520,9 @@ pub fn run<W: Windows, M: AppMenuBar>(
 ) {
     init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = init_main_thread_executors();
+    let (_main_thread_context, inspector) = init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
     #[cfg(hydrolysis_inspector)]
     let inspector_probe = inspector
         .as_ref()
@@ -663,7 +669,7 @@ pub fn run<W: Windows, M: AppMenuBar>(
         console_error_panic_hook::hook(info);
         crate::platform::report_fatal_error(&info.to_string());
     }));
-    init_global_executor();
+    let _main_thread_context = init_global_executor();
     web_runner::run(app, &env, style);
 }
 

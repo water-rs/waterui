@@ -909,11 +909,18 @@ pub struct Atlas {
     /// Reusable dry-run layout for `fits_strict` and `plan`, avoiding per-commit
     /// allocations when simulating placements.
     probe_layout: Layout,
-    /// Per-shelf cell counts, scatter cursors and the flat cell order
-    /// for [`Self::upload_committed`], rebuilt in place each commit.
+    /// Per-shelf cell counts, scatter cursors, dirty-shelf order, coalesced
+    /// upload runs and the flat cell order for [`Self::upload_committed`],
+    /// rebuilt in place each commit.
     bucket_counts: Vec<u32>,
     bucket_next: Vec<u32>,
     bucket_order: Vec<u32>,
+    upload_shelves: Vec<usize>,
+    upload_runs: Vec<(u32, u32, u32, u32, usize, usize)>,
+    /// Deferred multi-run atlas copy command buffer queued by
+    /// [`Self::upload_committed_deferred`] and prepended to the frame's
+    /// submission so `commit_rasters` avoids an extra `queue.submit`.
+    pending_upload: Option<wgpu::CommandBuffer>,
     /// Reusable deduplicated shelf-slot buffer for [`Self::place_path`].
     place_slots: Vec<u32>,
     /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
@@ -994,6 +1001,9 @@ impl Atlas {
             bucket_counts: Vec::new(),
             bucket_next: Vec::new(),
             bucket_order: Vec::new(),
+            upload_shelves: Vec::new(),
+            upload_runs: Vec::new(),
+            pending_upload: None,
             place_slots: Vec::new(),
             evict_keys: Vec::new(),
             plan_all: Vec::new(),
@@ -1102,6 +1112,7 @@ impl Atlas {
 
     /// Clears every entry without freeing the texture.
     pub fn clear(&mut self) {
+        self.pending_upload = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -1148,18 +1159,19 @@ impl Atlas {
         self.masks.insert(key, mask);
     }
 
-    /// Uploads one commit batch: a single `write_texture` per
-    /// contiguous newly allocated shelf region. Cells between the new
-    /// ones keep their old texels — the regions cover only newly
-    /// claimed spans — and no full-size CPU shadow of the atlas is
-    /// kept to assemble them (#169 A3). Each shelf's `base` marks where
-    /// the commit started writing.
-    ///
-    /// The batch moves in: its texel arenas are copied into GPU staging
-    /// and dropped with the call, and the emptied container comes back
-    /// for the next commit to refill — only its list capacities are
-    /// retained (#2671).
-    pub fn upload_committed(
+    /// Takes the deferred multi-run atlas copy command buffer, if one was
+    /// recorded during the latest [`Self::upload_committed_deferred`].
+    pub const fn take_pending_upload(&mut self) -> Option<wgpu::CommandBuffer> {
+        self.pending_upload.take()
+    }
+
+    /// Uploads one commit batch: a single `write_texture` when all dirty
+    /// shelves coalesce into one region, or one `mapped_at_creation` staging
+    /// buffer + `copy_buffer_to_texture` pass recorded into
+    /// [`Self::take_pending_upload`] when multiple regions are dirty so the
+    /// caller submits it together with the frame's command buffers.
+    #[inline(never)]
+    pub fn upload_committed_deferred(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1171,6 +1183,9 @@ impl Atlas {
             cells.clear();
             return cells;
         }
+        if let Some(previous) = self.pending_upload.take() {
+            queue.submit([previous]);
+        }
         self.ensure_storage(device);
         let n = self.layout.shelves.len();
         self.bucket_counts.clear();
@@ -1179,6 +1194,7 @@ impl Atlas {
             self.bucket_counts[cell.shelf] += 1;
         }
         self.bucket_next.clear();
+        self.bucket_next.reserve(n);
         let mut acc = 0u32;
         for &count in &self.bucket_counts {
             self.bucket_next.push(acc);
@@ -1192,77 +1208,250 @@ impl Atlas {
                 u32::try_from(idx).expect("upload batch fits u32");
             self.bucket_next[slot] += 1;
         }
+        self.upload_shelves.clear();
         for (i, shelf) in self.layout.shelves.iter().enumerate() {
-            let x0 = shelf.base;
-            if !shelf.live || x0 >= shelf.x {
-                continue;
+            if shelf.live && shelf.base < shelf.x {
+                self.upload_shelves.push(i);
             }
-            let (w, h) = (shelf.x - x0, shelf.h);
-            // After the scatter `bucket_next` holds each bucket's end
-            // offset; start = end - count.
-            let end = self.bucket_next[i] as usize;
-            let len = self.bucket_counts[i] as usize;
-            let bucket = &self.bucket_order[end - len..end];
-            // One cell that fills the whole new span uploads its own
-            // texels without assembly.
-            let single = match bucket {
-                &[idx] => {
-                    let cell = &cells.cells()[idx as usize];
-                    (cell.x == x0 && cell.w == w && cell.h == h).then_some(cell)
-                }
-                _ => None,
-            };
-            let data: &[u8] = if let Some(cell) = single {
-                crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
-                cells.texels(cell)
-            } else {
-                self.upload_scratch.clear();
-                self.upload_scratch.resize((w * h) as usize, 0);
-                for &idx in bucket {
-                    let cell = &cells.cells()[idx as usize];
-                    let xo = (cell.x - x0) as usize;
-                    let yo = (cell.y - shelf.y) as usize;
-                    for (row, line) in cells.texels(cell).chunks_exact(cell.w as usize).enumerate()
-                    {
-                        let dst = (yo + row) * w as usize + xo;
-                        self.upload_scratch[dst..dst + cell.w as usize].copy_from_slice(line);
+        }
+        if self.upload_shelves.len() >= 2 {
+            let shelves = &self.layout.shelves;
+            self.upload_shelves.sort_unstable_by_key(|&i| shelves[i].y);
+        }
+        self.upload_runs.clear();
+        let mut cursor = 0;
+        while cursor < self.upload_shelves.len() {
+            let (x0, run_y, run_w, run_h, end) = self.coalesce_upload_run(cursor);
+            self.upload_runs
+                .push((x0, run_y, run_w, run_h, cursor, end));
+            cursor = end;
+        }
+        match self.upload_runs.as_slice() {
+            [] => {}
+            &[(x0, run_y, run_w, run_h, start, end)] => {
+                self.upload_run(device, queue, &cells, start..end, (x0, run_y, run_w, run_h));
+            }
+            _ => {
+                self.pending_upload = Some(self.upload_runs_staged(device, &cells));
+            }
+        }
+        cells.clear();
+        cells
+    }
+
+    /// Uploads one commit batch directly on `queue`.
+    #[cfg(test)]
+    pub fn upload_committed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cells: CellWrites,
+    ) -> CellWrites {
+        let cells = self.upload_committed_deferred(device, queue, cells);
+        if let Some(command_buffer) = self.take_pending_upload() {
+            queue.submit([command_buffer]);
+        }
+        cells
+    }
+
+    /// Packs all coalesced dirty runs into a single `mapped_at_creation`
+    /// staging buffer and records one `copy_buffer_to_texture` pass, replacing
+    /// dozens to hundreds of individual `queue.write_texture` staging buffer
+    /// allocations with a single GPU buffer creation.
+    fn upload_runs_staged(&self, device: &wgpu::Device, cells: &CellWrites) -> wgpu::CommandBuffer {
+        const ROW_ALIGN: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let mut total_bytes = 0u64;
+        for &(_, _, run_w, run_h, _, _) in &self.upload_runs {
+            let stride = u64::from(run_w.next_multiple_of(ROW_ALIGN));
+            total_bytes += stride * u64::from(run_h);
+        }
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph atlas upload"),
+            size: total_bytes.max(4),
+            usage: wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: true,
+        });
+        {
+            let mut view = staging
+                .slice(..)
+                .get_mapped_range_mut()
+                .expect("mapped_at_creation staging buffer");
+            view.slice(..).fill(0);
+            let mut offset = 0usize;
+            for &(x0, run_y, run_w, run_h, start, end) in &self.upload_runs {
+                let stride = run_w.next_multiple_of(ROW_ALIGN) as usize;
+                let run_bytes = stride * run_h as usize;
+                for &shelf_idx in &self.upload_shelves[start..end] {
+                    let b_end = self.bucket_next[shelf_idx] as usize;
+                    let b_len = self.bucket_counts[shelf_idx] as usize;
+                    let bucket = &self.bucket_order[b_end - b_len..b_end];
+                    for &idx in bucket {
+                        let cell = &cells.cells()[idx as usize];
+                        let xo = (cell.x - x0) as usize;
+                        let yo = (cell.y - run_y) as usize;
+                        for (row, line) in
+                            cells.texels(cell).chunks_exact(cell.w as usize).enumerate()
+                        {
+                            let dst = offset + (yo + row) * stride + xo;
+                            view.slice(dst..dst + cell.w as usize).copy_from_slice(line);
+                        }
+                        crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
                     }
-                    crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
                 }
-                &self.upload_scratch
-            };
-            queue.write_texture(
+                offset += run_bytes;
+            }
+        }
+        staging.unmap();
+        let texture = self.texture.as_ref().expect("atlas storage allocated");
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("glyph atlas upload"),
+        });
+        let mut offset = 0u64;
+        for &(x0, run_y, run_w, run_h, _, _) in &self.upload_runs {
+            let stride = run_w.next_multiple_of(ROW_ALIGN);
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &staging,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset,
+                        bytes_per_row: Some(stride),
+                        rows_per_image: Some(run_h),
+                    },
+                },
                 wgpu::TexelCopyTextureInfo {
-                    texture: self.texture.as_ref().expect("atlas storage allocated"),
+                    texture,
                     mip_level: 0,
                     origin: wgpu::Origin3d {
                         x: x0,
-                        y: shelf.y,
+                        y: run_y,
                         z: 0,
                     },
                     aspect: wgpu::TextureAspect::All,
                 },
-                data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w),
-                    rows_per_image: Some(h),
-                },
                 wgpu::Extent3d {
-                    width: w,
-                    height: h,
+                    width: run_w,
+                    height: run_h,
                     depth_or_array_layers: 1,
                 },
             );
             crate::diag::upload(
                 device,
                 "glyph atlas",
-                u64::from(w) * u64::from(h),
-                Some((x0, shelf.y, w, h)),
+                u64::from(run_w) * u64::from(run_h),
+                Some((x0, run_y, run_w, run_h)),
             );
+            offset += u64::from(stride) * u64::from(run_h);
         }
-        cells.clear();
-        cells
+        encoder.finish()
+    }
+
+    /// Extends a contiguous vertical run of freshly opened/reclaimed shelves
+    /// (`base == 0`) on the same page so hundreds of per-shelf staging uploads
+    /// coalesce into one texture write without overwriting any live texel.
+    fn coalesce_upload_run(&self, cursor: usize) -> (u32, u32, u32, u32, usize) {
+        let first_shelf = &self.layout.shelves[self.upload_shelves[cursor]];
+        let x0 = first_shelf.base;
+        let run_y = first_shelf.y;
+        let mut run_w = first_shelf.x - x0;
+        let mut run_h = first_shelf.h;
+        let mut end = cursor + 1;
+        if x0 == 0 {
+            let page = run_y / self.size;
+            let mut raw_bytes = u64::from(run_w) * u64::from(run_h);
+            while end < self.upload_shelves.len() {
+                let next = &self.layout.shelves[self.upload_shelves[end]];
+                if next.base != 0 || next.y != run_y + run_h || next.y / self.size != page {
+                    break;
+                }
+                let new_w = run_w.max(next.x);
+                let new_h = run_h + next.h;
+                let new_raw = raw_bytes + u64::from(next.x) * u64::from(next.h);
+                if u64::from(new_w) * u64::from(new_h) > new_raw * 2 + 4096 {
+                    break;
+                }
+                run_w = new_w;
+                run_h = new_h;
+                raw_bytes = new_raw;
+                end += 1;
+            }
+        }
+        (x0, run_y, run_w, run_h, end)
+    }
+
+    /// Assembles and uploads one coalesced dirty shelf run into the atlas texture.
+    fn upload_run(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        cells: &CellWrites,
+        shelves: Range<usize>,
+        (x0, run_y, run_w, run_h): (u32, u32, u32, u32),
+    ) {
+        let single = (shelves.len() == 1).then(|| {
+            let first = self.upload_shelves[shelves.start];
+            let b_end = self.bucket_next[first] as usize;
+            let b_len = self.bucket_counts[first] as usize;
+            match &self.bucket_order[b_end - b_len..b_end] {
+                &[idx] => {
+                    let cell = &cells.cells()[idx as usize];
+                    (cell.x == x0 && cell.w == run_w && cell.h == run_h).then_some(cell)
+                }
+                _ => None,
+            }
+        });
+        let data: &[u8] = if let Some(Some(cell)) = single {
+            crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
+            cells.texels(cell)
+        } else {
+            self.upload_scratch.clear();
+            self.upload_scratch.resize((run_w * run_h) as usize, 0);
+            for &shelf_idx in &self.upload_shelves[shelves] {
+                let b_end = self.bucket_next[shelf_idx] as usize;
+                let b_len = self.bucket_counts[shelf_idx] as usize;
+                let bucket = &self.bucket_order[b_end - b_len..b_end];
+                for &idx in bucket {
+                    let cell = &cells.cells()[idx as usize];
+                    let xo = (cell.x - x0) as usize;
+                    let yo = (cell.y - run_y) as usize;
+                    for (row, line) in cells.texels(cell).chunks_exact(cell.w as usize).enumerate()
+                    {
+                        let dst = (yo + row) * run_w as usize + xo;
+                        self.upload_scratch[dst..dst + cell.w as usize].copy_from_slice(line);
+                    }
+                    crate::diag::atlas_cell(device, (cell.x, cell.y, cell.w, cell.h));
+                }
+            }
+            &self.upload_scratch
+        };
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: self.texture.as_ref().expect("atlas storage allocated"),
+                mip_level: 0,
+                origin: wgpu::Origin3d {
+                    x: x0,
+                    y: run_y,
+                    z: 0,
+                },
+                aspect: wgpu::TextureAspect::All,
+            },
+            data,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(run_w),
+                rows_per_image: Some(run_h),
+            },
+            wgpu::Extent3d {
+                width: run_w,
+                height: run_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        crate::diag::upload(
+            device,
+            "glyph atlas",
+            u64::from(run_w) * u64::from(run_h),
+            Some((x0, run_y, run_w, run_h)),
+        );
     }
 
     /// The placement decision a pending batch's dry run supports

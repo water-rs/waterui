@@ -1490,6 +1490,9 @@ pub struct UiThreadServices {
     /// the process started is visible from every session's `env` without a
     /// second runtime.
     env: Environment,
+    /// Keeps the main-thread runtime context (such as Tokio's `EnterGuard`)
+    /// active on the Android UI thread for the process's lifetime.
+    _main_thread_context: waterui_backend_core::task::MainThreadContextGuard,
 }
 
 impl UiThreadServices {
@@ -1497,16 +1500,16 @@ impl UiThreadServices {
     /// the UI thread (its main looper must already exist).
     pub(crate) fn init(vm: &'static JavaVM) -> Result<Self, JniError> {
         #[cfg(hydrolysis_inspector)]
-        let inspector = init_main_thread_executors();
+        let (main_thread_context, inspector) = init_main_thread_executors();
         #[cfg(hydrolysis_inspector)]
         let inspector_probe = inspector.as_ref().map(|inspector| {
             inspector.task_probe() as Arc<dyn waterui_backend_core::task::RuntimeProbe>
         });
         #[cfg(not(hydrolysis_inspector))]
-        let inspector_probe: Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>> = {
-            crate::runner::init_global_executor();
-            None
-        };
+        let (main_thread_context, inspector_probe): (
+            waterui_backend_core::task::MainThreadContextGuard,
+            Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>>,
+        ) = (crate::runner::init_global_executor(), None);
         // SAFETY: NONBLOCK + CLOEXEC keep a saturated counter from stalling
         // the looper and the fd out of child processes.
         let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
@@ -1539,6 +1542,7 @@ impl UiThreadServices {
             executor,
             wake,
             env,
+            _main_thread_context: main_thread_context,
         })
     }
 }
