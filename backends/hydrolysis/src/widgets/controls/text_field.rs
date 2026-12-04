@@ -485,8 +485,7 @@ pub fn render_text_field_parts<E: crate::text::TextEngine>(
         f64::from(input_metrics.vertical_inset()),
         effective_label_height,
     );
-    let committed_layout = HydrolysisRenderer::build_text_layout(
-        ctx.state_mut(),
+    let committed_layout = ctx.renderer_mut().shape_text_layout(
         value_text(
             &look,
             StyledStr::plain(value.clone()),
@@ -497,8 +496,7 @@ pub fn render_text_field_parts<E: crate::text::TextEngine>(
         env,
         Some(crate::num_cast::f64_as_f32(text_bounds.width())),
     );
-    let display_layout = HydrolysisRenderer::build_text_layout(
-        ctx.state_mut(),
+    let display_layout = ctx.renderer_mut().shape_text_layout(
         display_styled.clone(),
         HorizontalAlignment::Leading,
         env,
@@ -853,8 +851,7 @@ pub fn render_secure_field_parts<E: crate::text::TextEngine>(
         f64::from(input_metrics.vertical_inset()),
         effective_label_height,
     );
-    let committed_layout = HydrolysisRenderer::build_text_layout(
-        ctx.state_mut(),
+    let committed_layout = ctx.renderer_mut().shape_text_layout(
         value_text(
             &look,
             StyledStr::plain(masked.clone()),
@@ -865,8 +862,7 @@ pub fn render_secure_field_parts<E: crate::text::TextEngine>(
         env,
         Some(crate::num_cast::f64_as_f32(text_bounds.width())),
     );
-    let display_layout = HydrolysisRenderer::build_text_layout(
-        ctx.state_mut(),
+    let display_layout = ctx.renderer_mut().shape_text_layout(
         display_styled.clone(),
         HorizontalAlignment::Leading,
         env,
@@ -1404,8 +1400,7 @@ pub fn emit_text_field_accessibility<E: crate::text::TextEngine>(
             renderer.push_pending_text_input_accessibility_node(node_id);
         }
         if !disabled {
-            let layout = HydrolysisRenderer::build_text_layout(
-                renderer.state_mut(),
+            let layout = renderer.shape_text_layout(
                 state.field.value_styled(
                     StyledStr::plain(value.clone()),
                     kurbo::Rect::ZERO,
@@ -1536,8 +1531,7 @@ pub fn emit_secure_field_accessibility<E: crate::text::TextEngine>(
         }
         if !disabled {
             let masked = "*".repeat(secure_len);
-            let layout = HydrolysisRenderer::build_text_layout(
-                renderer.state_mut(),
+            let layout = renderer.shape_text_layout(
                 state.field.value_styled(
                     StyledStr::plain(masked.clone()),
                     kurbo::Rect::ZERO,

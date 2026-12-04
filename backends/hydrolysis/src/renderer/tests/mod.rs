@@ -48,6 +48,8 @@ mod cpu_window_present;
 mod drag_drop;
 #[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
 mod dynamic_remeasure;
+#[cfg(all(feature = "accessibility", not(target_arch = "wasm32")))]
+mod text_signal_observation;
 // The patch-free capture this pins is an applied filter's, which both
 // Cherenkov painters realize.
 #[cfg(all(hydrolysis_cherenkov, not(target_arch = "wasm32")))]
