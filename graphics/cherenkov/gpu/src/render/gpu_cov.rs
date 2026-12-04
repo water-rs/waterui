@@ -846,6 +846,7 @@ impl GpuCoverage {
             .sum();
         let geometry_slots = u32::try_from(geometry_slots).expect("instance cap fits u32");
         let texels = u32::try_from(texels).expect("texel words fit u32");
+        self.evict_superseded(key.content());
         let (base, texel_base, block_words) = self.alloc_block(geometry_slots, texels)?;
         let record = u32::try_from(self.paths.len()).expect("path count fits u32");
         for (index, slice) in slices.iter().enumerate() {
@@ -1183,6 +1184,31 @@ impl GpuCoverage {
         if draws_coverage && u64::from(self.arena.tail) > 2 * self.live_words {
             self.compact(0)
                 .expect("the live blocks fit the arena they came from");
+        }
+    }
+
+    /// Drop undrawn placements of the same path `content` before allocating a
+    /// new placement for it: a transforming or scaling path supersedes its
+    /// prior-frame placement rather than retaining dead copies until the
+    /// undrawn budget fills. Entries drawn this frame (`last_used == epoch`)
+    /// are untouched.
+    fn evict_superseded(&mut self, content: u64) {
+        let mut evicted = 0u64;
+        self.entries.retain(|key, entry| {
+            if key.content() == content && entry.last_used < self.epoch {
+                evicted += u64::from(entry.words);
+                false
+            } else {
+                true
+            }
+        });
+        if evicted > 0 {
+            self.undrawn_bytes -= evicted * 4;
+            self.live_words -= evicted;
+            if self.live_words == 0 {
+                self.arena.tail = 0;
+                self.compaction = None;
+            }
         }
     }
 
@@ -2750,14 +2776,26 @@ fn grown_buffer(
     )
 }
 
+/// Above this threshold, generation scratch buffers grow by 1.25× (matching
+/// arena compaction headroom) rather than doubling, so a small increase in a
+/// large path's fragment bound does not reserve tens of megabytes of slack.
+const SCRATCH_GENTLE_GROWTH_BYTES: u64 = 4 << 20;
+
 /// The size of the scratch buffer [`grown_buffer`] holds for `size` bytes
 /// over a `previous` buffer of that size: the previous one while it is
-/// large enough, otherwise twice it within `limit` and at least `size`.
+/// large enough, otherwise grown within `limit` and at least `size`.
 /// Admission ([`GpuCoverage::planned_bytes`]) plans with the same rule.
 fn grown_size(previous: Option<u64>, size: u64, limit: u64) -> u64 {
     match previous {
         Some(previous) if previous >= size => previous,
-        Some(previous) => (previous * 2).min(limit).max(size),
+        Some(previous) => {
+            let target = if previous >= SCRATCH_GENTLE_GROWTH_BYTES {
+                (previous + previous / 4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+            } else {
+                previous * 2
+            };
+            target.min(limit).max(size)
+        }
         None => size,
     }
 }
@@ -4517,5 +4555,75 @@ mod tests {
                 "stroke chords"
             );
         }
+    }
+
+    #[test]
+    fn superseded_content_evicts_prior_frame_placement_without_growing_arena() {
+        let Some(device) = device() else {
+            return;
+        };
+        let path_at = |scale: f64| {
+            let raster = Affine::scale(scale);
+            crate::render::path::prepare_gpu(
+                &[
+                    PathEl::MoveTo(Point::new(0.0, 0.0)),
+                    PathEl::LineTo(Point::new(512.0, 0.0)),
+                    PathEl::LineTo(Point::new(512.0, 512.0)),
+                    PathEl::LineTo(Point::new(0.0, 512.0)),
+                    PathEl::ClosePath,
+                ],
+                raster,
+                (1024.0, 1024.0),
+            )
+        };
+        // Large undrawn budget so `evict_undrawn` alone would retain many dead frames.
+        let mut frame = GpuCoverage::with_limits(&device.limits(), None, 128 << 20);
+        let draw0 = GpuDraw::new(42, 0, Affine::scale(1.0), path_at(1.0), (1024, 1024));
+        frame.begin_frame(Instant::now());
+        frame.settle(true);
+        frame.draw(&draw0, true).expect("frame 0 fits");
+        frame.ensure(&device).expect("frame 0 ensure");
+        frame.submitted();
+        let initial_words = frame.arena.words;
+        assert_eq!(frame.entries.len(), 1);
+
+        // Scaling the same content across frames supersedes its undrawn entry
+        // immediately rather than accumulating dead copies up to the undrawn budget.
+        for step in 1..=8 {
+            let s = f64::from(step).mul_add(0.001, 1.0);
+            let draw = GpuDraw::new(42, 0, Affine::scale(s), path_at(s), (1024, 1024));
+            frame.begin_frame(Instant::now());
+            frame.touch(draw.key);
+            frame.settle(true);
+            frame.draw(&draw, true).expect("scaled frame fits");
+            frame.ensure(&device).expect("scaled frame ensure");
+            frame.submitted();
+            assert_eq!(
+                frame.entries.len(),
+                1,
+                "step {step}: prior placement evicted"
+            );
+            assert_eq!(
+                frame.undrawn_bytes, 0,
+                "step {step}: zero undrawn dead bytes"
+            );
+            assert_eq!(
+                frame.arena.words, initial_words,
+                "step {step}: arena never grows for one scaling path"
+            );
+        }
+    }
+
+    #[test]
+    fn large_scratch_growth_uses_gentle_headroom() {
+        let limit = 256 << 20;
+        // Below 4 MiB: 2x doubling.
+        assert_eq!(grown_size(Some(1 << 20), (1 << 20) + 16, limit), 2 << 20);
+        // At/above 4 MiB: 1.25x headroom instead of doubling, staying 4-byte aligned for storage bindings.
+        assert_eq!(grown_size(Some(40 << 20), (40 << 20) + 16, limit), 50 << 20);
+        let non_16_aligned = 30_588_600;
+        let grown = grown_size(Some(non_16_aligned), non_16_aligned + 16, limit);
+        assert_eq!(grown % wgpu::COPY_BUFFER_ALIGNMENT, 0);
+        assert_eq!(grown, 38_235_752);
     }
 }
