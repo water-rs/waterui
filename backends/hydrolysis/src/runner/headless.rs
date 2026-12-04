@@ -2761,7 +2761,7 @@ mod hdr_capture_tests {
             window,
             32,
             32,
-            MinimalTestTheme::default(),
+            Rc::new(MinimalTestTheme::default()),
             FontFamilyResolution::Strict,
             HeadlessColorFormat::HdrLinearDisplayP3,
             None,
