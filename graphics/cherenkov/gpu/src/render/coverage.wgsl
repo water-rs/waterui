@@ -705,7 +705,7 @@ fn radix_count(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_inv
     let i = invocation(gid);
     let group = i / 64u;
     let groups = (n + 63u) / 64u;
-    if group >= groups { return; }
+    let in_bounds = group < groups;
     if lane < 32u { atomicStore(&radix_masks[lane], 0u); }
     workgroupBarrier();
     if i < n {
@@ -714,6 +714,7 @@ fn radix_count(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_inv
         atomicOr(&radix_masks[digit * 2u + (lane >> 5u)], 1u << (lane & 31u));
     }
     workgroupBarrier();
+    if !in_bounds { return; }
     if lane < 32u {
         coverage[params.histogram + group * 32u + lane] = atomicLoad(&radix_masks[lane]);
     }
@@ -730,13 +731,13 @@ fn radix_scan_blocks(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
     let groups = (n + 63u) / 64u;
     let blocks = (groups + 63u) / 64u;
     let idx = wg.x + wg.y * 256u;
-    if idx >= blocks * 16u { return; }
+    let in_bounds = idx < blocks * 16u;
     let digit = idx & 15u;
     let block = idx >> 4u;
     let g = block * 64u + lane;
     let counts_base = params.histogram + groups * 32u;
     var c = 0u;
-    if g < groups { c = coverage[counts_base + g * 16u + digit]; }
+    if in_bounds && g < groups { c = coverage[counts_base + g * 16u + digit]; }
     radix_sums[lane] = c;
     workgroupBarrier();
     // 8 lanes scan 8-element chunks in parallel (2 barriers total vs 12 for Hillis-Steele).
@@ -750,6 +751,7 @@ fn radix_scan_blocks(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
         radix_totals[lane] = acc;
     }
     workgroupBarrier();
+    if !in_bounds { return; }
     let chunk = lane >> 3u;
     var chunk_pre = 0u;
     for (var q = 0u; q < chunk; q += 1u) {
@@ -769,11 +771,10 @@ fn radix_scan_blocks(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invoca
 @compute @workgroup_size(64)
 fn radix_prefix(@builtin(local_invocation_index) lane: u32) {
     let n = fragment_count();
-    if n == 0u { return; }
     let groups = (n + 63u) / 64u;
     let blocks = (groups + 63u) / 64u;
     let block_base = params.histogram + groups * 48u;
-    if lane < 16u {
+    if n != 0u && lane < 16u {
         var sum = 0u;
         for (var block = 0u; block < blocks; block += 1u) {
             let index = block_base + block * 16u + lane;
@@ -784,7 +785,7 @@ fn radix_prefix(@builtin(local_invocation_index) lane: u32) {
         radix_totals[lane] = sum;
     }
     workgroupBarrier();
-    if lane < 16u {
+    if n != 0u && lane < 16u {
         var start = 0u;
         for (var d = 0u; d < lane; d += 1u) {
             start += radix_totals[d];
