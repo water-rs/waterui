@@ -4,7 +4,8 @@ use super::*;
 
 #[cfg(hydrolysis_cherenkov)]
 pub use crate::text::FontFamilyResolution;
-pub use crate::text::{ResolvedTextLayoutInput, TailMark, TextService, resolve_text_layout_input};
+pub use crate::text::resolve_text_layout_input_with;
+pub use crate::text::{ResolvedTextLayoutInput, TailMark, TextService};
 
 #[cfg(hydrolysis_cherenkov)]
 mod compositor;

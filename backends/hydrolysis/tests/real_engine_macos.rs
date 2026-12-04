@@ -777,6 +777,171 @@ mod real {
         }
     }
 
+    /// A mounted `WKWebView` records its page load in the capture
+    /// `ContentLedger` and settles once the real local HTTP page finishes
+    /// loading.
+    fn capture_waits_for_real_webview_page_load(executor: &TestExecutor) {
+        use hydrolysis::{FontFamilyResolution, SemanticRuntime};
+        use waterui::ContentLedger;
+        use waterui_core::{AnyView, Environment, handler::AnyViewBuilder};
+        use waterui_webview::WebView;
+
+        let server = Server::http("127.0.0.1:0").expect("bind local page server");
+        let address = server
+            .server_addr()
+            .to_ip()
+            .expect("local page server listens on a TCP port");
+        let url: Url = format!("http://{address}/index.html")
+            .parse()
+            .expect("local server URL parses");
+
+        let ledger = ContentLedger::new();
+        let env = Environment::new().extending(ledger.clone());
+        let mut runtime = SemanticRuntime::new(
+            env,
+            AnyViewBuilder::<AnyView>::new(move || AnyView::new(WebView::open(url.clone()))),
+            320,
+            240,
+            FontFamilyResolution::Strict,
+        );
+        runtime.pump();
+        assert_eq!(
+            ledger.outstanding().len(),
+            1,
+            "mounting WebView must record an owed page load before WKWebView finishes"
+        );
+        assert_eq!(ledger.outstanding()[0].view(), "WebView");
+
+        let mut settled = pin!(ledger.settled());
+        let mut cx = Context::from_waker(Waker::noop());
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Ok(Some(request)) = server.try_recv() {
+                let header =
+                    Header::from_bytes(&b"Content-Type"[..], &b"text/html; charset=utf-8"[..])
+                        .expect("content-type header");
+                let _ = request.respond(Response::from_string(LOCAL_HTML).with_header(header));
+            }
+            if let Poll::Ready(result) = settled.as_mut().poll(&mut cx) {
+                result.expect("real WKWebView page load must settle cleanly");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {TIMEOUT:?} waiting for real WKWebView ContentLedger to settle"
+            );
+            pump_main_run_loop();
+            while executor.0.try_tick() {}
+        }
+        assert_eq!(ledger.outstanding(), []);
+        drop(runtime);
+    }
+
+    /// A real `WKWebView` load failure fails the capture `ContentLedger`
+    /// naming `WebView`.
+    fn capture_fails_naming_webview_on_real_load_error(executor: &TestExecutor) {
+        use std::net::TcpListener;
+
+        use hydrolysis::{FontFamilyResolution, SemanticRuntime};
+        use waterui::ContentLedger;
+        use waterui_core::{AnyView, Environment, handler::AnyViewBuilder};
+        use waterui_webview::WebView;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("allocate unused port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        let url: Url = format!("http://127.0.0.1:{port}/unreachable")
+            .parse()
+            .expect("unreachable URL parses");
+
+        let ledger = ContentLedger::new();
+        let env = Environment::new().extending(ledger.clone());
+        let mut runtime = SemanticRuntime::new(
+            env,
+            AnyViewBuilder::<AnyView>::new(move || AnyView::new(WebView::open(url.clone()))),
+            320,
+            240,
+            FontFamilyResolution::Strict,
+        );
+        runtime.pump();
+
+        let mut settled = pin!(ledger.settled());
+        let mut cx = Context::from_waker(Waker::noop());
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            if let Poll::Ready(result) = settled.as_mut().poll(&mut cx) {
+                let failure = result.expect_err("unreachable page must fail the ContentLedger");
+                assert_eq!(failure.view(), "WebView");
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {TIMEOUT:?} waiting for real WKWebView load error"
+            );
+            pump_main_run_loop();
+            while executor.0.try_tick() {}
+        }
+        drop(runtime);
+    }
+
+    /// Unmounting a real `WKWebView` before its page loads releases its owed
+    /// ledger entry cleanly without failing the capture.
+    fn unmounting_real_webview_releases_owed_page_load(_executor: &TestExecutor) {
+        use std::net::TcpListener;
+
+        use hydrolysis::{FontFamilyResolution, SemanticRuntime};
+        use nami::Binding;
+        use waterui::ContentLedger;
+        use waterui_core::{AnyView, Dynamic, Environment, handler::AnyViewBuilder};
+        use waterui_webview::WebView;
+
+        // Bind without accepting so the navigation stays pending until unmount.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stalling listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let url: Url = format!("http://127.0.0.1:{port}/stalled")
+            .parse()
+            .expect("stalling URL parses");
+
+        let ledger = ContentLedger::new();
+        let env = Environment::new().extending(ledger.clone());
+        let shown = Binding::bool(true);
+        let watched = shown.clone();
+        let mut runtime = SemanticRuntime::new(
+            env,
+            AnyViewBuilder::<AnyView>::new(move || {
+                let url = url.clone();
+                AnyView::new(Dynamic::watch(watched.clone(), move |shown: bool| {
+                    if shown {
+                        AnyView::new(WebView::open(url.clone()))
+                    } else {
+                        AnyView::new(())
+                    }
+                }))
+            }),
+            320,
+            240,
+            FontFamilyResolution::Strict,
+        );
+        runtime.pump();
+        assert_eq!(ledger.outstanding().len(), 1);
+        assert_eq!(ledger.outstanding()[0].view(), "WebView");
+
+        shown.set(false);
+        runtime.pump();
+        assert_eq!(
+            ledger.outstanding(),
+            [],
+            "unmounting WebView must release its owed page load"
+        );
+        let mut settled = pin!(ledger.settled());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            matches!(settled.as_mut().poll(&mut cx), Poll::Ready(Ok(()))),
+            "releasing on unmount must settle cleanly without reporting failure"
+        );
+        drop((runtime, listener));
+    }
+
     /// A scenario that drives the engine, named by its function.
     macro_rules! engine_scenario {
         ($scenario:ident) => {
@@ -804,6 +969,9 @@ mod real {
             engine_scenario!(a_local_file_document_receives_the_bridge),
             engine_scenario!(an_any_policy_admits_an_opaque_document),
             engine_scenario!(mirrored_state_reaches_only_admitted_documents),
+            engine_scenario!(capture_waits_for_real_webview_page_load),
+            engine_scenario!(capture_fails_naming_webview_on_real_load_error),
+            engine_scenario!(unmounting_real_webview_releases_owed_page_load),
         ];
 
         let hosted = Trial::test(

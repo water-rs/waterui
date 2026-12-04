@@ -257,6 +257,54 @@ impl<E: crate::text::TextEngine> HydroState<E> {
     }
 }
 
+impl<E: crate::text::TextEngine> crate::text::TextSignalReader for HydroState<E> {
+    fn read_layout<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        self.measure_signal(signal)
+    }
+
+    fn read_paint<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        signal.snapshot()
+    }
+}
+
+impl<E: crate::text::TextEngine> crate::text::TextSignalReader for SemanticCore<E> {
+    fn read_layout<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        self.read_signal(signal)
+    }
+
+    fn read_paint<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        self.read_signal(signal)
+    }
+}
+
+impl<E: crate::text::TextEngine> crate::text::TextSignalReader for HydrolysisRenderer<E> {
+    fn read_layout<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        self.core.read_signal(signal)
+    }
+
+    fn read_paint<S>(&mut self, signal: &S) -> S::Output
+    where
+        S: Signal + Clone + 'static,
+    {
+        self.core.read_signal(signal)
+    }
+}
+
 struct SubscribedSnapshotState<T> {
     pending: Vec<nami::watcher::Context<T>>,
     handler: Option<SignalUpdateHandler<T>>,

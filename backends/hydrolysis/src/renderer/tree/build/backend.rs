@@ -412,17 +412,37 @@ impl<E: crate::text::TextEngine> NativeBackend for HydroBackend<'_, E> {
         let controller = self.web_view_controller();
         #[cfg(hydrolysis_cef_webview)]
         {
-            let Some(opened) = native.open_with(&controller, env) else {
+            let Some((opened, guard)) = crate::widgets::platform::webview::open_webview_with_ledger(
+                native,
+                &controller,
+                env,
+            ) else {
                 return RenderNode::build_empty(self.renderer, env);
             };
-            self.build(waterui_browser_cef::webview(opened, env), env)
+            self.build(
+                waterui_core::Metadata::new(
+                    waterui_browser_cef::webview(opened, env),
+                    waterui_core::Retain::new(guard),
+                ),
+                env,
+            )
         }
         #[cfg(hydrolysis_wpe_webview)]
         {
-            let Some(opened) = native.open_with(&controller, env) else {
+            let Some((opened, guard)) = crate::widgets::platform::webview::open_webview_with_ledger(
+                native,
+                &controller,
+                env,
+            ) else {
                 return RenderNode::build_empty(self.renderer, env);
             };
-            self.build(waterui_browser_wpe::webview(opened, env), env)
+            self.build(
+                waterui_core::Metadata::new(
+                    waterui_browser_wpe::webview(opened, env),
+                    waterui_core::Retain::new(guard),
+                ),
+                env,
+            )
         }
         #[cfg(not(any(hydrolysis_cef_webview, hydrolysis_wpe_webview)))]
         {
