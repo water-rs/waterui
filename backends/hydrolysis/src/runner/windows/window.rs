@@ -859,6 +859,7 @@ pub(super) struct Win32HostWindow {
     applied_icon: Applied<Option<WindowIcon>>,
     icon_handle: Option<HICON>,
     full_size: bool,
+    blur_behind: bool,
 }
 
 fn create_window_styles(
@@ -1002,6 +1003,7 @@ impl Win32HostWindow {
             applied_icon: Applied::Unset,
             icon_handle: None,
             full_size: initial_style == WuiStyle::FullSizeContentView,
+            blur_behind: false,
         };
         #[cfg(feature = "accessibility")]
         host.shared
@@ -1112,16 +1114,20 @@ impl Win32HostWindow {
 
     fn set_full_size(&self, enabled: bool) {
         self.shared.full_size.set(enabled);
-        // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
-        unsafe {
-            let margins = MARGINS {
-                cxLeftWidth: 0,
-                cxRightWidth: 0,
-                cyTopHeight: i32::from(enabled),
-                cyBottomHeight: 0,
-            };
-            if let Err(error) = DwmExtendFrameIntoClientArea(self.hwnd, &raw const margins) {
-                tracing::debug!("hydrolysis Win32 DwmExtendFrameIntoClientArea failed: {error}");
+        if !self.blur_behind {
+            // SAFETY: the window-handle ownership, COM object lifetimes, and output-pointer validity are upheld by the surrounding Win32 host contract.
+            unsafe {
+                let margins = MARGINS {
+                    cxLeftWidth: 0,
+                    cxRightWidth: 0,
+                    cyTopHeight: i32::from(enabled),
+                    cyBottomHeight: 0,
+                };
+                if let Err(error) = DwmExtendFrameIntoClientArea(self.hwnd, &raw const margins) {
+                    tracing::debug!(
+                        "hydrolysis Win32 DwmExtendFrameIntoClientArea failed: {error}"
+                    );
+                }
             }
         }
         let top = if enabled {
@@ -1494,7 +1500,12 @@ impl PaintedWindow for Win32HostWindow {
     }
 
     fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
-        super::set_backdrop(self.hwnd, level);
+        let blur = level.is_some();
+        if self.blur_behind == blur {
+            return;
+        }
+        self.blur_behind = blur;
+        super::set_backdrop(self.hwnd, blur, self.full_size);
     }
 }
 

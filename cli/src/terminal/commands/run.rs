@@ -389,24 +389,24 @@ pub async fn run(shell: &Shell, args: Args, interrupts: smol::channel::Receiver<
             return Ok(None);
         };
         print_run_header(shell, &context);
-        let kotlin_toolchain = check_run_toolchain(
-            shell,
-            context.project.host(),
-            context.project.root(),
-            context.platform,
-            context.backend,
-        )
-        .await?;
 
         if context.platform == TargetPlatform::Web {
+            check_run_toolchain(
+                shell,
+                context.project.host(),
+                context.project.root(),
+                context.platform,
+                context.backend,
+                None,
+            )
+            .await?;
             run_web_app(shell, &context.project, &args.features).await?;
             return Ok(None);
         }
-        let selection = Box::pin(select_run_device(
+
+        let (selection, kotlin_toolchain) = Box::pin(prepare_device_and_toolchain(
             shell,
-            context.platform,
-            context.backend,
-            &context.project,
+            &context,
             args.device.as_deref(),
         ))
         .await?;
@@ -596,16 +596,71 @@ fn print_run_header(shell: &Shell, context: &RunContext) {
     );
 }
 
+async fn prepare_device_and_toolchain(
+    shell: &Shell,
+    context: &RunContext,
+    device_id: Option<&str>,
+) -> Result<(
+    DeviceSelection,
+    Option<waterui_cli::android::KotlinToolchain>,
+)> {
+    if context.platform == TargetPlatform::Android {
+        // Device selection probes connected Android devices over `adb`, while
+        // the Rust target check only needs the selected device's ABI.
+        toolchain_checks::check_android_platform_tools(context.project.host()).await?;
+        let selection = Box::pin(select_run_device(
+            shell,
+            context.platform,
+            context.backend,
+            &context.project,
+            device_id,
+        ))
+        .await?;
+        let abi = device_android_abi(&selection.device)
+            .ok_or_else(|| eyre::eyre!("Internal error: selected Android device has no ABI"))?;
+        let kotlin_toolchain = check_run_toolchain(
+            shell,
+            context.project.host(),
+            context.project.root(),
+            context.platform,
+            context.backend,
+            Some(abi),
+        )
+        .await?;
+        return Ok((selection, kotlin_toolchain));
+    }
+
+    let kotlin_toolchain = check_run_toolchain(
+        shell,
+        context.project.host(),
+        context.project.root(),
+        context.platform,
+        context.backend,
+        None,
+    )
+    .await?;
+    let selection = Box::pin(select_run_device(
+        shell,
+        context.platform,
+        context.backend,
+        &context.project,
+        device_id,
+    ))
+    .await?;
+    Ok((selection, kotlin_toolchain))
+}
+
 async fn check_run_toolchain(
     shell: &Shell,
     host: &waterui_cli::toolchain::Host,
     project_root: &Path,
     platform: TargetPlatform,
     backend: TargetBackend,
+    android_abi: Option<waterui_cli::android::platform::AndroidAbi>,
 ) -> Result<Option<waterui_cli::android::KotlinToolchain>> {
     let spinner = shell.spinner("Checking toolchain...");
     let kotlin_toolchain =
-        check_toolchain_for_backend(host, project_root, platform, backend).await?;
+        check_toolchain_for_backend(host, project_root, platform, backend, android_abi).await?;
     if let Some(pb) = spinner {
         pb.finish_and_clear();
     }
@@ -1477,6 +1532,7 @@ async fn check_toolchain_for_backend(
     project_root: &Path,
     platform: TargetPlatform,
     backend: TargetBackend,
+    android_abi: Option<waterui_cli::android::platform::AndroidAbi>,
 ) -> Result<Option<waterui_cli::android::KotlinToolchain>> {
     match backend {
         TargetBackend::Apple => {
@@ -1509,7 +1565,12 @@ async fn check_toolchain_for_backend(
                 bail!("Internal error: hydrolysis backend is not supported on {platform:?}");
             }
             if platform == TargetPlatform::Android {
-                return toolchain_checks::check_android_run(host).await.map(Some);
+                let abi = android_abi.ok_or_else(|| {
+                    eyre::eyre!("Internal error: Android toolchain check requires a resolved ABI")
+                })?;
+                return toolchain_checks::check_android_run_for_abis(host, &[abi])
+                    .await
+                    .map(Some);
             }
             if platform == TargetPlatform::Ios {
                 // The device decides the SDK only after this check, so the
@@ -1749,8 +1810,8 @@ pub(super) fn handle_device_event(
 mod tests {
     use super::{
         Args, DeviceCandidate, DeviceChoice, SelectedDevice, TargetBackend, TargetPlatform,
-        device_android_abi, device_choice, handle_device_event, lib_platform, resolve_platform,
-        run_profile, stream_running_events, validate_device_arg,
+        check_toolchain_for_backend, device_android_abi, device_choice, handle_device_event,
+        lib_platform, resolve_platform, run_profile, stream_running_events, validate_device_arg,
     };
     use crate::commands::prompt_for_device;
     use clap::Parser as _;
@@ -2120,6 +2181,111 @@ mod tests {
         assert_eq!(
             device_android_abi(&SelectedDevice::AndroidDevice(device)),
             Some(AndroidAbi::Arm64V8a)
+        );
+    }
+
+    #[cfg(unix)]
+    fn fake_android_run_host(
+        installed_targets: &[&str],
+    ) -> (tempfile::TempDir, waterui_cli::toolchain::Host) {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = tempfile::tempdir().expect("create scratch Android host");
+        let fake_tool = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src/toolchain/testdata/fake_tools.sh"
+        );
+        let install_tool = |path: PathBuf| {
+            std::fs::create_dir_all(path.parent().expect("tool parent")).expect("create tool dir");
+            std::fs::copy(fake_tool, &path).expect("copy fake tool");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .expect("chmod fake tool");
+        };
+
+        let bin = root.path().join("bin");
+        let home = root.path().join("home");
+        let responses = root.path().join("responses");
+        let sdk = root.path().join("sdk");
+        std::fs::create_dir_all(&home).expect("create fake home");
+        std::fs::create_dir_all(&responses).expect("create fake responses");
+
+        install_tool(sdk.join("cmdline-tools/latest/bin/sdkmanager"));
+        install_tool(sdk.join("platform-tools/adb"));
+        install_tool(
+            sdk.join("ndk/29.0.14206865/toolchains/llvm/prebuilt/test-host/bin/aarch64-linux-android33-clang"),
+        );
+        std::fs::create_dir_all(sdk.join("platforms/android-36")).expect("create platform dir");
+        std::fs::write(sdk.join("platforms/android-36/android.jar"), "")
+            .expect("write android.jar");
+        std::fs::create_dir_all(sdk.join("build-tools/36.0.0/lib"))
+            .expect("create build-tools dir");
+        std::fs::write(sdk.join("build-tools/36.0.0/lib/d8.jar"), "").expect("write d8.jar");
+
+        for tool in ["cmake", "java", "kotlinc", "rustup"] {
+            install_tool(bin.join(tool));
+        }
+        std::fs::write(
+            responses.join("RUSTUP_ACTIVE_TOOLCHAIN"),
+            "stable-x86_64-unknown-fake (default)\n",
+        )
+        .expect("write active toolchain response");
+        std::fs::write(
+            responses.join("RUSTUP_INSTALLED_TARGETS"),
+            format!("{}\n", installed_targets.join("\n")),
+        )
+        .expect("write installed targets response");
+
+        let host = waterui_cli::toolchain::Host::new(
+            [bin],
+            [
+                (OsString::from("HOME"), home.as_os_str().to_os_string()),
+                (
+                    OsString::from("USERPROFILE"),
+                    home.as_os_str().to_os_string(),
+                ),
+                (
+                    OsString::from("WATERUI_FAKE_RESPONSES"),
+                    responses.into_os_string(),
+                ),
+                (OsString::from("ANDROID_SDK_ROOT"), sdk.into_os_string()),
+                (
+                    OsString::from("WATERUI_FAKE_JAVA_VERSION"),
+                    OsString::from(waterui_cli::build_info::ANDROID_JDK_VERSION),
+                ),
+                (
+                    OsString::from("WATERUI_FAKE_KOTLINC_VERSION"),
+                    OsString::from(waterui_cli::build_info::ANDROID_KOTLIN_VERSION),
+                ),
+            ],
+        );
+        (root, host)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn android_run_toolchain_check_requires_only_the_selected_device_abi() {
+        let (root, host) = fake_android_run_host(&["x86_64-linux-android"]);
+        smol::block_on(check_toolchain_for_backend(
+            &host,
+            root.path(),
+            TargetPlatform::Android,
+            TargetBackend::Hydrolysis,
+            Some(AndroidAbi::X86_64),
+        ))
+        .expect("water run Android check must pass when only the device's ABI target is installed");
+
+        let error = smol::block_on(check_toolchain_for_backend(
+            &host,
+            root.path(),
+            TargetPlatform::Android,
+            TargetBackend::Hydrolysis,
+            Some(AndroidAbi::Arm64V8a),
+        ))
+        .expect_err("water run Android check must fail when the selected device's ABI is missing");
+        assert!(
+            error.to_string().contains("Android Rust Targets"),
+            "{error}"
         );
     }
 

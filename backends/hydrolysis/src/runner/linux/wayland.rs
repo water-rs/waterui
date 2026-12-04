@@ -34,7 +34,7 @@ use smithay_client_toolkit::{delegate_registry, registry_handlers as sctk_regist
 use waterui_backend_core::window::{Activation, Monitor, WindowState, WindowStyle};
 use waterui_core::layout::Size;
 use waterui_interaction::cursor::CursorStyle;
-use wayland_client::backend::ObjectId;
+use wayland_client::backend::{ObjectId, ReadEventsGuard, WaylandError};
 use wayland_client::globals::{GlobalList, registry_queue_init};
 use wayland_client::protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_surface, wl_touch};
 use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum};
@@ -429,11 +429,24 @@ impl WaylandConnection {
         }
     }
 
-    pub(crate) fn dispatch(&mut self) -> Vec<WaylandHostEvent> {
-        if let Some(guard) = self.queue.prepare_read()
-            && let Err(error) = guard.read()
-        {
-            tracing::error!("hydrolysis wayland: socket read failed: {error}");
+    pub(crate) fn prepare_read(&self) -> Option<ReadEventsGuard> {
+        self.queue.prepare_read()
+    }
+
+    pub(crate) fn dispatch(
+        &mut self,
+        readable: bool,
+        read_guard: Option<ReadEventsGuard>,
+    ) -> Vec<WaylandHostEvent> {
+        if readable {
+            if let Some(guard) = read_guard.or_else(|| self.queue.prepare_read())
+                && let Err(error) = guard.read()
+                && !matches!(&error, WaylandError::Io(io) if io.kind() == std::io::ErrorKind::WouldBlock)
+            {
+                tracing::error!("hydrolysis wayland: socket read failed: {error}");
+            }
+        } else {
+            drop(read_guard);
         }
         if let Err(error) = self.queue.dispatch_pending(&mut self.state) {
             tracing::error!("hydrolysis wayland: dispatch failed: {error}");
@@ -923,6 +936,7 @@ impl CompositorHandler for WaylandState {
     ) {
         let _ = qh;
         if let Some(shared) = self.window_for_surface(surface) {
+            shared.frame_callback_pending.set(false);
             shared.request_frame();
         }
     }
@@ -974,7 +988,7 @@ impl PopupHandler for WaylandState {
         let Some(shared) = self.window_for_surface(popup.wl_surface()) else {
             return;
         };
-        shared.present_ready.set(true);
+        let became_ready = !shared.present_ready.replace(true);
         let logical = shared.logical_size.get();
         let width = if config.width > 0 {
             config.width as f32
@@ -987,6 +1001,9 @@ impl PopupHandler for WaylandState {
             logical.1
         };
         shared.resize(width, height);
+        if became_ready {
+            shared.request_redraw();
+        }
         shared.request_frame();
     }
 
@@ -1021,7 +1038,7 @@ impl WindowHandler for WaylandState {
         let Some(shared) = self.window_for_surface(window.wl_surface()) else {
             return;
         };
-        shared.present_ready.set(true);
+        let became_ready = !shared.present_ready.replace(true);
         let current_width =
             NonZeroU32::new(f64_as_u32(f64::from(shared.logical_size.get().0)).max(1))
                 .expect("a size clamped to at least one is nonzero");
@@ -1079,12 +1096,20 @@ impl WindowHandler for WaylandState {
             );
             (width, height)
         };
+        let was_occluded = shared.is_occluded();
+        let occluded = configure.state.contains(CsdWindowState::SUSPENDED);
+        shared.set_occluded(occluded);
+        if was_occluded && !occluded {
+            shared.frame_callback_pending.set(false);
+        }
         shared.resize(width.get() as f32, height.get() as f32);
         shared.push_event(InputEvent::Maximized(configure.is_maximized()));
-        shared.set_occluded(configure.state.contains(CsdWindowState::SUSPENDED));
         shared.push_event(InputEvent::Focused(configure.is_activated()));
         self.events
             .push(WaylandHostEvent::Focus(shared.id, configure.is_activated()));
+        if became_ready || (was_occluded && !occluded) {
+            shared.request_redraw();
+        }
         shared.request_frame();
     }
 }
