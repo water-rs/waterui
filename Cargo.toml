@@ -333,6 +333,7 @@ filtrate = { version = "0.2.1", path = "graphics/filtrate", default-features = f
 filtrate-core = { version = "0.2.0", path = "graphics/filtrate/core" }
 waterui-barcode = "0.3.0"
 waterui-particle = "0.2.0"
+waterui-transition = { version = "0.1.0", git = "https://github.com/water-rs/transition", branch = "main" }
 waterui-chart = "0.3.0"
 waterui-map-gpu = "0.3.0"
 waterui-assets = { version = "0.5.1", path = "components/assets/runtime" }
@@ -560,6 +561,10 @@ canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
+# GPU pixel view transitions (`waterui::transition`: `Disintegrate`, `Dissolve`,
+# `Pixelate`, `Burn`, `Shatter`). Opt-in so applications using only property
+# transitions carry none of `waterui-transition` or `waterui-particle`.
+transition = ["gpu", "waterui-internal/transition"]
 # Built-in Tokio runtime support: installs a Tokio runtime as the global
 # executor and enters its context on each backend's main thread. Opt-in so
 # applications without Tokio pay none of its dependency graph; unsupported
@@ -595,6 +600,7 @@ all = [
     "chart",
     "barcode",
     "particle",
+    "transition",
     "haptics",
     "hotkey",
     "std",
@@ -841,3 +847,4 @@ waterui-accessibility = { path = "components/foundation/accessibility" }
 waterui-animation = { path = "components/foundation/animation" }
 waterui-interaction = { path = "components/foundation/interaction" }
 waterui-signal = { path = "utils/signal" }
+waterui-structural-transition = { path = "components/foundation/transition" }

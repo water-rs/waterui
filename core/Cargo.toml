@@ -100,6 +100,7 @@ canvas = []
 chart = []
 barcode = []
 particle = []
+transition = []
 tokio = []
 all = [
     "avatar",
@@ -126,6 +127,7 @@ all = [
     "chart",
     "barcode",
     "particle",
+    "transition",
     "haptics",
     "hotkey",
     "std",

@@ -13086,6 +13086,7 @@ dependencies = [
  "waterui-structural-transition",
  "waterui-svg",
  "waterui-text",
+ "waterui-transition",
  "waterui-ts",
  "waterui-url",
  "waterui-video",
@@ -13360,7 +13361,7 @@ dependencies = [
 [[package]]
 name = "waterui-particle"
 version = "0.2.0"
-source = "git+https://github.com/water-rs/particle?branch=main#5300d3ad7f374bc1ef5fd981f4a449cddb06fbdc"
+source = "git+https://github.com/water-rs/particle?branch=main#16ddc374af0ca4846f5ba314fbaa50dae4b48f06"
 dependencies = [
  "bytemuck",
  "encase",
@@ -13483,6 +13484,19 @@ dependencies = [
  "waterui-signal",
  "waterui-testing",
  "waterui-text",
+]
+
+[[package]]
+name = "waterui-transition"
+version = "0.1.0"
+source = "git+https://github.com/water-rs/transition?branch=main#a8f556ee05b889e8fb1f9b646191dbd5eb33574c"
+dependencies = [
+ "bytemuck",
+ "shaderloom",
+ "waterui-core",
+ "waterui-graphics",
+ "waterui-particle",
+ "waterui-structural-transition",
 ]
 
 [[package]]

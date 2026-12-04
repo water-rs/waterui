@@ -108,6 +108,7 @@ canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
+transition = ["gpu", "waterui-internal/transition"]
 tokio = ["waterui-internal/tokio"]
 all = [
     "avatar",
@@ -134,6 +135,7 @@ all = [
     "chart",
     "barcode",
     "particle",
+    "transition",
     "haptics",
     "hotkey",
     "std",

@@ -198,7 +198,8 @@ pub fn app(env: Environment) -> App<impl Windows> {
 `use waterui::prelude::*;` brings in views, layout, colors, text (`IntoText`), controls,
 navigation, menus, `App`, `AppPhase`, `Window`, `Binding`, `Computed`, `binding` (the general constructor), `BindingList`,
 `SignalCollection`, `State`, `Str`, `AnyView`, `Identifiable` (derive and trait),
-`IntoSignal`, `IntoSignalF32`, `SignalExt`, `Animation`, `AnimationExt`,
+`IntoSignal`, `IntoSignalF32`, `SignalExt`, `Animation`, `AnimationExt`, `Transition`,
+`PropertyTransition`, `AnyTransition`, `Edge`, `ReduceMotion`,
 built-in shapes (`Circle`, `Capsule`, `Rectangle`, `RoundedRectangle`, `ShapeExt`), keyboard
 types (`Key`, `KeyHandling`, `KeyPress`, `Modifiers`, `NamedKey`), and, with their features,
 `Dialog` and `Snackbar`. Several everyday names live outside it:
@@ -226,8 +227,8 @@ generated project's own `video` feature forwards to it), `video-gpu`, `map`, `ma
 `navigation-restoration`, `haptics` (`Feedback`, `Haptic`, `Intensity`,
 `ViewExt::sensory_feedback`), and `std`. The `all` feature enables every one of these except `ts`,
 `ts-ota`, `widgets`, `math`, `markdown-math`, and `erased-dispatch`. Charts,
-barcodes, particles, and math formulas have facade features `chart`, `barcode`, `particle`, and `math`, exposing the
-independent crates as `waterui::chart`, `waterui::barcode`, `waterui::particle`, and `waterui::math` (while
+barcodes, particles, pixel transitions, and math formulas have facade features `chart`, `barcode`, `particle`, `transition`, and `math`, exposing the
+independent crates as `waterui::chart`, `waterui::barcode`, `waterui::particle`, `waterui::transition` (`Disintegrate`, `Dissolve`, `Pixelate`, `Burn`, `Shatter`), and `waterui::math` (while
 `canvas` is enabled by default and exposes `waterui::canvas`, also at
 `waterui::graphics::canvas`). Direct dependencies such as `waterui-chart` remain valid and expose
 the same types as the facade, including with dynamic linking. Maps have the facade
@@ -417,13 +418,44 @@ branches work on plain `bool`s, non-`Signal` enums and `if let` chains without c
 or capturing into closures; for reactive branching on a `Binding` or `Computed`, use
 `when(..)`, `.visible(..)` or `watch(..)`.
 
+### View transitions
+
+Attach `.transition(..)` (paired with `.animation(..)`) to views inside structural boundaries
+(`when`, `watch`, `ForEach`) to animate insertion and removal. Property transitions
+(`PropertyTransition::opacity`, `scale`, `move_in`, `slide`, `offset`, `blur`, `rotation`)
+live in the prelude, compose with `.combined(..)`, and run on native compositor properties
+without pixel capture. For different entry and exit effects use `AnyTransition::asymmetric`;
+opt-in GPU pixel transitions live behind the `transition` feature in `waterui::transition`
+(`Disintegrate`, `Dissolve`, `Pixelate`, `Burn`, `Shatter`). When the environment carries
+`ReduceMotion`, backends substitute each transition's reduced form (opacity fade by default).
+
+```rust
+use core::time::Duration;
+use waterui::transition::Disintegrate;
+
+when(show_banner.clone(), || {
+    text("Saved")
+        .transition(PropertyTransition::move_in(Edge::Bottom).combined(PropertyTransition::opacity()))
+        .animation(Animation::snappy())
+})
+
+VStack::for_each(rows.clone(), |row| {
+    text(row.title)
+        .transition(AnyTransition::asymmetric(
+            PropertyTransition::move_in(Edge::Leading).combined(PropertyTransition::opacity()),
+            Disintegrate::new().sweep(Edge::Trailing),
+        ))
+        .animation(Animation::ease_in_out(Duration::from_millis(320)))
+})
+```
+
 ### Modifiers
 
 ```rust
 .padding() / .padding_with(16.0) / .padding_with(EdgeInsets::vertical(8.0).with_horizontal(16.0)) / .padding_horizontal(16.0) / .padding_on(EdgeSet::TOP, 8.0)
 .background(color) / .foreground(color) / .tint(color) / .control_size(size) / .overlay(view)
 .size(w, h) / .width(w) / .height(h) / .min_width(w) / .max_width(w) / .min_size(..) / .max_size(..)
-.scale(factor) / .scale_xy(x, y) / .rotation(angle) / .offset(x, y)
+.scale(factor) / .scale_xy(x, y) / .rotation(angle) / .offset(x, y) / .transition(t)
 .border(color, width) / .shadow(shadow) / .clip(shape)
 .opacity(signal) / .visible(signal) / .disabled(signal)
 .blur(signal) / .brightness(..) / .contrast(..) / .saturation(..) / .grayscale(..) / .hue_rotation(..)
