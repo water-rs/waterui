@@ -5893,12 +5893,18 @@ mod tests {
         let Some(waterui) = dependencies
             .as_table_like_mut()
             .and_then(|table| table.get_mut("waterui"))
+            .and_then(toml_edit::Item::as_table_like_mut)
         else {
             return;
         };
-        let mut features = toml_edit::Array::new();
-        features.push("assets");
-        waterui["features"] = toml_edit::value(features);
+        let features = waterui
+            .entry("features")
+            .or_insert_with(|| toml_edit::value(toml_edit::Array::new()))
+            .as_array_mut()
+            .expect("waterui.features is an array");
+        if !features.iter().any(|item| item.as_str() == Some("assets")) {
+            features.push("assets");
+        }
     }
 
     #[test]
