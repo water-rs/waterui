@@ -1220,7 +1220,7 @@ impl GpuCoverage {
         // A block that does not fit at the tail repacks the live blocks
         // with room for it, growing the buffer only when they do not
         // fit it (§3.3).
-        if self.arena.tail + block_words > self.arena.words {
+        if u64::from(self.arena.tail) + u64::from(block_words) > u64::from(self.arena.words) {
             self.compact(block_words)?;
         }
         let base = self.arena.tail;
@@ -1245,6 +1245,23 @@ impl GpuCoverage {
     /// schedule one copy each into the coverage prologue; ungenerated
     /// ones redirect their dispatch record to the new block.
     fn compact(&mut self, extra: u32) -> Result<(), RenderError> {
+        if self.live_words + u64::from(extra) > self.limit.words() {
+            let mut undrawn: Vec<CoverageKey> = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.last_used < self.epoch)
+                .map(|(&key, _)| key)
+                .collect();
+            undrawn.sort_by_key(|&key| self.entries[&key].last_used);
+            for key in undrawn {
+                if self.live_words + u64::from(extra) <= self.limit.words() {
+                    break;
+                }
+                let entry = self.entries.remove(&key).expect("undrawn entry");
+                self.undrawn_bytes -= u64::from(entry.words) * 4;
+                self.live_words -= u64::from(entry.words);
+            }
+        }
         let mut order: Vec<CoverageKey> = self.entries.keys().copied().collect();
         order.sort_by_key(|key| self.entries[key].base);
         let mut tail = 0u32;
@@ -2390,7 +2407,7 @@ impl CoverageLimit {
         }
     }
 
-    const fn words(self) -> u64 {
+    pub(crate) const fn words(self) -> u64 {
         self.bytes / 4
     }
 
@@ -2483,6 +2500,16 @@ impl FrameTotals {
     }
 }
 
+/// The aligned coverage-arena bytes one path at `bound` allocates.
+pub fn block_bytes(bound: &GpuBound) -> u64 {
+    let to64 = |n: usize| u64::try_from(n).expect("bound fits u64");
+    let arena_words = (u64::from(BLOCK_HEADER_WORDS)
+        + to64(bound.instance_cap) * u64::from(GEOMETRY_WORDS)
+        + to64(bound.texels.div_ceil(4) + bound.cell_cap))
+    .next_multiple_of(u64::from(GEOMETRY_WORDS));
+    arena_words * 4
+}
+
 /// The rows the draw of `path` at `bound`, reading `inputs` of it, adds
 /// to decision R2's bound of a frame whose earlier misses reached
 /// `before`, by buffer, and the totals after it. [`GpuCoverage::draw`]
@@ -2550,10 +2577,7 @@ fn path_rows(
             .ok_or_else(key_range)?,
         list_total: before.list_total.checked_add(list).ok_or_else(key_range)?,
     };
-    let arena_words = (u64::from(BLOCK_HEADER_WORDS)
-        + to64(bound.instance_cap) * u64::from(GEOMETRY_WORDS)
-        + to64(bound.texels.div_ceil(4) + bound.cell_cap))
-    .next_multiple_of(u64::from(GEOMETRY_WORDS));
+    let arena = block_bytes(bound);
     let before_words = if before.fragments == 0 && before.stroke_total == 0 {
         0
     } else {
@@ -2565,7 +2589,7 @@ fn path_rows(
         scratch: (after.coverage_words() - before_words) * 4,
         work: to64(rows) * 4 + (to64(strips) + to64(tiles)) * 8,
         paths: (PATH_WORDS as u64) * 4,
-        arena: arena_words * 4,
+        arena,
         unbound: u64::from(ARGS_WORDS) * 4,
         ..BufferBounds::default()
     };
@@ -2942,6 +2966,61 @@ mod tests {
                 .is_err()
         );
         assert_eq!(frame.paths.len(), before, "reject before appending a path");
+    }
+
+    #[test]
+    fn compact_evicts_undrawn_entries_to_fit_device_limit() {
+        let path = crate::render::path::prepare_gpu(
+            &[
+                PathEl::MoveTo(Point::new(0.0, 0.0)),
+                PathEl::LineTo(Point::new(256.0, 0.0)),
+                PathEl::LineTo(Point::new(256.0, 256.0)),
+                PathEl::LineTo(Point::new(0.0, 256.0)),
+                PathEl::ClosePath,
+            ],
+            Affine::IDENTITY,
+            (256.0, 256.0),
+        );
+        let one_block = block_bytes(&path.bound);
+        let limit_bytes = one_block * 2 + one_block / 2;
+        let limits = wgpu::Limits {
+            max_storage_buffer_binding_size: limit_bytes,
+            max_buffer_size: limit_bytes,
+            ..wgpu::Limits::default()
+        };
+        // Large undrawn budget so `evict_undrawn()` does not evict entries from
+        // frame 1 on its own; `compact()` must evict them to stay within the
+        // device binding limit.
+        let mut cov = GpuCoverage::with_limits(&limits, None, limit_bytes * 4);
+        cov.begin_frame(Instant::now());
+        cov.settle(true);
+        cov.draw(
+            &GpuDraw::new(1, 0, Affine::IDENTITY, path.clone(), (256, 256)),
+            true,
+        )
+        .expect("first entry fits");
+        cov.draw(
+            &GpuDraw::new(2, 0, Affine::IDENTITY, path.clone(), (256, 256)),
+            true,
+        )
+        .expect("second entry fits");
+
+        // Frame 2 draws two new entries that fit the device limit on their own
+        // once the two undrawn entries from frame 1 are evicted.
+        cov.begin_frame(Instant::now());
+        cov.settle(true);
+        cov.draw(
+            &GpuDraw::new(3, 0, Affine::IDENTITY, path.clone(), (256, 256)),
+            true,
+        )
+        .expect("third entry evicts oldest undrawn entry");
+        cov.draw(
+            &GpuDraw::new(4, 0, Affine::IDENTITY, path, (256, 256)),
+            true,
+        )
+        .expect("fourth entry evicts remaining undrawn entry");
+        assert!(cov.validate_output_sizes(&limits).is_ok());
+        assert_eq!(cov.entries.len(), 2);
     }
 
     #[test]
