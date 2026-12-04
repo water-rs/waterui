@@ -29,6 +29,12 @@ const PAD: u32 = 1;
 /// `y` are multiples of this many rows — a global `y` need not be
 /// aligned when the page edge is not.
 const SHELF_QUANTUM: u32 = 8;
+/// Initial per-shelf table capacity reserved when the atlas texture first
+/// allocates (`ATLAS_START / (4 * SHELF_QUANTUM)` = 32 shelves for a 1024px
+/// page at ~32px mean band height), avoiding synchronized 8→16→32 shelf
+/// reallocations across `layout`, `probe_layout`, `slot_keys` and upload
+/// buckets on early steady commits while keeping idle engines at zero (#170).
+const INITIAL_SHELF_CAPACITY: usize = (ATLAS_START / (4 * SHELF_QUANTUM)) as usize;
 
 /// Registered font data: the file bytes and collection index.
 pub struct FontData {
@@ -544,6 +550,17 @@ impl Layout {
         } else {
             self.prob_heap.clear();
             self.prot_heap.clear();
+        }
+    }
+
+    /// Reserves space for at least `target` shelves so early shelf growth does
+    /// not reallocate `shelves` and `prob_heap` on steady commits.
+    fn reserve_shelves(&mut self, target: usize) {
+        self.shelves
+            .reserve(target.saturating_sub(self.shelves.len()));
+        if self.track_evict {
+            self.prob_heap
+                .reserve(target.saturating_sub(self.prob_heap.len()));
         }
     }
 
@@ -1064,6 +1081,14 @@ impl Atlas {
         let (texture, view) = Self::allocate(device, self.size, self.pages);
         self.texture = Some(texture);
         self.view = view;
+        self.layout.reserve_shelves(INITIAL_SHELF_CAPACITY);
+        self.probe_layout.reserve_shelves(INITIAL_SHELF_CAPACITY);
+        self.slot_keys
+            .reserve(INITIAL_SHELF_CAPACITY.saturating_sub(self.slot_keys.len()));
+        self.bucket_counts
+            .reserve(INITIAL_SHELF_CAPACITY.saturating_sub(self.bucket_counts.len()));
+        self.bucket_next
+            .reserve(INITIAL_SHELF_CAPACITY.saturating_sub(self.bucket_next.len()));
         self.generation = self
             .generation
             .checked_add(1)
@@ -5238,5 +5263,26 @@ mod tests {
                 "all open buckets must unlink after full eviction"
             );
         }
+    }
+
+    #[test]
+    fn ensure_storage_reserves_initial_shelf_tables_lazily() {
+        let Some((device, _queue)) = device_and_queue() else {
+            return;
+        };
+        let mut atlas = Atlas::new(&device, 16 * 1024 * 1024);
+        assert_eq!(atlas.layout.shelves.capacity(), 0);
+        assert_eq!(atlas.probe_layout.shelves.capacity(), 0);
+        assert_eq!(atlas.slot_keys.capacity(), 0);
+        assert_eq!(atlas.bucket_counts.capacity(), 0);
+        assert_eq!(atlas.bucket_next.capacity(), 0);
+
+        atlas.ensure_storage(&device);
+        assert!(atlas.layout.shelves.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.layout.prob_heap.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.probe_layout.shelves.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.slot_keys.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.bucket_counts.capacity() >= INITIAL_SHELF_CAPACITY);
+        assert!(atlas.bucket_next.capacity() >= INITIAL_SHELF_CAPACITY);
     }
 }
