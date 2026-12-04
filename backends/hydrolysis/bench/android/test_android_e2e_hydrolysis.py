@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 from unittest import mock
 
@@ -146,6 +147,116 @@ class HydrolysisE2eShardTests(unittest.TestCase):
                     ]
                 )
             self.assertEqual(rc, 1)
+
+    def test_parse_statusbar_inset_px_handles_legacy_and_api33_insets(self) -> None:
+        self.assertEqual(
+            e2e.parse_statusbar_inset_px("overrideNonDecorInsets=[0,136]"),
+            136,
+        )
+        self.assertEqual(
+            e2e.parse_statusbar_inset_px(
+                "InsetsSource id=30000 type=statusBars frame=[0,0][1080,128] visible=true"
+            ),
+            128,
+        )
+        self.assertEqual(e2e.parse_statusbar_inset_px("nothing here"), 0)
+
+    def test_dump_logcat_captures_crash_buffer_and_returns_excerpt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "sample.logcat.txt"
+
+            def fake_adb_out(_serial: str, *args: str) -> bytes:
+                if "-b" in args and "crash" in args:
+                    return b"FATAL EXCEPTION: main\njava.lang.RuntimeException: boom\n"
+                return (
+                    b"01-01 00:00:01.000 I chatter: ignored\n"
+                    b"01-01 00:00:02.000 E hydrolysis: panicked at test\n"
+                )
+
+            with mock.patch.object(e2e, "adb_out", side_effect=fake_adb_out):
+                excerpt = e2e.dump_logcat("emulator-5554", out_path)
+
+            content = out_path.read_text(encoding="utf-8")
+            self.assertIn("=== logcat -b crash ===", content)
+            self.assertIn("FATAL EXCEPTION: main", content)
+            self.assertIn("hydrolysis: panicked at test", content)
+            self.assertTrue(any("FATAL EXCEPTION" in line for line in excerpt))
+            self.assertTrue(any("hydrolysis: panicked at test" in line for line in excerpt))
+
+    def test_run_packaged_example_missing_log_file_does_not_raise_on_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            apk_dir = tmp_path / "apks"
+            apk_dir.mkdir()
+            apk = apk_dir / "form.apk"
+            with zipfile.ZipFile(apk, "w") as zf:
+                zf.writestr("classes.dex", b"dex")
+            (apk_dir / "form.build.json").write_text(
+                json.dumps({"package_ms": 100, "debug": True}),
+                encoding="utf-8",
+            )
+            example_path = tmp_path / "examples" / "form"
+            example_path.mkdir(parents=True)
+            (example_path / "Water.toml").write_text(
+                '[package]\ntype = "app"\nname = "form"\nbundle_identifier = "com.waterui.formexample"\n',
+                encoding="utf-8",
+            )
+            artifacts_dir = tmp_path / "artifacts"
+            candidates_dir = artifacts_dir / "candidates"
+            candidates_dir.mkdir(parents=True)
+            missing_log = tmp_path / "logs" / "form.log"
+            results: list[tuple[str, str, str]] = []
+
+            class DummyWatcher:
+                def __init__(self, _serial: str, _pkg: str) -> None:
+                    self.seen = False
+
+                def abort_reason(self) -> None:
+                    return None
+
+            with (
+                mock.patch.object(e2e.subprocess, "run", return_value=mock.Mock(returncode=0)),
+                mock.patch.object(e2e, "install_apk", return_value="Success"),
+                mock.patch.object(e2e, "device_now_ms", return_value=1000),
+                mock.patch.object(e2e, "launch_app", return_value="Starting: Intent"),
+                mock.patch.object(e2e, "start_proc_sampler", return_value=mock.Mock()),
+                mock.patch.object(e2e, "collect_proc_sampler", return_value={}),
+                mock.patch.object(e2e, "dump_gfxinfo", return_value={}),
+                mock.patch.object(e2e, "dump_meminfo", return_value={}),
+                mock.patch.object(e2e, "root_ready_ms", return_value=None),
+                mock.patch.object(e2e, "displayed_time_ms", return_value=None),
+                mock.patch.object(e2e, "force_stop"),
+                mock.patch.object(e2e, "ProcessWatch", DummyWatcher),
+                mock.patch.object(e2e, "wait_for_settle", return_value=(False, b"", None)),
+                mock.patch.object(e2e, "dump_logcat", return_value=["FATAL EXCEPTION: boom"]),
+            ):
+                ok = e2e._run_packaged_example(
+                    "form",
+                    {"mode": "verify", "settle_s": 5.0, "poll_s": 0.5, "env": {}},
+                    "emulator-5554",
+                    tmp_path,
+                    tmp_path,
+                    example_path,
+                    missing_log,
+                    "smoke",
+                    tmp_path / "goldens",
+                    artifacts_dir,
+                    candidates_dir,
+                    results,
+                    None,
+                    "x86-64",
+                    None,
+                    None,
+                    False,
+                    {},
+                    backend="hydrolysis",
+                    painter="gpu",
+                    debug=True,
+                    apk_dir=apk_dir,
+                )
+            self.assertFalse(ok)
+            self.assertEqual(len(results), 1)
+            self.assertEqual(results[0][1], "FAIL")
 
 
 if __name__ == "__main__":
