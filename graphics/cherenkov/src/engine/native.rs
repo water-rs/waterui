@@ -876,10 +876,18 @@ type SurfaceStart = (
 impl<B: Backend> Drop for Engine<B> {
     fn drop(&mut self) {
         let _ = self.tx.send(Message::Shutdown);
-        // The worker exits after its ordered shutdown; the handle drops
-        // detached — a synchronous join on the UI thread is what #3753
-        // removes, and the worker releases its own resources on exit.
-        self.thread.take();
+        // The worker exits after its ordered shutdown. Production drops
+        // detach it — a synchronous join on the UI thread is what #3753
+        // removes — while the testing harness joins it: harness processes
+        // exit immediately after the test, and graphics-driver destructors
+        // race a still-detached worker there.
+        if cfg!(feature = "testing") {
+            if let Some(thread) = self.thread.take() {
+                let _ = thread.join();
+            }
+        } else {
+            self.thread.take();
+        }
     }
 }
 
