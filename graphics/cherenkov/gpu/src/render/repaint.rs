@@ -94,25 +94,17 @@ impl Clears {
                             | super::lower::Target::Projected(_)
                     )
             });
-            self.instances.push(clear.map(|mut color| {
-                // Hardware LoadOp::Clear writes `pass.clear` verbatim into
-                // `pass.space`, whereas ClearDraw runs through the simple
-                // shader, which converts linear input into `pass.space`.
-                if pass.space == cherenkov::BlendSpace::SrgbEncoded {
-                    filtrate_core::space::from_srgb(std::slice::from_mut(&mut color));
-                }
-                let [red, green, blue, alpha] = color;
+            self.instances.push(clear.map(|color| {
                 let instance =
                     u32::try_from(frame.instances.len()).expect("instance count fits u32");
                 let mut quad = super::instance::Instance::new(super::instance::KIND_SPAN);
                 quad.bounds = [x as f32, y as f32, (x + w) as f32, (y + h) as f32];
-                // Pass clears are premultiplied; the simple shader premultiplies
-                // its input exactly once. Transparent clears carry zero RGB.
-                quad.color = if alpha == 0.0 {
-                    [0.0; 4]
-                } else {
-                    [red / alpha, green / alpha, blue / alpha, alpha]
-                };
+                // Hardware LoadOp::Clear writes `pass.clear` verbatim into
+                // `pass.space`. Keep the same bytes here: decoding and
+                // re-encoding a partial clear only introduces an avoidable
+                // rounding difference from the untouched attachment.
+                quad.color = color;
+                quad.meta[1] = super::instance::PAINT_TARGET_PREMULTIPLIED;
                 frame.instances.push(quad);
                 instance
             }));

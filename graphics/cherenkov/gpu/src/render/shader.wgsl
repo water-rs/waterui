@@ -1080,6 +1080,13 @@ fn fs_simple(in: VsOut, classified: bool) -> vec4<f32> {
         }
     }
     cov = clamp(cov, 0.0, 1.0) * in.params.y;
+    if in.meta_.y == PAINT_TARGET_PREMULTIPLIED {
+        // Carry the f32 clear colour through `in.shape_radii` (unused by
+        // `KIND_SPAN`): the ordinary colour varying is half precision, and
+        // reading `instances` directly would add a buffer argument to Metal
+        // tile `fs_simple` callers.
+        return in.shape_radii * cov;
+    }
     return vec4<f32>(in.color * ColorScalar(cov));
 }
 
@@ -1276,12 +1283,14 @@ fn fs_partial(in: PartialOut) -> @location(0) vec4<f32> {
     kind = in.cell_meta.x;
     // cell-buffer
     data.meta_.x = select(kind, KIND_GLYPH, kind == KIND_REGION);
-    data.color = premultiplied_in_space(inst.color, globals.space);
+    data.color = vertex_solid_color(inst);
     data.params.y = inst.params.y;
     if data.meta_.x != KIND_GLYPH && data.meta_.x != KIND_SPAN {
         data.shape_a = vec4<f32>(inst.shape.half, inst.shape.aspect, inst.shape.exponent);
         data.shape_radii = inst.shape.radii;
         data.affine0 = inst.affine[0];
+    } else if inst.meta_.y == PAINT_TARGET_PREMULTIPLIED {
+        data.shape_radii = inst.color;
     }
     data.affine1 = vec4<f32>(0.0, 0.0, in.coverage);
     return fs_simple(data, true);

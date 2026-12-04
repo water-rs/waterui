@@ -26,6 +26,21 @@ fn color_coverage(color: vec4<f32>, coverage: f32) -> vec4<f32> {
     return vec4<f32>(Color(color) * ColorScalar(coverage));
 }
 
+// The solid colour a vertex carries into the simple fragment stage. Normal
+// solids are straight working-space colours converted once per vertex; pass
+// clears are already premultiplied in the target space and must round-trip
+// bit-exactly through the replacement pipeline.
+fn vertex_solid_color(inst: Instance) -> Color {
+    if inst.meta_.y == PAINT_TARGET_PREMULTIPLIED {
+        return Color(inst.color);
+    }
+    return select(
+        Color(vec4<f32>(0.0)),
+        premultiplied_in_space(inst.color, globals.space),
+        inst.meta_.y == PAINT_SOLID,
+    );
+}
+
 // Shared engine module prelude: the instanced-quad machinery every fixed
 // pipeline builds on — instance layout, vertex stage, SDF coverage and the
 // clip/mask coverage helper. `build.rs` concatenates this file ahead of the
@@ -51,6 +66,7 @@ const PAINT_SWEEP: u32 = 4u;
 const PAINT_IMAGE: u32 = 5u;
 const PAINT_MESH: u32 = 6u;
 const PAINT_BACKDROP: u32 = 7u;   // member composite with a per-member effect
+const PAINT_TARGET_PREMULTIPLIED: u32 = 9u; // premultiplied, already in the target space
 
 const EFFECT_COLOR: u32 = 1u;
 const EFFECT_REFRACTION: u32 = 2u;
@@ -321,14 +337,10 @@ fn instance_vertex(vi: u32, ii: u32, inst: Instance) -> VsOut {
     // Region metadata belongs to the opaque vertex stage. Sampled coverage
     // uses the original atlas-cell fragment path for both cell kinds.
     out.meta_.x = select(inst.meta_.x, KIND_GLYPH, inst.meta_.x == KIND_REGION);
-    out.color = select(
-        Color(vec4<f32>(0.0)),
-        premultiplied_in_space(inst.color, globals.space),
-        inst.meta_.y == PAINT_SOLID,
-    );
+    out.color = vertex_solid_color(inst);
     out.params = inst.params;
     out.shape_a = vec4<f32>(inst.shape.half, inst.shape.aspect, inst.shape.exponent);
-    out.shape_radii = inst.shape.radii;
+    out.shape_radii = select(inst.shape.radii, inst.color, inst.meta_.y == PAINT_TARGET_PREMULTIPLIED);
     out.affine0 = inst.affine[0];
     out.affine1 = inst.affine[1];
     out.cell = vec4<f32>(inst.bounds.xy, inst.uv.xy);
