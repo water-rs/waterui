@@ -7771,6 +7771,12 @@ impl GpuRenderer {
             .collect();
         let producers = &currents;
         let mut results: Vec<Result<Lowered, RenderError>> = if pending.len() > 1 {
+            let coverage_options = (
+                coverage_options
+                    .0
+                    .map(|limit| limit.with_surface_share(pending.len())),
+                coverage_options.1,
+            );
             let (atlas, images, bitmaps, device) =
                 (&self.atlas, &self.images, &self.bitmaps, &self.device);
             let text = &self.text_layouts;
@@ -7882,7 +7888,12 @@ impl GpuRenderer {
         inputs: &[projective::Inputs],
         mut prepared: FxHashMap<SurfaceId, Lowered>,
     ) -> Vec<Result<Lowered, RenderError>> {
-        let coverage_options = self.coverage_options();
+        let mut coverage_options = self.coverage_options();
+        if pending.len() > 1 {
+            coverage_options.0 = coverage_options
+                .0
+                .map(|limit| limit.with_surface_share(pending.len()));
+        }
         let group_maps: Vec<FxHashMap<u64, BackdropGroupInfo>> = pending
             .iter()
             .zip(frames.iter())
@@ -8341,6 +8352,9 @@ impl GpuRenderer {
             let _ = lowering.preparation.insert(preparation);
             lowering.coverage_route = coverage_options.1;
             lowering.pending = std::mem::take(&mut lowered.pending);
+            if !lowering.pending.is_empty() {
+                lowering.sync_pending_gpu_arena();
+            }
             let result = lowering
                 .prepare(&mut layers, &glyphs, resources.text)
                 .and_then(|pictures| {
