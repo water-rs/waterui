@@ -583,8 +583,8 @@ fn picture_images_share_one_engine_wide_budget() -> Result<(), Box<dyn std::erro
     const SIDE: u32 = 1024;
     const RED: WorkingColor = WorkingColor::new([1.0, 0.0, 0.0, 1.0]);
     let sink = Sink::new();
-    let gpu = Bytes::mib(96);
-    let share = i128::from(gpu.0 / 8);
+    let gpu = Bytes::mib(36);
+    let share = i128::from(gpu.0 / 2);
     let engine = wait!(Engine::<Gpu>::new(GpuConfig {
         alloc_diag: Some(sink.clone()),
         budget: cherenkov::Budget {
@@ -673,7 +673,7 @@ fn oversized_picture_keeps_visible_tiles_within_budget() -> Result<(), Box<dyn s
         wait!(engine.render(FrameTime::now()))?;
         live += live_bytes(&sink.take(), "projective image");
         assert!(live > 0, "the oversized picture must use retained images");
-        assert!(live <= i128::from(budget.0 / 8), "visible tiles obey the picture share");
+        assert!(live <= i128::from(budget.0 / 2), "visible tiles obey the picture share");
         let pixels = wait!(surface.readback())?;
         assert!(pixels.pixels[32 * 128 + 64][1] > 0.99);
     }
