@@ -2362,6 +2362,7 @@ impl Project {
                 .as_ref()
                 .map(|scaffold| web::WebConfig::new(scaffold.package_manager)),
             apple,
+            network: crate::network::NetworkConfig::default(),
             signing: SigningConfig::default(),
             assets: None,
             app_values: crate::assets::AppValuesConfig::default(),
@@ -3974,6 +3975,12 @@ pub struct Manifest {
     /// project runs on.
     #[serde(default, skip_serializing_if = "AppleConfig::is_empty")]
     apple: AppleConfig,
+    /// Cross-platform transport-security and cleartext HTTP declarations (`[network]`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::network::NetworkConfig::is_empty"
+    )]
+    network: crate::network::NetworkConfig,
     /// Assets the project bundles beyond what dependency crates declare for
     /// themselves (`[assets]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4049,6 +4056,17 @@ impl Manifest {
     #[must_use]
     pub const fn permissions(&self) -> &BTreeMap<PermissionKey, PermissionEntry> {
         &self.permissions
+    }
+
+    /// Transport-security and cleartext HTTP configuration (`[network]`).
+    #[must_use]
+    pub const fn network(&self) -> &crate::network::NetworkConfig {
+        &self.network
+    }
+
+    /// Replace the transport-security and cleartext HTTP configuration.
+    pub fn set_network(&mut self, network: crate::network::NetworkConfig) {
+        self.network = network;
     }
 
     /// App-only configuration.
@@ -4312,6 +4330,7 @@ impl Manifest {
             launch: None,
             web: None,
             apple: AppleConfig::default(),
+            network: crate::network::NetworkConfig::default(),
             assets: None,
             signing: SigningConfig::default(),
             app_values: crate::assets::AppValuesConfig::default(),

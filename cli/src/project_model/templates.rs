@@ -655,6 +655,10 @@ pub struct TemplateContext {
 
     /// The widget theme generated Hydrolysis entry points construct.
     pub hydrolysis_theme: crate::backend::HydrolysisTheme,
+    /// Cross-platform transport-security and cleartext HTTP configuration
+    /// (`[network]` in `Water.toml`), lowered into Android's manifest and
+    /// `waterui_network_security_config.xml`.
+    pub network: crate::network::NetworkConfig,
     /// `package.embedded` in `Water.toml` — the host links the backend's
     /// published artifact rather than the companion's sources, so the
     /// Apple companion's Cargo manifest enables `swiftui` only then.
@@ -735,6 +739,7 @@ impl TemplateContext {
             hydrolysis_android_preview: None,
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
+            network: crate::network::NetworkConfig::default(),
             embedded: false,
         }
     }
@@ -787,6 +792,7 @@ impl TemplateContext {
                 .hydrolysis()
                 .and_then(crate::backend::HydrolysisConfig::theme)
                 .unwrap_or_default(),
+            network: manifest.network().clone(),
         }
     }
 
@@ -841,6 +847,7 @@ impl TemplateContext {
             hydrolysis_android_preview: None,
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
+            network: crate::network::NetworkConfig::default(),
             embedded: false,
         }
     }
@@ -981,6 +988,25 @@ impl TemplateContext {
     pub fn with_android_permissions(mut self, permissions: Vec<AndroidPermissionName>) -> Self {
         self.android_permissions = permissions;
         self
+    }
+
+    /// Set transport-security / cleartext HTTP settings for template rendering.
+    #[must_use]
+    pub fn with_network(mut self, network: crate::network::NetworkConfig) -> Self {
+        self.network = network;
+        self
+    }
+
+    /// Whether Android's `<application>` should declare `android:usesCleartextTraffic="true"`.
+    #[must_use]
+    pub const fn android_uses_cleartext_traffic(&self) -> bool {
+        self.network.allow_arbitrary_loads()
+    }
+
+    /// Whether Android's `<application>` should reference `@xml/waterui_network_security_config`.
+    #[must_use]
+    pub const fn android_has_network_security_config(&self) -> bool {
+        self.network.has_android_cleartext_policy()
     }
 
     /// Set iOS permissions for template rendering.
@@ -1749,6 +1775,7 @@ mod tests {
             hydrolysis_android_preview: None,
             hydrolysis_android_embedded: None,
             hydrolysis_theme: crate::backend::HydrolysisTheme::Material3,
+            network: crate::network::NetworkConfig::default(),
             embedded: false,
             launch: LaunchTemplateEntry::default(),
         }
@@ -7532,6 +7559,14 @@ fn hydrolysis_android_rendered_outputs(
     for (shared_namespace, shared_dir) in HYDROLYSIS_ANDROID_SHARED_DIRS {
         outputs.extend(render_dir_outputs(*shared_namespace, shared_dir, ctx)?);
     }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && let Some(xml) = ctx.network.render_android_network_security_config()?
+    {
+        outputs.push((
+            PathBuf::from(crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH),
+            xml.into_bytes(),
+        ));
+    }
     Ok(outputs)
 }
 
@@ -7552,6 +7587,16 @@ async fn scaffold_hydrolysis_android_project(
             fs::create_dir_all(parent).await?;
         }
         write_file_if_changed(&path, &contents).await?;
+    }
+    if matches!(namespace, TemplateNamespace::HydrolysisAndroid)
+        && !ctx.android_has_network_security_config()
+    {
+        let stale = base_dir.join(crate::network::ANDROID_NETWORK_SECURITY_CONFIG_PATH);
+        match fs::remove_file(&stale).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
     }
     finish_hydrolysis_android_scaffold(host, base_dir).await
 }

@@ -10,6 +10,9 @@ description = "WebView component for WaterUI"
 keywords = ["webview", "browser", "ui", "waterui", "gui"]
 categories = ["gui"]
 
+[package.metadata.waterui.permissions]
+internet = { reason = "loads remote web content in WebView" }
+
 [dependencies]
 waterui-core.workspace = true
 waterui-ts-schema.workspace = true

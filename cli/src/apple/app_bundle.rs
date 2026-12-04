@@ -220,6 +220,12 @@ pub fn apple_info_plist(
     } else {
         apply_mobile_plist_entries(&mut dict, app, project, platform, deployment_target);
     }
+    if let Some(ats) = project.manifest().network().apple_ats_dictionary() {
+        dict.insert(
+            "NSAppTransportSecurity".to_string(),
+            plist::Value::Dictionary(ats),
+        );
+    }
     dict
 }
 
