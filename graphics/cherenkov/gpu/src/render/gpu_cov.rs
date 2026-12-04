@@ -2745,7 +2745,7 @@ fn grown_size(previous: Option<u64>, size: u64, limit: u64) -> u64 {
         Some(previous) if previous >= size => previous,
         Some(previous) => {
             let target = if previous >= SCRATCH_GENTLE_GROWTH_BYTES {
-                previous + previous / 4
+                (previous + previous / 4).next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
             } else {
                 previous * 2
             };
@@ -4519,7 +4519,11 @@ mod tests {
         let limit = 256 << 20;
         // Below 4 MiB: 2x doubling.
         assert_eq!(grown_size(Some(1 << 20), (1 << 20) + 16, limit), 2 << 20);
-        // At/above 4 MiB: 1.25x headroom instead of doubling.
+        // At/above 4 MiB: 1.25x headroom instead of doubling, staying 4-byte aligned for storage bindings.
         assert_eq!(grown_size(Some(40 << 20), (40 << 20) + 16, limit), 50 << 20);
+        let non_16_aligned = 30_588_600;
+        let grown = grown_size(Some(non_16_aligned), non_16_aligned + 16, limit);
+        assert_eq!(grown % wgpu::COPY_BUFFER_ALIGNMENT, 0);
+        assert_eq!(grown, 38_235_752);
     }
 }
