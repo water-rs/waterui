@@ -50,6 +50,7 @@ pub struct X11Atoms {
     net_wm_icon: Atom,
     net_workarea: Atom,
     motif_wm_hints: Atom,
+    kde_net_wm_blur_behind_region: Atom,
     wm_state: Atom,
     wm_change_state: Atom,
     resource_manager: Atom,
@@ -82,6 +83,7 @@ impl X11Atoms {
             net_wm_icon: get("_NET_WM_ICON")?,
             net_workarea: get("_NET_WORKAREA")?,
             motif_wm_hints: get("_MOTIF_WM_HINTS")?,
+            kde_net_wm_blur_behind_region: get("_KDE_NET_WM_BLUR_BEHIND_REGION")?,
             wm_state: get("WM_STATE")?,
             wm_change_state: get("WM_CHANGE_STATE")?,
             resource_manager: AtomEnum::RESOURCE_MANAGER.into(),
@@ -294,6 +296,7 @@ impl X11Connection {
             cursor: CursorStyle::Arrow,
             next_cursor: 0,
             mapped: false,
+            blur_behind: false,
             present: self.present,
             ime,
         })
@@ -903,6 +906,7 @@ pub struct X11Window {
     cursor: CursorStyle,
     next_cursor: xproto::Cursor,
     mapped: bool,
+    blur_behind: bool,
     present: bool,
     ime: Option<Rc<RefCell<super::x11_ime::X11Ime>>>,
 }
@@ -1290,6 +1294,42 @@ impl X11Window {
         }
         let _ = self.conn.flush();
     }
+
+    /// Sets or clears `_KDE_NET_WM_BLUR_BEHIND_REGION` on the window so
+    /// compositors honouring the KDE blur-behind convention (such as `KWin`)
+    /// blur what lies behind a translucent behind-window `Material` window.
+    /// An empty `CARDINAL[32]` list requests blur across the entire window;
+    /// deleting the property disables it. Compositors that ignore the atom
+    /// leave the window translucent and unblurred.
+    pub(crate) fn set_blur_behind(&mut self, blur: bool) {
+        if self.blur_behind == blur {
+            return;
+        }
+        self.blur_behind = blur;
+        let result = if blur {
+            self.conn.change_property32(
+                PropMode::REPLACE,
+                self.window,
+                self.atoms.kde_net_wm_blur_behind_region,
+                AtomEnum::CARDINAL,
+                &[],
+            )
+        } else {
+            self.conn
+                .delete_property(self.window, self.atoms.kde_net_wm_blur_behind_region)
+        };
+        if let Err(error) = result {
+            tracing::warn!(
+                "hydrolysis x11: updating _KDE_NET_WM_BLUR_BEHIND_REGION failed: {error}"
+            );
+            return;
+        }
+        if let Err(error) = self.conn.flush() {
+            tracing::warn!(
+                "hydrolysis x11: flushing _KDE_NET_WM_BLUR_BEHIND_REGION failed: {error}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1405,5 +1445,98 @@ mod tests {
         wait_for_scale(&mut conn, 2.0);
         xrdb_merge(&xvfb.display, 96);
         wait_for_scale(&mut conn, 1.0);
+    }
+
+    /// Live #1853/#1856 check: toggling behind-window blur sets an empty
+    /// `CARDINAL[32]` `_KDE_NET_WM_BLUR_BEHIND_REGION` property and deletes it
+    /// when cleared.
+    #[test]
+    fn set_blur_behind_toggles_kde_blur_behind_property() {
+        if Command::new("Xvfb")
+            .arg("-help")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_err()
+        {
+            return;
+        }
+        let xvfb = spawn_xvfb();
+        let display = CString::new(xvfb.display.clone()).expect("display string is ASCII");
+        let conn = X11Connection::connect_display(Some(display.as_c_str()))
+            .expect("the test Xvfb accepts an XCB connection");
+        let window_id = conn
+            .conn
+            .generate_id()
+            .expect("XCB generates a test window id");
+        let screen = &conn.conn.setup().roots[conn.screen_num];
+        conn.conn
+            .create_window(
+                x11rb::COPY_DEPTH_FROM_PARENT,
+                window_id,
+                screen.root,
+                0,
+                0,
+                100,
+                100,
+                0,
+                WindowClass::INPUT_OUTPUT,
+                0,
+                &CreateWindowAux::new(),
+            )
+            .expect("create test window")
+            .check()
+            .expect("test window created");
+        let mut window = X11Window {
+            conn: Rc::clone(&conn.conn),
+            atoms: Rc::clone(&conn.atoms),
+            window: window_id,
+            root: screen.root,
+            scale: 1.0,
+            logical_frame: (0.0, 0.0, 100.0, 100.0),
+            state: WindowState::Normal,
+            level: WindowLevel::Normal,
+            resize_increments: None,
+            cursor: CursorStyle::Arrow,
+            next_cursor: 0,
+            mapped: false,
+            blur_behind: false,
+            present: false,
+            ime: None,
+        };
+
+        window.set_blur_behind(true);
+        let reply = conn
+            .conn
+            .get_property(
+                false,
+                window_id,
+                conn.atoms.kde_net_wm_blur_behind_region,
+                AtomEnum::ANY,
+                0,
+                4,
+            )
+            .expect("get_property request")
+            .reply()
+            .expect("get_property reply");
+        assert_eq!(reply.type_, Atom::from(AtomEnum::CARDINAL));
+        assert_eq!(reply.format, 32);
+        assert_eq!(reply.value, [] as [u8; 0]);
+
+        window.set_blur_behind(false);
+        let cleared = conn
+            .conn
+            .get_property(
+                false,
+                window_id,
+                conn.atoms.kde_net_wm_blur_behind_region,
+                AtomEnum::ANY,
+                0,
+                4,
+            )
+            .expect("get_property request after clear")
+            .reply()
+            .expect("get_property reply after clear");
+        assert_eq!(cleared.type_, Atom::from(AtomEnum::NONE));
     }
 }

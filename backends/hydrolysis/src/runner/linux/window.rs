@@ -536,11 +536,10 @@ impl PaintedWindow for LinuxWindow {
     }
 
     fn set_blur_behind(&mut self, level: Option<crate::renderer::material::BehindWindowLevel>) {
+        let blur = level.is_some();
         match &mut self.kind {
-            LinuxWindowKind::Wayland(native) => native.set_blur_behind(level.is_some()),
-            LinuxWindowKind::X11(_) => {
-                let _ = level;
-            }
+            LinuxWindowKind::Wayland(native) => native.set_blur_behind(blur),
+            LinuxWindowKind::X11(native) => native.set_blur_behind(blur),
         }
     }
 }
