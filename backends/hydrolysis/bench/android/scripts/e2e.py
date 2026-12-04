@@ -13,6 +13,9 @@ Subcommands:
       artifact users ship.
       --golden-mode=record captures verify-mode frames into
       <artifacts-dir>/candidates/ instead of comparing.
+  fetch-goldens [--suite PATH] [--goldens-dir DIR] [EXAMPLE...]
+      Fetch baseline goldens recorded in suite.toml from the pinned
+      android-backend revision and verify each file's SHA-256 hash.
   nonblank <png>
       Exit 1 when the screenshot is effectively a single flat color.
   compare <golden> <actual> <tolerance> <max-fraction> <diff-out>
@@ -23,18 +26,31 @@ Subcommands:
 
 import argparse
 import functools
+import hashlib
 import json
 import os
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
-import tomllib
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    import tomli as tomllib
+import urllib.error
+import urllib.request
 import uuid
+from collections.abc import Callable, Iterable
 from contextlib import contextmanager
 from io import BytesIO
 from pathlib import Path
+
+BENCH_DIR = Path(__file__).resolve().parents[1]
+DEFAULT_SUITE_PATH = BENCH_DIR / "suite.toml"
+DEFAULT_GOLDENS_DIR = BENCH_DIR / "reference" / "goldens"
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 # sys.path[0] is this script's directory; the release-APK discovery and the
 # size breakdown live in release_metrics.py so the standalone tool and the
@@ -1280,6 +1296,7 @@ def run_example(
     apksigner: str,
     keystore: Path,
     perfetto: bool,
+    golden_specs: dict[str, dict[str, str]] | None = None,
 ) -> bool:
     if cfg["mode"] == "skip":
         print(f"Skipping {example}: {cfg['reason'] or 'no reason given'}")
@@ -1291,7 +1308,7 @@ def run_example(
         return _run_packaged_example(
             example, cfg, serial, repo_root, backend_dir, example_path, log_file,
             golden_mode, goldens_dir, artifacts_dir, candidates_dir, results,
-            parity_budget, arch, apksigner, keystore, perfetto,
+            parity_budget, arch, apksigner, keystore, perfetto, golden_specs,
         )
     finally:
         print("::endgroup::", flush=True)
@@ -1315,6 +1332,7 @@ def _run_packaged_example(
     apksigner: str,
     keystore: Path,
     perfetto: bool,
+    golden_specs: dict[str, dict[str, str]] | None = None,
 ) -> bool:
     actual = artifacts_dir / f"{example}.actual.png"
     metrics: dict = {}
@@ -1438,7 +1456,13 @@ def _run_packaged_example(
                         status = "FAIL"
                         detail += "; screen stayed blank"
                     elif not verify_golden(
-                        example, actual, cfg, golden_mode, goldens_dir, artifacts_dir
+                        example,
+                        actual,
+                        cfg,
+                        golden_mode,
+                        goldens_dir,
+                        artifacts_dir,
+                        golden_specs=golden_specs,
                     ):
                         status = "FAIL"
                         detail += "; diverges from golden"
@@ -1539,6 +1563,132 @@ def _run_packaged_example(
         return status != "FAIL"
 
 
+class GoldenError(RuntimeError):
+    """Raised when a baseline golden cannot be fetched or fails verification."""
+
+
+def load_golden_specs(suite_path: Path = DEFAULT_SUITE_PATH) -> dict[str, dict[str, str]]:
+    """Load per-fixture golden source revisions and SHA-256 hashes from suite.toml."""
+    if not suite_path.is_file():
+        raise GoldenError(f"golden manifest not found: {suite_path}")
+    with suite_path.open("rb") as handle:
+        suite = tomllib.load(handle)
+
+    provenance = suite.get("provenance", {}).get("android_backend", {})
+    default_repo = str(provenance.get("repository", "")).strip()
+    specs: dict[str, dict[str, str]] = {}
+    for name, fixture in suite.get("fixtures", {}).items():
+        if not isinstance(fixture, dict):
+            continue
+        fields = ("golden_revision", "golden_path", "golden_sha256")
+        present = [key for key in fields if key in fixture]
+        if not present:
+            continue
+        if len(present) != len(fields):
+            missing = [key for key in fields if key not in fixture]
+            raise GoldenError(
+                f"{suite_path}: fixture {name!r} is missing {', '.join(missing)}"
+            )
+        repo = str(fixture.get("golden_repository", default_repo)).strip()
+        revision = str(fixture["golden_revision"]).strip()
+        golden_path = str(fixture["golden_path"]).strip().lstrip("/")
+        sha256 = str(fixture["golden_sha256"]).strip().lower()
+        if not repo or not revision or not golden_path:
+            raise GoldenError(
+                f"{suite_path}: fixture {name!r} has an empty golden source field"
+            )
+        if not _SHA256_RE.match(sha256):
+            raise GoldenError(
+                f"{suite_path}: fixture {name!r} has invalid golden_sha256 {sha256!r}"
+            )
+        specs[name] = {
+            "repository": repo,
+            "revision": revision,
+            "path": golden_path,
+            "sha256": sha256,
+        }
+    return specs
+
+
+def _sha256_verify(data: bytes, expected_sha256: str, label: str) -> None:
+    actual_sha256 = hashlib.sha256(data).hexdigest()
+    if actual_sha256 != expected_sha256.lower():
+        raise GoldenError(
+            f"golden SHA-256 mismatch for {label}: "
+            f"expected {expected_sha256.lower()}, got {actual_sha256}"
+        )
+
+
+def fetch_golden_bytes(
+    repository: str, revision: str, golden_path: str, *, timeout: float = 30.0
+) -> bytes:
+    """Download a pinned golden image from GitHub raw content."""
+    url = f"https://raw.githubusercontent.com/{repository}/{revision}/{golden_path.lstrip('/')}"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:
+            status = getattr(response, "status", 200)
+            if status != 200:
+                raise GoldenError(f"HTTP {status} fetching golden {url}")
+            return response.read()
+    except (urllib.error.URLError, OSError) as exc:
+        raise GoldenError(f"failed to fetch golden {url}: {exc}") from exc
+
+
+def ensure_golden(
+    example: str,
+    goldens_dir: Path,
+    spec: dict[str, str] | None,
+    *,
+    fetch: Callable[[str, str, str], bytes] = fetch_golden_bytes,
+) -> Path:
+    """Return the local golden path after fetching (if needed) and verifying its SHA-256."""
+    if spec is None:
+        raise GoldenError(
+            f"missing golden specification for {example!r} in suite.toml"
+        )
+    golden = goldens_dir / f"{example}.png"
+    expected_sha256 = spec["sha256"]
+    if golden.is_file():
+        _sha256_verify(golden.read_bytes(), expected_sha256, str(golden))
+        return golden
+
+    data = fetch(spec["repository"], spec["revision"], spec["path"])
+    _sha256_verify(
+        data,
+        expected_sha256,
+        f"{spec['repository']}@{spec['revision']}:{spec['path']}",
+    )
+    goldens_dir.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{example}.", suffix=".tmp", dir=goldens_dir)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(tmp_name, golden)
+    except Exception:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    return golden
+
+
+def fetch_goldens(
+    examples: Iterable[str] | None = None,
+    goldens_dir: Path = DEFAULT_GOLDENS_DIR,
+    suite_path: Path = DEFAULT_SUITE_PATH,
+    *,
+    fetch: Callable[[str, str, str], bytes] = fetch_golden_bytes,
+) -> dict[str, Path]:
+    """Fetch and SHA-256-verify goldens listed in suite.toml."""
+    specs = load_golden_specs(suite_path)
+    targets = sorted(specs.keys()) if examples is None else list(examples)
+    resolved: dict[str, Path] = {}
+    for example in targets:
+        resolved[example] = ensure_golden(
+            example, goldens_dir, specs.get(example), fetch=fetch
+        )
+    return resolved
+
+
 def verify_golden(
     example: str,
     actual: Path,
@@ -1546,25 +1696,31 @@ def verify_golden(
     golden_mode: str,
     goldens_dir: Path,
     artifacts_dir: Path,
+    *,
+    suite_path: Path | None = None,
+    golden_specs: dict[str, dict[str, str]] | None = None,
+    fetch: Callable[[str, str, str], bytes] = fetch_golden_bytes,
 ) -> bool:
     golden = goldens_dir / f"{example}.png"
     diff_out = artifacts_dir / f"{example}.diff.png"
 
-    if not golden.is_file():
-        if golden_mode == "record":
+    if golden_mode == "record":
+        if not golden.is_file():
             return True
-        print(
-            f"no golden at e2e/goldens/{example}.png — run the nightly workflow with "
-            "golden_mode=record and commit the candidates",
-            file=sys.stderr,
+        compare_images(
+            golden, actual, cfg["tolerance"], cfg["max_fraction"], diff_out
         )
-        return False
+        return True
 
+    specs = (
+        golden_specs
+        if golden_specs is not None
+        else load_golden_specs(suite_path or DEFAULT_SUITE_PATH)
+    )
+    golden = ensure_golden(example, goldens_dir, specs.get(example), fetch=fetch)
     result = compare_images(
         golden, actual, cfg["tolerance"], cfg["max_fraction"], diff_out
     )
-    if golden_mode == "record":
-        return True
     return result == 0
 
 
@@ -1575,9 +1731,21 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
     backend_dir = Path(__file__).resolve().parents[2]
     examples_root = repo_root / "examples"
 
+    suite_path = Path(args.suite) if args.suite else DEFAULT_SUITE_PATH
+    if args.suite and not suite_path.is_file():
+        sys.exit(f"Suite manifest not found: {suite_path}")
+    default_manifest = (
+        BENCH_DIR / "reference" / "manifest.json"
+        if (BENCH_DIR / "reference" / "manifest.json").is_file()
+        else backend_dir / "e2e" / "manifest.json"
+    )
     log_dir = Path(args.log_dir or backend_dir / "ci-logs")
-    manifest_path = Path(args.manifest or backend_dir / "e2e" / "manifest.json")
-    goldens_dir = Path(args.goldens_dir or backend_dir / "e2e" / "goldens")
+    manifest_path = Path(args.manifest or default_manifest)
+    goldens_dir = Path(
+        args.goldens_dir
+        or (DEFAULT_GOLDENS_DIR if suite_path.is_file() else backend_dir / "e2e" / "goldens")
+    )
+    golden_specs = load_golden_specs(suite_path) if suite_path.is_file() else {}
     artifacts_dir = Path(args.artifacts_dir or backend_dir / "ci-artifacts")
     candidates_dir = artifacts_dir / "candidates"
     for directory in (log_dir, artifacts_dir, candidates_dir):
@@ -1673,6 +1841,7 @@ def cmd_run_shard(args: argparse.Namespace) -> int:
                     apksigner,
                     keystore,
                     args.perfetto,
+                    golden_specs,
                 )
             except EmulatorLostError:
                 results.append((example, "FAIL", f"emulator {serial} lost mid-run"))
@@ -1785,6 +1954,20 @@ def cmd_pin_backend(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_fetch_goldens(args: argparse.Namespace) -> int:
+    suite_path = Path(args.suite) if args.suite else DEFAULT_SUITE_PATH
+    goldens_dir = Path(args.goldens_dir) if args.goldens_dir else DEFAULT_GOLDENS_DIR
+    examples = args.examples or None
+    try:
+        resolved = fetch_goldens(examples, goldens_dir, suite_path)
+    except GoldenError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    for example, path in resolved.items():
+        print(f"{example}\t{path}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1797,6 +1980,7 @@ def build_parser() -> argparse.ArgumentParser:
     shard.add_argument("--golden-mode", choices=("enforce", "record"), default="enforce")
     shard.add_argument("--log-dir")
     shard.add_argument("--manifest")
+    shard.add_argument("--suite")
     shard.add_argument("--goldens-dir")
     shard.add_argument("--artifacts-dir")
     shard.add_argument("--reference-apk",
@@ -1841,6 +2025,15 @@ def build_parser() -> argparse.ArgumentParser:
     pin.add_argument("example_path",
                      help="path to the example whose Water.toml gains backend_path")
     pin.set_defaults(func=cmd_pin_backend)
+
+    fetch_cmd = sub.add_parser(
+        "fetch-goldens",
+        help="fetch and SHA-256-verify baseline goldens from suite.toml",
+    )
+    fetch_cmd.add_argument("--suite", help="path to suite.toml")
+    fetch_cmd.add_argument("--goldens-dir", help="destination directory for cached PNGs")
+    fetch_cmd.add_argument("examples", nargs="*", help="optional fixture names (defaults to all recorded baselines)")
+    fetch_cmd.set_defaults(func=cmd_fetch_goldens)
 
     return parser
 
