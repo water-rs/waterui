@@ -44,9 +44,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_KILLFOCUS, WM_MBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCCREATE,
     WM_NCDESTROY, WM_POINTERCAPTURECHANGED, WM_POINTERDOWN, WM_POINTERENTER, WM_POINTERHWHEEL,
     WM_POINTERLEAVE, WM_POINTERUP, WM_POINTERUPDATE, WM_POINTERWHEEL, WM_QUERYENDSESSION,
-    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SIZE, WM_SIZING,
-    WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WS_EX_NOACTIVATE, WS_EX_TOPMOST, WS_MAXIMIZEBOX,
-    WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
+    WM_RBUTTONDOWN, WM_SETCURSOR, WM_SETFOCUS, WM_SETICON, WM_SETTINGCHANGE, WM_SHOWWINDOW,
+    WM_SIZE, WM_SIZING, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WS_EX_NOACTIVATE,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU, WS_THICKFRAME,
 };
 use windows::core::{PCWSTR, w};
 
@@ -206,6 +206,7 @@ impl WindowShared {
     }
 
     pub(super) fn stop_pacing(&self) {
+        self.frame_due.set(None);
         self.set_pacer_active(false);
     }
 
@@ -548,7 +549,8 @@ pub(super) unsafe extern "system" fn window_proc(
             }
             WM_ERASEBKGND => return LRESULT(1),
             WM_CLOSE => {
-                shared.push_event(InputEvent::CloseRequested);
+                shared.queue_event(InputEvent::CloseRequested);
+                shared.request_frame();
                 return LRESULT(0);
             }
             WM_SIZING => {
@@ -556,9 +558,12 @@ pub(super) unsafe extern "system" fn window_proc(
                 return LRESULT(1);
             }
             WM_SIZE => {
+                let minimized = wparam.0 == 1;
                 let maximized = wparam.0 == 2;
-                enqueue_resize(shared, maximized);
-                let state = if wparam.0 == 1 {
+                if !minimized {
+                    enqueue_resize(shared, maximized);
+                }
+                let state = if minimized {
                     WindowState::Minimized
                 } else if maximized {
                     WindowState::Maximized
@@ -570,7 +575,20 @@ pub(super) unsafe extern "system" fn window_proc(
                     shared.message_hwnd,
                     HostNotification::PlatformState(shared.id, state),
                 );
+                post_host_notification(
+                    &shared.notifications,
+                    shared.message_hwnd,
+                    HostNotification::VisibilityChanged(shared.id),
+                );
                 return LRESULT(0);
+            }
+            WM_SHOWWINDOW => {
+                post_host_notification(
+                    &shared.notifications,
+                    shared.message_hwnd,
+                    HostNotification::VisibilityChanged(shared.id),
+                );
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
             }
             WM_SETFOCUS => {
                 shared.focused.set(true);
