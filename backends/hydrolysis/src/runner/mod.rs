@@ -116,7 +116,16 @@ mod semantic;
 mod termination;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
-#[cfg(all(target_arch = "wasm32", feature = "web"))]
+/// The web DOM accessibility mirror and its retained AccessKit tree state —
+/// compiled on `wasm32` with `web` for the browser bridge and on host for its
+/// unit tests; dead elsewhere.
+#[cfg(all(
+    feature = "accessibility",
+    any(
+        all(target_arch = "wasm32", feature = "web"),
+        all(test, not(target_arch = "wasm32"))
+    )
+))]
 mod web_accessibility;
 #[cfg(all(target_arch = "wasm32", feature = "web"))]
 mod web_runner;
