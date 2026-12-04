@@ -189,7 +189,52 @@ mod suite {
             ),
         ];
         all.extend(hdr_and_color_trials());
+        #[cfg(feature = "webview")]
+        all.extend(webview_trials());
         all
+    }
+
+    #[cfg(feature = "webview")]
+    fn webview_trials() -> Vec<Trial> {
+        vec![
+            png_trial(
+                "preview::waits_for_a_web_view_page_load",
+                "webview_load",
+                None,
+            ),
+            Trial::test(
+                "preview::fails_naming_a_web_view_still_loading_at_the_deadline",
+                || {
+                    run_trial(
+                        "webview_deadline",
+                        Expect::Failure("still owes content after 200ms"),
+                    );
+                    let stderr = fs::read_to_string(output_dir().join("webview_deadline.stderr"))
+                        .expect("webview_deadline stderr exists");
+                    assert!(
+                        stderr.contains("WebView (http://127.0.0.1:"),
+                        "deadline error must name WebView and its URL — stderr:\n{stderr}"
+                    );
+                    Ok(())
+                },
+            ),
+            Trial::test(
+                "preview::fails_naming_a_web_view_whose_navigation_fails",
+                || {
+                    run_trial(
+                        "webview_failed",
+                        Expect::Failure("failed to load its content"),
+                    );
+                    let stderr = fs::read_to_string(output_dir().join("webview_failed.stderr"))
+                        .expect("webview_failed stderr exists");
+                    assert!(
+                        stderr.contains("WebView (http://127.0.0.1:"),
+                        "load failure must name WebView and its URL — stderr:\n{stderr}"
+                    );
+                    Ok(())
+                },
+            ),
+        ]
     }
 
     fn hdr_and_color_trials() -> Vec<Trial> {
@@ -562,6 +607,12 @@ mod suite {
                 missing_image_view,
             )
             .map_err(Into::into),
+            #[cfg(feature = "webview")]
+            "webview_load" => webview_load_run(),
+            #[cfg(feature = "webview")]
+            "webview_deadline" => webview_deadline_run(),
+            #[cfg(feature = "webview")]
+            "webview_failed" => webview_failed_run(),
             #[cfg(feature = "gpu_surface")]
             "gpu_set" => image_run("gpu_set", 390.0, 760.0, gpu_set).map_err(Into::into),
             "liquid_glass" => {
@@ -1100,6 +1151,92 @@ mod suite {
     /// capture reports the failure, naming it.
     fn missing_image_view() -> impl View {
         photo(ImageAsset::new(Bundle::main(), "missing.png")).size(48.0, 48.0)
+    }
+
+    /// Serves one local HTML response and proves `preview::run` awaited the
+    /// `WKWebView` page load before returning.
+    #[cfg(feature = "webview")]
+    fn webview_load_run() -> Result<(), Box<dyn StdError>> {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let responded = Arc::new(AtomicBool::new(false));
+        let server_responded = Arc::clone(&responded);
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req = [0_u8; 1024];
+                let _ = stream.read(&mut req);
+                let body = b"<!doctype html><html><body style=\"margin:0;background:#ff2244\"><h1>Loaded</h1></body></html>";
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes());
+                let _ = stream.write_all(body);
+                let _ = stream.flush();
+                server_responded.store(true, Ordering::Release);
+            }
+        });
+        let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/").parse()?;
+        let result = image_run("webview_load", 200.0, 200.0, move || {
+            waterui_webview::WebView::open(url).size(200.0, 200.0)
+        });
+        let _ = server.join();
+        result?;
+        assert!(
+            responded.load(Ordering::Acquire),
+            "preview capture must wait until the local WebView page response is served"
+        );
+        Ok(())
+    }
+
+    /// Accepts the TCP connection and withholds the HTTP response until the
+    /// capture hits its content deadline, proving the capture waits and fails
+    /// naming `WebView`.
+    #[cfg(feature = "webview")]
+    fn webview_deadline_run() -> Result<(), Box<dyn StdError>> {
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                let _ = release_rx.recv();
+            }
+        });
+        let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/slow").parse()?;
+        let result = content_run("webview_deadline", Duration::from_millis(200), move || {
+            waterui_webview::WebView::open(url).size(200.0, 200.0)
+        });
+        drop(release_tx);
+        // Connect once in case `WKWebView` had not connected before the
+        // deadline so the accept thread exits promptly.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+        result.map_err(Into::into)
+    }
+
+    /// Points a `WebView` at an unbound loopback port so provisional
+    /// navigation fails immediately and the capture reports the failure naming
+    /// `WebView`.
+    #[cfg(feature = "webview")]
+    fn webview_failed_run() -> Result<(), Box<dyn StdError>> {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        drop(listener);
+        let url: waterui_webview::Url = format!("http://127.0.0.1:{port}/unreachable").parse()?;
+        content_run("webview_failed", DEFAULT_CONTENT_DEADLINE, move || {
+            waterui_webview::WebView::open(url).size(200.0, 200.0)
+        })
+        .map_err(Into::into)
     }
 
     /// A content-ledger run that must fail: an image run whose `view` owes
