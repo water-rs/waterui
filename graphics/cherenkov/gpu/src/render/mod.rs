@@ -8705,9 +8705,15 @@ impl GpuRenderer {
                 },
             );
         }
-        self.commit_writes = self
-            .atlas
-            .upload_committed(&self.device, &self.queue, writes);
+        let (writes, atlas_upload) =
+            self.atlas
+                .upload_committed_batched(&self.device, &self.queue, writes);
+        self.commit_writes = writes;
+        if let Some(atlas_upload) = atlas_upload {
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let _submit = self.submit_lock.lock().expect("submit guard");
+            self.queue.submit([atlas_upload]);
+        }
     }
 
     /// `AtlasPlan::Resize`'s cold path: repacks surviving coverage into
