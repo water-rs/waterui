@@ -256,7 +256,7 @@ canvas = ["waterui-core/canvas", "waterui-graphics/input"]
 chart = ["dep:waterui-chart", "waterui-core/chart"]
 barcode = ["dep:waterui-barcode", "waterui-core/barcode"]
 particle = ["dep:waterui-particle", "waterui-core/particle"]
-tokio = ["waterui-backend-core/tokio"]
+tokio = ["waterui-backend-core/tokio", "waterui-core/tokio"]
 # Build strategy: erase views at generic dispatch boundaries.
 erased-dispatch = ["waterui-core/erased-dispatch", "waterui-icon/erased-dispatch", "waterui-layout/erased-dispatch"]
 # `ts` is deliberately absent: the TypeScript runtime will link a JavaScript

@@ -107,6 +107,7 @@ canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
+tokio = ["waterui-internal/tokio"]
 all = [
     "avatar",
     "cpu-time",
