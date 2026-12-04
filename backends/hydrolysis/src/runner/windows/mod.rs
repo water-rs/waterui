@@ -2138,6 +2138,7 @@ mod tests {
 
     #[cfg(all(feature = "testing", feature = "gpu"))]
     #[test]
+    #[ignore = "requires an interactive Windows 11+ desktop session with DirectComposition"]
     fn minimized_and_cloaked_window_renders_nothing_and_resumes_promptly() {
         use std::sync::Arc;
         use std::sync::atomic::AtomicU64;
