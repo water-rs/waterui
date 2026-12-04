@@ -1330,6 +1330,14 @@ struct PathPrepJob<'a> {
     tolerance: f64,
 }
 
+/// Minimum missing-path batch size before [`prepare_geometry_batch`] runs
+/// parallel `emit_resolved` with per-worker `EmitScratch` and texel chunks.
+/// Smaller batches (e.g. a few icons on a scrolling list) only resolve
+/// geometry in parallel and emit sequentially into the already-warm surface
+/// `raster_scratch` and `path_arena`, avoiding worker scratch allocations.
+#[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+const PARALLEL_EMIT_MIN: usize = 16;
+
 /// One joined batch, kept as a symbol so Callgrind can include worker work.
 #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
 #[inline(never)]
@@ -1338,6 +1346,37 @@ fn prepare_geometry_batch(
     surface: (f64, f64),
 ) -> Result<Vec<PreparedGeometryChunk>, RenderError> {
     use rayon::prelude::*;
+    if jobs.len() < PARALLEL_EMIT_MIN {
+        let items = jobs
+            .into_par_iter()
+            .enumerate()
+            .map(|(job_index, job)| {
+                let mut geometry = RetainedGeometry::new(
+                    job.outline.build(job.tolerance),
+                    job.placement.raster,
+                    job.key.rule,
+                );
+                let [.., x, y] = job.placement.raster.as_coeffs();
+                if path::grid(geometry.placed(Vec2::new(x, y)).1, surface).is_some() {
+                    geometry.state.resolve();
+                }
+                (
+                    job_index,
+                    job.digest,
+                    GeometryEntry {
+                        key: job.key,
+                        geometry,
+                        used: 0,
+                    },
+                    None,
+                )
+            })
+            .collect();
+        return Ok(vec![PreparedGeometryChunk {
+            items,
+            texels: Vec::new(),
+        }]);
+    }
     jobs.into_par_iter()
         .enumerate()
         .fold(
@@ -5642,6 +5681,8 @@ impl<'a> Lowering<'a> {
     /// ordered leaf emission. The pool owns pure geometry + strip raster work;
     /// atlas updates and painting stay here.
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
     fn prepare_paths(
         &mut self,
         source: &cherenkov::DisplayList,
@@ -5745,6 +5786,8 @@ impl<'a> Lowering<'a> {
     }
 
     #[cfg(all(feature = "parallel", not(target_arch = "wasm32")))]
+    #[cold]
+    #[inline(never)]
     fn admit_prepared_paths(
         &mut self,
         mut chunks: Vec<PreparedGeometryChunk>,
