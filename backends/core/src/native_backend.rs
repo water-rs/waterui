@@ -2389,7 +2389,7 @@ mod tests {
         );
         assert_eq!(
             reached(view),
-            ["anchored_overlay", "spacer", "typed child", "spacer"]
+            ["anchored_overlay", "spacer", UNHOOKED_CHILD, "spacer"]
         );
 
         let hooked = Hooks::new(
@@ -2466,7 +2466,7 @@ mod tests {
         let custom = || Avatar::new("Katherine Johnson", Spacer::flexible);
         assert_eq!(
             reached(custom()),
-            ["dynamic_range", "avatar", "typed child", "spacer"]
+            ["dynamic_range", "avatar", UNHOOKED_CHILD, "spacer"]
         );
         assert_eq!(
             reached(AnyView::new(custom())),
@@ -2734,7 +2734,7 @@ mod tests {
 
         let shown = binding(true);
         let view = SheetView::new(Spacer::flexible(), Sheet::new(&shown, Spacer::flexible));
-        assert_eq!(reached(view), ["sheet", "spacer", "typed child", "spacer"]);
+        assert_eq!(reached(view), ["sheet", "spacer", UNHOOKED_CHILD, "spacer"]);
 
         let hooked = Hooks::new(
             SheetView::new(Spacer::flexible(), Sheet::new(&shown, Spacer::flexible)),
