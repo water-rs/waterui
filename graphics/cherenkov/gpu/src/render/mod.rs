@@ -8724,9 +8724,13 @@ impl GpuRenderer {
                 },
             );
         }
-        self.commit_writes = self
-            .atlas
-            .upload_committed(&self.device, &self.queue, writes);
+        self.commit_writes = if writes.is_empty() {
+            writes.clear();
+            writes
+        } else {
+            self.atlas
+                .upload_committed_deferred(&self.device, &self.queue, writes)
+        };
     }
 
     /// `AtlasPlan::Resize`'s cold path: repacks surviving coverage into
@@ -8742,6 +8746,11 @@ impl GpuRenderer {
         pending: &mut [SurfaceState],
         results: &mut [Result<Lowered, RenderError>],
     ) -> bool {
+        if let Some(atlas_upload) = self.atlas.take_pending_upload() {
+            #[cfg(all(unix, not(target_vendor = "apple")))]
+            let _submit = self.submit_lock.lock().expect("submit guard");
+            self.queue.submit([atlas_upload]);
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -10405,6 +10414,9 @@ impl GpuRenderer {
         // encoder and spliced between finished wgpu buffers; queue order
         // inside the single submission preserves the intended sequence.
         let mut buffers: Vec<wgpu::CommandBuffer> = Vec::new();
+        if let Some(atlas_upload) = self.atlas.take_pending_upload() {
+            buffers.push(atlas_upload);
+        }
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
