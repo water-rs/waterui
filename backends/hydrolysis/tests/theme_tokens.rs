@@ -572,3 +572,103 @@ fn static_style_never_overwrites_system_color_scheme() {
     assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Light);
     assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Dark);
 }
+
+/// An application that installs `hydrolysis::RuntimeStyle` in `app(mut env)`
+/// supplies both its token set and its runtime `WidgetTheme` to the runner,
+/// overriding the fallback style passed to `hydrolysis::run` while keeping
+/// `SystemColorScheme` intact.
+#[test]
+fn app_installed_runtime_style_overrides_fallback_theme_and_tokens() {
+    use waterui::theme::{current_color_scheme, system_color_scheme};
+    use waterui_core::resolve::Resolvable;
+
+    let fallback_bg = Srgb::from_u32(0xAA_BB_CC).resolve();
+    let fallback_style = TestStyle::with_token_installer(move |env| {
+        install_color_derivation::<Background>(env, ColorDerivation::new(move |_| fallback_bg));
+    });
+    let host_appearance = binding(ColorScheme::Light);
+
+    let assembled = hydrolysis::theme::assemble_app_environment(
+        Environment::new(),
+        &Environment::new(),
+        Some(&fallback_style),
+        host_appearance.clone(),
+    );
+    assert_resolved_eq(
+        Background.resolve(&assembled).snapshot(),
+        fallback_bg,
+        "before app(env) overrides the style, fallback tokens are active",
+    );
+
+    // Inside `app(mut env)`: install the app's own `RuntimeStyle` and override scheme.
+    let mut env = assembled;
+    env.install(hydrolysis::RuntimeStyle::new(probe_style()));
+    env.install(Theme::new().color_scheme(ColorScheme::Dark));
+
+    assert_resolved_eq(
+        Background.resolve(&env).snapshot(),
+        probe_dark_background(),
+        "installing `RuntimeStyle` immediately applies its tokens under the app's scheme",
+    );
+    assert_eq!(
+        system_color_scheme(&env).snapshot(),
+        ColorScheme::Light,
+        "installing `RuntimeStyle` must preserve `SystemColorScheme`"
+    );
+
+    let fallback_rc: Rc<dyn hydrolysis::Style> = Rc::new(fallback_style);
+    let resolved_theme =
+        hydrolysis::theme::resolve_runtime_style(&mut env, Rc::clone(&fallback_rc));
+    let expected_rc = env
+        .get::<hydrolysis::RuntimeStyle>()
+        .expect("`RuntimeStyle` remains installed")
+        .style();
+    assert!(
+        Rc::ptr_eq(
+            &resolved_theme,
+            &(Rc::clone(expected_rc) as Rc<dyn hydrolysis::theme::WidgetTheme>)
+        ),
+        "runner must select the app's installed `RuntimeStyle` instead of the fallback style"
+    );
+    assert_eq!(current_color_scheme(&env).snapshot(), ColorScheme::Dark);
+    host_appearance.set(ColorScheme::Dark);
+    assert_eq!(system_color_scheme(&env).snapshot(), ColorScheme::Dark);
+}
+
+/// Even when an application inserts `hydrolysis::RuntimeStyle` directly via
+/// `Environment::insert` (without `Plugin::install`), `resolve_runtime_style`
+/// still installs its tokens over the fallback style and uses its `WidgetTheme`.
+#[test]
+fn app_inserted_runtime_style_layers_tokens_and_overrides_fallback() {
+    use waterui_core::resolve::Resolvable;
+
+    let fallback_bg = Srgb::from_u32(0xAA_BB_CC).resolve();
+    let fallback_style = TestStyle::with_token_installer(move |env| {
+        install_color_derivation::<Background>(env, ColorDerivation::new(move |_| fallback_bg));
+    });
+    let host_appearance = binding(ColorScheme::Light);
+    let mut env = hydrolysis::theme::assemble_app_environment(
+        Environment::new(),
+        &Environment::new(),
+        Some(&fallback_style),
+        host_appearance,
+    );
+    env.insert(hydrolysis::RuntimeStyle::new(probe_style()));
+    env.install(Theme::new().color_scheme(ColorScheme::Dark));
+
+    let fallback_rc: Rc<dyn hydrolysis::Style> = Rc::new(fallback_style);
+    let resolved_theme = hydrolysis::theme::resolve_runtime_style(&mut env, fallback_rc);
+    let expected_rc = env
+        .get::<hydrolysis::RuntimeStyle>()
+        .expect("`RuntimeStyle` remains present")
+        .style();
+    assert!(Rc::ptr_eq(
+        &resolved_theme,
+        &(Rc::clone(expected_rc) as Rc<dyn hydrolysis::theme::WidgetTheme>)
+    ));
+    assert_resolved_eq(
+        Background.resolve(&env).snapshot(),
+        probe_dark_background(),
+        "inserted `RuntimeStyle` tokens must replace the fallback style under the app's Dark scheme",
+    );
+}

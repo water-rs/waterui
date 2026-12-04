@@ -494,4 +494,7 @@ water preview my_view --backend hydrolysis --theme glass --output preview-glass.
 ```
 
 Interactive Hydrolysis runs use `[hydrolysis] theme` in `Water.toml`, with
-`water run --theme material3|glass` as a one-run override.
+`water run --theme material3|glass` as a one-run override. An application can
+also override the managed runner's style directly from Rust by installing
+`hydrolysis::RuntimeStyle::new(style)` into `env` inside `app(mut env)` (alongside
+any static or reactive `Theme::color_scheme(..)`).

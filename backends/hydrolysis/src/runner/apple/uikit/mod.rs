@@ -223,7 +223,7 @@ impl UiKitApplication {
         if let Some(ref menu_bar) = menu_bar {
             menu_bar::register_menu_bar::<ParleyEngine>(menu_bar, &env);
         }
-        let theme: Rc<dyn WidgetTheme> = style;
+        let theme: Rc<dyn WidgetTheme> = crate::theme::resolve_runtime_style(&mut env, style);
         let fonts = crate::text::fonts::native_collection(&env);
         fonts.clone().install(&mut env);
         let identities = env

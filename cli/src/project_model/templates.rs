@@ -3124,7 +3124,7 @@ mod tests {
         )
         .expect("hydrolysis outputs render with the glass theme");
 
-        for relative in ["src/main.rs", "src/lib.rs"] {
+        for relative in ["src/main.rs", "src/lib.rs", "src/mcp_runtime.rs"] {
             let source = outputs
                 .iter()
                 .find_map(|(path, content)| {
@@ -3136,7 +3136,7 @@ mod tests {
                 panic!("generated {relative} must parse: {error}\n{source}")
             });
             assert!(
-                source.contains("hydrolysis_glass::Glass::from_environment(&env)"),
+                source.contains("hydrolysis_glass::Glass::from_environment("),
                 "generated {relative} constructs the glass theme before moving env:\n{source}"
             );
             assert!(
