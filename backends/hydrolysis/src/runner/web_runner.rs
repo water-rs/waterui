@@ -458,7 +458,8 @@ impl BrowserRunner {
         // work on a visible window encodes a frame; continuous votes below
         // 60Hz self-pace across rAF callbacks while keeping reactive refreshes
         // immediate.
-        let redraw_requested = self.runtime.renderer.take_redraw_request();
+        let redraw_requested = self.runtime.renderer.take_redraw_request()
+            || self.runtime.platform.take_redraw_request();
         let vote = self.runtime.effective_frame_rate_vote();
         let self_paced = self_pace_interval(vote, 60.0);
         let should_render = if self.runtime.is_hidden() {
@@ -518,7 +519,8 @@ impl BrowserRunner {
         // redraws survive for the restore frame, but no rAF is posted
         // into a parked pump.
         !self.runtime.is_hidden()
-            && (self.runtime.platform.take_redraw_request()
+            && (self.runtime.platform.has_redraw_request()
+                || self.runtime.renderer.has_pending_frame_request()
                 || self.runtime.mode.is_pending()
                 || matches!(self.runtime.engine_next, Next::At { .. })
                 || !self.runnable_queue.borrow().is_empty())
