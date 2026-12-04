@@ -72,7 +72,7 @@ impl HydrolysisBackend {
         let ctx = Self::template_context(project, project.resolved_framework().await?).await?;
         let package_name = project.hydrolysis_backend_crate_name();
         let tables = templates::hydrolysis::resolved_painter_tables(
-            project.host(),
+            project.facts(),
             &backend_dir,
             &ctx,
             &package_name,
@@ -214,7 +214,7 @@ impl Backend for HydrolysisBackend {
             .map_err(crate::backend::FailToInitBackend::Config)?;
 
         templates::hydrolysis::scaffold(
-            project.host(),
+            project.facts(),
             &project.backend_path::<Self>(),
             &ctx,
             &project.hydrolysis_backend_crate_name(),
