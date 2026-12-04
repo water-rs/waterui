@@ -92,12 +92,23 @@ pub async fn retarget_module(
 ) -> Result<()> {
     require_runtime(runtime_path)?;
     let current_install_name = install_name(runtime_path).await?;
+    retarget_module_from_install_name(host, module_path, &current_install_name).await
+}
+
+/// Redirect `module_path`'s `LC_LOAD_DYLIB` edge from `current_install_name` to
+/// [`INSTALL_NAME`] and verify the image records exactly one reference to
+/// [`INSTALL_NAME`] directly from its Mach-O load commands.
+pub async fn retarget_module_from_install_name(
+    host: &crate::toolchain::Host,
+    module_path: &Path,
+    current_install_name: &str,
+) -> Result<()> {
     if current_install_name != INSTALL_NAME {
         host.run(
             "install_name_tool",
             [
                 OsStr::new("-change"),
-                current_install_name.as_ref(),
+                OsStr::new(current_install_name),
                 OsStr::new(INSTALL_NAME),
                 module_path.as_os_str(),
             ],
@@ -106,12 +117,10 @@ pub async fn retarget_module(
         .wrap_err("Failed to redirect preview module to the host WaterUI runtime")?;
     }
 
-    let output = host
-        .run("otool", [OsStr::new("-L"), module_path.as_os_str()])
-        .await
-        .wrap_err("Failed to inspect preview module linkage")?;
-    let references = linked_libraries(&output)
-        .filter(|library| *library == INSTALL_NAME)
+    let libraries = linked_libraries(module_path).await?;
+    let references = libraries
+        .iter()
+        .filter(|library| library.as_str() == INSTALL_NAME)
         .count();
     if references != 1 {
         bail!(
@@ -134,12 +143,25 @@ fn require_runtime(path: &Path) -> Result<()> {
 /// The `LC_ID_DYLIB` install name the 64-bit Mach-O dylib at `path`
 /// records for itself, read from its load commands alone — the image
 /// itself (tens of megabytes for the shared runtime) is never read.
-async fn install_name(path: &Path) -> Result<String> {
+pub async fn install_name(path: &Path) -> Result<String> {
     let path = path.to_path_buf();
     smol::unblock(move || {
         recorded_install_name(&path)
             .wrap_err_with(|| format!("Failed to inspect dynamic library {}", path.display()))?
             .ok_or_else(|| eyre::eyre!("Dynamic library {} has no install name", path.display()))
+    })
+    .await
+}
+
+async fn linked_libraries(path: &Path) -> Result<Vec<String>> {
+    let path = path.to_path_buf();
+    smol::unblock(move || {
+        recorded_linked_libraries(&path).wrap_err_with(|| {
+            format!(
+                "Failed to inspect preview module linkage {}",
+                path.display()
+            )
+        })
     })
     .await
 }
@@ -173,26 +195,102 @@ fn recorded_install_name(path: &Path) -> Result<Option<String>> {
     Ok(None)
 }
 
-fn linked_libraries(output: &str) -> impl Iterator<Item = &str> {
-    output.lines().skip(1).filter_map(|line| {
-        let library = line.split_whitespace().next()?;
-        (!library.is_empty()).then_some(library)
-    })
+/// The `LC_*_DYLIB` dependency names a 64-bit Mach-O image records, read from
+/// its load commands alone — its own `LC_ID_DYLIB` identity is excluded.
+fn recorded_linked_libraries(path: &Path) -> Result<Vec<String>> {
+    use object::read::macho::MachHeader as _;
+
+    let cache = object::ReadCache::new(std::fs::File::open(path)?);
+    let header = object::macho::MachHeader64::<object::Endianness>::parse(&cache, 0)
+        .map_err(|error| eyre::eyre!("not a 64-bit Mach-O image: {error}"))?;
+    let endian = header
+        .endian()
+        .map_err(|error| eyre::eyre!("unreadable Mach-O header: {error}"))?;
+    let mut commands = header
+        .load_commands(endian, &cache, 0)
+        .map_err(|error| eyre::eyre!("unreadable load commands: {error}"))?;
+    let mut libraries = Vec::new();
+    while let Some(command) = commands
+        .next()
+        .map_err(|error| eyre::eyre!("unreadable load command: {error}"))?
+    {
+        if let Some(dylib) = command
+            .dylib()
+            .map_err(|error| eyre::eyre!("unreadable load command: {error}"))?
+        {
+            let name = command
+                .string(endian, dylib.dylib.name)
+                .map_err(|error| eyre::eyre!("unreadable linked library name: {error}"))?;
+            libraries.push(String::from_utf8_lossy(name).into_owned());
+        }
+    }
+    Ok(libraries)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{INSTALL_NAME, linked_libraries, runtime_link_name};
+    use super::{
+        INSTALL_NAME, recorded_install_name, recorded_linked_libraries, runtime_link_name,
+    };
+
+    fn dylib_load_command(cmd: u32, name: &str) -> Vec<u8> {
+        // `dylib_command` is 24 bytes (cmd, cmdsize, name_offset, timestamp,
+        // current_version, compatibility_version) followed by the NUL-terminated
+        // string padded to an 8-byte boundary for 64-bit Mach-O.
+        let mut bytes = Vec::new();
+        let name_bytes = name.as_bytes();
+        let unpadded = 24 + name_bytes.len() + 1;
+        let cmdsize = (unpadded + 7) & !7;
+        bytes.extend_from_slice(&cmd.to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(cmdsize).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&24u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(name_bytes);
+        bytes.resize(cmdsize, 0);
+        bytes
+    }
+
+    fn minimal_macho64(commands: &[Vec<u8>]) -> Vec<u8> {
+        let sizeofcmds: usize = commands.iter().map(Vec::len).sum();
+        let mut bytes = Vec::with_capacity(32 + sizeofcmds);
+        bytes.extend_from_slice(&object::macho::MH_MAGIC_64.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::CPU_TYPE_ARM64.0.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&object::macho::MH_DYLIB.0.to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(commands.len()).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&(u32::try_from(sizeofcmds).unwrap()).to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        for command in commands {
+            bytes.extend_from_slice(command);
+        }
+        bytes
+    }
 
     #[test]
-    fn parses_macho_linked_libraries() {
-        let output = concat!(
-            "/tmp/libpreview.dylib:\n",
-            "\t@rpath/libwaterui_dylib.dylib (compatibility version 0.0.0, current version 0.0.0)\n",
-            "\t/usr/lib/libSystem.B.dylib (compatibility version 1.0.0, current version 1351.0.0)\n",
-        );
+    fn parses_macho_install_name_and_linked_libraries() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = dir.path().join("libpreview.dylib");
+        let bytes = minimal_macho64(&[
+            dylib_load_command(object::macho::LC_ID_DYLIB.0, "@rpath/libpreview.dylib"),
+            dylib_load_command(object::macho::LC_LOAD_DYLIB.0, INSTALL_NAME),
+            dylib_load_command(object::macho::LC_LOAD_DYLIB.0, "/usr/lib/libSystem.B.dylib"),
+        ]);
+        std::fs::write(&image, bytes).unwrap();
 
-        assert_eq!(linked_libraries(output).next(), Some(INSTALL_NAME));
+        assert_eq!(
+            recorded_install_name(&image).unwrap().as_deref(),
+            Some("@rpath/libpreview.dylib")
+        );
+        assert_eq!(
+            recorded_linked_libraries(&image).unwrap(),
+            vec![
+                INSTALL_NAME.to_string(),
+                "/usr/lib/libSystem.B.dylib".to_string()
+            ]
+        );
     }
 
     #[test]

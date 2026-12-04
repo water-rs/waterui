@@ -369,8 +369,7 @@ pub async fn build_preview_with_apple(
     );
     let staging_started = Instant::now();
 
-    let executable = built.executable()?.to_path_buf();
-    let ((), effective_frame) =
+    let (executable, effective_frame) =
         futures_util::try_join!(staging::prepare_runtime(&project, &built, &triple), async {
             let symbols = built.app_symbols().await?;
             let frame = effective_preview_frame(
