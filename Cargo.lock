@@ -5967,6 +5967,7 @@ version = "0.1.0"
 dependencies = [
  "waterui",
  "waterui-backend-core",
+ "waterui-icons-lucide",
 ]
 
 [[package]]
