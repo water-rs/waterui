@@ -357,8 +357,11 @@ pub async fn build_hydrolysis_with_envs_and_features(
     }
 
     // An iOS bundle stages its assets through the Apple asset catalog while
-    // it is packaged, from the same app library artifact.
-    if !is_ios(platform) {
+    // it is packaged, from the same app library artifact. Offscreen callers
+    // (`water preview`, `water mcp`) stage assets together with their theme's
+    // fonts via `stage_hydrolysis_resources` immediately after this build, so
+    // skip the duplicate pass here.
+    if !is_ios(platform) && !offscreen {
         copy_assets_and_fonts(
             project,
             platform,
