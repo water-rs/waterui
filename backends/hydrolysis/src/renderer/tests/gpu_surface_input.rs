@@ -1760,3 +1760,74 @@ fn an_empty_clipboard_delivers_no_paste() {
         "an empty clipboard pastes nothing, and releases what waited behind it"
     );
 }
+
+/// A `GpuView`'s `on_frame` hook must run on producer-requested redraws — both
+/// an initial `frame.request_redraw()` after `setup` learns the viewport and an
+/// external `RedrawHandle::request_redraw()` arriving while idle — without any
+/// user input or layout dirtying (water-rs/waterui#5451).
+#[test]
+fn gpu_view_on_frame_runs_on_producer_redraw_requests() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use waterui_graphics::gpu::RedrawHandle;
+
+    #[derive(Default)]
+    struct WakeState {
+        setup_done: AtomicBool,
+        first_render: AtomicBool,
+        post_setup_frames: AtomicUsize,
+        redraw: Mutex<Option<RedrawHandle>>,
+    }
+
+    struct SelfWakingContent(Arc<WakeState>);
+
+    impl GpuContent for SelfWakingContent {
+        type Params = ();
+
+        fn setup(&mut self, gpu: &GpuContext<'_>) {
+            *self.0.redraw.lock().expect("redraw lock") = Some(gpu.redraw().clone());
+            self.0.setup_done.store(true, Ordering::Release);
+        }
+
+        fn render(&mut self, frame: &mut GpuFrame<'_>) {
+            if !self.0.first_render.swap(true, Ordering::AcqRel) {
+                frame.request_redraw();
+            }
+        }
+    }
+
+    let state = Arc::new(WakeState::default());
+    let view = GpuView::new(SelfWakingContent(Arc::clone(&state))).on_frame({
+        let state = Arc::clone(&state);
+        move || {
+            if state.setup_done.load(Ordering::Acquire) {
+                state.post_setup_frames.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    });
+
+    let mut runtime = runtime_with(view);
+    let start = Instant::now();
+    settled(&mut runtime, start);
+    let after_initial = state.post_setup_frames.load(Ordering::Acquire);
+    assert!(
+        after_initial >= 1,
+        "on_frame must run on the follow-up frame requested by render(), got {after_initial}"
+    );
+
+    let redraw = state
+        .redraw
+        .lock()
+        .expect("redraw lock")
+        .clone()
+        .expect("setup stored a RedrawHandle");
+    redraw.request_redraw();
+    let _ = runtime.pump_at(false, start + Duration::from_millis(200));
+    let after_external = state.post_setup_frames.load(Ordering::Acquire);
+    assert!(
+        after_external > after_initial,
+        "on_frame must run after external RedrawHandle::request_redraw() ({after_external} <= {after_initial})"
+    );
+}

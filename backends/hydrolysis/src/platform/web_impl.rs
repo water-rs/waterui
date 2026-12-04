@@ -671,6 +671,36 @@ impl BrowserWindow {
     pub fn take_redraw_request(&self) -> bool {
         self.redraw_requested.replace(false)
     }
+
+    /// Reports whether a redraw request is pending without consuming it.
+    #[must_use]
+    pub fn has_redraw_request(&self) -> bool {
+        self.redraw_requested.get()
+    }
+}
+
+/// Bridges a `BrowserWindow`'s single-threaded redraw latch and rAF scheduler
+/// into `HostRedraw` so engine surfaces and GPU producers wake the page.
+struct BrowserHostWake {
+    redraw_requested: Rc<Cell<bool>>,
+    schedule_frame: Rc<dyn Fn()>,
+}
+
+#[expect(
+    clippy::non_send_fields_in_send_ty,
+    reason = "wasm32 browser pages are single-threaded; all callbacks execute on the main thread"
+)]
+// SAFETY: `web_impl` compiles only for single-threaded `wasm32` browser pages
+// where all `HostRedraw` callbacks execute on the page's main thread.
+unsafe impl Send for BrowserHostWake {}
+// SAFETY: Same single-threaded `wasm32` main-thread invariant as `Send`.
+unsafe impl Sync for BrowserHostWake {}
+
+impl BrowserHostWake {
+    fn request_redraw(&self) {
+        self.redraw_requested.set(true);
+        (self.schedule_frame)();
+    }
 }
 
 impl PlatformWindow for BrowserWindow {
@@ -801,6 +831,16 @@ impl PaintedWindow for BrowserWindow {
     type Presentation = BrowserSurface;
     fn surface(&mut self) -> &mut BrowserSurface {
         &mut self.surface
+    }
+
+    fn host_redraw_handle(&self) -> Option<crate::renderer::HostRedraw> {
+        let wake = BrowserHostWake {
+            redraw_requested: Rc::clone(&self.redraw_requested),
+            schedule_frame: Rc::clone(&self.schedule_frame),
+        };
+        Some(crate::renderer::HostRedraw::new(move || {
+            wake.request_redraw();
+        }))
     }
 
     /// The page background is what a mobile browser shows behind its
