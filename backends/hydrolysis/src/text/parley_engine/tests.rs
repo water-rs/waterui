@@ -347,6 +347,27 @@ fn first_run_metrics(layout: &ParleyLayout) -> (parley::FontData, Vec<i16>, f32)
     (font, coords, advance)
 }
 
+fn shape_styled_font_text(
+    engine: &ParleyEngine,
+    env: &Environment,
+    content: &'static str,
+    size: f32,
+    weight: waterui_text::font::FontWeight,
+    family: Option<&'static str>,
+) -> ParleyLayout {
+    use waterui_text::font::Font;
+    use waterui_text::styled::Style;
+
+    let mut font = Font::default().font_size(size).weight(weight);
+    if let Some(family) = family {
+        font = font.family(family);
+    }
+    let mut styled = StyledStr::empty();
+    styled.push(content, Style::default().font(font));
+    let input = resolve_text_layout_input(&styled, HorizontalAlignment::Leading, env);
+    engine.shape(&input, None)
+}
+
 fn shape_styled_system_text(
     engine: &ParleyEngine,
     env: &Environment,
@@ -354,16 +375,7 @@ fn shape_styled_system_text(
     size: f32,
     weight: waterui_text::font::FontWeight,
 ) -> ParleyLayout {
-    use waterui_text::font::Font;
-    use waterui_text::styled::Style;
-
-    let mut styled = StyledStr::empty();
-    styled.push(
-        content,
-        Style::default().font(Font::default().font_size(size).weight(weight)),
-    );
-    let input = resolve_text_layout_input(&styled, HorizontalAlignment::Leading, env);
-    engine.shape(&input, None)
+    shape_styled_font_text(engine, env, content, size, weight, None)
 }
 
 #[test]
@@ -457,40 +469,122 @@ fn optical_size_variation_tracks_font_size() {
     let _ = (advance_17, advance_default_17);
 }
 
-#[test]
-fn optical_size_variation_preserves_font_weight() {
+fn registered_test_font_context(fonts: &[(&str, &str)]) -> parley::FontContext {
+    let mut font_cx = parley::FontContext {
+        collection: Collection::new(CollectionOptions {
+            shared: false,
+            system_fonts: false,
+        }),
+        source_cache: parley::fontique::SourceCache::default(),
+    };
+    let mut families = fonts::ResourceFontFamilies::default();
+    for &(classification, file) in fonts {
+        let data = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("test-fonts")
+                .join(file),
+        )
+        .unwrap_or_else(|err| panic!("the test-fonts setup generates {file}: {err}"));
+        let registered = font_cx
+            .collection
+            .register_fonts(Blob::new(Arc::new(data)), None);
+        assert!(!registered.is_empty(), "{file} registers a family");
+        families.classify(classification, &registered);
+    }
+    families.install(&mut font_cx.collection);
+    font_cx
+}
+
+fn assert_weight_selection(
+    semibold: &ParleyLayout,
+    regular: &ParleyLayout,
+    expect_variable_face: bool,
+    label: &str,
+) {
     use skrifa::raw::types::Tag as SkrifaTag;
     use skrifa::{FontRef, MetadataProvider as _};
-    use waterui_text::font::FontWeight;
 
-    let env = test_environment();
-    let engine = ParleyEngine::system(FontFamilyResolution::Strict);
-
-    let semibold_17 = shape_styled_system_text(&engine, &env, "Root", 17.0, FontWeight::SemiBold);
-    let regular_17 = shape_styled_system_text(&engine, &env, "Root", 17.0, FontWeight::Normal);
-
-    let (font_semi, coords_semi, _) = first_run_metrics(&semibold_17);
-    let (font_reg, coords_reg, _) = first_run_metrics(&regular_17);
-
+    let (font_semi, coords_semi, _) = first_run_metrics(semibold);
+    let (font_reg, coords_reg, _) = first_run_metrics(regular);
+    let same_face =
+        font_semi.data.as_ref() == font_reg.data.as_ref() && font_semi.index == font_reg.index;
     let parsed_semi = FontRef::from_index(font_semi.data.as_ref(), font_semi.index)
-        .expect("semibold system font parses");
-    if font_semi.data.as_ref() == font_reg.data.as_ref()
-        && font_semi.index == font_reg.index
-        && let Some((wght_index, _)) = parsed_semi
-            .axes()
-            .iter()
-            .enumerate()
-            .find(|(_, axis)| axis.tag() == SkrifaTag::new(b"wght"))
-    {
+        .expect("semibold font parses");
+    let wght = parsed_semi
+        .axes()
+        .iter()
+        .enumerate()
+        .find(|(_, axis)| axis.tag() == SkrifaTag::new(b"wght"))
+        .map(|(index, _)| index);
+    if expect_variable_face {
+        assert!(same_face, "{label}: Semibold must use the variable face");
+        let wght_index = wght.unwrap_or_else(|| panic!("{label}: the variable face carries wght"));
         assert_ne!(
             coords_semi.get(wght_index),
             coords_reg.get(wght_index),
-            "setting opsz FontVariations must preserve distinct FontWeight wght coordinates"
+            "{label}: setting opsz FontVariations must preserve distinct FontWeight wght coordinates"
+        );
+    } else if same_face && let Some(wght_index) = wght {
+        assert_ne!(
+            coords_semi.get(wght_index),
+            coords_reg.get(wght_index),
+            "{label}: setting opsz FontVariations must preserve distinct FontWeight wght coordinates"
         );
     } else {
         assert!(
-            font_semi.data.as_ref() != font_reg.data.as_ref() || font_semi.index != font_reg.index,
-            "Semibold must select a distinct face or wght coordinate from Normal"
+            !same_face,
+            "{label}: Semibold must select a distinct face or wght coordinate from Normal"
         );
+    }
+}
+
+#[test]
+fn optical_size_variation_preserves_font_weight() {
+    use waterui_text::font::FontWeight;
+
+    let env = test_environment();
+
+    // Inter's pinned static faces are deterministic on every host. Explicit
+    // family selection must keep Regular and SemiBold apart independently of
+    // the host's system-ui family.
+    let inter_cx =
+        registered_test_font_context(&[("", "Inter-Regular.ttf"), ("", "Inter-SemiBold.ttf")]);
+    let inter = ParleyEngine::new(inter_cx, FontFamilyResolution::Strict);
+    let semibold = shape_styled_font_text(
+        &inter,
+        &env,
+        "Root",
+        17.0,
+        FontWeight::SemiBold,
+        Some("Inter"),
+    );
+    let regular = shape_styled_font_text(
+        &inter,
+        &env,
+        "Root",
+        17.0,
+        FontWeight::Normal,
+        Some("Inter"),
+    );
+    assert_weight_selection(&semibold, &regular, false, "Inter");
+
+    // The same coordinates are exercised through the generic SystemUi path
+    // with no dependence on the host font installation: the pinned variable
+    // fixture is classified as the generic resource family.
+    let variable_cx = registered_test_font_context(&[("Roboto", "TestVariable-ABC.ttf")]);
+    let variable = ParleyEngine::new(variable_cx, FontFamilyResolution::Strict);
+    let semibold = shape_styled_system_text(&variable, &env, "ABC", 17.0, FontWeight::SemiBold);
+    let regular = shape_styled_system_text(&variable, &env, "ABC", 17.0, FontWeight::Normal);
+    assert_weight_selection(&semibold, &regular, true, "TestVariable-ABC");
+
+    // The host's bare SystemUi family is deterministic only on the platforms
+    // whose system-ui families carry multiple weights. Linux CI installs just
+    // Regular Noto Sans for the generic family.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        let engine = ParleyEngine::system(FontFamilyResolution::Strict);
+        let semibold = shape_styled_system_text(&engine, &env, "Root", 17.0, FontWeight::SemiBold);
+        let regular = shape_styled_system_text(&engine, &env, "Root", 17.0, FontWeight::Normal);
+        assert_weight_selection(&semibold, &regular, false, "SystemUi");
     }
 }
