@@ -70,12 +70,10 @@ fn try_resolve_node_text_leaf<E: crate::text::TextEngine>(
             let line_limit = state
                 .measure_signal(&text.line_limit)
                 .map(NonZeroUsize::get);
+            let content = state.measure_signal(&text.content);
+            let alignment = state.measure_signal(&text.alignment);
             Some((
-                resolve_text_layout_input(
-                    &state.measure_signal(&text.content),
-                    state.measure_signal(&text.alignment),
-                    env,
-                ),
+                resolve_text_layout_input_with(&mut **state, &content, alignment, env),
                 line_limit,
             ))
         }

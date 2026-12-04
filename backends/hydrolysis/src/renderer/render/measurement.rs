@@ -152,7 +152,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         tail: TailMark,
         paint: Option<&nami::Computed<cherenkov_record::Paint>>,
     ) {
-        let input = resolve_text_layout_input(&styled, alignment, env);
+        let input = resolve_text_layout_input_with(self, &styled, alignment, env);
         self.record_text_input(ctx, max_width, &input, tail, paint);
     }
 
@@ -175,7 +175,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         tail: TailMark,
         paint: Option<&nami::Computed<cherenkov_record::Paint>>,
     ) -> E::Layout {
-        let input = resolve_text_layout_input(styled, alignment, env);
+        let input = resolve_text_layout_input_with(self, styled, alignment, env);
         self.record_text_input(ctx, max_width, &input, tail, paint);
         let (max_lines, tail_ellipsis) = tail.parts();
         if tail_ellipsis {
@@ -239,8 +239,9 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         scale: Option<(&Rc<crate::renderer::chrome::LiveChrome>, kurbo::Affine)>,
         paint: Option<&nami::Computed<cherenkov_record::Paint>>,
     ) {
+        let input =
+            resolve_text_layout_input_with(self, &styled, HorizontalAlignment::Leading, env);
         let state = &mut self.state;
-        let input = resolve_text_layout_input(&styled, HorizontalAlignment::Leading, env);
         let layout = state.measuring_text().shape(&input, None);
         if layout.line_count() == 0 {
             return;
@@ -288,7 +289,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         clippy::needless_pass_by_value,
         reason = "the parameter is a small Copy value taken by value for a uniform call-site signature"
     )]
-    #[cfg(any(feature = "text-field", feature = "secure-field"))]
+    #[cfg(test)]
     pub(crate) fn build_text_layout(
         state: &mut HydroState<E>,
         styled: StyledStr,
@@ -296,7 +297,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         env: &Environment,
         max_width: Option<f32>,
     ) -> E::Layout {
-        let input = resolve_text_layout_input(&styled, alignment, env);
+        let input = resolve_text_layout_input_with(state, &styled, alignment, env);
         state.measuring_text().shape(&input, max_width)
     }
 
@@ -312,7 +313,7 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
         max_width: Option<f32>,
         max_lines: Option<usize>,
     ) -> ViewDimensions {
-        let input = resolve_text_layout_input(&styled, alignment, env);
+        let input = resolve_text_layout_input_with(state, &styled, alignment, env);
         let text = state.measuring_text();
         let layout = text.shape_limited(&input, max_width, max_lines);
         text.dimensions(&layout, max_lines)
@@ -350,14 +351,35 @@ impl<E: crate::text::TextEngine> HydrolysisRenderer<E> {
     /// keeps its height as text is entered.
     #[cfg(any(feature = "text-field", feature = "secure-field"))]
     pub(crate) fn measure_editable_text_size(
-        state: &HydroState<E>,
+        state: &mut HydroState<E>,
         styled: &StyledStr,
         env: &Environment,
         max_lines: Option<usize>,
     ) -> LayoutSize {
-        let input = resolve_text_layout_input(styled, HorizontalAlignment::Leading, env);
+        let input =
+            resolve_text_layout_input_with(state, styled, HorizontalAlignment::Leading, env);
         let layout = state.text.shape_editable(&input, None);
         state.text.dimensions(&layout, max_lines).size
+    }
+}
+
+#[cfg(any(feature = "text-field", feature = "secure-field"))]
+impl<E: crate::text::TextEngine> SemanticCore<E> {
+    /// Shapes `styled` while subscribing the active reader to its resolved
+    /// font, colour, locale and layout-direction signals.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "the parameter is a small Copy value taken by value for a uniform call-site signature"
+    )]
+    pub(crate) fn shape_text_layout(
+        &mut self,
+        styled: StyledStr,
+        alignment: HorizontalAlignment,
+        env: &Environment,
+        max_width: Option<f32>,
+    ) -> E::Layout {
+        let input = resolve_text_layout_input_with(self, &styled, alignment, env);
+        self.state_mut().measuring_text().shape(&input, max_width)
     }
 }
 
@@ -1075,6 +1097,7 @@ mod tests {
 mod background_tests {
     use super::*;
     use crate::renderer::tests::test_environment;
+    use crate::text::resolve_text_layout_input;
     use waterui_graphics::color::Color;
     use waterui_text::styled::{Style as TextStyle, StyledStr};
 
