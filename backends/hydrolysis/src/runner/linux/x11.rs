@@ -1296,7 +1296,7 @@ impl X11Window {
     }
 
     /// Sets or clears `_KDE_NET_WM_BLUR_BEHIND_REGION` on the window so
-    /// compositors honouring the KDE blur-behind convention (such as KWin)
+    /// compositors honouring the KDE blur-behind convention (such as `KWin`)
     /// blur what lies behind a translucent behind-window `Material` window.
     /// An empty `CARDINAL[32]` list requests blur across the entire window;
     /// deleting the property disables it. Compositors that ignore the atom
