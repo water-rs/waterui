@@ -346,6 +346,8 @@ jobs:
     name: CLI build / ${{ matrix.name }}
     needs: target
     runs-on: ${{ matrix.os }}
+    # Empty for the non-Linux legs, which GitHub reads as "no container".
+    container: ${{ matrix.container }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -353,8 +355,12 @@ jobs:
         include:
           - name: macOS
             os: xcode-27
+          # Link inside manylinux_2_28 (glibc 2.28: Ubuntu 20.04+, Debian 10+,
+          # RHEL 8+), matching release.yml's x86_64-unknown-linux-gnu dist leg
+          # and dist-workspace.toml's min-glibc-version = "2.28" (#5316).
           - name: Linux
             os: ubuntu-latest
+            container: quay.io/pypa/manylinux_2_28_x86_64
           - name: Windows
             os: windows-latest
     env:
