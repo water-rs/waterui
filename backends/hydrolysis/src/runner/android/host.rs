@@ -1708,16 +1708,14 @@ fn session_mounts(
     // Android kills the process without notice, so the termination
     // hooks are never called and the machine is never started.
     let (windows, mut parts) = parts.take_windows();
-    let env = parts.take_env();
+    let mut env = parts.take_env();
     let phase = parts.take_phase();
     let pending_window_queue = Rc::new(RefCell::new(Vec::new()));
     #[cfg(feature = "menu")]
     if let Some(menu_bar) = AppMenuBar::declared(parts.menu_bar()) {
         menu_bar::register_menu_bar::<super::AndroidTextEngine>(menu_bar, &env);
     }
-    let theme: Rc<dyn WidgetTheme> = style;
-    #[cfg(hydrolysis_gpu_painter)]
-    let mut env = env;
+    let theme: Rc<dyn WidgetTheme> = crate::theme::resolve_runtime_style(&mut env, style);
     #[cfg(hydrolysis_gpu_painter)]
     let fonts = crate::text::fonts::native_collection(&env);
     #[cfg(hydrolysis_gpu_painter)]
