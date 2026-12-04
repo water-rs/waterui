@@ -527,14 +527,16 @@ impl Win32Controller {
             return;
         };
         let occluded = runtime.platform.is_occluded();
-        let shared = runtime.platform.shared();
-        shared.transaction().sync_occlusion(occluded);
         if occluded {
             runtime.set_hidden(true);
+            let shared = runtime.platform.shared();
+            shared.transaction().sync_occlusion(true);
             shared.stop_pacing();
         } else {
             let was_hidden = runtime.is_hidden();
             runtime.set_hidden(false);
+            let shared = runtime.platform.shared();
+            shared.transaction().sync_occlusion(false);
             if was_hidden {
                 shared.request_redraw();
             }
@@ -2037,17 +2039,76 @@ mod tests {
     }
 
     #[cfg(all(feature = "testing", feature = "gpu"))]
-    #[test]
-    fn minimized_and_cloaked_window_renders_nothing_and_resumes_promptly() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicU64, Ordering};
-        use std::time::{Duration, Instant};
+    fn drive_win32_visibility_probe(
+        build: u32,
+        renders: &std::sync::atomic::AtomicU64,
+        last_elapsed_ms: &std::sync::atomic::AtomicU64,
+    ) -> Result<String, String> {
+        use std::sync::atomic::Ordering;
+        use std::time::Duration;
 
-        use waterui::graphics::GpuView;
-        use waterui::prelude::*;
         use windows::Win32::UI::WindowsAndMessaging::{
             PostMessageW, SW_MINIMIZE, SW_RESTORE, ShowWindow, WM_CLOSE,
         };
+
+        let hwnd = find_probe_hwnd(Duration::from_secs(15))?;
+        let result = (|| -> Result<String, String> {
+            let visible_frames = wait_for_frames(renders, 10, Duration::from_secs(15))?;
+            let min_report = run_hidden_phase(
+                renders,
+                last_elapsed_ms,
+                "minimized",
+                || {
+                    // SAFETY: `hwnd` is the live top-level window created by this test.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                    }
+                    Ok(())
+                },
+                || {
+                    // SAFETY: `hwnd` is the live top-level window created by this test.
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    }
+                    Ok(())
+                },
+            )?;
+            let after_min = renders.load(Ordering::Acquire);
+            let _ = wait_for_frames(renders, after_min + 10, Duration::from_secs(5))?;
+            let cloak_report = run_hidden_phase(
+                renders,
+                last_elapsed_ms,
+                "dwm_cloaked",
+                || set_dwm_cloak(hwnd, true),
+                || set_dwm_cloak(hwnd, false),
+            )?;
+            let full_report = format!(
+                "windows_build={build} visible_frames={visible_frames}\n{min_report}\n{cloak_report}\n"
+            );
+            if let Ok(dir) = std::env::var("WATERUI_TEST_ARTIFACTS_DIR") {
+                let _ = std::fs::create_dir_all(&dir);
+                let path = std::path::Path::new(&dir).join("win32-visibility-report.txt");
+                let _ = std::fs::write(path, &full_report);
+            }
+            tracing::info!(target: "waterui::hydrolysis::win32_vis", "{full_report}");
+            Ok(full_report)
+        })();
+        // SAFETY: `hwnd` is the live window owned by this test process.
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, super::wparam(0), super::lparam(0));
+        }
+        result
+    }
+
+    #[cfg(all(feature = "testing", feature = "gpu"))]
+    #[test]
+    fn minimized_and_cloaked_window_renders_nothing_and_resumes_promptly() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+        use std::time::Instant;
+
+        use waterui::ViewExt as _;
+        use waterui::graphics::GpuView;
 
         let Some(build) = is_supported_win11_build() else {
             return;
@@ -2058,57 +2119,8 @@ mod tests {
         let driver_renders = Arc::clone(&renders);
         let driver_elapsed = Arc::clone(&last_elapsed_ms);
 
-        let driver = std::thread::spawn(move || -> Result<String, String> {
-            let hwnd = find_probe_hwnd(Duration::from_secs(15))?;
-            let close_window = || {
-                // SAFETY: `hwnd` is the live window owned by this test process.
-                unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_CLOSE, super::wparam(0), super::lparam(0));
-                }
-            };
-            let result = (|| -> Result<String, String> {
-                let visible_frames = wait_for_frames(&driver_renders, 10, Duration::from_secs(15))?;
-                let min_report = run_hidden_phase(
-                    &driver_renders,
-                    &driver_elapsed,
-                    "minimized",
-                    || {
-                        // SAFETY: `hwnd` is the live top-level window created by this test.
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_MINIMIZE);
-                        }
-                        Ok(())
-                    },
-                    || {
-                        // SAFETY: `hwnd` is the live top-level window created by this test.
-                        unsafe {
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                        }
-                        Ok(())
-                    },
-                )?;
-                let after_min = driver_renders.load(Ordering::Acquire);
-                let _ = wait_for_frames(&driver_renders, after_min + 10, Duration::from_secs(5))?;
-                let cloak_report = run_hidden_phase(
-                    &driver_renders,
-                    &driver_elapsed,
-                    "dwm_cloaked",
-                    || set_dwm_cloak(hwnd, true),
-                    || set_dwm_cloak(hwnd, false),
-                )?;
-                let full_report = format!(
-                    "windows_build={build} visible_frames={visible_frames}\n{min_report}\n{cloak_report}\n"
-                );
-                if let Ok(dir) = std::env::var("WATERUI_TEST_ARTIFACTS_DIR") {
-                    let _ = std::fs::create_dir_all(&dir);
-                    let path = std::path::Path::new(&dir).join("win32-visibility-report.txt");
-                    let _ = std::fs::write(path, &full_report);
-                }
-                tracing::info!(target: "waterui::hydrolysis::win32_vis", "{full_report}");
-                Ok(full_report)
-            })();
-            close_window();
-            result
+        let driver = std::thread::spawn(move || {
+            drive_win32_visibility_probe(build, &driver_renders, &driver_elapsed)
         });
 
         let start = Instant::now();
