@@ -632,6 +632,9 @@ pub struct HeadlessRuntime {
     /// is why a probe building hundreds of runtimes on one device still ran the
     /// machine out of memory. From here, both are already gone.
     _gpu_reclaim: ReclaimGpuOnDrop,
+    /// Declared after `_executor_teardown` so drained tasks still observe the
+    /// main-thread runtime context while shutting down.
+    _main_thread_context: waterui_backend_core::task::MainThreadContextGuard,
 }
 
 // GPU context, executor and window internals carry nothing printable; a
@@ -1154,16 +1157,16 @@ impl HeadlessRuntime {
         prepared: Option<PreparedHeadlessState>,
     ) -> Self {
         #[cfg(hydrolysis_inspector)]
-        let inspector = init_main_thread_executors();
+        let (main_thread_context, inspector) = init_main_thread_executors();
         #[cfg(hydrolysis_inspector)]
         let inspector_probe = inspector.as_ref().map(|inspector| {
             inspector.task_probe() as Arc<dyn waterui_backend_core::task::RuntimeProbe>
         });
         #[cfg(not(hydrolysis_inspector))]
-        let inspector_probe: Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>> = {
-            super::init_global_executor();
-            None
-        };
+        let (main_thread_context, inspector_probe): (
+            waterui_backend_core::task::MainThreadContextGuard,
+            Option<Arc<dyn waterui_backend_core::task::RuntimeProbe>>,
+        ) = (super::init_global_executor(), None);
         waterui_backend_core::install_application_resources(&mut env);
         #[cfg(hydrolysis_inspector)]
         waterui_backend_core::inspector::install(&mut env, inspector);
@@ -1244,6 +1247,7 @@ impl HeadlessRuntime {
             family_resolution,
             _executor_teardown: DrainExecutorOnDrop::new(local_executor.clone()),
             _gpu_reclaim: ReclaimGpuOnDrop(painter.clone()),
+            _main_thread_context: main_thread_context,
             painter,
             color_format,
             local_executor,

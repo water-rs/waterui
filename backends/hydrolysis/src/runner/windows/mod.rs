@@ -1336,9 +1336,9 @@ pub(in crate::runner) fn run<W: Windows, M: AppMenuBar>(
     }
     super::init_tracing();
     #[cfg(hydrolysis_inspector)]
-    let inspector = super::init_main_thread_executors();
+    let (_main_thread_context, inspector) = super::init_main_thread_executors();
     #[cfg(not(hydrolysis_inspector))]
-    super::init_global_executor();
+    let _main_thread_context = super::init_global_executor();
 
     waterui_locale::start_system_locale_listener();
 
