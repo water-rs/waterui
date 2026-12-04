@@ -1903,6 +1903,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
     let owner = state;
     let state = state.borrow();
     state.refresh_first_row(env, renderer);
+    #[cfg(feature = "accessibility")]
     let list = &state.config;
     // Row count and every row read below come from the retained snapshot —
     // the membership the last applied event delivered, not a live re-read.
