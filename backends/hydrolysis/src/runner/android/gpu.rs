@@ -134,14 +134,12 @@ pub struct AndroidGpuContext {
 impl AndroidGpuContext {
     /// The first painter-capable Vulkan adapter on `instance`.
     async fn pick_adapter(instance: &wgpu::Instance) -> Result<wgpu::Adapter, GpuError> {
-        // The engine's shaders require f16 arithmetic — its raster pipeline
-        // uses f16-in-f32 builtins unconditionally. The default pick may lack
-        // it (software Vulkan drivers like llvmpipe drop shaderFloat16), so
-        // walk every Vulkan adapter and choose the first that can paint; a
-        // device with none is an explicit error, never a painter fallback.
-        const PAINTER_FLAGS: wgpu::DownlevelFlags = wgpu::DownlevelFlags::SHADER_F16_IN_F32;
-        let flags_of = |adapter: &wgpu::Adapter| adapter.get_downlevel_capabilities().flags;
-        let capable = |adapter: &wgpu::Adapter| flags_of(adapter).contains(PAINTER_FLAGS);
+        // The Cherenkov GPU engine requires `wgpu::Features::SHADER_F16` on
+        // the shared Vulkan device. Walk every Vulkan adapter and choose the
+        // first that advertises it; a device with none is an explicit error,
+        // never a painter fallback.
+        const REQUIRED_FEATURES: wgpu::Features = wgpu::Features::SHADER_F16;
+        let capable = |adapter: &wgpu::Adapter| adapter.features().contains(REQUIRED_FEATURES);
         let preferred = request_adapter(instance).await?;
         if capable(&preferred) {
             return Ok(preferred);
@@ -154,7 +152,7 @@ impl AndroidGpuContext {
             .map_or_else(
                 || {
                     let info = preferred.get_info();
-                    let missing = PAINTER_FLAGS.difference(flags_of(&preferred));
+                    let missing = REQUIRED_FEATURES - preferred.features();
                     Err(GpuError::new(format!(
                         "hydrolysis android: no Vulkan adapter meets the \
                              painter's requirements — '{}' ({:?}) lacks \
