@@ -33,6 +33,7 @@ impl_widget_behavior!(
     crate::widgets::layout::list_row::ListRowRenderState<E>,
     crate::widgets::layout::list_row::render_list_row_node,
     crate::widgets::layout::list_row::measure_list_row_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::layout::list_row::emit_list_row_accessibility
     ; label: contributed_label

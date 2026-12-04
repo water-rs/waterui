@@ -42,6 +42,10 @@ impl<E: crate::text::TextEngine> BadgeRenderState<E> {
         self.content.ensure_built(renderer, env);
     }
 
+    pub(crate) fn prepare(&mut self, renderer: &mut HydrolysisRenderer<E>, _env: &Environment) {
+        self.content.prepare_for_measure(renderer);
+    }
+
     /// Consume the content sub-view's layout-dirty marks: its measured size
     /// feeds the badge's, so an enclosing retained sub-view must see them
     /// (water-rs/waterui#1957).

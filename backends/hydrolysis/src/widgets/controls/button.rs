@@ -431,31 +431,31 @@ pub(super) fn ensure_control_label_built<E: crate::text::TextEngine>(
     presentation: ControlPresentation,
     env: &Environment,
 ) {
-    if label_view.as_ref().is_none_or(RetainedSubview::is_built) {
+    let Some(subview) = label_view.as_mut() else {
         return;
-    }
-    let theme = renderer.theme();
-    let role_env = role_environment(presentation.role, env);
-    let spec = button_spec(
-        presentation.style,
-        presentation.size,
-        label_resolves_icon_only(label, role_env.as_ref()),
-        role_env.as_ref(),
-    );
-    let look = chrome.look(&theme, &spec, role_env.as_ref()).clone();
-    let color = if env.get::<ListRowChrome>().is_some() {
-        retained_label_color(&look, chrome, env)
-    } else {
-        role_label_color(presentation.role, presentation.style)
-            .or_else(|| retained_label_color(&look, chrome, env))
     };
-    let font = look_font(&look, chrome.label_state.snapshot(), chrome.frame.get());
-    let child = held_label_view(color, label.build_with_font(font));
-    let subview = label_view
-        .as_mut()
-        .expect("the label sub-view was checked above");
-    *subview = RetainedSubview::held(child);
-    subview.ensure_built(renderer, env);
+    if !subview.is_built() {
+        let theme = renderer.theme();
+        let role_env = role_environment(presentation.role, env);
+        let spec = button_spec(
+            presentation.style,
+            presentation.size,
+            label_resolves_icon_only(label, role_env.as_ref()),
+            role_env.as_ref(),
+        );
+        let look = chrome.look(&theme, &spec, role_env.as_ref()).clone();
+        let color = if env.get::<ListRowChrome>().is_some() {
+            retained_label_color(&look, chrome, env)
+        } else {
+            role_label_color(presentation.role, presentation.style)
+                .or_else(|| retained_label_color(&look, chrome, env))
+        };
+        let font = look_font(&look, chrome.label_state.snapshot(), chrome.frame.get());
+        let child = held_label_view(color, label.build_with_font(font));
+        *subview = RetainedSubview::held(child);
+        subview.ensure_built(renderer, env);
+    }
+    subview.prepare_for_measure(renderer);
 }
 
 #[cfg(feature = "accessibility")]
@@ -837,13 +837,13 @@ impl<E: crate::text::TextEngine> MenuRenderState<E> {
         let MenuLabel::View { label, subview } = &mut self.label else {
             return;
         };
-        if subview.is_built() {
-            return;
+        if !subview.is_built() {
+            let look = self.chrome.look(&theme, &spec, env).clone();
+            let color = retained_label_color(&look, &self.chrome, env);
+            **subview = RetainedSubview::held(held_label_view(color, label.build()));
+            subview.ensure_built(renderer, env);
         }
-        let look = self.chrome.look(&theme, &spec, env).clone();
-        let color = retained_label_color(&look, &self.chrome, env);
-        **subview = RetainedSubview::held(held_label_view(color, label.build()));
-        subview.ensure_built(renderer, env);
+        subview.prepare_for_measure(renderer);
     }
 
     /// Consume the label sub-view's layout-dirty marks: its measured size

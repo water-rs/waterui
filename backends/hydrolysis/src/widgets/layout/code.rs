@@ -74,11 +74,21 @@ impl<E: TextEngine> CodeRenderState<E> {
         StretchAxis::Horizontal
     }
 
-    /// Builds theme-styled header, copy button, and body sub-views ahead of measurement.
+    /// Builds theme-styled header, copy button, and body sub-views ahead of measurement
+    /// and prepares them recursively.
     pub(crate) fn prepare(&mut self, renderer: &mut HydrolysisRenderer<E>, env: &Environment) {
         let theme = renderer.theme();
         let look = self.ensure_look(&theme, env).clone();
         self.ensure_subviews_with_look(renderer, env, &look);
+        if let Some(header) = &mut self.header {
+            header.prepare_for_measure(renderer);
+        }
+        if let Some(copy_button) = &mut self.copy_button {
+            copy_button.prepare_for_measure(renderer);
+        }
+        if let Some(body) = &mut self.body {
+            body.prepare_for_measure(renderer);
+        }
     }
 
     /// Consumes layout-dirty flags from header, copy button, and body sub-views.

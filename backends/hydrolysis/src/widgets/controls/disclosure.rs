@@ -82,9 +82,14 @@ impl<E: TextEngine> DisclosureRenderState<E> {
     }
 
     /// Synchronizes the lazy content subtree during layout preparation so
-    /// measurement reads the expanded body only when active.
+    /// measurement reads the expanded body only when active, and prepares both
+    /// header and active body sub-views recursively.
     pub(crate) fn prepare(&mut self, renderer: &mut HydrolysisRenderer<E>, env: &Environment) {
         let _ = self.sync_content(renderer, env);
+        self.header_view.prepare_for_measure(renderer);
+        if let Some(content) = &mut self.content_view {
+            content.prepare_for_measure(renderer);
+        }
     }
 
     /// Consumes layout-dirty flags from child subviews or expand/collapse transitions.

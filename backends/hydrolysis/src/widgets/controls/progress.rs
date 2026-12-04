@@ -211,6 +211,15 @@ impl<E: crate::text::TextEngine> ProgressRenderState<E> {
         self.value_label.ensure_built(renderer, env);
     }
 
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut crate::renderer::HydrolysisRenderer<E>,
+        _env: &Environment,
+    ) {
+        self.label.prepare_for_measure(renderer);
+        self.value_label.prepare_for_measure(renderer);
+    }
+
     /// Consume the label sub-views' layout-dirty marks: their measured sizes
     /// feed the indicator's, so an enclosing retained sub-view must see them
     /// (water-rs/waterui#1957).

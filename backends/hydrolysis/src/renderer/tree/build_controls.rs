@@ -52,6 +52,7 @@ impl_widget_behavior!(
     crate::widgets::controls::toggle::ToggleRenderState<E>,
     crate::widgets::controls::toggle::render_toggle_node,
     crate::widgets::controls::toggle::measure_toggle_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::toggle::emit_toggle_accessibility
     ; label: contributed_label
@@ -61,6 +62,7 @@ impl_widget_behavior!(
     crate::widgets::controls::slider::SliderRenderState<E>,
     crate::widgets::controls::slider::render_slider_node,
     crate::widgets::controls::slider::measure_slider_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::slider::emit_slider_accessibility
     ; label: contributed_label
@@ -70,6 +72,7 @@ impl_widget_behavior!(
     crate::widgets::controls::stepper::StepperRenderState<E>,
     crate::widgets::controls::stepper::render_stepper_node,
     crate::widgets::controls::stepper::measure_stepper_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::stepper::emit_stepper_accessibility
     ; label: contributed_label
@@ -78,6 +81,7 @@ impl_widget_behavior!(
     crate::widgets::controls::progress::ProgressRenderState<E>,
     crate::widgets::controls::progress::render_progress_node,
     crate::widgets::controls::progress::measure_progress_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::progress::emit_progress_accessibility
     ; label: contributed_label
@@ -97,6 +101,7 @@ impl_widget_behavior!(
     crate::widgets::controls::date_picker::DatePickerRenderState<E>,
     crate::widgets::controls::date_picker::render_date_picker_node,
     crate::widgets::controls::date_picker::measure_date_picker_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::date_picker::emit_date_picker_accessibility
     ; label: contributed_label
@@ -106,6 +111,7 @@ impl_widget_behavior!(
     crate::widgets::controls::color_picker::ColorPickerRenderState<E>,
     crate::widgets::controls::color_picker::render_color_picker_node,
     crate::widgets::controls::color_picker::measure_color_picker_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::color_picker::emit_color_picker_accessibility
     ; label: contributed_label
@@ -115,6 +121,7 @@ impl_widget_behavior!(
     crate::widgets::controls::picker::PickerRenderState<E>,
     crate::widgets::controls::picker::render_picker_node,
     crate::widgets::controls::picker::measure_picker_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::picker::emit_picker_accessibility
     ; label: contributed_label
@@ -124,6 +131,7 @@ impl_widget_behavior!(
     crate::widgets::controls::text_field::TextFieldRenderState<E>,
     crate::widgets::controls::text_field::render_text_field_node,
     crate::widgets::controls::text_field::measure_text_field_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::text_field::emit_text_field_accessibility
     ; label: contributed_label
@@ -133,6 +141,7 @@ impl_widget_behavior!(
     crate::widgets::controls::text_field::SecureFieldRenderState<E>,
     crate::widgets::controls::text_field::render_secure_field_node,
     crate::widgets::controls::text_field::measure_secure_field_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::controls::text_field::emit_secure_field_accessibility
     ; label: contributed_label
@@ -141,6 +150,7 @@ impl_widget_behavior!(
     crate::widgets::layout::badge::BadgeRenderState<E>,
     crate::widgets::layout::badge::render_badge_node,
     crate::widgets::layout::badge::measure_badge_node
+    ; prepare: prepare
     ; dirty: take_layout_dirty
     ; a11y: crate::widgets::layout::badge::emit_badge_accessibility
 );

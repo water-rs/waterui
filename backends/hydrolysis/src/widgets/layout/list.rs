@@ -1320,6 +1320,12 @@ impl<E: crate::text::TextEngine> ListRenderState<E> {
         env: &Environment,
     ) {
         self.refresh_first_row(env, renderer);
+        let pinned = self.item_cache.borrow().pinned().copied();
+        if let Some(first) = pinned
+            && let Some(subview) = self.item_cache.borrow_mut().get_mut(&first)
+        {
+            subview.prepare_for_measure(renderer);
+        }
     }
 
     /// Resets the extent index over the display order — rows and removal
@@ -1892,8 +1898,8 @@ fn draw_list_ghost<E: crate::text::TextEngine>(
     clippy::too_many_lines,
     reason = "the function drives one continuous scenario through the renderer; splitting it would obscure the sequence"
 )]
-pub fn list_accessibility<E: crate::text::TextEngine>(
-    renderer: &mut crate::renderer::SemanticCore<E>,
+fn list_accessibility<E: crate::text::TextEngine>(
+    mut renderer: super::AccessibilityHost<'_, E>,
     ctx: Option<RenderContext>,
     theme: Option<&Rc<dyn crate::theme::WidgetTheme>>,
     state: &Rc<RefCell<ListRenderState<E>>>,
@@ -1902,7 +1908,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
     #[cfg(feature = "accessibility")]
     let owner = state;
     let state = state.borrow();
-    state.refresh_first_row(env, renderer);
+    state.refresh_first_row(env, &mut renderer);
     #[cfg(feature = "accessibility")]
     let list = &state.config;
     // Row count and every row read below come from the retained snapshot —
@@ -1927,11 +1933,11 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
         let row_estimate = row_floor.max(1.0);
         // The transition clocks advance before the extents re-base on what
         // remains.
-        state.advance_transitions(renderer);
+        state.advance_transitions(&renderer);
         // Resolve sections and collapsible section states ahead of extent
         // preparation so collapsed rows leave the display index in one step.
         let sections_changed = state.resolve_sections();
-        let layout_changed = state.sync_visible_layout(row_count, renderer);
+        let layout_changed = state.sync_visible_layout(row_count, &mut renderer);
         state.prepare_rows(row_count, row_estimate, renderer.frame_instant());
         if sections_changed || layout_changed {
             state.reset_extents(row_count, row_estimate);
@@ -1946,7 +1952,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
         // emit reads the same retained rows.
         state.consume_replaced_rows();
         let _ = state.resolve_sections();
-        let _ = state.sync_visible_layout(row_count, renderer);
+        let _ = state.sync_visible_layout(row_count, &mut renderer);
         let display = state.display_len(row_count);
         let mut extent_index = state.extent_index.borrow_mut();
         if !extent_index.matches(display, 1.0, 0.0) {
@@ -1976,7 +1982,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
     );
     // Applied ahead of the emit below, so a move it makes is in this frame's
     // tree already.
-    let _ = state.apply_scroll_request(renderer, &handle, row_count, is_rendered);
+    let _ = state.apply_scroll_request(&mut renderer, &handle, row_count, is_rendered);
     #[cfg(feature = "accessibility")]
     {
         let metrics = handle.metrics();
@@ -2087,7 +2093,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                     );
                     let key_base = row_a11y_key_base(first_row_id);
                     if let Some(node_id) = register_section_chrome_node(
-                        renderer,
+                        &mut renderer,
                         ctx,
                         key_base + A11Y_KEY_HEADER,
                         header,
@@ -2117,7 +2123,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                 );
                 continue;
             };
-            state.realize_row(&rows_snapshot, index, row_id, env, renderer);
+            state.realize_row(&rows_snapshot, index, row_id, env, &mut renderer);
             let (row_a11y_env, row_deletable, row_insets, row_disabled_signal, subtree_env) = {
                 let rows = state.realized_rows.borrow();
                 let row = &rows[&row_id];
@@ -2136,12 +2142,13 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                 let cached_extent = state.extent_index.borrow().measured(position);
                 if let Some(extent) = cached_extent {
                     extent
-                } else if let (Some(theme), Some(list_metrics)) = (theme, list_metrics) {
-                    let content_size = state.measure_row_content(
+                } else if let (Some(rendered), Some(list_metrics)) =
+                    (renderer.rendered_mut(), list_metrics)
+                {
+                    let content_size = state.patch_and_measure_row_content(
                         row_id,
                         Some(viewport.width()),
-                        renderer.state_mut(),
-                        theme,
+                        rendered,
                         list_metrics,
                         style_geom,
                     );
@@ -2208,7 +2215,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                     )
                 };
                 if let Some(node_id) = register_section_chrome_node(
-                    renderer,
+                    &mut renderer,
                     ctx,
                     key_base + A11Y_KEY_HEADER,
                     header,
@@ -2255,7 +2262,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                 .item_cache
                 .borrow()
                 .get(&row_id)
-                .and_then(|row| row.accessibility_label(renderer));
+                .and_then(|row| row.accessibility_label(&mut renderer));
             let label = renderer.resolve_accessibility_label(&row_a11y_env, default_label);
             if let Some(label) = label {
                 row_node.set_label(label);
@@ -2355,7 +2362,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                         .borrow_mut()
                         .get_mut(&row_id)
                         .expect("hydrolysis List: an emitted row is realized")
-                        .emit_accessibility(renderer, &subtree_env);
+                        .emit_accessibility(&mut renderer, &subtree_env);
                     renderer.pop_accessibility_parent();
                     renderer.drain_claim_scope(row_node_id, &subtree_env);
                 }
@@ -2382,7 +2389,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                     let state = Rc::clone(owner);
                     let action_env = row_env.clone();
                     let node_id = register_edit_control_node(
-                        renderer,
+                        &mut renderer,
                         ctx,
                         key_base + A11Y_KEY_DELETE,
                         crate::localization::text(&subtree_env, "delete"),
@@ -2431,7 +2438,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                         let state = Rc::clone(owner);
                         let action_env = row_env.clone();
                         let node_id = register_edit_control_node(
-                            renderer,
+                            &mut renderer,
                             ctx,
                             key_base + key,
                             crate::localization::text(&subtree_env, label_key),
@@ -2479,7 +2486,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
                     slot_rect.y1,
                 );
                 if let Some(node_id) = register_section_chrome_node(
-                    renderer,
+                    &mut renderer,
                     ctx,
                     key_base + A11Y_KEY_FOOTER,
                     footer,
@@ -2500,7 +2507,7 @@ pub fn list_accessibility<E: crate::text::TextEngine>(
             list_node,
             env,
             Some(AccessibilityActionTarget::Scroll {
-                handle: handle.clone(),
+                handle,
                 axis: ScrollAxis::Vertical,
             }),
         );
@@ -2639,7 +2646,7 @@ pub fn render_list_node<E: crate::text::TextEngine>(
         let render_ctx = ctx.render_context();
         let theme = ctx.theme();
         list_accessibility(
-            ctx.renderer_mut(),
+            super::AccessibilityHost::Rendered(ctx.renderer_mut()),
             Some(render_ctx),
             Some(&theme),
             state,
@@ -4393,7 +4400,13 @@ pub fn emit_list_accessibility<E: crate::text::TextEngine>(
     if hidden {
         renderer.push_accessibility_suppression();
     }
-    list_accessibility(renderer, None, None, state, env);
+    list_accessibility(
+        super::AccessibilityHost::Semantic(renderer),
+        None,
+        None,
+        state,
+        env,
+    );
     if hidden {
         renderer.pop_accessibility_suppression();
     }
