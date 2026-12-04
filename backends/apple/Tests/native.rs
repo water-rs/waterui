@@ -9554,6 +9554,14 @@ mod owner_lifetimes {
                     Ok(())
                 },
             ),
+            #[cfg(feature = "gpu_surface")]
+            libtest_mimic::Trial::test(
+                "owner_lifetimes::a_released_gpu_surface_leaf_frees_what_its_input_handlers_captured",
+                || {
+                    a_released_gpu_surface_leaf_frees_what_its_input_handlers_captured();
+                    Ok(())
+                },
+            ),
         ]
     }
 
@@ -9681,6 +9689,108 @@ mod owner_lifetimes {
             scroll_view.layout_if_needed();
             assert_eq!(runs.get(), observed, "a cleared slot must not run again");
         });
+    }
+
+    /// The leaf's input responder subview as the kit `InputView` type.
+    #[cfg(all(feature = "gpu_surface", target_os = "macos"))]
+    fn find_input_view(
+        surface: &PlatformView,
+    ) -> Option<Retained<cocoa_ui::appkit::input_view::InputView>> {
+        cocoa_ui::view::subviews(surface)
+            .into_iter()
+            .find_map(|sub| {
+                sub.downcast::<cocoa_ui::appkit::input_view::InputView>()
+                    .ok()
+            })
+    }
+
+    /// The leaf's input responder subview as the kit `InputView` type.
+    #[cfg(all(feature = "gpu_surface", target_os = "ios"))]
+    fn find_input_view(
+        surface: &PlatformView,
+    ) -> Option<Retained<cocoa_ui::uikit::input_view::InputView>> {
+        cocoa_ui::view::subviews(surface)
+            .into_iter()
+            .find_map(|sub| {
+                sub.downcast::<cocoa_ui::uikit::input_view::InputView>()
+                    .ok()
+            })
+    }
+
+    /// #2019: a released GPU-surface leaf frees what its input responder's
+    /// handlers captured. The responder's event handler and text-input client
+    /// capture the surface state and view strongly; the `HandlerTeardown`
+    /// guard in the leaf's keepalive clears those slots at the leaf's release
+    /// boundary. Retaining both the `SurfaceView` and its `InputView` subview
+    /// past the drop proves the cleared slots, not view deallocation, release
+    /// the captured state.
+    #[cfg(feature = "gpu_surface")]
+    pub fn a_released_gpu_surface_leaf_frees_what_its_input_handlers_captured() {
+        use std::sync::Arc;
+
+        use waterui_apple::native_test_support::{block_on_main, install_gpu};
+        use waterui_graphics::{Context, Frame, GpuContent, GpuRuntime, GpuView};
+
+        struct ProbedContent {
+            _token: Arc<()>,
+        }
+
+        impl GpuContent for ProbedContent {
+            type Params = ();
+
+            fn setup(&mut self, _gpu: &Context<'_>) {}
+
+            fn render(&mut self, _frame: &mut Frame<'_>) {}
+        }
+
+        let mtm = mtm();
+        let mut env = resolve::env();
+        let runtime = block_on_main(30.0, GpuRuntime::new()).expect("the harness has a GPU");
+        install_gpu(&mut env, runtime);
+
+        let (_surface_view, _input_view, content_weak, input_weak) =
+            objc2::rc::autoreleasepool(|_| {
+                let content_token = Arc::new(());
+                let input_token = Rc::new(());
+                let content_weak = Arc::downgrade(&content_token);
+                let input_weak = Rc::downgrade(&input_token);
+
+                let view = GpuView::new(ProbedContent {
+                    _token: content_token,
+                })
+                .on_input(move |_| {
+                    assert!(Rc::strong_count(&input_token) >= 1);
+                });
+                let leaf_inst = waterui_apple::dispatch::render(
+                    waterui_backend_core::AnyView::new(view),
+                    &env,
+                    mtm,
+                );
+                let (parent, mounted) = mount_hosted(mtm, leaf_inst);
+                let _window = leaf::attach(mtm, &parent);
+                parent.set_needs_layout();
+                parent.layout_if_needed();
+
+                let surface_view = cocoa_ui::view::retain_base(mounted.view());
+                let input_view = find_input_view(&surface_view)
+                    .expect("an input-taking GPU surface installs an InputView responder");
+                assert!(
+                    content_weak.upgrade().is_some() && input_weak.upgrade().is_some(),
+                    "captured state must stay alive while the leaf is mounted"
+                );
+
+                drop(mounted);
+                (surface_view, input_view, content_weak, input_weak)
+            });
+
+        assert!(
+            input_weak.upgrade().is_none(),
+            "GPU surface input handler capture survived the leaf drop while SurfaceView and InputView stayed retained"
+        );
+        assert!(
+            content_weak.upgrade().is_none(),
+            "GPU surface content survived the leaf drop while SurfaceView and InputView stayed retained"
+        );
     }
 }
 

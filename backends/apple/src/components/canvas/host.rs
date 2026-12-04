@@ -432,27 +432,15 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
             }),
         }
     });
-    let invalidator: RedrawHandle = {
-        let owned = shared(Rc::downgrade(&host), mtm);
-        RedrawHandle::new(move || {
-            if let Some(mtm) = MainThreadMarker::new() {
-                if let Some(host) = owned.get(mtm).upgrade() {
-                    host.request();
-                }
-                return;
-            }
-            let owned = Arc::clone(&owned);
-            enqueue(move |mtm| {
-                if let Some(host) = owned.get(mtm).upgrade() {
-                    host.request();
-                }
-            });
-        })
-    };
-    scene.borrow().set_invalidator(Some(invalidator));
+    scene
+        .borrow()
+        .set_invalidator(Some(build_invalidator(&host, mtm)));
 
     let input = install_input(&host_view, &host, mtm);
-    install_host_handlers(&host_view, &host, input.as_deref());
+    let input_platform = input
+        .as_ref()
+        .map(|view| Retained::into_super(Retained::clone(view)));
+    install_host_handlers(&host_view, &host, input_platform.as_deref());
 
     let mut leaf = NativeLeaf::new(
         platform,
@@ -469,8 +457,32 @@ pub fn mount(view: CanvasView, ctx: &crate::contract::RenderContext<'_>) -> Nati
         &a11y_revision,
     );
     leaf.keep(host_view);
-    leaf.keep(Unmount { host, input });
+    leaf.keep(Unmount {
+        host,
+        input: input_platform,
+    });
+    if let Some(input) = input {
+        leaf.keep(cocoa_ui::HandlerTeardown::new(input));
+    }
     leaf
+}
+
+fn build_invalidator(host: &Rc<Host>, mtm: MainThreadMarker) -> RedrawHandle {
+    let owned = shared(Rc::downgrade(host), mtm);
+    RedrawHandle::new(move || {
+        if let Some(mtm) = MainThreadMarker::new() {
+            if let Some(host) = owned.get(mtm).upgrade() {
+                host.request();
+            }
+            return;
+        }
+        let owned = Arc::clone(&owned);
+        enqueue(move |mtm| {
+            if let Some(host) = owned.get(mtm).upgrade() {
+                host.request();
+            }
+        });
+    })
 }
 
 fn bind_canvas_signals(
@@ -551,12 +563,18 @@ fn install_host_handlers(view: &HostView, host: &Rc<Host>, input: Option<&Platfo
 }
 
 #[cfg(target_os = "macos")]
-fn platform_input_view(mtm: MainThreadMarker) -> Retained<cocoa_ui::appkit::input_view::InputView> {
+type PlatformInputView = cocoa_ui::appkit::input_view::InputView;
+
+#[cfg(target_os = "ios")]
+type PlatformInputView = cocoa_ui::uikit::input_view::InputView;
+
+#[cfg(target_os = "macos")]
+fn platform_input_view(mtm: MainThreadMarker) -> Retained<PlatformInputView> {
     cocoa_ui::appkit::input_view::InputView::new(mtm)
 }
 
 #[cfg(target_os = "ios")]
-fn platform_input_view(mtm: MainThreadMarker) -> Retained<cocoa_ui::uikit::input_view::InputView> {
+fn platform_input_view(mtm: MainThreadMarker) -> Retained<PlatformInputView> {
     cocoa_ui::uikit::input_view::InputView::new(mtm)
 }
 
@@ -566,48 +584,45 @@ fn install_input(
     view: &Retained<HostView>,
     host: &Rc<Host>,
     mtm: MainThreadMarker,
-) -> Option<Retained<PlatformView>> {
+) -> Option<Retained<PlatformInputView>> {
     if !host.wants_input_events {
         return None;
     }
     let input = platform_input_view(mtm);
-    let weak = Rc::downgrade(host);
     let translator = crate::gpu_input::Translator::default();
-    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = Rc::new(move |event| {
-        let Some(host) = weak.upgrade() else {
-            return;
-        };
-        for event in translator.translate(&event) {
-            host.scene.borrow().input(&event);
-        }
-    });
+    let deliver: Rc<dyn Fn(cocoa_ui::input::SurfaceEvent)> = {
+        let host = Rc::clone(host);
+        Rc::new(move |event| {
+            for event in translator.translate(&event) {
+                host.scene.borrow().input(&event);
+            }
+        })
+    };
     input.set_event_handler({
         let deliver = Rc::clone(&deliver);
         move |event| deliver(event)
     });
     let caret = {
-        let weak = Rc::downgrade(host);
+        let host = Rc::clone(host);
         move || {
-            weak.upgrade().and_then(|host| {
-                host.scene.borrow().ime_caret().map(|rect| {
-                    cocoa_ui::Rect::new(
-                        rect.origin().x,
-                        rect.origin().y,
-                        rect.size().width,
-                        rect.size().height,
-                    )
-                })
+            host.scene.borrow().ime_caret().map(|rect| {
+                cocoa_ui::Rect::new(
+                    rect.origin().x,
+                    rect.origin().y,
+                    rect.size().width,
+                    rect.size().height,
+                )
             })
         }
     };
     input.set_text_input_client(Rc::new(crate::gpu_text::GpuSurfaceTextClient::new(
         deliver,
         caret,
-        cocoa_ui::objc2::rc::Weak::new(&*input),
+        Retained::clone(&input),
     )));
     let platform: &PlatformView = view;
     cocoa_ui::view::add_subview(platform, input.as_ref());
-    Some(Retained::into_super(input))
+    Some(input)
 }
 
 /// Clears the content's invalidator and stops the clock when the leaf goes.
