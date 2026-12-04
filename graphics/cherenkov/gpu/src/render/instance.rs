@@ -50,6 +50,10 @@ pub const PAINT_BACKDROP: u32 = 7;
 /// which samples the layer's local image through the inverse homography
 /// in the three stop rows at `first_stop`.
 pub const PAINT_PROJECTIVE: u32 = 8;
+/// A premultiplied colour already stored in the pass's target space.
+/// Internal to pass clears: it is written verbatim by the unblended
+/// replacement pipeline, never converted or composited.
+pub const PAINT_TARGET_PREMULTIPLIED: u32 = 9;
 
 /// Effect kinds packed into `meta[3]`'s low byte of a `PAINT_BACKDROP`
 /// instance (`param stop count << 8`, flags still `<< 24`).
@@ -239,7 +243,8 @@ pub struct Instance {
     /// The clip shape. A masked clip is a sharp rect, so `aspect` and
     /// `exponent` (unused by its SDF) carry the mask cell size.
     pub clip: Shape,
-    /// Straight-alpha working-space colour. `PAINT_BACKDROP`: x the
+    /// Straight-alpha working-space colour; `PAINT_TARGET_PREMULTIPLIED`:
+    /// premultiplied target-space colour. `PAINT_BACKDROP`: x the
     /// member's recording scale (device pixels per logical pixel), yz the
     /// device origin of the backdrop copy when the member composites in
     /// the space the pass does not store (`FLAG_BLEND_SRC`); its alpha
