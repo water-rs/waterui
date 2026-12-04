@@ -386,3 +386,119 @@ fn a_capture_handle_renders_a_typed_view_through_the_headless_backend() {
         .expect("render_to_rgba::<AnyView> continues to work for explicit AnyView callers");
     assert_eq!((erased.width(), erased.height()), (64, 32));
 }
+
+#[cfg(waterui_feature = "webview")]
+#[test]
+fn a_capture_waits_for_a_webview_page_load() {
+    use waterui_backend_core::webview::WebViewEvent;
+
+    use crate::widgets::platform::webview::ledger_test_support::{MockController, MockWebViewLeaf};
+
+    let (controller, handle) = MockController::succeeding();
+    let capture = Capture::start(
+        MockWebViewLeaf {
+            url: "https://example.test/ready",
+            controller,
+        },
+        Duration::from_secs(10),
+    );
+    assert!(
+        !capture.drain(),
+        "capture must wait while WebView page load is still in flight"
+    );
+    handle.emit(WebViewEvent::Loaded);
+    let rendered = capture
+        .finish()
+        .expect("capture completes once WebView emits Loaded");
+    assert_eq!((rendered.width(), rendered.height()), (64, 32));
+}
+
+#[cfg(waterui_feature = "webview")]
+#[test]
+fn a_capture_handles_synchronous_webview_load_during_open() {
+    use waterui_backend_core::webview::WebViewEvent;
+
+    use crate::widgets::platform::webview::ledger_test_support::{
+        MockController, MockWebViewHandle, MockWebViewLeaf,
+    };
+
+    let handle = MockWebViewHandle::with_on_go_to(|handle, _| {
+        handle.emit(WebViewEvent::Loaded);
+    });
+    let rendered = Capture::start(
+        MockWebViewLeaf {
+            url: "https://example.test/sync",
+            controller: MockController::with_handle(handle),
+        },
+        Duration::from_secs(10),
+    )
+    .finish()
+    .expect("synchronous Loaded during open_with must settle the owed entry");
+    assert_eq!((rendered.width(), rendered.height()), (64, 32));
+}
+
+#[cfg(waterui_feature = "webview")]
+#[test]
+fn a_capture_fails_naming_webview_on_load_error() {
+    use waterui_backend_core::webview::{WebViewError, WebViewEvent};
+    use waterui_core::Str;
+
+    use crate::widgets::platform::webview::ledger_test_support::{MockController, MockWebViewLeaf};
+
+    let (controller, handle) = MockController::succeeding();
+    let capture = Capture::start(
+        MockWebViewLeaf {
+            url: "https://example.test/broken",
+            controller,
+        },
+        Duration::from_secs(10),
+    );
+    assert!(!capture.drain());
+    handle.emit(WebViewEvent::Error(WebViewError::Network(
+        Str::from_static("connection refused"),
+    )));
+    let Err(error) = capture.finish() else {
+        panic!("a WebView load error must fail the capture");
+    };
+    assert!(
+        matches!(
+            &error,
+            RenderError::ContentFailed {
+                view: "WebView",
+                detail,
+                ..
+            } if detail == "https://example.test/broken"
+        ),
+        "failure must name WebView and the URL detail: {error}"
+    );
+    assert_eq!(
+        core::error::Error::source(&error).map(ToString::to_string),
+        Some(String::from("Network error: connection refused"))
+    );
+}
+
+#[cfg(waterui_feature = "webview")]
+#[test]
+fn a_capture_fails_at_deadline_naming_webview_when_load_never_arrives() {
+    use crate::widgets::platform::webview::ledger_test_support::{MockController, MockWebViewLeaf};
+
+    let (controller, _handle) = MockController::succeeding();
+    let capture = Capture::start(
+        MockWebViewLeaf {
+            url: "https://example.test/stalled",
+            controller,
+        },
+        Duration::from_millis(50),
+    );
+    let Err(error) = capture.finish() else {
+        panic!("a WebView that never emits Loaded must fail at the content deadline");
+    };
+    assert!(
+        matches!(&error, RenderError::ContentPending { outstanding, .. } if outstanding.len() == 1),
+        "deadline error must report the pending WebView entry: {error}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "WebView (https://example.test/stalled) still owes content after 50ms"
+    );
+}
