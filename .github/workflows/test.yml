@@ -809,8 +809,24 @@ jobs:
       - name: Clippy (examples)
         if: runner.os == 'Linux'
         run: cargo clippy --timings --locked --profile ci-check -p '*-example' --all-targets -- -D warnings
-      - run: cargo nextest run --timings --locked -p '*-example' --profile ci
-      - run: cargo test --timings --locked --doc -p '*-example'
+      - if: runner.os != 'macOS'
+        run: cargo nextest run --timings --locked -p '*-example' --profile ci
+      - if: runner.os != 'macOS'
+        run: cargo test --timings --locked --doc -p '*-example'
+      - name: Test examples (macOS, excluding icons-example)
+        if: runner.os == 'macOS'
+        run: |
+          example_args=()
+          while IFS= read -r pkg; do
+            example_args+=(-p "$pkg")
+          done < <(cargo metadata --no-deps --format-version 1 | python3 -c 'import json,sys; [print(p["name"]) for p in sorted(json.load(sys.stdin)["packages"], key=lambda p: p["name"]) if p["name"].endswith("-example") and p["name"] != "icons-example"]')
+          cargo nextest run --timings --locked "${example_args[@]}" --profile ci
+          cargo test --timings --locked --doc "${example_args[@]}"
+      - name: Test icons-example (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          cargo nextest run --timings --locked -p icons-example --profile ci
+          cargo test --timings --locked --doc -p icons-example
       - name: Upload Test Snapshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -1331,9 +1347,28 @@ jobs:
       # Pro over adb; CI builds and archives the prebuilt binary.
       - name: Build the Vulkan external-frame test for aarch64-linux-android
         run: |
+          build_log="$(mktemp)"
           cargo ndk --target aarch64-linux-android --platform "$WATERUI_ANDROID_MIN_API_LEVEL" \
-            build --timings --release -p cherenkov-gpu --test vulkan_external_android
-          ls target/aarch64-linux-android/release/deps/vulkan_external_android-*
+            build --timings --release --message-format=json -p cherenkov-gpu --test vulkan_external_android \
+            | tee "$build_log"
+          executable="$(python3 -c '
+          import json, pathlib, sys
+          path = None
+          for line in pathlib.Path(sys.argv[1]).read_text().splitlines():
+              if not line.startswith("{"):
+                  continue
+              msg = json.loads(line)
+              if msg.get("reason") == "compiler-artifact" and msg.get("target", {}).get("name") == "vulkan_external_android":
+                  exe = msg.get("executable")
+                  if exe:
+                      path = exe
+          if not path:
+              raise SystemExit("vulkan_external_android test executable was not emitted by cargo")
+          print(path)
+          ' "$build_log")"
+          mkdir -p target/aarch64-linux-android/release/deps
+          cp "$executable" "target/aarch64-linux-android/release/deps/$(basename "$executable")"
+          ls -la target/aarch64-linux-android/release/deps/vulkan_external_android-*
       - uses: actions/upload-artifact@v4
         with:
           name: vulkan-external-android-tests

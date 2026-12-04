@@ -219,6 +219,9 @@ runs:
             icd_path = icd_matches[0]
             extra_exports["VK_DRIVER_FILES"] = icd_path
             extra_exports["VK_ICD_FILENAMES"] = icd_path
+            # Verification runners rely on Mesa Lavapipe (DeviceType::Cpu), so
+            # opt in when `cpu` painter is also compiled in (#4155).
+            extra_exports["WATER_HYDROLYSIS_FORCE_SOFTWARE_GPU_ADAPTER"] = "1"
 
         if fonts_conf:
             if not os.path.isfile(fonts_conf):
