@@ -872,6 +872,10 @@ pub struct Atlas {
     bucket_order: Vec<u32>,
     upload_shelves: Vec<usize>,
     upload_runs: Vec<(u32, u32, u32, u32, usize, usize)>,
+    /// Deferred multi-run atlas copy command buffer queued by
+    /// [`Self::upload_committed_deferred`] and prepended to the frame's
+    /// submission so `commit_rasters` avoids an extra `queue.submit`.
+    pending_upload: Option<wgpu::CommandBuffer>,
     /// Reusable deduplicated shelf-slot buffer for [`Self::place_path`].
     place_slots: Vec<u32>,
     /// Reusable key drain buffer for [`Self::evict_one`] so recycled shelf slots
@@ -954,6 +958,7 @@ impl Atlas {
             bucket_order: Vec::new(),
             upload_shelves: Vec::new(),
             upload_runs: Vec::new(),
+            pending_upload: None,
             place_slots: Vec::new(),
             evict_keys: Vec::new(),
             plan_all: Vec::new(),
@@ -1062,6 +1067,7 @@ impl Atlas {
 
     /// Clears every entry without freeing the texture.
     pub fn clear(&mut self) {
+        self.pending_upload = None;
         self.generation = self
             .generation
             .checked_add(1)
@@ -1108,22 +1114,31 @@ impl Atlas {
         self.masks.insert(key, mask);
     }
 
+    /// Takes the deferred multi-run atlas copy command buffer, if one was
+    /// recorded during the latest [`Self::upload_committed_deferred`].
+    pub const fn take_pending_upload(&mut self) -> Option<wgpu::CommandBuffer> {
+        self.pending_upload.take()
+    }
+
     /// Uploads one commit batch: a single `write_texture` when all dirty
     /// shelves coalesce into one region, or one `mapped_at_creation` staging
-    /// buffer + `copy_buffer_to_texture` pass when multiple regions are dirty.
-    /// Returns an optional command buffer when the caller should submit the
-    /// batched copy pass (e.g. under a Vulkan submit guard).
-    pub fn upload_committed_batched(
+    /// buffer + `copy_buffer_to_texture` pass recorded into
+    /// [`Self::take_pending_upload`] when multiple regions are dirty so the
+    /// caller submits it together with the frame's command buffers.
+    pub fn upload_committed_deferred(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         mut cells: CellWrites,
-    ) -> (CellWrites, Option<wgpu::CommandBuffer>) {
+    ) -> CellWrites {
         if cells.is_empty() {
             // A commit can stage an arena without placing a cell from it
             // (a failed lowering, an empty batch); it still ends here.
             cells.clear();
-            return (cells, None);
+            return cells;
+        }
+        if let Some(previous) = self.pending_upload.take() {
+            queue.submit([previous]);
         }
         self.ensure_storage(device);
         let n = self.layout.shelves.len();
@@ -1133,6 +1148,7 @@ impl Atlas {
             self.bucket_counts[cell.shelf] += 1;
         }
         self.bucket_next.clear();
+        self.bucket_next.reserve(n);
         let mut acc = 0u32;
         for &count in &self.bucket_counts {
             self.bucket_next.push(acc);
@@ -1164,16 +1180,17 @@ impl Atlas {
                 .push((x0, run_y, run_w, run_h, cursor, end));
             cursor = end;
         }
-        let command_buffer = match self.upload_runs.as_slice() {
-            [] => None,
+        match self.upload_runs.as_slice() {
+            [] => {}
             &[(x0, run_y, run_w, run_h, start, end)] => {
                 self.upload_run(device, queue, &cells, start..end, (x0, run_y, run_w, run_h));
-                None
             }
-            _ => Some(self.upload_runs_staged(device, &cells)),
-        };
+            _ => {
+                self.pending_upload = Some(self.upload_runs_staged(device, &cells));
+            }
+        }
         cells.clear();
-        (cells, command_buffer)
+        cells
     }
 
     /// Uploads one commit batch directly on `queue`.
@@ -1184,8 +1201,8 @@ impl Atlas {
         queue: &wgpu::Queue,
         cells: CellWrites,
     ) -> CellWrites {
-        let (cells, command_buffer) = self.upload_committed_batched(device, queue, cells);
-        if let Some(command_buffer) = command_buffer {
+        let cells = self.upload_committed_deferred(device, queue, cells);
+        if let Some(command_buffer) = self.take_pending_upload() {
             queue.submit([command_buffer]);
         }
         cells
