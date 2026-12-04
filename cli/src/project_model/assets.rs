@@ -575,7 +575,7 @@ async fn scan_crate_font_declarations(
         build_manifest.display()
     );
 
-    let managed = seed_managed_crate_lock(project, build_manifest).await?;
+    let managed = seed_managed_crate_lock_for_features(project, build_manifest, features).await?;
 
     let fonts = project
         .facts()
