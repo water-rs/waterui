@@ -14,11 +14,11 @@ use crate::renderer::{
 };
 use crate::text::TextEngine;
 use crate::theme::{
-    ButtonLook, ButtonSpec, Chrome, CornerShape, FloatingLook, FloatingScope, Inputs,
-    Label as LookLabel, SpecTint, StateLayer, Surface, WidgetTheme,
+    ButtonLook, ButtonSpec, Chrome, FloatingLook, FloatingScope, Inputs, Label as LookLabel,
+    SpecTint, StateLayer, Surface, WidgetTheme,
 };
 #[cfg(feature = "menu")]
-use crate::theme::{MenuLook, MenuPresentationMotion};
+use crate::theme::{CornerShape, MenuLook, MenuPresentationMotion};
 #[cfg(feature = "menu")]
 use crate::widgets::util::popup_anchor;
 #[cfg(feature = "accessibility")]
@@ -602,7 +602,7 @@ fn button_size(
     let min_height = proposal.height.map_or(minimum.height, |height| {
         minimum.height.min(f64::from(height))
     });
-    let mut size = LayoutSize::new(
+    let base_size = LayoutSize::new(
         f64_as_f32(content_width.max(min_width)),
         f64_as_f32(content_height.max(min_height)),
     );
@@ -611,6 +611,7 @@ fn button_size(
         // Popup menu rows span the full menu panel width and row slot height so
         // pointer hit-testing, hover state layers, and accessibility bounds
         // cover the entire row rather than only the label glyphs.
+        let mut size = base_size;
         if let Some(width) = proposal.width
             && width.is_finite()
             && width > 0.0
@@ -623,10 +624,11 @@ fn button_size(
         {
             size.height = size.height.max(height);
         }
+        return size;
     }
     #[cfg(not(feature = "menu"))]
     let _ = env;
-    size
+    base_size
 }
 
 /// Measures a retained button-like control from its label, chrome, and style presentation.

@@ -149,6 +149,52 @@ fn render_features(
     Ok(features)
 }
 
+/// The launcher painter feature for Hydrolysis web builds.
+///
+/// The browser renders exclusively through the Cherenkov GPU painter
+/// (WebGPU / WebGL — `hydrolysis`'s CPU painter is compiled out on `wasm32`),
+/// so web builds always select `gpu` whenever the generated launcher manifest
+/// declares it, independent of desktop's `[hydrolysis] render` setting. A
+/// framework revision that predates the `gpu` feature omits it and builds as it
+/// always did.
+fn web_painter_feature(launcher_manifest: &Path) -> eyre::Result<Option<&'static str>> {
+    if crate::templates::generated_manifest_declares(launcher_manifest, "gpu")? {
+        Ok(Some("gpu"))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn resolve_hydrolysis_web_features(
+    project: &Project,
+    cargo_toml: &Path,
+    extra_features: &[String],
+) -> eyre::Result<Vec<String>> {
+    let mut resolved = Vec::new();
+    if let Some(painter) = web_painter_feature(cargo_toml)? {
+        resolved.push(painter.to_string());
+    }
+    for feature in extra_features {
+        if !resolved.contains(feature) {
+            resolved.push(feature.clone());
+        }
+    }
+    let backend_features = assets::backend_features(
+        project,
+        cargo_toml,
+        &TargetPlatform::Web.triple(),
+        &resolved,
+        super::FEATURE_DESTINATIONS,
+    )
+    .await?;
+    for feature in backend_features {
+        if !resolved.contains(&feature) {
+            resolved.push(feature);
+        }
+    }
+    Ok(resolved)
+}
+
 async fn append_hydrolysis_resolved_features(
     project: &Project,
     cargo_toml: &Path,
@@ -161,7 +207,7 @@ async fn append_hydrolysis_resolved_features(
         cargo_toml,
         triple,
         build.features(),
-        &["hydrolysis", "hydrolysis-m3", "hydrolysis-glass"],
+        super::FEATURE_DESTINATIONS,
     )
     .await?;
     build = build.with_features(backend_features);
@@ -913,6 +959,7 @@ pub async fn package_hydrolysis_web_site(
     // scan's later seed then rewrites the lock under the graph the build
     // already compiled (#2493).
     assets::seed_managed_crate_lock(project, &cargo_toml).await?;
+    let resolved_features = resolve_hydrolysis_web_features(project, &cargo_toml, features).await?;
 
     let site_root = backend_path.join(if dev_site { "dist/web-dev" } else { "dist/web" });
     if site_root.exists() {
@@ -921,9 +968,16 @@ pub async fn package_hydrolysis_web_site(
     fs::create_dir_all(&site_root).await?;
 
     // The shell is written after the bundle so the page knows the wasm size.
-    build_hydrolysis_web_bundle(project, &backend_path, &site_root, debug, features).await?;
+    build_hydrolysis_web_bundle(
+        project,
+        &backend_path,
+        &site_root,
+        debug,
+        &resolved_features,
+    )
+    .await?;
     super::web_launch::write_web_shell(project, &site_root).await?;
-    copy_web_assets_and_fonts(project, &backend_path, &site_root, features).await?;
+    copy_web_assets_and_fonts(project, &backend_path, &site_root, &resolved_features).await?;
 
     Ok(site_root)
 }
@@ -1485,6 +1539,329 @@ mod tests {
                 "wasm-pack's cargo build must write into the shared static target \
                  {}: {wasm_pack_build}",
                 target_dir.display()
+            );
+        });
+    }
+
+    struct WebFeatureFixture {
+        _machine: crate::toolchain::testing::TestMachine,
+        project: crate::project::Project,
+        log: std::path::PathBuf,
+    }
+
+    struct FakeWebCrates {
+        waterui: std::path::PathBuf,
+        hydrolysis: std::path::PathBuf,
+        m3: std::path::PathBuf,
+        glass: std::path::PathBuf,
+    }
+
+    fn write_fake_web_crates(deps_root: &Path) -> FakeWebCrates {
+        let write_crate = |name: &str, cargo_toml: &str| {
+            let dir = deps_root.join(name);
+            std::fs::create_dir_all(dir.join("src")).expect("dep src");
+            std::fs::write(dir.join("Cargo.toml"), cargo_toml).expect("dep Cargo.toml");
+            std::fs::write(dir.join("src/lib.rs"), "").expect("dep lib.rs");
+            dir
+        };
+
+        let controls = write_crate(
+            "waterui-controls",
+            "[package]\nname = \"waterui-controls\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nmenu = []\nslider = []\nstepper = []\ntext-field = [\"menu\"]\ntoggle = []\n",
+        );
+        let waterui = write_crate(
+            "waterui",
+            &format!(
+                "[package]\nname = \"waterui\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [package.metadata.waterui]\n\
+                 backend-contract = {}\n\
+                 minimum-cli-version = \"0.4.6\"\n\
+                 [dependencies]\nwaterui-controls = {{ path = {:?}, default-features = false }}\n\
+                 [features]\ngpu = []\ncpu = []\n\
+                 menu = [\"waterui-controls/menu\"]\n\
+                 slider = [\"waterui-controls/slider\"]\n\
+                 stepper = [\"waterui-controls/stepper\"]\n\
+                 text-field = [\"waterui-controls/text-field\"]\n\
+                 toggle = [\"waterui-controls/toggle\"]\n",
+                crate::framework::BACKEND_CONTRACT,
+                controls.display()
+            ),
+        );
+        let hydrolysis = write_crate(
+            "hydrolysis",
+            "[package]\nname = \"hydrolysis\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nweb = []\ngpu = []\ncpu = []\n\
+             menu = []\nslider = []\nstepper = []\ntext-field = [\"menu\"]\ntoggle = []\n\
+             all-controls = [\"menu\", \"slider\", \"stepper\", \"text-field\", \"toggle\"]\n",
+        );
+        // Deliberately omits `menu` to verify per-destination filtering.
+        let m3 = write_crate(
+            "hydrolysis-m3",
+            "[package]\nname = \"hydrolysis-m3\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nslider = []\nstepper = []\ntext-field = []\ntoggle = []\n\
+             all-controls = [\"slider\", \"stepper\", \"text-field\", \"toggle\"]\n",
+        );
+        let glass = write_crate(
+            "hydrolysis-glass",
+            "[package]\nname = \"hydrolysis-glass\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+             [features]\nslider = []\ntoggle = []\n",
+        );
+        FakeWebCrates {
+            waterui,
+            hydrolysis,
+            m3,
+            glass,
+        }
+    }
+
+    fn write_fake_web_backend(
+        project: &crate::project::Project,
+        app_root: &Path,
+        crates: &FakeWebCrates,
+        include_glass: bool,
+    ) {
+        use crate::project_model::project_types::{CrateName, generated_crate_name};
+
+        let backend_path = project.backend_path::<crate::hydrolysis::backend::HydrolysisBackend>();
+        let backend_crate = generated_crate_name(
+            &CrateName::try_from("fixture").expect("crate name"),
+            "hydrolysis",
+            app_root,
+        );
+        std::fs::create_dir_all(backend_path.join("src")).expect("backend src");
+        let glass_opt = if include_glass {
+            ""
+        } else {
+            ", optional = true"
+        };
+        std::fs::write(
+            backend_path.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"{backend_crate}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [features]\n\
+                 gpu = [\"hydrolysis/gpu\", \"waterui/gpu\"]\n\
+                 cpu = [\"hydrolysis/cpu\", \"waterui/cpu\"]\n\
+                 [dependencies]\n\
+                 fixture = {{ path = {:?} }}\n\
+                 waterui = {{ path = {:?}, default-features = false }}\n\
+                 [target.'cfg(target_arch = \"wasm32\")'.dependencies]\n\
+                 hydrolysis = {{ path = {:?}, default-features = false, features = [\"web\"] }}\n\
+                 hydrolysis-m3 = {{ path = {:?}, default-features = false }}\n\
+                 hydrolysis-glass = {{ path = {:?}, default-features = false{glass_opt} }}\n",
+                app_root.display(),
+                crates.waterui.display(),
+                crates.hydrolysis.display(),
+                crates.m3.display(),
+                crates.glass.display(),
+            ),
+        )
+        .expect("backend manifest");
+        std::fs::write(backend_path.join("src/lib.rs"), "").expect("backend lib");
+    }
+
+    /// Builds an offline fixture project and managed Hydrolysis backend crate
+    /// whose `cfg(target_arch = "wasm32")` table links fake local `waterui`,
+    /// `waterui-controls`, `hydrolysis`, `hydrolysis-m3`, and optionally
+    /// `hydrolysis-glass` crates so `cargo metadata --filter-platform
+    /// wasm32-unknown-unknown` resolves real feature graphs without touching
+    /// the network.
+    async fn web_feature_fixture(
+        app_control_features: &[&str],
+        water_toml_extra: &str,
+        include_glass: bool,
+    ) -> WebFeatureFixture {
+        use crate::{
+            project::{ManagedBackends, Manifest, Project},
+            toolchain::testing::TestMachine,
+        };
+
+        let machine = TestMachine::new();
+        let crates = write_fake_web_crates(&machine.root().join("deps"));
+
+        let root = machine.root().join("app");
+        std::fs::create_dir_all(root.join("src")).expect("app src");
+        std::fs::create_dir_all(root.join("assets/fonts")).expect("assets dir");
+        let enabled_list = app_control_features
+            .iter()
+            .map(|feature| format!("\"{feature}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        std::fs::write(
+            root.join("Cargo.toml"),
+            format!(
+                "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\
+                 [dependencies]\n\
+                 waterui = {{ path = {:?}, default-features = false, features = [{enabled_list}] }}\n\
+                 [features]\n\
+                 extra-slider = [\"waterui/slider\"]\n",
+                crates.waterui.display()
+            ),
+        )
+        .expect("app Cargo.toml");
+        std::fs::write(root.join("src/lib.rs"), "").expect("app lib.rs");
+
+        let mut manifest = Manifest::parse(&format!(
+            "[package]\nname = \"Fixture\"\nbundle_identifier = \"dev.waterui.fixture\"\n\n\
+             [[assets.font]]\nname = \"Fixture Sans\"\n\
+             local_path = \"assets/fonts/FixtureSans.ttf\"\n\
+             {water_toml_extra}\n"
+        ))
+        .expect("Water.toml parses");
+        manifest.set_framework(Some(stable_framework()));
+        std::fs::write(
+            root.join("Water.toml"),
+            toml::to_string(&manifest).expect("manifest serializes"),
+        )
+        .expect("Water.toml");
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fonts/Roboto-Regular.ttf"),
+            root.join("assets/fonts/FixtureSans.ttf"),
+        )
+        .expect("fixture font");
+
+        machine.install("wasm-pack");
+        let log = machine.file("invocations.log", "");
+        let host = machine.host_with_rust_toolchain([("WATERUI_FAKE_LOG", log.as_os_str())]);
+
+        // Generate a real offline `Cargo.lock` for the local path crates.
+        let lock_status = host
+            .command("cargo")
+            .expect("cargo command")
+            .arg("generate-lockfile")
+            .arg("--offline")
+            .arg("--manifest-path")
+            .arg(root.join("Cargo.toml"))
+            .status()
+            .await
+            .expect("generate app lockfile");
+        assert!(lock_status.success(), "app lockfile generation succeeded");
+
+        let project = Project::open(&host, &root, ManagedBackends::NONE)
+            .await
+            .expect("fixture project opens");
+        write_fake_web_backend(&project, &root, &crates, include_glass);
+
+        WebFeatureFixture {
+            _machine: machine,
+            project,
+            log,
+        }
+    }
+
+    fn wasm_pack_features_from_log(log_path: &Path) -> Vec<String> {
+        let invocations = std::fs::read_to_string(log_path).expect("invocation log");
+        let wasm_pack_build = invocations
+            .lines()
+            .find(|line| line.starts_with("wasm-pack build"))
+            .expect("wasm-pack was invoked for the bundle");
+        let mut tokens = wasm_pack_build.split_whitespace();
+        while let Some(token) = tokens.next() {
+            if token == "--features" {
+                return tokens
+                    .next()
+                    .expect("--features has an argument")
+                    .split(',')
+                    .map(ToString::to_string)
+                    .collect();
+            }
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn web_packaging_forwards_gpu_painter_and_only_enabled_control_features() {
+        smol::block_on(async {
+            let fixture = web_feature_fixture(&["slider", "text-field", "toggle"], "", false).await;
+
+            super::package_hydrolysis_web_site(&fixture.project, true, false, &[])
+                .await
+                .expect("web packaging succeeds");
+
+            let forwarded = wasm_pack_features_from_log(&fixture.log);
+            assert_eq!(
+                forwarded,
+                vec![
+                    "gpu",
+                    "hydrolysis/menu",
+                    "hydrolysis/slider",
+                    "hydrolysis-m3/slider",
+                    "hydrolysis/text-field",
+                    "hydrolysis-m3/text-field",
+                    "hydrolysis/toggle",
+                    "hydrolysis-m3/toggle",
+                ]
+            );
+            assert!(
+                !forwarded.iter().any(|feature| feature.contains("stepper")
+                    || feature.contains("all-controls")
+                    || feature.contains("hydrolysis-glass")),
+                "unused controls and optional themes must stay pruned: {forwarded:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn web_packaging_for_minimal_app_forwards_only_gpu_painter() {
+        smol::block_on(async {
+            let fixture = web_feature_fixture(&[], "", false).await;
+
+            super::package_hydrolysis_web_site(&fixture.project, true, false, &[])
+                .await
+                .expect("minimal web packaging succeeds");
+
+            assert_eq!(wasm_pack_features_from_log(&fixture.log), vec!["gpu"]);
+        });
+    }
+
+    #[test]
+    fn web_packaging_selects_gpu_painter_even_when_desktop_render_is_cpu() {
+        smol::block_on(async {
+            let fixture =
+                web_feature_fixture(&["slider"], "\n[hydrolysis]\nrender = \"cpu\"\n", false).await;
+
+            super::package_hydrolysis_web_site(&fixture.project, false, false, &[])
+                .await
+                .expect("web packaging with desktop render=cpu succeeds");
+
+            let forwarded = wasm_pack_features_from_log(&fixture.log);
+            assert_eq!(
+                forwarded,
+                vec!["gpu", "hydrolysis/slider", "hydrolysis-m3/slider"]
+            );
+            assert!(
+                !forwarded.iter().any(|feature| feature == "cpu"),
+                "web must never forward desktop's cpu painter: {forwarded:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn web_dev_site_derives_control_features_enabled_by_caller_features() {
+        smol::block_on(async {
+            let fixture = web_feature_fixture(&[], "", true).await;
+
+            let site_root = super::prepare_hydrolysis_web_dev_site(
+                &fixture.project,
+                &["fixture/extra-slider".to_string()],
+            )
+            .await
+            .expect("web dev site builds");
+
+            assert!(
+                site_root.ends_with("dist/web-dev"),
+                "dev site lands under dist/web-dev: {}",
+                site_root.display()
+            );
+            assert_eq!(
+                wasm_pack_features_from_log(&fixture.log),
+                vec![
+                    "gpu",
+                    "fixture/extra-slider",
+                    "hydrolysis/slider",
+                    "hydrolysis-m3/slider",
+                    "hydrolysis-glass/slider",
+                ]
             );
         });
     }

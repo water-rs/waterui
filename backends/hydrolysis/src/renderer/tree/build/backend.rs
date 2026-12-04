@@ -15,6 +15,14 @@ use waterui_backend_core::navigation::ResolvedNavigationView;
 use waterui_backend_core::{
     ChildView, NativeBackend, NativeBackendFamily, Realize, mark_reached, report_unprovided,
 };
+#[cfg(any(
+    waterui_feature = "calendar",
+    waterui_feature = "multi-date-picker",
+    feature = "menu",
+    hydrolysis_video_plane
+))]
+use waterui_core::backend::ChildSlot;
+use waterui_core::backend::ErasedPayload;
 #[cfg(waterui_feature = "navigation")]
 use waterui_core::backend::MapSlots;
 #[cfg(any(
@@ -23,7 +31,6 @@ use waterui_core::backend::MapSlots;
     all(target_vendor = "apple", hydrolysis_cherenkov)
 ))]
 use waterui_core::backend::cast;
-use waterui_core::backend::{ChildSlot, ErasedPayload};
 use waterui_core::metadata::MetadataKey;
 use waterui_core::{NativeView, View};
 #[cfg(waterui_feature = "gpu")]

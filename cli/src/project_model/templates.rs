@@ -3017,6 +3017,50 @@ mod tests {
         );
     }
 
+    /// The generated wasm32 dependencies keep default features disabled on
+    /// `hydrolysis` and `hydrolysis-m3` so unused controls are never pulled in
+    /// unconditionally, while the launcher `[features]` table exposes `gpu` so
+    /// web packaging can enable the browser painter alongside graph-derived
+    /// control features.
+    #[test]
+    fn hydrolysis_wasm_table_keeps_controls_pruned_and_declares_gpu_painter() {
+        let ctx = all_os_browser(project_ctx(), false, None).with_web(super::WebAnswers::default());
+        let cargo_toml = crate::templates::hydrolysis::rendered_outputs_with_painters(
+            &ctx,
+            "waterui-test-hydrolysis",
+        )
+        .expect("hydrolysis outputs should render")
+        .into_iter()
+        .find_map(|(path, content)| {
+            (path == std::path::Path::new("Cargo.toml"))
+                .then(|| String::from_utf8(content).expect("Cargo.toml must be UTF-8"))
+        })
+        .expect("hydrolysis Cargo.toml output should exist");
+        let manifest = cargo_toml
+            .parse::<toml::Table>()
+            .expect("hydrolysis Cargo.toml should parse");
+        let wasm_deps = &manifest["target"]["cfg(target_arch = \"wasm32\")"]["dependencies"];
+        assert_eq!(
+            wasm_deps["hydrolysis"]["default-features"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            wasm_deps["hydrolysis-m3"]["default-features"].as_bool(),
+            Some(false)
+        );
+        assert!(
+            wasm_deps["hydrolysis-m3"].get("features").is_none(),
+            "wasm32 hydrolysis-m3 must not hardcode control features in the manifest"
+        );
+        let gpu_forwards: Vec<&str> = manifest["features"]["gpu"]
+            .as_array()
+            .expect("launcher declares gpu feature for web builds")
+            .iter()
+            .filter_map(|feature| feature.as_str())
+            .collect();
+        assert_eq!(gpu_forwards, ["waterui/gpu", "hydrolysis/gpu"]);
+    }
+
     /// The generated backend's `[lib]` and main `[[bin]]` never share a name:
     /// same-named targets share an output filename stem in the target
     /// directory (`<name>.pdb`, `<name>.d`), which Cargo reports as an
@@ -6749,9 +6793,10 @@ pub mod hydrolysis {
         // links the Cherenkov GPU attachment and the GPU-capable `waterui`,
         // `hwui` the platform `RenderNode` target and no GPU stack. A desktop
         // or offscreen build enables the resolved `[hydrolysis] render`
-        // backends, `gpu` and/or `cpu`. Each forward is kept only where the
-        // resolved package declares the feature, so a framework revision
-        // that predates a painter resolves without it.
+        // backends, `gpu` and/or `cpu`, and a web build enables `gpu`. Each
+        // forward is kept only where the resolved package declares the
+        // feature, so a framework revision that predates a painter resolves
+        // without it.
         for capability in LAUNCHER_FEATURES {
             let forwards = super::feature_forwards(capability, painter_tables);
             if !forwards.is_empty() {
