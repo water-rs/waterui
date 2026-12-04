@@ -1276,7 +1276,7 @@ thread_local! {
     static CLOAK_MESSAGE_HWND: Cell<usize> = const { Cell::new(0) };
 }
 
-/// Out-of-context WinEvent subscription for `EVENT_OBJECT_CLOAKED` and
+/// Out-of-context `WinEvent` subscription for `EVENT_OBJECT_CLOAKED` and
 /// `EVENT_OBJECT_UNCLOAKED` scoped to the current process, so DWM cloaking
 /// (virtual desktop switches and `DwmSetWindowAttribute(DWMWA_CLOAK)`) parks
 /// and wakes the frame pump without polling.
