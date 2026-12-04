@@ -1738,17 +1738,46 @@ mod tests {
         assert!(transaction.may_post());
     }
 
+    fn drain_visibility_messages(message_hwnd: super::HWND, expected_hwnd: super::HWND) -> usize {
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let mut count = 0usize;
+        let mut msg = MSG::default();
+        while Instant::now() < deadline {
+            // SAFETY: `msg` is a valid local message buffer, and the test-owned windows it
+            // dispatches to remain alive for the duration of the drain.
+            unsafe {
+                while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.hwnd == message_hwnd
+                        && msg.message == super::WM_APP_VISIBILITY_CHANGED
+                        && msg.wParam.0 == expected_hwnd.0 as usize
+                    {
+                        count += 1;
+                    }
+                    let _ = TranslateMessage(&raw const msg);
+                    DispatchMessageW(&raw const msg);
+                }
+            }
+            if count > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        count
+    }
+
     #[test]
     fn cloak_event_hook_posts_visibility_message_for_dwm_cloak_and_uncloak() {
-        use std::time::{Duration, Instant};
-
         use windows::Win32::Graphics::Dwm::{
             DWMWA_CLOAK, DWMWA_CLOAKED, DwmGetWindowAttribute, DwmSetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, HWND_MESSAGE, MSG, PM_REMOVE,
-            PeekMessageW, SW_SHOW, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-            WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+            CreateWindowExW, DestroyWindow, HWND_MESSAGE, SW_SHOW, ShowWindow, WINDOW_EX_STYLE,
+            WINDOW_STYLE, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
         };
         use windows::core::{PCWSTR, w};
 
@@ -1789,28 +1818,8 @@ mod tests {
 
             let hook = super::CloakEventHook::install(message_hwnd);
 
-            let drain_matching = |expected_hwnd: super::HWND| -> usize {
-                let deadline = Instant::now() + Duration::from_millis(500);
-                let mut count = 0usize;
-                let mut msg = MSG::default();
-                while Instant::now() < deadline {
-                    while PeekMessageW(&raw mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                        if msg.hwnd == message_hwnd
-                            && msg.message == super::WM_APP_VISIBILITY_CHANGED
-                            && msg.wParam.0 == expected_hwnd.0 as usize
-                        {
-                            count += 1;
-                        }
-                        let _ = TranslateMessage(&raw const msg);
-                        DispatchMessageW(&raw const msg);
-                    }
-                    if count > 0 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                count
-            };
+            let drain_matching =
+                |expected_hwnd: super::HWND| drain_visibility_messages(message_hwnd, expected_hwnd);
 
             let cloak_on: u32 = 1;
             DwmSetWindowAttribute(
@@ -1995,10 +2004,10 @@ mod tests {
 
         let deadline = std::time::Instant::now() + timeout;
         while std::time::Instant::now() < deadline {
-            // SAFETY: querying the top-level window created by this test process by exact title.
-            if let Ok(hwnd) =
-                unsafe { FindWindowW(PCWSTR::null(), w!("hydrolysis-win32-vis-acceptance")) }
-                && !hwnd.is_invalid()
+            if let Ok(hwnd) = unsafe {
+                // SAFETY: querying the top-level window created by this test process by exact title.
+                FindWindowW(PCWSTR::null(), w!("hydrolysis-win32-vis-acceptance"))
+            } && !hwnd.is_invalid()
             {
                 return Ok(hwnd);
             }
