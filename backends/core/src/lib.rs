@@ -35,9 +35,10 @@
 //! declare an unrelated thread the main thread, while `MainThreadBound`,
 //! layout and the GPU surface all live on the loop thread. The mistake is
 //! made at install time but panics only at the first `spawn_local`, so check
-//! it whenever a new host or test harness is added. `NativeExecutor` is still
-//! correct for `try_init_global_executor`, which needs no main-thread
-//! affinity.
+//! it whenever a new host or test harness is added. Call
+//! [`task::init_main_thread_runtime`] at host startup to install the global
+//! executor (`NativeExecutor` by default, or Tokio under the `tokio` feature)
+//! and hold its returned [`task::MainThreadContextGuard`] on the main thread.
 //!
 //! # Re-exports from `waterui-core`
 //!

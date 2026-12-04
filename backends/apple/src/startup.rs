@@ -59,8 +59,19 @@ fn install_process_base() {
     }));
 }
 
+thread_local! {
+    // Keeps the main-thread runtime context (such as Tokio's `EnterGuard`)
+    // entered after `initialize` returns control to AppKit / UIKit.
+    static MAIN_THREAD_CONTEXT: core::cell::RefCell<
+        Option<waterui_backend_core::task::MainThreadContextGuard>,
+    > = const { core::cell::RefCell::new(None) };
+}
+
 fn install_executors(#[cfg(feature = "inspector")] inspector: Option<&InspectorRuntime>) {
-    executor_core::init_global_executor(native_executor::NativeExecutor::new());
+    let context_guard = waterui_backend_core::task::init_main_thread_runtime();
+    MAIN_THREAD_CONTEXT.with(|slot| {
+        *slot.borrow_mut() = Some(context_guard);
+    });
     // Without the main executor nothing the app declares can run, so the
     // app cannot launch: the failure is logged and ends the process.
     let Some(main_executor) = native_executor::NativeMainExecutor::new() else {

@@ -407,6 +407,7 @@ dirs = "7"
 pulldown-cmark = "0.13"
 tree-sitter = "0.27"
 tree-sitter-md = "0.5.4"
+tokio = { version = "1.54.1", default-features = false }
 
 
 [dependencies]
@@ -559,6 +560,11 @@ canvas = ["waterui-internal/canvas"]
 chart = ["waterui-internal/chart"]
 barcode = ["waterui-internal/barcode"]
 particle = ["waterui-internal/particle"]
+# Built-in Tokio runtime support: installs a Tokio runtime as the global
+# executor and enters its context on each backend's main thread. Opt-in so
+# applications without Tokio pay none of its dependency graph; unsupported
+# on `wasm32`.
+tokio = ["waterui-internal/tokio"]
 # Every feature the framework offers an application. `ts` is absent: the
 # TypeScript runtime will link a JavaScript engine and a bundle loader, so an
 # application that mounts TypeScript view modules opts in explicitly rather than
